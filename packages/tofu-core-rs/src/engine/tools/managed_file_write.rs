@@ -1,9 +1,11 @@
 //! Verified local one-file replacement with the existing project write evidence.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use tofu_contracts::project_file_write::supports_managed_replacement;
 use tofu_project::file_write_journal::{Replacement, MAX_IMAGE_BYTES};
 use tofu_resource_fabric::migration::{FileAccess, FileCreationConflict, ScopedFilesystem};
 
@@ -12,6 +14,7 @@ use super::super::storage_v2::{
     verify_worker_claim_state, worker_cancellation_requested, WorkerClaim,
 };
 use super::super::types::ToolRun;
+use super::fs_ops::{looks_binary, parse_edits};
 use super::{CancelToken, ProductionToolPort, ToolCall};
 
 pub(in crate::engine) struct Binding {
@@ -29,12 +32,21 @@ impl Binding {
         publish: &ToolEventPublisher,
         cancel: &CancelToken,
     ) -> Option<ToolRun> {
-        if call.name != "write_file" || tools.dag_read_only {
+        if !supports_managed_replacement(&call.name) || tools.dag_read_only {
             return None;
         }
         let args: Value = serde_json::from_str(&call.arguments).ok()?;
-        let path = args["path"].as_str().or_else(|| args["Path"].as_str())?;
-        let content = args["content"]
+        let edit = if call.name == "edit_file" {
+            let [edit] = parse_edits(&args).ok()?.try_into().ok()?;
+            Some(edit)
+        } else {
+            None
+        };
+        let path = match &edit {
+            Some(edit) => edit.rel_path.as_str(),
+            None => args["path"].as_str().or_else(|| args["Path"].as_str())?,
+        };
+        let supplied_content = args["content"]
             .as_str()
             .or_else(|| args["Content"].as_str())
             .unwrap_or("");
@@ -46,8 +58,7 @@ impl Binding {
             .as_bool()
             .or_else(|| args["Overwrite"].as_bool())
             .unwrap_or(true);
-        if append
-            || content.len() > MAX_IMAGE_BYTES
+        if (edit.is_none() && (append || supplied_content.len() > MAX_IMAGE_BYTES))
             || Path::new(path).is_absolute()
             || tofu_project::undo_intents_core::wi_validate_relative_path(&Value::from(path))
                 .is_err()
@@ -93,15 +104,44 @@ impl Binding {
             }
             Err(error) => return Some(refused(error)),
         };
-        if previous.is_some() && !overwrite {
-            return None;
-        }
-        if previous.as_deref() == Some(content.as_bytes()) {
-            return Some(ToolRun::Finished {
-                output: "The file already contains the requested content.".into(),
-                is_error: false,
-            });
-        }
+        let (content, output) = if let Some(edit) = &edit {
+            let bytes = previous.as_deref()?;
+            if looks_binary(bytes) {
+                return None;
+            }
+            let source = std::str::from_utf8(bytes).ok()?;
+            let hits = source.matches(&edit.edit.target).count();
+            let replaced_bytes = hits * edit.edit.target.len();
+            let replacement_bytes = hits.checked_mul(edit.edit.replacement.len())?;
+            let length = (source.len() - replaced_bytes).checked_add(replacement_bytes)?;
+            if length > MAX_IMAGE_BYTES {
+                return None;
+            }
+            let mut next = source.to_owned();
+            let replacements = edit.edit.apply(&mut next).ok()?;
+            let output = format!("applied {replacements} replacement(s) to {path}");
+            if next == source {
+                return Some(ToolRun::Finished {
+                    output,
+                    is_error: false,
+                });
+            }
+            (Cow::Owned(next.into_bytes()), output)
+        } else {
+            if previous.is_some() && !overwrite {
+                return None;
+            }
+            if previous.as_deref() == Some(supplied_content.as_bytes()) {
+                return Some(ToolRun::Finished {
+                    output: "The file already contains the requested content.".into(),
+                    is_error: false,
+                });
+            }
+            (
+                Cow::Borrowed(supplied_content.as_bytes()),
+                format!("wrote {} bytes to {path}", supplied_content.len()),
+            )
+        };
         let Some(root) = tools.workspace.to_str() else {
             return Some(refused(io::Error::other(
                 "The managed workspace has no UTF-8 path",
@@ -115,7 +155,7 @@ impl Binding {
             conversation: &tools.conversation_id,
             task: &tools.task_id,
             previous: previous.as_deref(),
-            content: content.as_bytes(),
+            content: &content,
         };
         let reference = replacement.reference();
         if !live() || !acknowledged(publish, FILE_WRITE_PREPARED, reference.clone()) || !live() {
@@ -146,19 +186,13 @@ impl Binding {
             fs.replace_journaled_file(
                 path,
                 previous,
-                content.as_bytes(),
+                &content,
                 root_identity,
                 &stage_name,
                 &mut prepare,
             )
         } else {
-            fs.create_journaled_file(
-                path,
-                content.as_bytes(),
-                root_identity,
-                &stage_name,
-                &mut prepare,
-            )
+            fs.create_journaled_file(path, &content, root_identity, &stage_name, &mut prepare)
         };
         if let Err(error) = result {
             if durably_prepared
@@ -191,12 +225,12 @@ impl Binding {
                 detail: error.to_string(),
             });
         }
-        let mut output = format!("wrote {} bytes to {path}", content.len());
-        if previous.is_none() {
-            output =
-                tofu_project::modifications_cmd_core::created_file_receipt(&reference, &output)
-                    .to_string();
-        }
+        let output = if previous.is_none() {
+            tofu_project::modifications_cmd_core::created_file_receipt(&reference, &output)
+                .to_string()
+        } else {
+            output
+        };
         Some(ToolRun::Finished {
             output,
             is_error: false,

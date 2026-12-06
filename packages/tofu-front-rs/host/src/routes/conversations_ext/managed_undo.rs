@@ -514,7 +514,10 @@ async fn proof(
             if event["type"] != "tool_effect" || effect["recovery"] == "read_only" {
                 continue;
             }
-            if effect["operationId"] != write_id || event["toolName"] != "write_file" {
+            if effect["operationId"] != write_id
+                || !event["toolName"].as_str()
+                    .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
+            {
                 return Ok(None);
             }
             let reference = &effect["reconciliation"];

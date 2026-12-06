@@ -872,7 +872,7 @@ impl LiveProjection {
 impl StorageProjection for LiveProjection {
     fn prepare(
         &self,
-        _identity: &StorageIdentity,
+        identity: &StorageIdentity,
         event: &Value,
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
@@ -932,10 +932,12 @@ impl StorageProjection for LiveProjection {
                 let effect = &event["executionEffect"];
                 let state = effect["state"].as_str().unwrap_or("");
                 let reference = &effect["reconciliation"];
-                let journaled = event["toolName"] == "write_file" && reference["kind"] == "project_file_write";
+                let file_tool = event["toolName"].as_str()
+                    .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement);
+                let journaled = file_tool && reference["kind"] == "project_file_write";
                 if effect["recovery"] != "read_only" {
                     let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
-                    if event["toolName"] != "write_file" || operation.is_none()
+                    if !file_tool || operation.is_none()
                         || guard.file_undo_operation.as_deref().is_some_and(|known| Some(known) != operation)
                     {
                         guard.file_undo_exclusive = false;
@@ -945,8 +947,9 @@ impl StorageProjection for LiveProjection {
                 }
                 if journaled && state == "entered" {
                     guard.tool_rounds.push(json!({
-                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":"write_file",
-                        "taskId":reference["taskId"],"executionEffect":effect,"status":"running",
+                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":event["toolName"],
+                        "taskId":reference["taskId"],"attemptId":identity.attempt_id,
+                        "executionEffect":effect,"status":"running",
                     }));
                 }
                 if journaled && state == "returned" && event["isError"] == false {

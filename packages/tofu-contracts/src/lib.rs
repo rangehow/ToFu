@@ -47,6 +47,7 @@ pub mod coordinator_report;
 pub mod coordinator_report_files;
 pub mod project_file_completion;
 pub mod project_file_grant;
+pub mod project_file_write;
 pub mod project_model_settlement;
 pub mod project_dispatch_cutover;
 pub mod project_responsibility;

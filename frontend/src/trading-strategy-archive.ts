@@ -1,6 +1,7 @@
 /** Display archived strategy definitions and measured historical results. */
 
 import { t } from './i18n';
+import { createDisclosureSummary } from './ui/disclosure';
 import type { PluginHostV1 } from './plugins/ports';
 
 function percent(value: number | null | undefined): string {
@@ -32,16 +33,20 @@ export function mountTradingStrategyArchive(root: HTMLElement, host: PluginHostV
         const row = doc.createElement('tr');
         const identity = doc.createElement('th');
         identity.scope = 'row';
-        const details = doc.createElement('details');
-        const name = doc.createElement('summary');
-        name.textContent = strategy.name;
-        details.append(name);
-        for (const description of [strategy.logic, strategy.scenario].filter(Boolean)) {
-          const paragraph = doc.createElement('p');
-          paragraph.textContent = description;
-          details.append(paragraph);
+        const descriptions = [strategy.logic, strategy.scenario].filter(Boolean);
+        const title = strategy.name || strategy.id;
+        if (descriptions.length) {
+          const details = doc.createElement('details');
+          details.append(createDisclosureSummary(doc, title));
+          for (const description of descriptions) {
+            const paragraph = doc.createElement('p');
+            paragraph.textContent = description;
+            details.append(paragraph);
+          }
+          identity.append(details);
+        } else {
+          identity.textContent = title;
         }
-        identity.append(details);
         row.append(identity);
         for (const value of [strategy.status, percent(report?.win_rate),
           percent(report?.avg_return), String(report?.total_uses ?? 0)]) {

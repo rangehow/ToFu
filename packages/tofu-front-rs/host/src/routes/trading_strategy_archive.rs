@@ -42,7 +42,7 @@ pub(super) async fn handle(
         ));
     }
     Some(match analytics(routes, owner).await {
-        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Ok(data) => v4_json_response(method, StatusCode::OK, &serde_json::json!(data), request_id),
         Err(ReadError::Storage(error)) => {
             v4_storage_problem(method, &error, path, request_id, true)
         }

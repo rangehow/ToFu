@@ -32,6 +32,7 @@ pub(super) fn run(
 ) -> super::ToolRun {
     use super::ToolRun;
     use crate::engine::storage_v2::{read_attempt, read_turn_record};
+    use tofu_contracts::project_file_write::supports_managed_replacement;
     use tofu_project::file_write_journal::observe_retained_publication;
 
     if args.as_object().is_none_or(|fields| {
@@ -89,7 +90,7 @@ pub(super) fn run(
     if matching.next().is_some() {
         return result(("unknown", "evidence_conflict"));
     }
-    if row["toolName"] != "write_file"
+    if !row["toolName"].as_str().is_some_and(supports_managed_replacement)
         || effect["scope"] != "attempt"
         || effect["recovery"] != "reconcile"
         || reference["kind"] != "project_file_write"

@@ -7,6 +7,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
+use tofu_core_rs::engine::serve::WORKER_LEASE_MS;
 use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_turn_record};
 
 #[test]
@@ -166,6 +167,39 @@ fn tofudb_managed_single_file_edit_undoes_an_acknowledged_replacement() {
 }
 
 #[test]
+fn sqlite_managed_single_file_edit_abort_preserves_the_original_image() {
+    verify(true, Confirmation::EditCancelled);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_edit_abort_preserves_the_original_image() {
+    verify(false, Confirmation::EditCancelled);
+}
+
+#[test]
+fn sqlite_managed_single_file_edit_recovers_the_exact_lost_receipt() {
+    verify(true, Confirmation::EditLost);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_edit_recovers_the_exact_lost_receipt() {
+    verify(false, Confirmation::EditLost);
+}
+
+#[test]
+fn sqlite_managed_single_file_edit_interruption_keeps_the_original_and_effect() {
+    verify(true, Confirmation::EditInterrupted);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_edit_interruption_keeps_the_original_and_effect() {
+    verify(false, Confirmation::EditInterrupted);
+}
+
+#[test]
 fn sqlite_managed_file_effect_reports_committed_evidence() {
     verify(true, Confirmation::InspectCommitted);
 }
@@ -218,6 +252,9 @@ enum Confirmation {
     UndoRestart,
     UndoUpgrade,
     EditUndo,
+    EditCancelled,
+    EditLost,
+    EditInterrupted,
     Redo,
     RedoRestart,
     RedoUpgrade,
@@ -232,14 +269,17 @@ enum Confirmation {
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
-    let edit = confirmation == Confirmation::EditUndo;
+    let interrupt_edit = confirmation == Confirmation::EditInterrupted;
+    let edit = matches!(confirmation, Confirmation::EditUndo | Confirmation::EditCancelled
+        | Confirmation::EditLost | Confirmation::EditInterrupted);
+    let lose_ack = matches!(confirmation, Confirmation::Lost | Confirmation::EditLost);
     let legacy = matches!(
         confirmation,
         Confirmation::UndoUpgrade | Confirmation::RedoUpgrade
     );
     let cancel_before_ack = matches!(
         confirmation,
-        Confirmation::Cancelled | Confirmation::CreateCancelled
+        Confirmation::Cancelled | Confirmation::CreateCancelled | Confirmation::EditCancelled
     );
     let creates = matches!(
         confirmation,
@@ -259,7 +299,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let create_conflict = confirmation == Confirmation::CreateConflict || prepared_conflict;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
-        if confirmation == Confirmation::Lost {
+        if lose_ack {
             manual_compaction_sql::Sidecar::start_losing_managed_file_ack(&root)
         } else {
             manual_compaction_sql::Sidecar::start(&root)
@@ -268,7 +308,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let native = (!sqlite).then(|| start_native_authority(&root, false));
     let relay = native
         .as_ref()
-        .map(|server| relay_native_authority(server.address, confirmation == Confirmation::Lost));
+        .map(|server| relay_native_authority(server.address, lose_ack));
     let authority = sql
         .as_ref()
         .map(|sql| &sql.authority)
@@ -333,7 +373,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let address = listener.local_addr().unwrap();
     let model_inspector = matches!(
         confirmation,
-        Confirmation::ModelInspectCommitted | Confirmation::ModelInspectUnpublished
+        Confirmation::ModelInspectCommitted | Confirmation::ModelInspectUnpublished | Confirmation::EditUndo
     )
     .then(|| listener.try_clone().unwrap());
     let (proceed, started) = mpsc::channel();
@@ -367,7 +407,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 "function":{"name":tool,"arguments":args.to_string()}}]}),
             "tool_calls",
         );
-        if cancel_before_ack {
+        if cancel_before_ack || interrupt_edit {
             return;
         }
         let (wire, _) = listener.accept().unwrap();
@@ -413,6 +453,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
     let journal = root.join("data/project_sessions").join(&session[..12]);
     let mut unpublished_intent = None;
+    let mut interrupted_change = None;
     if creates {
         assert!(!file.exists());
     } else {
@@ -448,7 +489,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 );
                 json_response(&stopped, 200);
             }
-            if prepared_conflict {
+            if prepared_conflict || interrupt_edit {
                 let pause_claim = || {
                     let (arrived, awaiting) = mpsc::channel();
                     let (release, permit) = mpsc::channel();
@@ -476,6 +517,17 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                         let record: Value = serde_json::from_slice(&bytes).unwrap();
                         assert_eq!(record["state"], "prepared");
                         assert_eq!(record["taskId"], task_id);
+                        if interrupt_edit {
+                            assert!(record["original"].is_object(), "{record}");
+                            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+                            let stage = workspace.join(record["stageName"].as_str().unwrap());
+                            assert_eq!(std::fs::read(stage).unwrap(), b"updated fixture line\n");
+                            interrupted_change = Some(record["changeId"].as_str().unwrap().to_owned());
+                            resident.child.kill().unwrap();
+                            assert!(!resident.child.wait().unwrap().success());
+                            let _ = permit.send(());
+                            break;
+                        }
                         assert!(record["original"].is_null());
                         assert!(workspace
                             .join(record["stageName"].as_str().unwrap())
@@ -498,12 +550,16 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 }
                 release.send(()).unwrap();
             }
-            if cancel_before_ack {
+            if cancel_before_ack || interrupt_edit {
                 break (true, Value::Null);
             }
             break (true, result.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap());
         }
-        if cancel_before_ack {
+        if cancel_before_ack || interrupt_edit {
+            if confirmation == Confirmation::EditCancelled || interrupt_edit {
+                assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n",
+                    "An edit became visible before its durable intent was acknowledged");
+            }
             assert!(
                 Instant::now() < deadline,
                 "waiting for the file publication gate"
@@ -517,6 +573,46 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             Err(error) => panic!("waiting for file publication gate or tool result: {error}"),
         }
     };
+    if interrupt_edit {
+        provider.join().unwrap();
+        let operation = interrupted_change.expect("durable prepared edit before resident death");
+        let (mut recovered, log) = if let Some(executable) =
+            std::env::var_os("TOFU_MANAGED_FILE_RESIDENT_CERTIFICATION_BIN")
+        {
+            start_plan_resident_with(&PathBuf::from(executable), &root, address, "recovered-edit")
+        } else {
+            start_plan_resident(&root, address)
+        };
+        let deadline = Instant::now() + Duration::from_millis(WORKER_LEASE_MS) + FIXTURE_STARTUP_TIMEOUT;
+        loop {
+            let attempt = read_attempt(&client, 1, attempt_id, false).unwrap();
+            if attempt["status"] == "interrupted" {
+                break;
+            }
+            assert!(Instant::now() < deadline && recovered.child.try_wait().unwrap().is_none(),
+                "waiting for actual resident lease recovery: {attempt}\n{}", std::fs::read_to_string(&log).unwrap());
+            thread::sleep(Duration::from_millis(50));
+        }
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
+        let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+        let matching = rounds.iter().filter(|round| round["executionEffect"]["operationId"] == operation)
+            .collect::<Vec<_>>();
+        assert_eq!(matching.len(), 1, "{turn}");
+        let effect = matching[0];
+        assert_eq!(effect["toolName"], "edit_file");
+        assert_eq!(effect["executionEffect"]["state"], "unknown", "{effect}");
+        let action: Value = serde_json::from_str(effect["toolContent"].as_str().unwrap()).unwrap();
+        assert_eq!(action["code"], "tool_effect_unknown");
+        assert_eq!(action["retryable"], false);
+        let next = action["nextAction"].as_str().unwrap();
+        assert!(next.contains("inspect_tool_effect") && next.contains(&operation) && next.contains(turn_id));
+        let inspection = inspect_file_effect(&server, token, conversation, turn_id, &operation);
+        assert_eq!(inspection["outcome"], "unknown", "{inspection}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        assert_eq!(std::fs::read_dir(journal.join("records")).unwrap().count(), 0);
+        return;
+    }
     if cancel_before_ack {
         provider.join().unwrap();
         let task = json!({"task_id":task_id,"user_id":1});
@@ -544,7 +640,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         return;
     }
-    if confirmation == Confirmation::Lost
+    if lose_ack
         && std::fs::read(&file).unwrap() != b"updated fixture line\n"
     {
         let events = read_all_task_events(&client, task_id).unwrap();
@@ -735,6 +831,13 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if edit {
+        assert!(turn["projection"]["toolRounds"].as_array().unwrap().iter().any(|row| {
+            row["toolName"] == "edit_file"
+                && row["executionEffect"]["operationId"] == prepared["changeId"]
+                && row["executionEffect"]["recovery"] == "reconcile"
+        }), "The original edit occurrence must own its publication evidence: {turn}");
+    }
     if let Some(listener) = model_inspector {
         let change = prepared["changeId"].as_str().unwrap();
         let expected = inspect_file_effect(&server, token, conversation, turn_id, change);
@@ -1056,6 +1159,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         if matches!(
             confirmation,
             Confirmation::Redo | Confirmation::RedoRestart | Confirmation::RedoUpgrade
+                | Confirmation::EditUndo
         ) {
             let endpoint =
                 format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
@@ -1206,7 +1310,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             .count();
         assert_eq!(committed, 1);
     }
-    if confirmation == Confirmation::Lost {
+    if lose_ack {
         let seen = authority.seen.lock().unwrap();
         let commands = seen
             .iter()

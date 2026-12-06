@@ -19,7 +19,15 @@ advertises Undo when it recorded one eligible write and no other mutating
 tool effect. The route rechecks the journal and current file on each new undo.
 
 A managed local conversation records a successful `write_file` replacement
-within the existing project history byte limit. The resident verifies the
+within the existing project history byte limit. The same writer records an
+`edit_file` call with one exact text edit of an existing managed regular file
+when both images fit that limit. The journal uses its existing full-file
+replacement format and the Attempt records the actual tool name. The storage
+binding records the exact producing Turn, Attempt, operation, and owner scope
+before publication. If resident recovery interrupts a prepared replacement,
+the source occurrence retains its inspection pointer and publication stays
+unknown until the journal proves an outcome. Older edits that lacked this
+receipt cannot be retroactively attached to the journal. The resident verifies the
 owner workspace and current worker claim, then commits the existing
 `project_file_write` effect reference before publishing the replacement.
 The project journal holds the original bytes and exact staged inode under

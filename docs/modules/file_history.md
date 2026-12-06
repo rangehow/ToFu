@@ -6,7 +6,16 @@ not choose a project or authorize a browser path: callers must first resolve an
 explicit authorized project root. The user’s working files remain the primary
 state and are never rewritten by log compaction.
 
-## Ownership
+## Native runtime
+
+Rust validates Turn file-history commands and can replay a retained receipt.
+A new undo or redo returns HTTP 501 with `file_history_mutation_unsupported`.
+The [project undo contract](../PROJECT_FILE_UNDO.md#native-http-status)
+describes the journal, snapshot, and filesystem authority required to resume
+mutations. The retired implementation below documents the retained disk format
+and recovery obligations.
+
+## Historical ownership
 
 | Concern | Owner |
 |---|---|

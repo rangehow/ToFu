@@ -113,6 +113,9 @@ mod attended_deadline;
 #[path = "support/plan_execution.rs"]
 mod plan_execution;
 #[cfg(target_os = "linux")]
+#[path = "support/file_history_refusal.rs"]
+mod file_history_refusal;
+
 #[path = "support/planner_turn.rs"]
 mod planner_turn;
 #[cfg(target_os = "linux")]

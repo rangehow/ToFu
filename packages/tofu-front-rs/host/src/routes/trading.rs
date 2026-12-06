@@ -6,6 +6,7 @@ use super::{
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response};
 use serde_json::{json, Map, Value};
+use tofu_contracts::trading_sim_read::{Archive, INDEX_ONLY};
 use tofu_storage_client::contract::{
     trading_list_limit, trading_owned_table, trading_owner_prefix, trading_row_key,
     trading_storage_manifest, TRADING_LIST, TRADING_MANIFEST_GET,
@@ -107,9 +108,29 @@ pub(super) async fn visit_owned_rows(
     visit_owned_projection(routes, owner, table, None, visit).await
 }
 
+/// Read an archive family with its narrow storage projection. A verified
+/// missing manifest denotes an uninitialized trading installation.
+pub(super) async fn visit_sim_archive(
+    routes: &NativeRoutes,
+    owner: u64,
+    archive: Archive,
+    visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    match visit_owned_projection(routes, owner, archive.table(), Some(INDEX_ONLY), visit).await {
+        Err(ReadError::Storage(error)) if error.code == PLUGIN_INCOMPATIBLE => {
+            if manifest_is_missing(routes, owner).await? {
+                Ok(())
+            } else {
+                Err(ReadError::Storage(error))
+            }
+        }
+        result => result,
+    }
+}
+
 /// Visit verified owned records in storage key order, with an optional
 /// storage-side projection that keeps every field of the primary key.
-pub(super) async fn visit_owned_projection(
+async fn visit_owned_projection(
     routes: &NativeRoutes,
     owner: u64,
     table: &str,

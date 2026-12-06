@@ -7511,5 +7511,11 @@
   "trading.simJournalEmpty": "没有模拟流水",
   "trading.simProfit": "盈亏",
   "trading.simTrades": "成交笔数",
-  "trading.simFees": "费用"
+  "trading.simFees": "费用",
+  "trading.strategyArchive": "归档策略",
+  "trading.strategyEmpty": "没有归档策略",
+  "trading.strategyName": "策略",
+  "trading.strategyWinRate": "胜率",
+  "trading.strategyMeanReturn": "平均收益",
+  "trading.strategyObservations": "有效样本"
 }

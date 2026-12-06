@@ -1,10 +1,29 @@
 # Project command snapshots and undo
 
-The runtime owners are `lib/project_mod/run_command.py` (change observations),
+The historical runtime owners were `lib/project_mod/run_command.py` (change observations),
 `snapshot_content.py` (bounded pre-images), `modifications.py` (history and undo
 receipts), and `undo_filesystem.py` (anchored mutations and post-image evidence).
 The persisted `postImage` field follows
 [`project_undo_postimage_v1.schema.json`](../contracts/project_undo_postimage_v1.schema.json).
+
+## Native HTTP status
+
+The Rust Turn and Project undo/redo routes return HTTP 501 with
+`file_history_mutation_unsupported` when a valid request needs to apply
+a file change. The Turn route checks chat scope, resource ownership,
+the file change block and the expected projection revision. It returns a
+previously settled receipt for a matching command. A request for new work
+leaves the Turn projection and project files intact.
+
+Restoring native mutations requires the committed task journal and a verified
+owner/conversation/task binding to the workspace. Undo uses root device/inode,
+immutable preimages, current post-image evidence, the journal rewrite and path
+locks, and write-intent recovery. Successful mutations consume only the matching
+`changeId` receipts. Redo uses the retained task snapshot and the same
+directory-handle mutation authority. Both operations need anchored no-follow
+filesystem changes, durable outcome publication, and recovery across file
+publication and Turn settlement. The historical modules named below document
+that behavior and are retired.
 
 ## Change observations
 

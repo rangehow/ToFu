@@ -191,7 +191,7 @@ async fn extend_named_service_access(
         ).await? else {
             return Ok(Err("The recipient must still have an active pairing with this Home.".into()));
         };
-        if !_routes.named_access_extension_ready(_owner, &link, plan, &candidate).await? {
+        if !_routes.named_access_extension_ready(_owner, &link, plan, &candidate, None).await? {
             return Ok(Err("No currently eligible route to the approved endpoint for this paired node.".into()));
         }
     }
@@ -276,7 +276,7 @@ pub(in crate::routes::devices) async fn create(
         },
         DraftRequest::ShareNamedService(request) => {
             let providers = match super::public_page::available_web_providers(
-                routes, user, &tenant_id_str(principal),
+                routes, user, &tenant_id_str(principal), None,
             ).await {
                 Ok(providers) => providers,
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

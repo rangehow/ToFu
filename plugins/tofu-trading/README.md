@@ -110,6 +110,10 @@ scan compact indexes over the existing migrated rows and preserve their
 original identifiers and order. The journal query parameter `type` selects
 entries such as `step_summary` in ascending date order.
 
+Open **归档策略** to read saved strategy definitions and their historical
+win rate, average return and observation count. Analytics join observations
+to an existing owned strategy before computing its results.
+
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day
 must still pass the checkpoint version fence before publication. A completed

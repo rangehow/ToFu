@@ -135,8 +135,18 @@ it('opens a pinned review from the displayed choices and discards the previous s
   newChoice.selectedIndex = 2;
   newChoice.dispatchEvent(new Event('change'));
   reviewButton().click();
-  await vi.waitFor(() => expect(review).toHaveBeenCalledExactlyOnceWith(workspace.network.offer_choices[1].review_request));
+  await vi.waitFor(() => expect(review).toHaveBeenCalledExactlyOnceWith(workspace.network.offer_choices[1].review_request, uri));
   expect(closed).toHaveBeenCalledOnce();
+});
+
+it('rechecks shared access from the reviewed workspace instead of Home', async () => {
+  const load = vi.fn().mockResolvedValue(available('shared exit'));
+  const close = openResourceRouteCheck(load, center, resource, vi.fn(), undefined, uri);
+  expect(load.mock.calls[0][0]).toEqual({ network: resource.address, workspace: uri });
+  expect(document.querySelector('select')?.value).toBe(uri);
+  await vi.waitFor(() => expect(document.body.textContent).toContain(
+    t('devicesPage.resources.routeUsing', { node: 'shared exit' })));
+  close();
 });
 
 it('renders the approval status without a selector when review access is absent', async () => {

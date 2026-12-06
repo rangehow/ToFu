@@ -1,5 +1,10 @@
 # Production substrate
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain is the shared execution layer for long-running “prompt to deliverable” capabilities. It owns job lifecycle, deterministic stage graphs, checkpoint recovery, deduplication, and shared content/research contracts. Motion video, slides, long-form reports, research, and paper podcast remain separate recipes with their own quality rules.
 
 ## Ownership

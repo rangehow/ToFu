@@ -154,6 +154,28 @@ fn tofudb_managed_single_file_redo_recovers_pre_upgrade_pending_request() {
     verify(false, Confirmation::RedoUpgrade);
 }
 
+#[test]
+fn sqlite_managed_file_effect_reports_committed_evidence() {
+    verify(true, Confirmation::InspectCommitted);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_file_effect_reports_committed_evidence() {
+    verify(false, Confirmation::InspectCommitted);
+}
+
+#[test]
+fn sqlite_managed_file_effect_reports_known_unpublished_creation() {
+    verify(true, Confirmation::InspectUnpublished);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_file_effect_reports_known_unpublished_creation() {
+    verify(false, Confirmation::InspectUnpublished);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -169,6 +191,8 @@ enum Confirmation {
     CreateConflict,
     CreatePreparedConflict,
     CreateCancelled,
+    InspectCommitted,
+    InspectUnpublished,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -185,9 +209,13 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         Confirmation::Create
             | Confirmation::CreateConflict
             | Confirmation::CreatePreparedConflict
+            | Confirmation::InspectUnpublished
             | Confirmation::CreateCancelled
     );
-    let prepared_conflict = confirmation == Confirmation::CreatePreparedConflict;
+    let prepared_conflict = matches!(
+        confirmation,
+        Confirmation::CreatePreparedConflict | Confirmation::InspectUnpublished
+    );
     let create_conflict = confirmation == Confirmation::CreateConflict || prepared_conflict;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
@@ -524,6 +552,23 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 let effect = &row["event"]["executionEffect"];
                 effect["operationId"] == change && effect["state"] == "not_started"
             }));
+            if confirmation == Confirmation::InspectUnpublished {
+                let read = || inspect_file_effect(&server, token, conversation, turn_id, &change);
+                let result = read();
+                assert_eq!(result["outcome"], "file_not_published", "{result}");
+                assert_eq!(result["reason"], "prepared_file_unpublished", "{result}");
+                let evidence = intents.join(format!("{change}.unpublished"));
+                let withheld = intents.join("withheld-publication-evidence");
+                std::fs::rename(&evidence, &withheld).unwrap();
+                let missing = read();
+                assert_eq!(missing["outcome"], "unknown", "{missing}");
+                assert_eq!(missing["reason"], "missing_evidence", "{missing}");
+                std::fs::rename(&withheld, &evidence).unwrap();
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    b"concurrent synthetic file\n"
+                );
+            }
             let root_identity = std::fs::metadata(&workspace).unwrap();
             let later = tofu_project::file_write_journal::Replacement {
                 change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -605,6 +650,52 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if confirmation == Confirmation::InspectCommitted {
+        let change = prepared["changeId"].as_str().unwrap();
+        let read = |server: &RunningServer| {
+            inspect_file_effect(server, token, conversation, turn_id, change)
+        };
+        let result = read(&server);
+        assert_eq!(result["outcome"], "file_published", "{result}");
+        assert_eq!(result["reason"], "undo_committed", "{result}");
+        let competing = tofu_project::file_write_journal::Replacement {
+            change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            root: workspace.to_str().unwrap(),
+            root_identity: [identity.dev(), identity.ino()],
+            path: "synthetic-notes.txt",
+            conversation,
+            task: "conversation-attempt:competing-write",
+            previous: Some(b"updated fixture line\n"),
+            content: b"planned later write",
+        }
+        .lock(&root.join("data"))
+        .unwrap();
+        let busy = read(&server);
+        assert_eq!(busy["outcome"], "unknown", "{busy}");
+        assert_eq!(busy["reason"], "writer_active", "{busy}");
+        drop(competing);
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        server = start_api(false);
+        let file = workspace.join("synthetic-notes.txt");
+        std::fs::write(&file, b"later independent edit\n").unwrap();
+        assert_eq!(read(&server), result);
+        assert_eq!(std::fs::read(&file).unwrap(), b"later independent edit\n");
+        let evidence = records[0].path();
+        let withheld = evidence.with_extension("withheld");
+        std::fs::rename(&evidence, &withheld).unwrap();
+        let missing = read(&server);
+        assert_eq!(missing["outcome"], "unknown", "{missing}");
+        assert_eq!(missing["reason"], "missing_evidence", "{missing}");
+        let mut wrong: Value = serde_json::from_slice(&std::fs::read(&withheld).unwrap()).unwrap();
+        wrong["postImage"]["digest"] = json!("0".repeat(64));
+        std::fs::write(&evidence, wrong.to_string()).unwrap();
+        let mismatch = read(&server);
+        assert_eq!(mismatch["outcome"], "unknown", "{mismatch}");
+        assert_eq!(mismatch["reason"], "evidence_conflict", "{mismatch}");
+        std::fs::remove_file(&evidence).unwrap();
+        std::fs::rename(&withheld, evidence).unwrap();
+    }
     if creates {
         assert_eq!(record["existed"], false, "{record}");
         assert!(record["originalContent"].is_null(), "{record}");
@@ -1101,4 +1192,40 @@ fn public_file_changes(
         .find(|turn| turn["turnId"] == turn_id)
         .unwrap_or_else(|| panic!("Missing Turn {turn_id} in snapshot: {snapshot}"));
     turn["projection"]["fileChanges"].clone()
+}
+
+fn inspect_file_effect(
+    server: &RunningServer,
+    token: &str,
+    conversation: &str,
+    turn_id: &str,
+    operation: &str,
+) -> Value {
+    let endpoint =
+        format!("/api/v4/conversations/{conversation}/turns/{turn_id}/tool-effects/{operation}",);
+    let request = |scope| {
+        request_with_body(
+            server.address,
+            "GET",
+            &format!("{endpoint}?ownerScope={scope}"),
+            Some(token),
+            "",
+        )
+    };
+    let outside_scope = request("000000000000000000000000");
+    assert!(outside_scope.starts_with("HTTP/1.1 404"), "{outside_scope}");
+    // BLAKE2s owner-scope binding of user 1 and this fixed fixture conversation.
+    let response = request("97cbc6eb39dbfa540d58fd97");
+    let result = json_response(&response, 200);
+    assert_eq!(
+        result["contract"],
+        "tofu.conversation-sync.tool-effect-inspection/v1"
+    );
+    assert_eq!(result["conversationId"], conversation);
+    assert_eq!(result["turnId"], turn_id);
+    assert_eq!(result["operationId"], operation);
+    assert!(response
+        .to_ascii_lowercase()
+        .contains("cache-control: private, no-store"));
+    result
 }

@@ -123,10 +123,32 @@ What can be self-hosted or used without a search bill:
   and the vertical domains already registered in Tofu.
 
 The zero-cost Tofu deployment should therefore be: local SearXNG + Mwmbl +
-Marginalia + keyless official APIs + the owner evidence archive + browser /
-Wayback acquisition. Native engine health/probe settlement keeps this stack
-from waiting on dead public engines after the first failure. A hosted Excerpt
-API remains an optional BYOK fast lane, never a product requirement.
+Marginalia + Wikipedia + keyless official APIs + the owner evidence archive +
+browser / Wayback acquisition. Native engine health/probe settlement keeps this
+stack from waiting on dead public engines after the first failure. A hosted
+Excerpt API remains an optional BYOK fast lane, never a product requirement.
+
+### Self-hosted gateway binary
+
+`packages/tofu-search/rust/src/bin/tofu_search_gateway.rs` exposes that stack as
+one local HTTP endpoint:
+
+```sh
+cargo build --release --manifest-path packages/tofu-search/rust/Cargo.toml \
+  --bin tofu-search-gateway
+TOFU_SEARCH_GATEWAY_LISTEN=127.0.0.1:18080 \
+  packages/tofu-search/rust/target/release/tofu-search-gateway
+```
+
+`GET /search?q=...&max_results=6&freshness=week` returns ranked discovery rows
+(`title`, `url`, `snippet`, `source`, `published_date`); `GET /health` reports
+readiness. The process reads the same `TOFU_SEARCH_SEARXNG_URL`, proxy and
+provider environment as the library. It returns discovery rows, not quotation
+evidence: the agent still reads and verifies original pages through the common
+fetch path. A deployment can point the resident `searchEndpoint` at this local
+gateway, so users need no search key and no per-search hosted fee. The
+resident `searchEndpoint` should be the gateway's `/search` URL; an explicit
+endpoint is allowed to be loopback.
 
 **Alternatives rejected:** claiming a self-hosted clone of Exa/Tavily/Parallel
 would reproduce their index; scraping commercial result pages as a free

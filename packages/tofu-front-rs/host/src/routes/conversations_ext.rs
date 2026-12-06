@@ -34,6 +34,10 @@ mod file_changes;
 mod managed_undo;
 #[cfg(unix)]
 pub(super) use managed_undo::attach_legacy_file_history_resume;
+#[cfg(unix)]
+mod managed_write_effect;
+#[cfg(unix)]
+pub(super) use managed_write_effect::inspect_managed_file_effect;
 mod stop;
 mod live_guidance;
 mod plan_execute;

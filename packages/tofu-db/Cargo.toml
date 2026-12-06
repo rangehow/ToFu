@@ -3,7 +3,7 @@ name = "tofu-db"
 version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Pre-authority storage engine for Tofu's personal workload"
+description = "Native TofuDB storage authority: semantic operations, WAL, B+Tree entities, turn/search projections, online GC and backup, and crash recovery."
 
 # Keep the engine standalone when staged below cached Cargo workspaces.
 [workspace]

@@ -102,9 +102,11 @@ it('shows the missing shared access and can group the checked destination’s ap
   expect(document.body.textContent).toContain('tofu://service/reports-db');
   expect(button(t('devicesPage.change.moveWorkspace'))).toBeUndefined();
   button(label)!.click();
-  await vi.waitFor(() => expect(review).toHaveBeenCalledExactlyOnceWith({
-    operation: 'approve_command_access', changes: services.map(item => item.review_request),
-  }));
+  await vi.waitFor(() => expect(review).toHaveBeenCalledExactlyOnceWith(
+    { operation: 'approve_command_access', changes: services.map(item => item.review_request) },
+    { scope: { workspace: address, destination_node: 'new' },
+      source: pending.workspace_move.source, destination: pending.workspace_move.destination },
+  ));
 });
 
 it('includes execution approval only after an explicit request', async () => {
@@ -139,5 +141,25 @@ it('shows a missing toolchain before offering any network approval', async () =>
   expect(document.body.textContent).toContain(t('devicesPage.resources.moveUnavailable'));
   expect(button(t('devicesPage.change.review'))).toBeUndefined();
   expect(button(t('devicesPage.change.moveWorkspace'))).toBeUndefined();
+  close();
+});
+
+it('keeps a changed directory out of the move review until the owner checks again', async () => {
+  const original = available(archive).workspace_move;
+  const next = available(archive);
+  next.workspace_move.destination.path = '/new-placement';
+  const scope = { workspace: archive, destination_node: 'new' };
+  const load = vi.fn().mockResolvedValue(next);
+  const review = vi.fn();
+  const close = openWorkspaceMoveCheck(load, workspace, address, nodes, vi.fn(), review, {
+    scope, source: original.source, destination: original.destination,
+  });
+  await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.resources.movePlacementChanged')));
+  expect(document.body.textContent).toContain('/new-placement');
+  expect(button(t('devicesPage.change.moveWorkspace'))).toBeUndefined();
+  expect(review).not.toHaveBeenCalled();
+  button(t('devicesPage.retry'))!.click();
+  await vi.waitFor(() => expect(button(t('devicesPage.change.moveWorkspace'))).toBeDefined());
+  expect(load.mock.calls.map(([request]) => request)).toEqual([scope, scope]);
   close();
 });

@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check retired-tests-check
+.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -143,7 +143,7 @@ test-skill-runtime: ## Verify the resident skill provider with local Node fixtur
 	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --lib engine::serve::automation::skill_source -- --include-ignored
 	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --test engine_resident_serve automation_skills:: -- --include-ignored
 
-test-all: test-full contracts-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
+test-all: test-full contracts-check package-map-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
 .PHONY: test-source-bound
@@ -169,6 +169,12 @@ contracts: ## Generate Rust HTTP types and the endpoint index
 contracts-check: ## Check generated HTTP contract artifacts
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- contracts --check
 
+package-map: ## Generate docs/PACKAGE_MAP.md from first-party Cargo manifests
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map
+
+package-map-check: ## Check docs/PACKAGE_MAP.md freshness
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --check
+
 retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- retired-tests --git
 
@@ -186,7 +192,7 @@ healthcheck: ## Run the Rust healthcheck
 stop: ## Stop the running Tofu server through the Rust manager
 	$(TOFU) ctl stop
 
-ci: fmt test-full ## Run formatting and the Rust verification suites
+ci: fmt package-map-check test-full ## Run formatting, generated navigation and the Rust verification suites
 
 smoke: ## Rust smoke tests
 	$(CARGO) test --workspace --locked --offline -- smoke

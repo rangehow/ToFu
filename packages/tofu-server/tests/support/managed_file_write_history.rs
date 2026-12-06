@@ -1,33 +1,37 @@
-//! Live managed edit receipt through HTTP, a resident, and the selected authority.
+//! Live managed write receipt through HTTP, a resident, and the selected authority.
 use super::checkpoint_continue::wait_for_resident_attempt;
 use super::knowledge_batch_upload::json_response;
 use super::plan_execution::start_plan_resident;
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
-use tofu_core_rs::engine::storage_v2::{read_attempt, read_turn_record};
+use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_turn_record};
 
 #[test]
-fn sqlite_managed_edit_has_durable_file_history() {
+fn sqlite_managed_write_requires_ack_before_publication() {
     verify(true);
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
-fn tofudb_managed_edit_has_durable_file_history() {
+fn tofudb_managed_write_requires_ack_before_publication() {
     verify(false);
 }
 
 fn verify(sqlite: bool) {
-    let root = scratch("managed-file-edit-history");
+    let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
-    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let native = (!sqlite).then(|| fake_authority_for_project(Some(root.join("db"))));
+    let authority = sql
+        .as_ref()
+        .map(|sql| &sql.authority)
+        .or(native.as_ref())
+        .unwrap();
     let mut connection = json!({"host":"127.0.0.1","token":TOKEN,"ownerId":1});
     if let Some(sql) = &sql {
         connection["port"] = json!(sql.authority.port);
         connection["backend"] = json!("sqlite");
         connection["protocol"] = json!("storage.v1");
     } else {
-        connection["port"] = json!(native.as_ref().unwrap().address.port());
+        connection["port"] = json!(authority.port);
         connection["tenantId"] = json!(1);
     }
     let client = connect_authority(&root, &connection);
@@ -48,12 +52,12 @@ fn verify(sqlite: bool) {
         let _request = read_request(&mut wire);
         started.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         let args = json!({
-            "path":"synthetic-notes.txt","anchor":"original fixture line","content":"updated fixture line"
+            "path":"synthetic-notes.txt","overwrite":true,"content":"updated fixture line\n"
         });
         send(
             &mut wire,
             json!({"tool_calls":[{"index":0,"id":"synthetic-file-edit","type":"function",
-                "function":{"name":"edit_file","arguments":args.to_string()}}]}),
+                "function":{"name":"write_file","arguments":args.to_string()}}]}),
             "tool_calls",
         );
         let (wire, _) = listener.accept().unwrap();
@@ -63,7 +67,7 @@ fn verify(sqlite: bool) {
         let result = read_request(&mut wire);
         send(
             &mut wire,
-            json!({"content":"Edited the synthetic note."}),
+            json!({"content":"Updated the synthetic note."}),
             "stop",
         );
         reported.send(result).unwrap();
@@ -88,16 +92,55 @@ fn verify(sqlite: bool) {
     assert!(workspace.starts_with(root.join("data")), "{workspace:?}");
     let file = workspace.join("synthetic-notes.txt");
     std::fs::write(&file, b"original fixture line\n").unwrap();
+    let (observed, waiting) = mpsc::channel();
+    let (release, permit) = mpsc::channel();
+    *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+        operation: "turn.event.record",
+        kind: Some("project_file_write"),
+        disconnect: false,
+        arrived: observed,
+        release: permit,
+    });
     proceed.send(()).unwrap();
 
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let (ack_preceded_write, model) = loop {
+        if let Ok(command) = waiting.try_recv() {
+            assert!(command.is_some());
+            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            release.send(()).unwrap();
+            break (true, result.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap());
+        }
+        match result.recv_timeout(Duration::from_millis(20)) {
+            Ok(model) => break (false, model),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(error) => panic!("waiting for file publication gate or tool result: {error}"),
+        }
+    };
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
-    let model = result.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
     provider.join().unwrap();
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"updated fixture line\n",
         "{model}"
     );
+    let events = read_all_task_events(&client, task_id).unwrap();
+    assert!(
+        ack_preceded_write,
+        "Managed write reached disk before the exact reconciliation ACK. Events: {events:?}"
+    );
+    let prepared = events
+        .iter()
+        .find_map(|entry| {
+            let effect = &entry["event"]["executionEffect"];
+            (effect["state"] == "entered"
+                && effect["reconciliation"]["kind"] == "project_file_write")
+                .then_some(&effect["reconciliation"])
+        })
+        .expect("durable prepared file reconciliation");
+    assert_eq!(prepared["taskId"], task_id);
+    assert_eq!(prepared["path"], "synthetic-notes.txt");
+    assert_eq!(prepared["basePath"], workspace.to_str().unwrap());
     let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
     let block = &turn["projection"]["fileChanges"];
     assert_eq!(block["taskId"], task_id, "{turn}");

@@ -411,3 +411,28 @@ it('sends the confirmed suffix and revision without changing the conversation co
   }));
   expect(config).toEqual({ model: 'fixture' });
 });
+
+it.each([
+  ['undo', 'undoing', 'undoFileChanges'],
+  ['redo', 'redoing', 'redoFileChanges'],
+] as const)('resumes only the exact saved %s quote', async (operation, state, api) => {
+  const f = fixture();
+  const pending = turn(8);
+  const request = { commandId: 'original-file-command', expectedProjectionRevision: 7 };
+  pending.projection.fileChanges = {
+    blockId: 'files', count: 1, taskId: 'conversation-attempt:attempt', state,
+    commandId: request.commandId, undoAvailable: false, effect: { resumeRequest: request },
+    files: [{ path: 'test.txt' }],
+  };
+  f.api.snapshot.mockResolvedValueOnce({ ...snapshot(), turns: [pending] });
+  await f.runtime.hydrateConversation(f.conversation);
+  await expect(f.runtime.mutateConversationFileChanges(
+    f.conversation, 'turn', operation, { ...request, commandId: 'prior-command' },
+  )).rejects.toThrow();
+  expect(f.api[api]).not.toHaveBeenCalled();
+
+  f.api[api].mockResolvedValueOnce(acknowledgement());
+  await f.runtime.mutateConversationFileChanges(f.conversation, 'turn', operation, request);
+  expect(f.api[api]).toHaveBeenCalledOnce();
+  expect(f.api[api]).toHaveBeenCalledWith('conv', 'turn', request);
+});

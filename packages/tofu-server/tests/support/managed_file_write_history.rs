@@ -685,8 +685,13 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 release.send(()).unwrap();
                 drop(disconnected);
                 *server = start_api();
+                let pending = public_file_changes(server, token, conversation, turn_id);
+                assert_eq!(pending["state"], pending_state, "{pending}");
+                assert_eq!(pending["undoAvailable"], false, "{pending}");
+                assert_eq!(pending["effect"]["resumeRequest"], *request, "{pending}");
+                pending["effect"]["resumeRequest"].clone()
             };
-        if confirmation == Confirmation::UndoRestart {
+        let request = if confirmation == Confirmation::UndoRestart {
             restart_before_settlement(
                 &mut server,
                 &endpoint,
@@ -694,11 +699,14 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 "undone",
                 "undoing",
                 b"original fixture line\n",
-            );
-        }
+            )
+        } else {
+            request
+        };
         let restored = json_response(&post(server.address, &endpoint, &request), 200);
         assert_eq!(block["undoAvailable"], true, "{block}");
         assert_eq!(restored["effect"]["undone"], 1, "{restored}");
+        assert!(restored["turn"]["projection"]["fileChanges"]["effect"]["resumeRequest"].is_null());
         assert_eq!(
             restored["turn"]["projection"]["fileChanges"]["state"], "undone",
             "{restored}"
@@ -715,7 +723,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 "commandId":"redo-synthetic-file-write",
                 "expectedProjectionRevision":restored["turn"]["projectionRevision"],
             });
-            if confirmation == Confirmation::RedoRestart {
+            let request = if confirmation == Confirmation::RedoRestart {
                 let images = journal.join("undo-commands-v1");
                 let witness = images.join(format!(
                     "{}.redo-image.json",
@@ -747,10 +755,15 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                     "applied",
                     "redoing",
                     b"updated fixture line\n",
-                );
-            }
+                )
+            } else {
+                request
+            };
             let redone = json_response(&post(server.address, &endpoint, &request), 200);
             assert_eq!(redone["effect"]["redone"], 1, "{redone}");
+            assert!(
+                redone["turn"]["projection"]["fileChanges"]["effect"]["resumeRequest"].is_null()
+            );
             assert_eq!(
                 redone["turn"]["projection"]["fileChanges"]["state"], "applied",
                 "{redone}"

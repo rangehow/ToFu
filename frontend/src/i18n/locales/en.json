@@ -1096,6 +1096,8 @@
   "feishu.statusDotTitle": "Connection status",
   "fileChanges.filesChanged": "{n} file{s} changed",
   "fileChanges.redo": "Redo",
+  "fileChanges.resumeUndo": "Resume Undo",
+  "fileChanges.resumeRedo": "Resume Redo",
   "fileChanges.undo": "Undo",
   "fileChanges.undone": "{n} file{s} undone",
   "finishInfo.actLabel": "↳ ran {n} operations: {tools}",

@@ -1101,6 +1101,8 @@
   "feishu.statusDotTitle": "État de la connexion",
   "fileChanges.filesChanged": "Fichiers modifiés : {n}",
   "fileChanges.redo": "Rétablir",
+  "fileChanges.resumeUndo": "Reprendre l’annulation",
+  "fileChanges.resumeRedo": "Reprendre le rétablissement",
   "fileChanges.undo": "Annuler",
   "fileChanges.undone": "Modifications annulées : {n} fichier{s}",
   "finishInfo.actLabel": "↳ opérations exécutées ({n}) : {tools}",

@@ -12,6 +12,7 @@ import {
   type TurnContextSnapshot,
   type TurnActivityEntry,
   type TurnDocumentAttachment,
+  type FileChangesCommandRequest,
   type TurnFileChange,
   type TurnFileChangesBlock,
   type TurnImageAttachment,
@@ -178,6 +179,7 @@ export interface FileChangesBlockViewModel extends ConversationBlockBase {
   files: ReadonlyArray<TurnFileChange>;
   state: NonNullable<TurnFileChangesBlock['state']>;
   commandAvailable: boolean;
+  resumeRequest?: FileChangesCommandRequest;
   truncated?: boolean;
   error?: unknown;
 }

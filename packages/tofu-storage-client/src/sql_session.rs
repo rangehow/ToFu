@@ -776,7 +776,10 @@ fn initial_coordination_binding(
     command_id: Option<&str>,
 ) -> Option<()> {
     if operation != "record.put"
-        || payload.len() != 4
+        || !matches!(payload.len(), 4 | 5)
+        || payload
+            .get("user_id")
+            .is_some_and(|user_id| user_id.as_u64() != Some(owner))
         || payload.get("namespace")?.as_str()? != COORDINATION_BINDINGS_NAMESPACE
         || payload.get("expected_version")?.as_u64()? != 0
     {
@@ -2824,6 +2827,11 @@ mod tests {
         assert!(!accepts(7, "record.delete", &request, Some(receipt)));
         assert!(!accepts(7, "record.put", &request, None));
         assert!(!accepts(7, "record.put", &request, Some("unrelated-receipt")));
+        let mut injected = request.clone();
+        injected["user_id"] = json!(7);
+        assert!(accepts(7, "record.put", &injected, Some(receipt)));
+        injected["user_id"] = json!(8);
+        assert!(!accepts(7, "record.put", &injected, Some(receipt)));
         for (key, alternate) in [
             ("user_id", json!(8)),
             ("projectPath", json!("/fixture/unrelated")),

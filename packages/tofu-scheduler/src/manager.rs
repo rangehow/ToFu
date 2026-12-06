@@ -1338,6 +1338,21 @@ mod tests {
     }
 
     #[test]
+    fn daily_optimizer_clock_handles_missing_and_repeated_local_minutes() {
+        let zone = chrono_tz::Europe::Helsinki;
+        let seconds = |value: &str| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
+        let before_gap = seconds("2026-03-28T04:00:00+02:00");
+        let clock = daily_optimizer_clock_in(before_gap, &zone).unwrap();
+        assert_eq!(clock.next_unix_seconds, seconds("2026-03-30T03:30:00+03:00"));
+
+        let first = seconds("2026-10-25T03:30:00+03:00");
+        let second = seconds("2026-10-25T03:30:00+02:00");
+        let clock = daily_optimizer_clock_in(first, &zone).unwrap();
+        assert_eq!(clock.next_unix_seconds, second);
+        assert_eq!(clock.due_date, daily_optimizer_clock_in(second, &zone).unwrap().due_date);
+    }
+
+    #[test]
     fn claim_column_follows_the_task_lane() {
         assert_eq!(claim_column(Some("agent")), "last_poll_at");
         assert_eq!(claim_column(Some("prompt")), "last_run");

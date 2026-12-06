@@ -560,7 +560,10 @@ model invocation and one scheduler result. The schedule uses a verified
 zero-priced route from the owner's low-cost catalog. Wallet-backed models
 remain available through the administrator's Run now command. Nightly
 proposals enter the same review queue and require approval before taking
-effect. Missed nights leave the last completed run visible.
+effect. Missed nights leave the last completed run visible. The fixture
+records one 145-byte JSON scheduler result for the successful occurrence on
+each authority, before storage overhead. Replaying the occurrence leaves its
+history count unchanged.
 
 Settings saves the Daily Optimizer switch in `config/features.json`. Feature
 discovery and optimizer write routes resolve the same setting on each request.

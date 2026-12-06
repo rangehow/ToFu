@@ -1,19 +1,16 @@
-//! Native Rust handlers for API v4 Daily Optimizer read and reject routes
-//! (mirrors `routes/api_v1/optimizer.py` + `lib/optimizer/storage.py`):
+//! Native Rust handlers for API v4 Daily Optimizer proposals and run requests.
 //! - `GET` / `HEAD` `/api/v4/optimizer/proposals`
 //! - `GET` / `HEAD` `/api/v4/optimizer/proposals/{proposal_id}`
 //! - `POST` `/api/v4/optimizer/proposals/{proposal_id}/reject` (admin)
 //!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/optimizer/proposals/{id}/{approve,revert}` and
-//!   `POST /api/v4/optimizer/run-now` (in-process optimizer action executors
-//!   and `lib.reload_config()`).
+//! - `POST /api/v4/optimizer/run-now` validates admission and reports the
+//!   unavailable native execution pipeline.
 
 use crate::auth::AuthContext;
 use crate::routes::{
     optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -155,12 +152,12 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_run_now(routes, method, path, headers, body, principal, request_id).await)
+            Some(handle_run_now(routes, method, path, headers, body, principal, request_id))
         }
     }
 }
 
-async fn handle_run_now(
+fn handle_run_now(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -169,9 +166,9 @@ async fn handle_run_now(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    if require_owner_id(principal).is_none() {
         return v4_unauthorized(method, path, request_id);
-    };
+    }
     if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
         return v4_forbidden(method, "admin scope required", path, request_id);
     }
@@ -193,47 +190,30 @@ async fn handle_run_now(
         Ok(m) => m,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
-    let dry_run = match parsed.get("dry_run") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
+    match parsed.get("dry_run") {
+        None | Some(Value::Null | Value::Bool(_)) => {}
         Some(_) => return v4_bad_request(method, "dry_run must be a boolean", path, request_id),
-    };
-    let window_hours = match parsed.get("window_hours") {
-        None | Some(Value::Null) => 24i64,
-        Some(wh) => match crate::routes::is_strict_int(wh) {
-            Some(v) if (1..=336).contains(&v) => v,
-            _ => {
-                return v4_bad_request(
-                    method,
-                    "window_hours must be an integer between 1 and 336",
-                    path,
-                    request_id,
-                )
-            }
-        },
-    };
-    let mut list_payload = Map::new();
-    list_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    list_payload.insert("status".to_owned(), Value::String(String::new()));
-    list_payload.insert("limit".to_owned(), Value::from(500));
-    let existing_count = match routes.query("optimizer.proposal.list", list_payload).await {
-        Ok(Value::Array(items)) => items.len(),
-        _ => 0,
-    };
-    let summary = json!({
-        "dry_run": dry_run,
-        "window_hours": window_hours,
-        "existing_proposals": existing_count,
-        "proposals_created": 0,
-        "applied": 0,
-        "skipped": 0,
-        "status": "completed",
-        "ran_at": crate::routes::now_millis(),
-    });
-    v4_json_response(
+    }
+    match parsed.get("window_hours") {
+        None | Some(Value::Null) => {}
+        Some(value)
+            if crate::routes::is_strict_int(value)
+                .is_some_and(|value| (1..=336).contains(&value)) => {}
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "window_hours must be an integer between 1 and 336",
+                path,
+                request_id,
+            );
+        }
+    }
+    v4_problem_with_code(
         method,
-        StatusCode::OK,
-        &json!({ "summary": summary }),
+        StatusCode::NOT_IMPLEMENTED,
+        "optimizer_execution_unavailable",
+        "The native Optimizer analysis, proposal and action pipeline is unavailable.",
+        path,
         request_id,
     )
 }

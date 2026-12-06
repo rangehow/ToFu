@@ -29,8 +29,12 @@ receipts by exact operation and resource identity. It never repeats a provider w
 ## MCP
 
 An embedding passes its trusted `mcp::McpBinding` to `mcp::serve_stdio`.
-The binding shares the SDK's actor, repository, provider resolvers and exact
-approval policy. MCP exposes the tool families with configured resolvers.
+The binding shares the SDK's actor, repository and provider resolvers.
+The approval callback receives the actor, typed protocol call ID, tool and
+validated arguments. The trusted gateway consumes a receipt bound to those
+values and the active connection. Local embedding provider writes call
+`invoke_for_call` with a trusted ID. MCP exposes the tool families with
+configured resolvers.
 The connection joins in-flight calls before running the binding's cleanup.
 
 ## Native Docker deployment

@@ -130,7 +130,8 @@ fn execute(native_storage: bool) {
         ),
         200,
     );
-    assert_eq!(receipt["data"]["report"]["cash"], 700.0);
+    assert_eq!(receipt["data"]["report"]["cash"], 1040.0);
+    assert_eq!(receipt["data"]["report"]["closed_trades"], 1);
     assert_eq!(
         receipt["data"]["report"]["executions"][0]["outcome"]["shares"],
         20.0

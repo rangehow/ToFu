@@ -7511,5 +7511,11 @@
   "trading.simJournalEmpty": "No simulation journal entries",
   "trading.simProfit": "Profit or loss",
   "trading.simTrades": "Trades",
-  "trading.simFees": "Fees"
+  "trading.simFees": "Fees",
+  "trading.strategyArchive": "Archived strategies",
+  "trading.strategyEmpty": "No archived strategies",
+  "trading.strategyName": "Strategy",
+  "trading.strategyWinRate": "Win rate",
+  "trading.strategyMeanReturn": "Average return",
+  "trading.strategyObservations": "Observations"
 }

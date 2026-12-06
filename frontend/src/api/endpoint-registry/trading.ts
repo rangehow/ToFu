@@ -67,6 +67,38 @@ export interface TradingReplayJob {
   cancel_requested: boolean;
 }
 
+interface TradingStrategyRecord {
+  id: string;
+  name: string;
+  type: string;
+  logic: string;
+  scenario: string;
+  status: string;
+  source: string;
+  created_at: string;
+}
+
+interface TradingStrategyPerformance {
+  win_rate: number | null;
+  avg_return: number | null;
+  best_return: number | null;
+  worst_return: number | null;
+  total_uses: number;
+  recent: Array<{return_pct: number | null; source: string; date: string}>;
+}
+
+interface TradingStrategyArchive {
+  strategies: TradingStrategyRecord[];
+  performance: Record<string, TradingStrategyPerformance>;
+  aggregate: {
+    total_strategies: number;
+    active_count: number;
+    with_performance_data: number;
+    avg_win_rate: number | null;
+  };
+  type_labels: Record<string, string>;
+}
+
 interface TradingSimIdentity {
   session_id: string;
   status: string;
@@ -168,6 +200,9 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     ),
     cancelReplay: (runId: string, signal?: AbortSignal) => request<TradingReplayJob>(
       `${_TRADING_BASE}/replay-jobs/${encodeURIComponent(runId)}/cancel`, {method: 'POST', parse: 'json', signal},
+    ),
+    strategyArchive: (signal?: AbortSignal) => request<TradingStrategyArchive>(
+      `${_TRADING_BASE}/sim/strategies`, {method: 'GET', parse: 'json', signal},
     ),
     simulationSessions: (signal?: AbortSignal) => request<{sessions: TradingSimSummary[]}>(
       `${_TRADING_BASE}/sim/sessions`, {method: 'GET', parse: 'json', signal},

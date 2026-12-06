@@ -54,3 +54,29 @@ it('submits a scenario of its own, restores its URL and cancels only that run', 
     `/proxy/15000/api/v4/trading/replay-jobs/${run}/cancel`,
   ]);
 });
+
+it('lists active owned replay IDs on demand and links them to their durable status', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const run = '00000000-0000-0000-0000-000000000008';
+  const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(path)).toBe('/proxy/15000/api/v4/trading/replay-jobs');
+    expect(init?.method).toBe('GET');
+    return Response.json({
+      data: {jobs: [{run_id: run, status: 'queued', created_at_ms: 1720000000000}]},
+      meta: {requestId: 'active-replay-job-browser'},
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const root = document.getElementById('tradingReplay')!;
+  mountTradingReplayJob(root, createPluginHost(document));
+  expect(fetch).not.toHaveBeenCalled();
+  root.querySelector<HTMLDetailsElement>('#tradingManagedReplay')!.open = true;
+  root.querySelector<HTMLDetailsElement>('#tradingActiveReplayJobs')!.open = true;
+  await vi.waitFor(() => expect(root.querySelector('#tradingActiveReplayRows a')?.textContent).toBe(run));
+  const link = root.querySelector<HTMLAnchorElement>('#tradingActiveReplayRows a')!;
+  expect(new URL(link.href).pathname).toBe('/proxy/15000/trading.html');
+  expect(new URL(link.href).searchParams.get('job')).toBe(run);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

@@ -7517,5 +7517,7 @@
   "trading.strategyName": "전략",
   "trading.strategyWinRate": "승률",
   "trading.strategyMeanReturn": "평균 수익률",
-  "trading.strategyObservations": "관측 수"
+  "trading.strategyObservations": "관측 수",
+  "trading.activeReplayJobs": "진행 중인 리플레이",
+  "trading.activeReplayEmpty": "진행 중인 리플레이가 없습니다"
 }

@@ -7517,5 +7517,7 @@
   "trading.strategyName": "Stratégie",
   "trading.strategyWinRate": "Taux de réussite",
   "trading.strategyMeanReturn": "Rendement moyen",
-  "trading.strategyObservations": "Observations"
+  "trading.strategyObservations": "Observations",
+  "trading.activeReplayJobs": "Relectures en cours",
+  "trading.activeReplayEmpty": "Aucune relecture en cours"
 }

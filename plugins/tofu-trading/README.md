@@ -46,6 +46,10 @@ tofu-trading day STORAGE.json RUN_ID YYYY-MM-DD
 tofu-trading cancel STORAGE.json RUN_ID
 ```
 
+Open **正在处理的回放** to find queued and running scripted jobs after navigation
+or a restart. GET `/api/v4/trading/replay-jobs` reads the owner’s active jobs.
+Each link opens the durable status and cancellation controls for that run.
+
 Use **交易** in the application header or open `/trading.html` to view a run.
 Enter its ID and optionally a trading date. The page reads the owner-scoped
 status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and

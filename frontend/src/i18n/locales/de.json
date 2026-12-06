@@ -7517,5 +7517,7 @@
   "trading.strategyName": "Strategie",
   "trading.strategyWinRate": "Gewinnquote",
   "trading.strategyMeanReturn": "Durchschnittsrendite",
-  "trading.strategyObservations": "Beobachtungen"
+  "trading.strategyObservations": "Beobachtungen",
+  "trading.activeReplayJobs": "Aktive Wiedergaben",
+  "trading.activeReplayEmpty": "Keine aktiven Wiedergaben"
 }

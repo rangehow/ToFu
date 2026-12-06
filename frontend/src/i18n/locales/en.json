@@ -7517,5 +7517,7 @@
   "trading.strategyName": "Strategy",
   "trading.strategyWinRate": "Win rate",
   "trading.strategyMeanReturn": "Average return",
-  "trading.strategyObservations": "Observations"
+  "trading.strategyObservations": "Observations",
+  "trading.activeReplayJobs": "Active replays",
+  "trading.activeReplayEmpty": "No active replay jobs"
 }

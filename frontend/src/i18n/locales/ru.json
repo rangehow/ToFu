@@ -7517,5 +7517,7 @@
   "trading.strategyName": "Стратегия",
   "trading.strategyWinRate": "Доля прибыльных",
   "trading.strategyMeanReturn": "Средняя доходность",
-  "trading.strategyObservations": "Наблюдения"
+  "trading.strategyObservations": "Наблюдения",
+  "trading.activeReplayJobs": "Активные прогоны",
+  "trading.activeReplayEmpty": "Нет активных прогонов"
 }

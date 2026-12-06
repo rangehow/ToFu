@@ -7517,5 +7517,7 @@
   "trading.strategyName": "戦略",
   "trading.strategyWinRate": "勝率",
   "trading.strategyMeanReturn": "平均リターン",
-  "trading.strategyObservations": "観測数"
+  "trading.strategyObservations": "観測数",
+  "trading.activeReplayJobs": "進行中のリプレイ",
+  "trading.activeReplayEmpty": "進行中のリプレイはありません"
 }

@@ -7517,5 +7517,7 @@
   "trading.strategyName": "策略",
   "trading.strategyWinRate": "胜率",
   "trading.strategyMeanReturn": "平均收益",
-  "trading.strategyObservations": "有效样本"
+  "trading.strategyObservations": "有效样本",
+  "trading.activeReplayJobs": "正在处理的回放",
+  "trading.activeReplayEmpty": "没有正在处理的回放"
 }

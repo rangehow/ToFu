@@ -93,6 +93,11 @@
     </details>
     <details id="tradingManagedReplay" class="trading-panel">
       <summary class="ui-disclosure" data-i18n="trading.startReplay">运行历史回放</summary>
+      <details id="tradingActiveReplayJobs">
+        <summary class="ui-disclosure" data-i18n="trading.activeReplayJobs">正在处理的回放</summary>
+        <p id="tradingActiveReplayStatus" role="status"></p>
+        <ul id="tradingActiveReplayRows"></ul>
+      </details>
       <form id="tradingManagedReplayForm" class="trading-replay-query">
         <label><span data-i18n="trading.scenarioFile">场景文件（JSON）</span><input type="file" accept=".json,application/json" required></label>
         <button type="submit" data-i18n="trading.startReplay">运行历史回放</button>

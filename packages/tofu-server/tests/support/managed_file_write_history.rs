@@ -119,6 +119,17 @@ fn tofudb_managed_create_cancelled_before_ack_stays_absent() {
     verify(false, Confirmation::CreateCancelled);
 }
 
+#[test]
+fn sqlite_managed_create_releases_acknowledged_intent_on_late_conflict() {
+    verify(true, Confirmation::CreatePreparedConflict);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_releases_acknowledged_intent_on_late_conflict() {
+    verify(false, Confirmation::CreatePreparedConflict);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -130,6 +141,7 @@ enum Confirmation {
     RedoRestart,
     Create,
     CreateConflict,
+    CreatePreparedConflict,
     CreateCancelled,
 }
 
@@ -140,9 +152,13 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     );
     let creates = matches!(
         confirmation,
-        Confirmation::Create | Confirmation::CreateConflict | Confirmation::CreateCancelled
+        Confirmation::Create
+            | Confirmation::CreateConflict
+            | Confirmation::CreatePreparedConflict
+            | Confirmation::CreateCancelled
     );
-    let create_conflict = confirmation == Confirmation::CreateConflict;
+    let prepared_conflict = confirmation == Confirmation::CreatePreparedConflict;
+    let create_conflict = confirmation == Confirmation::CreateConflict || prepared_conflict;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
         if confirmation == Confirmation::Lost {
@@ -264,6 +280,10 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         .unwrap();
     assert!(workspace.starts_with(root.join("data")), "{workspace:?}");
     let file = workspace.join("synthetic-notes.txt");
+    let session =
+        tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
+    let journal = root.join("data/project_sessions").join(&session[..12]);
+    let mut unpublished_intent = None;
     if creates {
         assert!(!file.exists());
     } else {
@@ -299,10 +319,56 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 );
                 json_response(&stopped, 200);
             }
-            if create_conflict {
-                std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
+            if prepared_conflict {
+                let pause_claim = || {
+                    let (arrived, awaiting) = mpsc::channel();
+                    let (release, permit) = mpsc::channel();
+                    *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+                        operation: "worker_job.claim_state",
+                        kind: None,
+                        disconnect: false,
+                        arrived,
+                        release: permit,
+                    });
+                    (awaiting, release)
+                };
+                let (mut awaiting, mut permit) = pause_claim();
+                release.send(()).unwrap();
+                loop {
+                    awaiting.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                    let intents = journal.join("write-intents-v1");
+                    let prepared = std::fs::read_dir(&intents).ok().and_then(|entries| {
+                        entries.filter_map(Result::ok).find(|entry| {
+                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                        })
+                    });
+                    if let Some(prepared) = prepared {
+                        let bytes = std::fs::read(prepared.path()).unwrap();
+                        let record: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(record["state"], "prepared");
+                        assert_eq!(record["taskId"], task_id);
+                        assert!(record["original"].is_null());
+                        assert!(workspace
+                            .join(record["stageName"].as_str().unwrap())
+                            .is_file());
+                        assert!(!file.exists());
+                        std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
+                        unpublished_intent =
+                            Some((record["changeId"].as_str().unwrap().to_owned(), bytes));
+                        permit.send(()).unwrap();
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    let next = pause_claim();
+                    permit.send(()).unwrap();
+                    (awaiting, permit) = next;
+                }
+            } else {
+                if create_conflict {
+                    std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
+                }
+                release.send(()).unwrap();
             }
-            release.send(()).unwrap();
             if cancel_before_ack {
                 break (true, Value::Null);
             }
@@ -395,17 +461,50 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         );
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
-        let session =
-            tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
-        let journal = root.join("data/project_sessions").join(&session[..12]);
         assert!(std::fs::read_dir(journal.join("records"))
             .unwrap()
             .next()
             .is_none());
-        assert!(std::fs::read_dir(journal.join("write-intents-v1"))
-            .unwrap()
-            .next()
-            .is_none());
+        let intents = journal.join("write-intents-v1");
+        if let Some((change, bytes)) = unpublished_intent {
+            assert!(
+                !intents.join(format!("{change}.json")).exists(),
+                "Known-unpublished creation remains in the recovery queue"
+            );
+            assert_eq!(
+                std::fs::read(intents.join(format!("{change}.unpublished"))).unwrap(),
+                bytes
+            );
+            let events = read_all_task_events(&client, task_id).unwrap();
+            assert!(events.iter().any(|row| {
+                let effect = &row["event"]["executionEffect"];
+                effect["operationId"] == change && effect["state"] == "not_started"
+            }));
+            let root_identity = std::fs::metadata(&workspace).unwrap();
+            let later = tofu_project::file_write_journal::Replacement {
+                change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                root: workspace.to_str().unwrap(),
+                root_identity: [root_identity.dev(), root_identity.ino()],
+                path: "synthetic-notes.txt",
+                conversation,
+                task: task_id,
+                previous: Some(b"concurrent synthetic file\n"),
+                content: b"a different write",
+            };
+            let data = root.join("data");
+            assert!(later.lock(&data).is_ok());
+            assert!(
+                tofu_project::file_write_journal::Replacement {
+                    change_id: &change,
+                    ..later
+                }
+                .lock(&data)
+                .is_err(),
+                "The same archived operation was readmitted"
+            );
+        } else {
+            assert!(std::fs::read_dir(intents).unwrap().next().is_none());
+        }
         return;
     }
     assert_eq!(

@@ -71,6 +71,12 @@ On `2aefd9fd4`, the six audit cases passed for 779 indexed v4 operations
 fixture recorded no unclaimed operations and returned 11 HTTP 500, seven
 HTTP 502, four HTTP 503 and one typed HTTP 501 response.
 
+The six audit cases on `a317549a7` passed for 781 indexed v4 operations
+(332 reads and 449 writes) and two separately mounted streams. The dispatch
+fixture found no unclaimed operations or migration labels. It returned
+11 HTTP 500, seven HTTP 502, four HTTP 503 and one typed HTTP 501 response.
+All 58 tracked Rust lockfiles passed local validation.
+
 The combined server and standalone TofuDB suite on `ce50e6062` used the tree
 published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
 and one failure among 424 cases. Both execution gate tests passed. All four
@@ -114,6 +120,15 @@ An independent local fork fixture demonstrated that a close-on-exec lease
 can remain open in a child before exec. The isolated Linux integration test
 keeps unrelated test subprocesses from inheriting the descriptor during
 the lifetime check.
+
+The workspace suite on `48de3f9c6` passed 985 cases with zero failures
+and eight ignored entries. A wider repeat had exposed transient executable
+writer and lease inheritance failures. The CLI moved executable fixture
+writes outside the shared test process and reused the manager's explicit
+flock lease release for Wasmtime repair. The already-built vendor CLI,
+Chromium and loopback SSH tests provided six additional passing opt-ins.
+The remaining two ignored entries are the small- and large-stack subprocess
+fixtures exercised by the passing stack-overflow test.
 
 The frontend gate on `4babc4c2` passed the runtime and contract checks, type
 checking, the Vite build and the browser bundle canary. The build generated

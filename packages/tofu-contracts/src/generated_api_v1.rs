@@ -10193,13 +10193,13 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
-        handler: "project_redo",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+        handler: "handle",
     },
     Operation {
         method: "POST",
@@ -10273,13 +10273,13 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
-        handler: "project_undo",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+        handler: "handle",
     },
     Operation {
         method: "POST",
@@ -50641,11 +50641,17 @@ pub type ApiV1ProjectV4ProjectUndo11PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/project/undo`.
+pub type ApiV1ProjectV4ProjectUndo11PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/project/undo`.
+pub type ApiV1ProjectV4ProjectUndo11PostResponseN501 = Problem;
 
 /// JSON request body of `POST /api/v4/project/undo-all`.
 pub type ApiV1ProjectV4ProjectUndoAll12PostRequest = serde_json::Map<String, serde_json::Value>;
@@ -50721,11 +50727,17 @@ pub type ApiV1ProjectV4ProjectRedo13PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/project/redo`.
+pub type ApiV1ProjectV4ProjectRedo13PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/project/redo`.
+pub type ApiV1ProjectV4ProjectRedo13PostResponseN501 = Problem;
 
 /// JSON request body of `POST /api/v4/project/rescan`.
 pub type ApiV1ProjectV4ProjectRescan14PostRequest = serde_json::Map<String, serde_json::Value>;

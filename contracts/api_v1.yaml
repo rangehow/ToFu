@@ -55798,8 +55798,7 @@ paths:
       tags:
       - project
       summary: Undo file modifications
-      description: 'Body: ``{taskId|convId, projectPath?}``. ``taskId`` undoes only that round; ``convId``
-        undoes the entire conversation''s changes.'
+      description: Undo an exact native task's retained managed file operation. An optional projectPath must match the recorded root.
       parameters: []
       responses:
         '200':
@@ -55849,6 +55848,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: The file, projection or active operation conflicts with the request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           headers:
@@ -55868,6 +55873,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '501':
+          description: The requested operation has no supported managed file evidence.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
       requestBody:
         required: false
         content:
@@ -55876,7 +55887,7 @@ paths:
               type: object
               additionalProperties: true
       security:
-      - bearerAuth: []
+      - bearerAuth: [chat]
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
         rule: /api/v4/project/undo
@@ -55885,12 +55896,12 @@ paths:
         summary: Undo file modifications
         tags:
         - project
-        scope: ''
+        scope: chat
         public: false
-        requiredScopes: null
+        requiredScopes: [chat]
         documented: true
-        owner: routes/api_v1/project.py
-        handler: project_undo
+        owner: packages/tofu-front-rs/host/src/routes/project_workspace.rs
+        handler: handle
   /api/v4/project/undo-all:
     post:
       operationId: api_v1_project_v4_project_undo_all_12_post
@@ -55998,7 +56009,7 @@ paths:
       tags:
       - project
       summary: Re-apply a previously-undone round
-      description: 'Body: ``{taskId, projectPath?}``.'
+      description: Redo an exact native task's retained managed file operation. An optional projectPath must match the recorded root.
       parameters: []
       responses:
         '200':
@@ -56048,6 +56059,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: The file, projection or active operation conflicts with the request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           headers:
@@ -56067,6 +56084,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '501':
+          description: The requested operation has no supported managed file evidence.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
       requestBody:
         required: false
         content:
@@ -56075,7 +56098,7 @@ paths:
               type: object
               additionalProperties: true
       security:
-      - bearerAuth: []
+      - bearerAuth: [chat]
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
         rule: /api/v4/project/redo
@@ -56084,12 +56107,12 @@ paths:
         summary: Re-apply a previously-undone round
         tags:
         - project
-        scope: ''
+        scope: chat
         public: false
-        requiredScopes: null
+        requiredScopes: [chat]
         documented: true
-        owner: routes/api_v1/project.py
-        handler: project_redo
+        owner: packages/tofu-front-rs/host/src/routes/project_workspace.rs
+        handler: handle
   /api/v4/project/rescan:
     post:
       operationId: api_v1_project_v4_project_rescan_14_post

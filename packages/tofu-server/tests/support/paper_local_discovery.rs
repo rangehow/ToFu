@@ -240,7 +240,7 @@ Paper discovery fixture.
     };
     let refused = select(&unrelated, "second.tex");
     assert_eq!(json_response(&refused, 400)["code"], "project_root");
-    for (route, arguments) in [
+    let mut tenant_cases = vec![
         (DISCOVER, json!({"conv_id":"paper-mcp-on"})),
         (
             "/api/v4/paper/documents/select",
@@ -248,16 +248,32 @@ Paper discovery fixture.
                 "conv_id":"paper-mcp-on","project_root":project,"path":"second.tex"
             }),
         ),
-    ] {
-        let response = request_with_body(
-            server.address,
-            "POST",
-            route,
-            Some(foreign_bearer),
-            &arguments.to_string(),
-        );
+    ];
+    if !sqlite {
+        tenant_cases.push((
+            "/api/v4/paper/documents/open",
+            json!({"conv_id":"paper-mcp-on","document_id":document_id}),
+        ));
+    }
+    let rejected: Vec<_> = tenant_cases
+        .iter()
+        .map(|(route, arguments)| {
+            let response = request_with_body(
+                server.address,
+                "POST",
+                route,
+                Some(foreign_bearer),
+                &arguments.to_string(),
+            );
+            (route, response)
+        })
+        .collect();
+    for (route, response) in &rejected {
+        eprintln!("{route}: {}", response.lines().next().unwrap_or_default());
+    }
+    for (route, response) in &rejected {
         assert_eq!(
-            json_response(&response, 404)["code"],
+            json_response(response, 404)["code"],
             "document_not_found",
             "{route}"
         );

@@ -4853,6 +4853,16 @@ async fn handle_document_open(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if routes.store.bound_tofudb_tenant().is_some()
+        && !paper_document_tenant_matches(routes, principal)
+    {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        ));
+    }
     let parsed = match parse_json_body(
         body,
         headers,

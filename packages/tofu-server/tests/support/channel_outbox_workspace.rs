@@ -211,20 +211,40 @@ fn verify_worker(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &s
     approved["source"] = json!({"path":file,"roots":[checkout],"worker":assignment});
     let mut missing = approved.clone();
     missing["source"]["worker"] = json!("another-worker");
+    let mut wrong_root = approved.clone();
+    wrong_root["source"]["roots"] = json!([project]);
     seed(
         "record.put",
         json!({"namespace":"channels.v1","user_id":1,"key":format!("u1/outbox/{WORKER_OUTBOX}"),
-            "expected_version":0,"value":{"id":WORKER_OUTBOX,"attachments":[approved,missing],
+            "expected_version":0,"value":{"id":WORKER_OUTBOX,"attachments":[approved,missing,wrong_root],
                 "origin":{"kind":"tool","conversationId":coordinator,"turnId":"coordinator-channel-send-turn"}}}),
         WORKER_OUTBOX,
+    );
+    let other_lead = "ob4514567890abcdef1234567890abcdee";
+    seed(
+        "record.put",
+        json!({"namespace":"channels.v1","user_id":1,"key":format!("u1/outbox/{other_lead}"),
+            "expected_version":0,"value":{"id":other_lead,"attachments":[approved],
+                "origin":{"kind":"tool","conversationId":recipient,"turnId":"another-channel-send-turn"}}}),
+        other_lead,
     );
     let server = start_server_at_connection(root, connection, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
     let route = |index| format!("/api/v4/channels/outbox/{WORKER_OUTBOX}/attachments/{index}");
     verify_image(server.address, &route(0));
-    let missing = json_response(&get(server.address, &route(1)), 409);
-    assert_eq!(missing["code"], "attachment_worker_unknown");
+    for wrong in [
+        route(1),
+        route(2),
+        format!("/api/v4/channels/outbox/{other_lead}/attachments/0"),
+    ] {
+        let refused = json_response(&get(server.address, &wrong), 409);
+        assert_eq!(refused["code"], "attachment_worker_unknown");
+    }
+    std::fs::write(&file, vec![0; IMAGE.len()]).unwrap();
+    let changed = json_response(&get(server.address, &route(0)), 409);
+    assert_eq!(changed["code"], "attachment_changed");
+    std::fs::write(file, IMAGE).unwrap();
     seed(
         "record.put",
         binding(&project, 1, 1, ""),
@@ -232,6 +252,19 @@ fn verify_worker(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &s
     );
     let unbound = json_response(&get(server.address, &route(0)), 409);
     assert_eq!(unbound["code"], "attachment_worker_unknown");
+    seed(
+        "record.put",
+        binding(&project, 1, 2, coordinator),
+        "channel-worker-coordinator-rebound",
+    );
+    verify_image(server.address, &route(0));
+    seed(
+        "integration.workspace.discard",
+        json!({"user_id":1,"project_root":project,"task_id":task,"now":2}),
+        "channel-worker-checkout-discarded",
+    );
+    let discarded = json_response(&get(server.address, &route(0)), 409);
+    assert_eq!(discarded["code"], "attachment_worker_unknown");
 }
 
 #[cfg(unix)]

@@ -1362,6 +1362,11 @@ the notification robot keeps posting the text.
   GIF originals use the existing channel attachment byte limit. The
   maintained `gif` decoder verifies all frames and their LZW end codes, and
   requires the file trailer before the route returns the original bytes.
+  Worker originals resolve the recorded tool origin to the owner's current
+  project Coordinator, then use the assignment's recorded execution task and
+  registered checkout. The route rechecks the binding, assignment version and
+  workspace registration after reading the file. The saved checkout path,
+  size and SHA-256 must still match, and a discarded workspace is unavailable.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,
 credentials and permissions the owner must provision, puts files behind URLs

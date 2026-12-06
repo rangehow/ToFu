@@ -1,26 +1,40 @@
-# Search package guidance
+# Native search
 
 ## Scope
 
-This directory owns the independent Rust search package, its CLI and stdio
-MCP server. Start with [README.md](README.md) and the root
-[network authority](../../docs/NETWORK.md).
+`packages/tofu-search/rust/` owns the native search kernels and runtime:
+lexical matching, passages, dedup, BM25, URL keys, source authority, citation
+parsing, HTML extraction, fetch/readability, safety guard, hybrid fusion,
+evidence coverage and the stdio MCP search server.
 
-## Runtime boundaries
+Entry points: the modules in `src/lib.rs`; binaries are `tofu-search-cli` and
+`tofu-search-mcp`.
 
-- `rust/src/lib.rs` identifies the standalone operations. The HTTP runtime
-  owns provider calls, response bounds and per-hop URL checks. The package owns
-  extraction, ranking and evidence projection.
+## Boundaries
+
+- Search returns evidence, not a model answer. A fetch/extract failure is a
+  typed result; it is not replaced by an invented summary.
+- URL/source safety and blocklists are applied before fetch. A blocked or
+  private address is refused.
+- Passages carry their source URL and range; a citation must resolve to the
+  fetched evidence.
 - The host owns credentials, browser authorization and shared route policy.
-  Preserve package independence from host, storage, identity and browser
-  modules. Pass host policy through the existing provider ports.
-- Preserve the distinction between valid empty responses, unavailable providers
-  and failed responses. Verify provenance and useful-result projection at the
-  public CLI or MCP boundary when changing these paths.
+  Pass host policy through the existing provider ports; do not import host,
+  storage, identity or browser modules.
+- Keep a valid empty response, an unavailable provider and a failed response
+  distinct. Verify provenance and useful-result projection at the public CLI or
+  MCP boundary.
+- The native kernels are the runtime authority; retained Python-era
+  parity fixtures are historical evidence, not a callable oracle.
+- The MCP server exposes the same search engine; it does not add a second
+  ranking path.
 
 ## Verification
 
-Run `cargo test --locked --offline --manifest-path rust/Cargo.toml` locally.
-Use the existing corpus fixtures and protocol tests for changes to extraction,
-provider parsing and MCP. `install.sh` installs the native binaries from the
-locked manifest. The former Python layer and its test tooling were retired.
+```sh
+cargo test --locked --offline --manifest-path packages/tofu-search/rust/Cargo.toml
+make test-harness-index
+```
+
+Native search integration: `packages/tofu-db/src/turn_search*` and
+`packages/tofu-harness-index/`.

@@ -1,9 +1,6 @@
-//! Pure-Rust task handlers, segments, message builder, tool display, stream handler,
-//! LLM fallback, commit round, executor, and manager domain engine (`tofu-tasks-handlers`, Phase 5).
-//!
-//! Zero CPython / `libpython` linkage; zero unsafe code (`unsafe_code = "forbid"`).
-//! Exposed both as a clean pure-Rust `rlib` (directly embeddable by `tofu-core-rs`
-//! and `tofu-engine`) and via the persistent `tofu-tasks-handlers-cli jsonl` RPC daemon.
+//! First-party task handlers: segments, conversation message builder, tool
+//! display, stream handler, LLM fallback, commit round, executor and manager
+//! domains.
 
 pub mod commit_round;
 pub mod conv_message_builder;

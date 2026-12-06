@@ -31,7 +31,8 @@ listed in the repository `Makefile`.
 1. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for process and dependency
    boundaries.
 2. Find the crate in [`PACKAGE_MAP.md`](PACKAGE_MAP.md), then read its
-   `AGENTS.md` or `README.md`.
+   `AGENTS.md` or `README.md`. [`CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md) records
+   the crate census and the mixed-tail extraction policy.
 3. Read the one authority document or machine-readable contract that owns the
    change.
 4. Run the smallest focused test named by that crate guide, then the composed
@@ -70,7 +71,12 @@ listed in the repository `Makefile`.
 workspace mode, owner guide and copy-paste verification command. Use it instead
 of enumerating `packages/` by hand.
 
+<a id="source-generated-output-and-retained-data"></a>
 ## Source, generated output and retained data
+
+See [`WORKSPACE_HYGIENE.md`](WORKSPACE_HYGIENE.md) for the current source trees,
+retained data under `lib/`, the live `lib/.project_sessions` undo store, local
+caches and the 2026-12-07 archive location.
 
 - Edit browser behavior in `frontend/src/`; edit styles in
   `frontend/src/styles/`. `frontend/src/runtime/app-runtime.js`,

@@ -1,17 +1,12 @@
-//! Rust port of Tofu's MCP client (`lib/mcp`), Phase 5 of
-//! `docs/RUST_REWRITE_EVIDENCE.md`. The Python package is the oracle; `tests/`
-//! and the `tests/mcp_protocol/test_rust_*.py` suites hold the parity cases
-//! (`test_rust_coverage_map.py` proves every oracle file is covered).
+//! Native MCP client and stdio host: rmcp transports, catalog, result
+//! normalization, credentials, queue policy and health.
 //!
-//! Owners: [`bridge`] (`call_tool` gates, catalog, lifecycle, credentials),
-//! [`queue_policy`] (owner Hope queue ban, fail closed), [`stdio_env`],
-//! [`launcher`] and [`vendor`] (child environment and launch), [`network`]
-//! (shared network authority over [`callback`]), [`transport`] (templating,
-//! redaction), [`result`], [`errors`], [`health_probe`] and
-//! [`browser_credentials`], [`tool_search`], [`progressive`],
-//! [`connector_guidance`], [`registry`], [`updates`], [`relay`]
-//! (execution-host relay owner), [`rmcp_session`] (rmcp transports), [`host`]
-//! (JSON-lines host protocol used by the Python binding).
+//! Owners: `bridge` (call gates, catalog, lifecycle), `queue_policy`,
+//! `stdio_env`/`launcher`/`vendor` (child environment), `network`/`transport`
+//! (shared route policy), `result`/`errors`, `health_probe`,
+//! `browser_credentials`, `tool_search`/`progressive`, `registry`, `updates`,
+//! `relay` (execution-host relay), `rmcp_session` and `host` (JSON-lines
+//! host protocol).
 
 pub mod bridge;
 pub mod browser_credentials;

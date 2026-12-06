@@ -117,7 +117,7 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
 
     if errors.is_empty() {
         println!(
-            "docs paths fresh: {} tracked Markdown files, {} legacy documents in baseline",
+            "docs paths fresh: {} working-tree Markdown files, {} legacy documents in baseline",
             tracked.iter().filter(|path| path.ends_with(".md")).count(),
             baseline.len()
         );
@@ -133,11 +133,20 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
     Ok(ExitCode::FAILURE)
 }
 
+// Tracked plus non-ignored untracked files. Ignored Python-era residue under
+// `lib/` must not make a retired path look current, while a new Rust source file
+// referenced by a doc before its first commit is a real working path.
 fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .map_err(|error| format!("git ls-files: {error}"))?;
     if !output.status.success() {

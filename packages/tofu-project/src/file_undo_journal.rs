@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::file_write_journal::{
-    history_directory, lock_history_path, publish_json, MAX_IMAGE_BYTES,
+    history_directory, history_session, lock_history_path, publish_json, MAX_IMAGE_BYTES,
 };
 use crate::undo_intents_core::{blake2b_256_hex, wi_validate_record, wi_validate_relative_path};
 
@@ -40,6 +40,73 @@ impl UndoQuote {
         let digest = Sha256::digest(serde_json::to_vec(self)?);
         Ok(hex::encode(&digest[..16]))
     }
+
+    fn matches_write(&self, reference: &Value) -> bool {
+        operation_id(&self.write_id)
+            && reference["changeId"] == self.write_id
+            && reference["path"] == self.path
+            && reference["basePath"] == self.workspace
+            && reference["rootIdentity"] == json!(self.root_identity)
+            && reference["taskId"] == self.task
+            && reference["kind"] == "project_file_write"
+    }
+
+    /// Return only an exact committed command receipt already present in the
+    /// journal. The caller also checks the settled Turn; resume needs the lock.
+    pub fn read_settled_receipt(
+        &self,
+        data_root: &Path,
+        reference: &Value,
+    ) -> io::Result<Option<Value>> {
+        if !self.matches_write(reference) {
+            return Ok(None);
+        }
+        let access = history_session(data_root, &self.workspace, false)
+            .and_then(|session| history_directory(&session, "undo-commands-v1", false));
+        let commands = match access {
+            Ok(commands) => commands,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let operation = self.id()?;
+        if self.read_reservation(&commands, &operation)?.is_none() {
+            return Ok(None);
+        }
+        self.read_applied(&commands, &operation)
+    }
+
+    fn read_reservation(&self, commands: &File, operation: &str) -> io::Result<Option<Value>> {
+        let Some(record) = read_json(commands, &format!("{operation}.json"))? else {
+            return Ok(None);
+        };
+        if record["quote"] != serde_json::to_value(self)? || !record["pending"].is_object() {
+            return Err(invalid());
+        }
+        Ok(Some(record["pending"].clone()))
+    }
+
+    fn read_applied(&self, commands: &File, operation: &str) -> io::Result<Option<Value>> {
+        let Some(record) = read_json(commands, &format!("{operation}.applied.json"))? else {
+            return Ok(None);
+        };
+        if record["quote"] != serde_json::to_value(self)?
+            || record["effect"] != self.effect(operation, record.get("redoWitness").is_some())
+        {
+            return Err(invalid());
+        }
+        Ok(Some(record["effect"].clone()))
+    }
+
+    fn effect(&self, operation: &str, retaining_redo: bool) -> Value {
+        if let Some(source) = &self.redo_of {
+            return json!({"ok":true,"redone":1,"failed":0,"files":[self.path],"undoReceipt":source});
+        }
+        let mut effect = json!({"ok":true,"undone":1,"failed":0,"files":[self.path]});
+        if retaining_redo {
+            effect["undoReceipt"] = json!(operation);
+        }
+        effect
+    }
 }
 
 pub struct UndoJournal {
@@ -58,14 +125,7 @@ pub struct UndoJournal {
 impl UndoJournal {
     pub fn open(data_root: &Path, quote: UndoQuote, reference: &Value) -> io::Result<Option<Self>> {
         wi_validate_relative_path(&json!(quote.path)).map_err(io::Error::other)?;
-        if !operation_id(&quote.write_id)
-            || reference["changeId"] != quote.write_id
-            || reference["path"] != quote.path
-            || reference["basePath"] != quote.workspace
-            || reference["rootIdentity"] != json!(quote.root_identity)
-            || reference["taskId"] != quote.task
-            || reference["kind"] != "project_file_write"
-        {
+        if !quote.matches_write(reference) {
             return Ok(None);
         }
         let (session, lock) = lock_history_path(data_root, &quote.workspace, &quote.path, false)?;
@@ -159,14 +219,7 @@ impl UndoJournal {
     }
 
     pub fn reservation(&self) -> io::Result<Option<Value>> {
-        let name = format!("{}.json", self.operation);
-        let Some(record) = read_json(&self.commands, &name)? else {
-            return Ok(None);
-        };
-        if record["quote"] != serde_json::to_value(&self.quote)? || !record["pending"].is_object() {
-            return Err(invalid());
-        }
-        Ok(Some(record["pending"].clone()))
+        self.quote.read_reservation(&self.commands, &self.operation)
     }
 
     pub fn reserve(&self, pending: &Value) -> io::Result<()> {
@@ -186,17 +239,11 @@ impl UndoJournal {
     }
 
     pub fn applied(&self) -> io::Result<Option<Value>> {
-        let name = format!("{}.applied.json", self.operation);
-        let Some(record) = read_json(&self.commands, &name)? else {
-            return Ok(None);
-        };
-        if record["quote"] != serde_json::to_value(&self.quote)?
-            || record["effect"] != self.effect(record.get("redoWitness").is_some())
-        {
-            return Err(invalid());
+        let effect = self.quote.read_applied(&self.commands, &self.operation)?;
+        if effect.is_some() {
+            self.clear_applied_intent()?;
         }
-        self.clear_applied_intent()?;
-        Ok(Some(record["effect"].clone()))
+        Ok(effect)
     }
 
     pub fn intent(&self) -> io::Result<Option<Value>> {
@@ -258,7 +305,7 @@ impl UndoJournal {
             return Err(invalid());
         }
         let retaining_redo = self.quote.redo_of.is_none();
-        let effect = self.effect(retaining_redo);
+        let effect = self.quote.effect(&self.operation, retaining_redo);
         let mut record = json!({"quote":self.quote,"effect":effect});
         if retaining_redo {
             let encoded = intent["original"].as_str().ok_or_else(invalid)?;
@@ -321,17 +368,6 @@ impl UndoJournal {
             Err(error) => return Err(error.into()),
         }
         publish_json(directory, name, &self.operation, record)
-    }
-
-    fn effect(&self, retaining_redo: bool) -> Value {
-        if let Some(source) = &self.quote.redo_of {
-            return json!({"ok":true,"redone":1,"failed":0,"files":[self.quote.path],"undoReceipt":source});
-        }
-        let mut effect = json!({"ok":true,"undone":1,"failed":0,"files":[self.quote.path]});
-        if retaining_redo {
-            effect["undoReceipt"] = json!(self.operation);
-        }
-        effect
     }
 }
 

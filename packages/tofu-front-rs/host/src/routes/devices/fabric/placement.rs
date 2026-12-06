@@ -163,9 +163,11 @@ impl NativeRoutes {
         }
         let pages = request.pages.iter().map(|url| PublicPage::parse(url).ok_or(io::ErrorKind::InvalidInput))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        reviews.extend(self.command_web_service_reviews(owner, source, pages, &http, config, inventory, evidence).await?
+        let check_tcp_with_web = check_tcp || !reviews.is_empty();
+        let named_tcp = if check_tcp_with_web { &tcp } else { &BTreeSet::new() };
+        reviews.extend(self.command_service_reviews(owner, source, pages, &http, named_tcp, config, inventory, evidence).await?
             .into_iter().map(CommandServiceReview::from));
-        if (check_tcp || !reviews.is_empty()) && !tcp.is_empty() {
+        if !check_tcp_with_web && !reviews.is_empty() && !tcp.is_empty() {
             self.check_tcp_service_placement(owner, link, node, config, &tcp, evidence).await.map_err(io::Error::other)?;
         }
         Ok(CommandNetworkAdmission { http, reviews })

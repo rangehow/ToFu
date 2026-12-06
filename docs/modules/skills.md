@@ -13,11 +13,12 @@ This domain owns discoverable instruction packages. A skill can improve model be
 | Repository development guides | `.agents/skills/` |
 | Offline curated catalog and merged discovery | `lib/skills/catalog.py`, `discovery.py` |
 | Bounded ClawHub search and exact-version resolution | `lib/skills/online_catalog.py` |
-| Package validation and atomic activation | `lib/skills/installer.py` |
+| ZIP validation and sealed staging | `packages/tofu-knowledge-studio/src/skills/installer.rs` |
+| Owner-global ZIP activation | `packages/tofu-front-rs/host/src/routes/skills/install_zip.rs` |
 | Verified catalog download service | `lib/skills/catalog_install.py` |
 | Owned provider settings, transport and private complete artifacts | `lib/skills/automation/`, [automation sources](../AUTOMATION_SKILL_SOURCES.md) |
 | Model tool schemas and execution | `lib/skills/tools.py` |
-| Authenticated HTTP/settings surface | `routes/api_v1/skills.py` |
+| Authenticated HTTP/settings surface | `packages/tofu-front-rs/host/src/routes/skills.rs` |
 | Lazy domain entry | `frontend/src/features/skills.ts` |
 | Settings UI state, view, commands, rollback, lifecycle | `frontend/src/features/skills/panel.ts` |
 | Shared bounded browser package-upload transport | `frontend/src/features/skills/package-installer.ts` |
@@ -25,6 +26,13 @@ This domain owns discoverable instruction packages. A skill can improve model be
 
 Settings library discovery, source identity and explicit filesystem destinations
 are specified in [Skill library and filesystem scope](../SKILL_LIBRARY.md).
+
+On Linux, the personal Home owner can upload a global ZIP through the Skills
+settings. The shared installer validates the archive and skill metadata,
+verifies the staged content digest, and activates the owner's package with
+an atomic no-replace rename. A name already in use receives a numbered suffix.
+Upload never executes package scripts. Project-scoped upload and explicit
+replacement require separate installation workflows.
 
 ## Context lifecycle
 

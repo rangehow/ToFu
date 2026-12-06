@@ -36,6 +36,14 @@ impl WorkspaceExecutionReview {
         })
     }
 
+    pub fn matches_workspace_move(&self, movement: &crate::migration::WorkspaceMove) -> bool {
+        self.node_id == movement.target.node
+            && self.resource_id == movement.target.resource
+            && self.path == movement.target.root
+            && self.filesystem_id.as_deref() == movement.target.uses_native_bridge().then_some(movement.target.filesystem.as_str())
+            && self.preferred_address.as_deref() == Some(binding_uri(&movement.workspace, &movement.after).as_str())
+    }
+
     pub fn apply(
         &self,
         config: Map<String, Value>,
@@ -47,6 +55,10 @@ impl WorkspaceExecutionReview {
             self.resource_id.as_str(),
             Some(now),
         )
+    }
+
+    pub fn apply_to(&self, config: &mut Map<String, Value>, now: f64) -> Result<(), String> {
+        enable_workspace_execution_in(config, self.node_id.as_str(), self.resource_id.as_str(), Some(now))
     }
 
     pub(super) fn view(&self, preview: &mut Value) -> Result<Value, String> {
@@ -292,7 +304,17 @@ pub(super) fn enable_workspace_execution(
     resource: &str,
     now: Option<f64>,
 ) -> Result<Map<String, Value>, String> {
-    let mut grants: Vec<Grant> = config_list(&config, "grants")?;
+    enable_workspace_execution_in(&mut config, node, resource, now)?;
+    Ok(config)
+}
+
+fn enable_workspace_execution_in(
+    config: &mut Map<String, Value>,
+    node: &str,
+    resource: &str,
+    now: Option<f64>,
+) -> Result<(), String> {
+    let mut grants: Vec<Grant> = config_list(config, "grants")?;
     let write = capability(WORKSPACE_WRITE);
     let execute = capability(WORKSPACE_EXEC);
     let mut found = false;
@@ -310,7 +332,7 @@ pub(super) fn enable_workspace_execution(
         return Err("Approve workspace write access before adding command execution.".into());
     }
     config.insert("grants".into(), json!(grants));
-    Ok(config)
+    Ok(())
 }
 
 #[cfg(test)]

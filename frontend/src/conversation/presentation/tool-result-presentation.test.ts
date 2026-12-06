@@ -197,7 +197,7 @@ it('opens the checked migration and only shows service approvals for its destina
   const address = 'tofu://workspace/reports/files/';
   const move = { operation: 'move_workspace', selection: {
     workspace: address, destination_node: 'backup', destination_directory: 'backup.reports',
-    placement_digest: 'a'.repeat(64),
+    placement_digest: 'a'.repeat(64), workspace_exec: true,
   } };
   const dependency = (consumer: string) => {
     const request = { operation: 'extend_named_service_access', service_id: 'tofu://service/reports',

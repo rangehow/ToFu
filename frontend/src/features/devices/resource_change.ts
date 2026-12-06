@@ -65,6 +65,10 @@ export function openResourceChange(
       renderApproval(current);
       return;
     }
+    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
+      renderWorkspaceMigration(current);
+      return;
+    }
     const access = renderAccessDetails(current);
     if (access !== undefined) {
       if (access !== null) renderApproval(current, access);
@@ -96,10 +100,6 @@ export function openResourceChange(
     }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
-      return;
-    }
-    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
-      renderWorkspaceMigration(current);
       return;
     }
     if (intent.operation === 'move_model_endpoint' || intent.operation === 'rollback_model_endpoint') {
@@ -179,9 +179,12 @@ export function openResourceChange(
     renderFacts(rows);
     if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
     const description = t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview');
-    renderApproval(change, review?.register_destination
-      ? `${description} ${t('devicesPage.change.workspaceMoveRegisterDestination')}`
-      : description);
+    const execution = change.workspace_execution_review ? renderAccessDetails(change) : undefined;
+    renderApproval(change, [
+      description,
+      review?.register_destination ? t('devicesPage.change.workspaceMoveRegisterDestination') : undefined,
+      execution,
+    ].filter(Boolean).join(' '));
   }
 
   function renderServiceEndpoint(change: ResourceChange): void {

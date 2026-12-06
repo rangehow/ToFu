@@ -1561,9 +1561,13 @@ optional `placement.runtimes` and `placement.services`. Home checks the
 selected storage roots and evaluates the proposed binding in memory. It
 reports the destination's command permission, toolchain evidence and shared
 service access. A service awaiting approval names the intended consumer.
-A command permission pending on the new binding is informational until
-cutover. The preview uses the existing placement and grant checks. It creates
-no resource change record, copies no files, and initiates no target connection.
+The preview uses the existing placement and grant checks. It creates no
+resource change record, copies no files, and initiates no target connection.
+When the owner explicitly asks to approve execution with the move, set
+`selection.workspace_exec` or `placement.workspace_move.workspace_exec`.
+If the destination can run workspace commands, preflight puts that choice
+in the move review request. An incompatible or policy-blocked execution
+destination returns its reason and omits the move action for that request.
 
 The chat result shows the checked workspace and both nodes with **Move
 workspace** opening the existing review. The same `workspace_move.review_request`
@@ -1617,13 +1621,25 @@ shows the directory and the read/write registration that approval will add.
 Home rechecks the exact offer and current write policy before copying and
 before publishing. The verified cutover stores the root, its read, search and
 write grants, and the existing workspace's new binding in one configuration
-revision. Command execution continues to require its own explicit permission.
-Replays settle the same candidate and command ID. Rolling back preserves
-the registration and both copies. The directory-selection fixture stores
+revision. When execution is included, the existing execution review lists
+the exact destination and every writable binding affected by the root grant.
+The move rechecks the advertised directory and live execution policy before
+copying and before publishing. The same configuration revision publishes
+the execution capability within the existing write scopes, along with the
+new binding. A move without an execution request grants no new command
+permission. Replays settle the same candidate and command ID. Rolling back
+preserves the registration, the explicitly approved root grant and both
+copies. The directory-selection fixture stores
 the 542-byte compact review in the existing change record. Publication adds
-one root and one grant to the existing configuration.
+one root and one grant to the existing configuration. Requesting execution
+adds a 22-byte selector field, one measured execution review in the change
+record and a 17-byte capability entry in the staged grant. It creates no
+additional configuration or approval records.
 
-**Alternatives considered.** Registering before copying would publish the
+**Alternatives considered.** Copying the source's command permissions
+automatically would authorize execution against a different storage root.
+Requiring another review after cutover leaves work pending when an owner has
+already requested target execution in the move. Registering before copying would publish the
 grant even when the move later failed. Adding a second logical workspace at
 the destination would give clients two names for the same directory and
 complicate the original binding's lifecycle.

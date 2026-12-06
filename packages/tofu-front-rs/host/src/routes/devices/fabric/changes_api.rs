@@ -316,7 +316,11 @@ pub(in crate::routes::devices) async fn create(
         }
     };
     let now = crate::routes::now_millis() as f64 / 1000.0;
-    let workspace_execution_review = match intent.review_workspace_execution(&config, now) {
+    let execution_review = match &workspace_move_review {
+        Some(review) => review.destination_execution_review(&config, now),
+        None => intent.review_workspace_execution(&config, now),
+    };
+    let workspace_execution_review = match execution_review {
         Ok(review) => review,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };

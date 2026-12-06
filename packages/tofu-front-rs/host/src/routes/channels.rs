@@ -7,6 +7,8 @@
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
 //! - `GET` / `HEAD` `/api/v4/channels/outbox`
+//! - `GET` / `HEAD` `/api/v4/channels/outbox/{id}/attachments/{idx}` for published
+//!   originals and workspace originals with verified registration.
 //! - `POST` `/api/v4/channels/outbox/{item_id}/{approve,discard}`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
@@ -15,7 +17,6 @@
 //!   (out-of-tree Meituan dx adapter).
 //! - `PUT /api/v4/channels/{wecom,qq,wechat}` (live QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
-//! - `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
 //! GitHub Settings updates use the authenticated resident execution port.
 
 use crate::auth::AuthContext;
@@ -1802,18 +1803,33 @@ async fn handle_outbox_attachment(
     };
     #[cfg(unix)]
     if source.contains_key("path")
-        && (source.contains_key("worker") || source.contains_key("project"))
+        && (source.contains_key("worker")
+            || source.contains_key("project")
+            || registered_workspace::is_conversation_source(&item["origin"], source))
     {
         let worker = source.contains_key("worker");
         let personal = principal.is_some_and(|actor| actor.tenant_id.is_none());
-        let result = match (worker, personal) {
-            (true, true) => {
+        let explicit_project = source.contains_key("project");
+        let result = match (worker, explicit_project, personal) {
+            (true, _, true) => {
                 registered_workspace::read_worker(routes, owner_id, &item["origin"], source, record)
                     .await
             }
-            (true, false) => Err(registered_workspace::UNKNOWN_WORKER),
-            (false, true) => registered_workspace::read(routes, owner_id, source, record).await,
-            (false, false) => Err("attachment_project_unknown"),
+            (true, _, false) => Err(registered_workspace::UNKNOWN_WORKER),
+            (false, true, true) => {
+                registered_workspace::read(routes, owner_id, source, record).await
+            }
+            (false, false, true) => {
+                registered_workspace::read_conversation(
+                    routes,
+                    owner_id,
+                    &item["origin"],
+                    source,
+                    record,
+                )
+                .await
+            }
+            (false, _, false) => Err("attachment_project_unknown"),
         };
         return Some(match result {
             Ok((bytes, mime)) => attachment_bytes_response(method, bytes, &mime),

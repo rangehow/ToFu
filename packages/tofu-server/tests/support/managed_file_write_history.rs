@@ -130,9 +130,11 @@ fn verify(sqlite: bool) {
         "{model}"
     );
     let events = read_all_task_events(&client, task_id).unwrap();
+    let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+    let block = &turn["projection"]["fileChanges"];
     assert!(
         ack_preceded_write,
-        "Managed write reached disk before the exact reconciliation ACK. Events: {events:?}"
+        "Managed write reached disk before the exact reconciliation ACK. File changes: {block}"
     );
     let prepared = events
         .iter()
@@ -146,8 +148,11 @@ fn verify(sqlite: bool) {
     assert_eq!(prepared["taskId"], task_id);
     assert_eq!(prepared["path"], "synthetic-notes.txt");
     assert_eq!(prepared["basePath"], workspace.to_str().unwrap());
-    let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
-    let block = &turn["projection"]["fileChanges"];
+    assert_eq!(prepared["postBytes"], b"updated fixture line\n".len());
+    assert_eq!(
+        prepared["postDigest"],
+        tofu_project::undo_intents_core::blake2b_256_hex(b"updated fixture line\n")
+    );
     assert_eq!(block["taskId"], task_id, "{turn}");
     assert_eq!(block["count"], 1, "{block}");
     let file = &block["files"][0];

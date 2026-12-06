@@ -83,7 +83,12 @@ pub(super) fn wait_for_resident_attempt(
 #[test]
 #[ignore = "resident child fixture"]
 fn resident_child() {
-    let root = PathBuf::from(std::env::var_os("TOFU_CHECKPOINT_FIXTURE").unwrap());
+    // A fixture entrypoint, not a standalone case: a global `--ignored` run
+    // has no fixture root and must not execute it.
+    let Some(root) = std::env::var_os("TOFU_CHECKPOINT_FIXTURE") else {
+        return;
+    };
+    let root = PathBuf::from(root);
     run_serve(&ServeConfig {
         storage_config: root.join("resident-storage.json"),
         data_root: root.join("data"),

@@ -195,13 +195,13 @@ impl LockedReplacement<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PublicationEvidence {
+enum PublicationEvidence {
     Committed,
     UnpublishedCreation,
 }
 
 /// Inspect the journal for an exact, already authorized writer reference.
-pub fn retained_publication(
+fn retained_publication(
     data_root: &Path,
     conversation: &str,
     reference: &Value,
@@ -290,6 +290,27 @@ pub fn retained_publication(
         return Ok(Some(PublicationEvidence::UnpublishedCreation));
     }
     Ok(committed.then_some(PublicationEvidence::Committed))
+}
+
+/// Canonical inspection outcome for the exact writer reference authenticated by the caller.
+pub fn observe_retained_publication(
+    data_root: &Path,
+    conversation: &str,
+    reference: &Value,
+) -> (&'static str, &'static str) {
+    match retained_publication(data_root, conversation, reference) {
+        Ok(Some(PublicationEvidence::Committed)) => ("file_published", "undo_committed"),
+        Ok(Some(PublicationEvidence::UnpublishedCreation)) => {
+            ("file_not_published", "prepared_file_unpublished")
+        }
+        Ok(None) => ("unknown", "missing_evidence"),
+        Err(error) => match error.kind() {
+            io::ErrorKind::WouldBlock => ("unknown", "writer_active"),
+            io::ErrorKind::NotFound => ("unknown", "missing_evidence"),
+            io::ErrorKind::InvalidData => ("unknown", "evidence_conflict"),
+            _ => ("unknown", "evidence_unavailable"),
+        },
+    }
 }
 
 pub(super) fn read_json(directory: &File, name: &str) -> io::Result<Option<Value>> {

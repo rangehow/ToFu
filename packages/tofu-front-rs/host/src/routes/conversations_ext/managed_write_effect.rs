@@ -1,9 +1,7 @@
 //! Resolve historical file publication from the owned Attempt and private journal.
 
-use std::io;
-
 use serde_json::{json, Value};
-use tofu_project::file_write_journal::{retained_publication, PublicationEvidence};
+use tofu_project::file_write_journal::observe_retained_publication;
 
 use super::{turn_submit::verify_managed_owner_workspace, AuthContext, NativeRoutes};
 
@@ -52,17 +50,5 @@ pub(in crate::routes) async fn inspect_managed_file_effect(
     {
         return ("unknown", "evidence_conflict");
     }
-    match retained_publication(&routes.data_dir(), conversation, reference) {
-        Ok(Some(PublicationEvidence::Committed)) => ("file_published", "undo_committed"),
-        Ok(Some(PublicationEvidence::UnpublishedCreation)) => {
-            ("file_not_published", "prepared_file_unpublished")
-        }
-        Ok(None) => ("unknown", "missing_evidence"),
-        Err(error) => match error.kind() {
-            io::ErrorKind::WouldBlock => ("unknown", "writer_active"),
-            io::ErrorKind::NotFound => ("unknown", "missing_evidence"),
-            io::ErrorKind::InvalidData => ("unknown", "evidence_conflict"),
-            _ => ("unknown", "evidence_unavailable"),
-        },
-    }
+    observe_retained_publication(&routes.data_dir(), conversation, reference)
 }

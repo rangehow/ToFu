@@ -12282,6 +12282,46 @@ function _conversationLoadFailureText(error) {
     ? `${withDetail}\nRequest ID: ${requestId}` : withDetail;
 }
 
+// A stale last-active id (deleted conversation, owner switch, cleared server
+// state) is normal boot input, not a user-visible failure. Only the explicit
+// navigation path may toast a missing conversation.
+function _conversationNotFound(error) {
+  const status = Number(
+    (error && (error.status || (error.problem && error.problem.status))) || 0,
+  );
+  return status === 404
+    || /conversation not found/i.test(String((error && error.message) || ''));
+}
+
+function _forgetRestoredConversation(id) {
+  conversations = conversations.filter(conversation => conversation.id !== id);
+  try { ConvCache.remove(id); } catch (_) { /* cache is best-effort */ }
+  try {
+    if (sessionStorage.getItem('tofu_activeConvId') === id) {
+      sessionStorage.removeItem('tofu_activeConvId');
+    }
+  } catch (_) { /* storage disabled */ }
+  try {
+    if (localStorage.getItem('tofu_lastActiveConvId') === id) {
+      localStorage.removeItem('tofu_lastActiveConvId');
+    }
+  } catch (_) { /* storage disabled */ }
+  renderConversationList();
+}
+
+function _recoverRestoredConversation(id) {
+  // The user may have chosen another conversation while the exact fetch was
+  // in flight; never yank them back to the boot fallback.
+  if (activeConvId && activeConvId !== id) return;
+  _forgetRestoredConversation(id);
+  if (activeConvId === id) activeConvId = null;
+  if (!activeConvId && conversations.length > 0) {
+    loadConversation(conversations[0].id, { restore: true });
+    return;
+  }
+  if (!activeConvId && typeof newChat === 'function') newChat();
+}
+
 // Fence authoritative link resolution against subsequent navigation (including drafts).
 const _projectConversationNavigation = createProjectConversationNavigation();
 
@@ -12361,7 +12401,8 @@ function newChat() {
   // Project-Brain surfaces re-resolve through the local _updateProjectUI funnel.
   if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
 }
-function loadConversation(id) {
+function loadConversation(id, options = {}) {
+  const restore = options && options.restore === true;
 
   // Delete this bridge with retained navigation; the typed owner resolves links
   // outside the loaded catalog without bypassing TurnStore transcript hydration.
@@ -12373,7 +12414,13 @@ function loadConversation(id) {
       mergeConversationCatalogRows([row]);
     },
     navigate: loadConversation,
-    error: (error) => { if (typeof showToast === 'function') showToast(_conversationLoadFailureText(error), 'error'); },
+    error: (error) => {
+      if (restore && _conversationNotFound(error)) {
+        _recoverRestoredConversation(id);
+        return;
+      }
+      if (typeof showToast === 'function') showToast(_conversationLoadFailureText(error), 'error');
+    },
   });
   if (missing) return missing;
   let projectRestoreEligible = _conversationProjectController.begin();
@@ -12502,6 +12549,10 @@ function loadConversation(id) {
         }
         _resumePendingTranslations(id);
       } catch (error) {
+        if (restore && _conversationNotFound(error)) {
+          _recoverRestoredConversation(id);
+          return;
+        }
         c._turnSnapshotRequired = true;
         // The Surface's recovery banner reads the same typed failure so the
         // owner sees the server's own reason, not a generic spinner.
@@ -17524,7 +17575,7 @@ function _startBuildWatch() {
          *   conversations[0] would strand the user on the wrong conv (the
          *   post-server _bootRestoreActiveConv opens the real id once the
          *   authoritative server list confirms it). */
-        if (_target) loadConversation(_target);
+        if (_target) loadConversation(_target, { restore: true });
       }
     }).catch(e => debugLog(`cache hydrate: ${e.message}`, 'warn'));
   }
@@ -17676,13 +17727,13 @@ function _startBuildWatch() {
     if (activeConvId) return;  // user already navigated during the load — leave them be
     // Catalog omission is not deletion; navigation resolves and fences the exact ID.
     if (restoredId) {
-      loadConversation(restoredId);
+      loadConversation(restoredId, { restore: true });
       return;
     }
     if (conversations.length > 0) {
       const input = document.getElementById('messageInput');
       const hasInput = input && input.value.trim().length > 0;
-      if (!hasInput) loadConversation(conversations[0].id);
+      if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }
   }
 

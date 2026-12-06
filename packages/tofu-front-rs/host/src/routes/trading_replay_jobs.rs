@@ -67,6 +67,7 @@ enum JobError {
     Unavailable,
     ProviderUnavailable,
     ProviderIntegrity,
+    ProviderUnsupported,
     ProviderEmpty,
     Storage(RouteStorageError),
 }
@@ -176,6 +177,14 @@ pub(super) async fn handle(
             StatusCode::BAD_GATEWAY,
             "trading_provider_history_invalid",
             "The provider returned incomplete or invalid historical bars",
+            path,
+            request_id,
+        ),
+        Err(JobError::ProviderUnsupported) => v4_problem_with_code(
+            method,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "trading_provider_instrument_unsupported",
+            "The selected exchange code has no supported listed instrument in the catalogue",
             path,
             request_id,
         ),

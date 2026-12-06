@@ -78023,7 +78023,7 @@ paths:
       operationId: submitTradingReplay
       tags: [trading]
       summary: Submit a scripted historical replay
-      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. A provider source snapshots listed securities before admission. Requires the trading capability.
+      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. A provider source verifies the exchange instrument, then snapshots listed securities and their fee classes before admission. Requires the trading capability.
       requestBody:
         required: true
         content:
@@ -78075,7 +78075,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '422':
-          description: At least one selected security has no bars in the requested period.
+          description: A selected security is unsupported or has no bars in the requested period.
           content:
             application/problem+json:
               schema:

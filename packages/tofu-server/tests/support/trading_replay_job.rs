@@ -13,6 +13,7 @@ use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     DurableJobAvailability, TaskExecutionFailure, TaskExecutionPort,
 };
+use tofu_front_host::routes::trading_asset_search::{AssetSearchFuture, TradingAssetSearchPort};
 use tofu_front_host::routes::trading_provider_history::{
     ProviderHistoryFuture, TradingProviderHistoryPort,
 };
@@ -202,6 +203,20 @@ impl TaskExecutionPort for AvailableProviderReplay {
 #[derive(Default)]
 struct FixtureHistory(Mutex<usize>);
 
+impl TradingAssetSearchPort for FixtureHistory {
+    fn search<'a>(&'a self, owner: u64, term: &'a str) -> AssetSearchFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(owner, 1);
+            assert_eq!(term, "600519");
+            Ok(serde_json::from_value(json!({
+                "results":[{"code":term,"market":"SH","name":"Listed equity","type":"股票"}],
+                "unavailable_sources":[]
+            }))
+            .unwrap())
+        })
+    }
+}
+
 impl TradingProviderHistoryPort for FixtureHistory {
     fn history(
         &self,
@@ -237,6 +252,7 @@ fn verify_provider_snapshot(
     // already-verified worker probe. The resulting job uses the real authority.
     let routes = NativeRoutes::with_storage_client(Arc::clone(storage))
         .with_trading_provider_history(provider.clone())
+        .with_trading_asset_search(provider.clone())
         .with_task_execution(Arc::new(AvailableProviderReplay));
     let principal = AuthContext {
         key_id: "market-replay-fixture".into(),
@@ -250,6 +266,7 @@ fn verify_provider_snapshot(
         tenant_id: None,
     };
     submission.as_object_mut().unwrap().remove("bars");
+    submission["zero_cost"] = json!(false);
     submission["run_id"] = json!(PROVIDER_RUN);
     submission["provider_assets"] = json!([{"market":"SH","code":"600519"}]);
     submission["decisions"]["2024-01-05"][0]["symbol"] = json!("SH.600519");
@@ -292,7 +309,18 @@ fn verify_provider_snapshot(
         ),
         200,
     );
-    assert_eq!(receipt["data"]["report"]["cash"], 1040.0);
+    let buy_fee = 5.0 + 300.0 * 0.00001;
+    let gross_exit = (300.0 - buy_fee) / 15.0 * 17.0;
+    let sell_fee = 5.0 + gross_exit * (0.0005 + 0.00001);
+    let report = &receipt["data"]["report"];
+    assert!(
+        (report["cash"].as_f64().unwrap() - (700.0 + gross_exit - sell_fee)).abs() < 1e-8,
+        "{report}"
+    );
+    assert!(
+        (report["total_fees"].as_f64().unwrap() - (buy_fee + sell_fee)).abs() < 1e-8,
+        "{report}"
+    );
     let task =
         tofu_storage_client::trading_replay_job::task_id(storage.owner_id(), PROVIDER_RUN).unwrap();
     let saved = storage

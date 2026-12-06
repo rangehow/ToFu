@@ -11,6 +11,7 @@ use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     DurableJobAvailability, TaskExecutionFailure, TaskExecutionPort,
 };
+use tofu_front_host::routes::trading_asset_search::{AssetSearchFuture, TradingAssetSearchPort};
 use tofu_front_host::routes::trading_provider_history::{
     ProviderHistoryError, ProviderHistoryFuture, TradingProviderHistoryPort,
 };
@@ -242,6 +243,24 @@ struct Quotes {
     both_fetching: Option<tokio::sync::Barrier>,
 }
 
+impl TradingAssetSearchPort for Quotes {
+    fn search<'a>(&'a self, owner: u64, term: &'a str) -> AssetSearchFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(owner, 7);
+            let results = if term == "000001" {
+                // A Shenzhen security shares the numeric code of a Shanghai index.
+                json!([{"code":term,"market":"SZ","name":"Listed equity","type":"股票"}])
+            } else {
+                json!([{"code":term,"market":"SH","name":"Listed equity","type":"股票"}])
+            };
+            Ok(
+                serde_json::from_value(json!({"results":results,"unavailable_sources":[]}))
+                    .unwrap(),
+            )
+        })
+    }
+}
+
 impl TradingProviderHistoryPort for Quotes {
     fn history(
         &self,
@@ -280,7 +299,8 @@ async fn a_provider_replay_accepts_one_snapshot_and_does_not_redownload_it_on_re
     let quotes = Arc::new(Quotes::default());
     let routes = NativeRoutes::with_store(store.clone())
         .with_task_execution(Arc::new(Worker))
-        .with_trading_provider_history(quotes.clone());
+        .with_trading_provider_history(quotes.clone())
+        .with_trading_asset_search(quotes.clone());
     let path = "/api/v4/trading/replays";
     let mut input = json!({
         "run_id":RUN,"config":{"start_date":"2024-01-05","end_date":"2024-01-09"},
@@ -290,6 +310,11 @@ async fn a_provider_replay_accepts_one_snapshot_and_does_not_redownload_it_on_re
         request(&routes, Method::POST, path, 7, &input).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    assert!(store.job.lock().unwrap().is_null());
+    input["provider_assets"][0]["code"] = json!("000001");
+    let (invalid, report) = request(&routes, Method::POST, path, 7, &input).await;
+    assert_eq!(invalid, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(report["code"], "trading_provider_instrument_unsupported");
     assert!(store.job.lock().unwrap().is_null());
     input["provider_assets"][0]["code"] = json!("600000");
     let (status, first) = request(&routes, Method::POST, path, 7, &input).await;
@@ -304,6 +329,10 @@ async fn a_provider_replay_accepts_one_snapshot_and_does_not_redownload_it_on_re
         json!([
             {"symbol":"SH.600000","date":"2024-01-05","open":100,"close":101},
         ])
+    );
+    assert_eq!(
+        saved["payload"]["scenario"]["listed_asset_types"],
+        json!({"SH.600000":"stock"})
     );
     assert!(saved["payload"]["scenario"]
         .get("provider_assets")
@@ -328,7 +357,8 @@ async fn concurrent_provider_snapshots_reuse_the_one_accepted_job() {
     });
     let routes = NativeRoutes::with_store(store.clone())
         .with_task_execution(Arc::new(Worker))
-        .with_trading_provider_history(quotes.clone());
+        .with_trading_provider_history(quotes.clone())
+        .with_trading_asset_search(quotes.clone());
     let path = "/api/v4/trading/replays";
     let input = json!({
         "run_id":RUN,"config":{"start_date":"2024-01-05","end_date":"2024-01-09"},

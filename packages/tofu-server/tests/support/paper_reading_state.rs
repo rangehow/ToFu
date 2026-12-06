@@ -60,7 +60,8 @@ fn verify(sqlite: bool) {
 
     let project = root.join("paper");
     std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("main.tex"), br"\documentclass{article}").unwrap();
+    let tex = br"\documentclass{article}";
+    std::fs::write(project.join("main.tex"), tex).unwrap();
     let document = seed(
         "paper.document.register",
         json!({"user_id":1,"source":{"source":"local","project_root":project,
@@ -93,7 +94,7 @@ fn verify(sqlite: bool) {
         "upload_id":"a".repeat(32)});
     let receipt = json!({
         "schema_version":1,"owner_user_id":1,"document_id":document_id,"build_id":build_id,
-        "target":"host","source_digest":"e".repeat(64),"version_verified":true,
+        "target":"host","source_digest":format!("{:x}",Sha256::digest(tex)),"version_verified":true,
         "main_file":"main.tex","engine":"pdflatex","toolchain":"fixture",
         "status":"success","started_at":1,"completed_at":2,"diagnostics":[],
         "artifacts":[{"name":"document.pdf","sha256":format!("{:x}",Sha256::digest(pdf)),

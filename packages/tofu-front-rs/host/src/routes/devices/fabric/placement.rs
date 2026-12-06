@@ -282,7 +282,6 @@ impl NativeRoutes {
         movement.project_binding(&mut inventory.workspaces).map_err(FabricError::invalid)?;
         let address = binding_uri(&movement.workspace, &movement.after);
         let mut result = review.view();
-        result["review_request"] = review.review_request();
         if !requirements.runtimes.is_empty() {
             let runtime = if movement.target.node == inventory.home.node_id {
                 tofu_resource_fabric::toolchain_discovery::check_home(
@@ -299,7 +298,7 @@ impl NativeRoutes {
         match self.workspace_command_target(owner, &inventory, &address, now, false).await {
             Ok((target, approval)) => {
                 // The stable address still points to the source outside this
-                // projection. An action to grant execution would target it.
+                // projection. A standalone execution review would target it.
                 result["execution"] = match approval {
                     Some(approval) => json!({"state":"approval_required","message":approval.to_string()}),
                     None => json!({"state":"authorized"}),
@@ -321,6 +320,9 @@ impl NativeRoutes {
                     result["network"] = json!({"state":"unchecked","message":"The destination has no usable command transport."});
                 }
             }
+        }
+        if !review.selection.workspace_exec || result["execution"]["state"] != "unavailable" {
+            result["review_request"] = review.review_request();
         }
         Ok(json!({"evidence":"proposed_workspace_move","workspace_move":result}))
     }

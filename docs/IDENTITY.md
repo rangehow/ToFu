@@ -423,9 +423,11 @@ credentials and isolate the real Codex home: `tests/oauth/test_codex_shared_logi
 
 Problem: Kimi Code issues membership tokens only through its own CLI's public
 device grant, and its documentation treats a tampered client identifier as a
-violation that may suspend the account. Decision: Tofu runs that device grant
-itself (`lib/oauth/kimi.py`) and owns the resulting login and its refresh in the
-common token store. Every device, token, refresh and model request names Tofu
+violation that may suspend the account. The chosen design has Tofu own the
+device grant, the resulting login and its refresh in the common token store.
+Starting Kimi device authorization currently returns `device_login_unavailable`
+from the native OAuth API. The grant design requires the device, token,
+refresh and model requests to name Tofu
 (`User-Agent: Tofu/<version>`, `X-Msh-Platform: tofu`), with device headers that
 describe this host and a per-login device id stored with the token.
 The Rust engine uses the shared OAuth identity builder for both refresh and

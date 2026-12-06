@@ -13,7 +13,7 @@ mod linux {
     use serde::Deserialize;
     use serde_json::Value;
     use tofu_environments::docker::{DockerCli, DockerProvider};
-    use tofu_environments::mcp::{serve_stdio, McpBinding};
+    use tofu_environments::mcp::{serve_stdio, EnvironmentCallId, McpBinding};
     use tofu_environments::repository::Actor;
     use tofu_environments::storage_repository::StorageRepository;
     use tofu_mcp::network::native::NativeNetworkBinding;
@@ -89,17 +89,21 @@ mod linux {
                 None => serve_stdio(binding).await,
                 Some(call) => {
                     let tool = call.tool;
+                    // The operator command admits exactly one invocation in this binding.
+                    let call_id = EnvironmentCallId::String("operator-invoke".into());
                     if let Some(hash) = call.approval {
                         let approved_tool = tool.clone();
+                        let approved_call = call_id.clone();
                         let unused = AtomicBool::new(true);
-                        binding = binding.with_approval(move |_, name, arguments| {
-                            Ok(name == approved_tool
+                        binding = binding.with_approval(move |_, invocation, name, arguments| {
+                            Ok(invocation == &approved_call
+                                && name == approved_tool
                                 && arguments["plan_hash"].as_str() == Some(&hash)
                                 && unused.swap(false, Ordering::AcqRel))
                         });
                     }
                     let value = tokio::task::spawn_blocking(move || {
-                        binding.invoke(&tool, &call.arguments, || false)
+                        binding.invoke_for_call(&call_id, &tool, &call.arguments, || false)
                     })
                     .await
                     .map_err(|_| "Environment invocation failed")?

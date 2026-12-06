@@ -4833,6 +4833,9 @@
   "tool.notStarted": "Not started",
   "tool.resourcesRequireApproval": "Resources need approval.",
   "tool.namedServiceConsumerApprovalRequired": "This paired node needs approval to use the shared service.",
+  "tool.choosePublicWebScope": "Choose what paired nodes can access",
+  "tool.shareRequestedPages": "Requested pages only",
+  "tool.shareEntireSite": "Entire site",
   "tool.chooseNamedServiceEndpoint": "Choose an endpoint",
   "tool.namedServiceShareApprovalRequired": "Sharing this service requires approval.",
   "tool.publicWebShareApprovalRequired": "Sharing this public page requires approval.",
@@ -7493,7 +7496,7 @@
   "trading.assetName": "Asset name",
   "trading.holdingActions": "Actions",
   "trading.confirmRemoveHolding": "Remove this holding and record a sale in the journal?",
-  "trading.marketHistory": "Market archive",
+  "trading.marketHistory": "Market history",
   "trading.startDate": "Start date",
   "trading.endDate": "End date",
   "trading.navOrClose": "Close or NAV",
@@ -7540,5 +7543,12 @@
   "trading.replayEquity": "Final equity",
   "trading.replayReturn": "Total return",
   "trading.replayDrawdown": "Maximum drawdown",
-  "trading.replayDailyEquity": "Equity"
+  "trading.replayDailyEquity": "Equity",
+  "trading.marketSource": "Price source",
+  "trading.marketArchive": "Local archive",
+  "trading.marketShanghai": "Shanghai Exchange",
+  "trading.marketShenzhen": "Shenzhen Exchange",
+  "trading.marketFund": "Open-end fund",
+  "trading.marketPublishedNav": "Eastmoney · published NAV",
+  "trading.marketRawClose": "Eastmoney · unadjusted exchange prices"
 }

@@ -5959,6 +5959,9 @@
   "tool.notStarted": "Non démarré",
   "tool.resourcesRequireApproval": "Des ressources nécessitent une approbation.",
   "tool.namedServiceConsumerApprovalRequired": "Ce nœud associé doit être autorisé à utiliser le service partagé.",
+  "tool.choosePublicWebScope": "Choisir l’accès des nœuds associés",
+  "tool.shareRequestedPages": "Pages demandées uniquement",
+  "tool.shareEntireSite": "Site entier",
   "tool.chooseNamedServiceEndpoint": "Choisir un point de terminaison",
   "tool.namedServiceShareApprovalRequired": "Le partage de ce service nécessite une approbation.",
   "tool.publicWebShareApprovalRequired": "Le partage de cette page publique nécessite une approbation.",
@@ -7493,7 +7496,7 @@
   "trading.assetName": "Nom de l’actif",
   "trading.holdingActions": "Actions",
   "trading.confirmRemoveHolding": "Retirer cette position et enregistrer une vente dans le journal ?",
-  "trading.marketHistory": "Archives de marché",
+  "trading.marketHistory": "Cours historiques",
   "trading.startDate": "Date de début",
   "trading.endDate": "Date de fin",
   "trading.navOrClose": "Clôture ou valeur liquidative",
@@ -7540,5 +7543,12 @@
   "trading.replayEquity": "Capital final",
   "trading.replayReturn": "Rendement total",
   "trading.replayDrawdown": "Baisse maximale",
-  "trading.replayDailyEquity": "Capital"
+  "trading.replayDailyEquity": "Capital",
+  "trading.marketSource": "Source des cours",
+  "trading.marketArchive": "Archive locale",
+  "trading.marketShanghai": "Bourse de Shanghai",
+  "trading.marketShenzhen": "Bourse de Shenzhen",
+  "trading.marketFund": "Fonds ouvert",
+  "trading.marketPublishedNav": "Eastmoney · valeur liquidative publiée",
+  "trading.marketRawClose": "Eastmoney · cours de bourse non ajustés"
 }

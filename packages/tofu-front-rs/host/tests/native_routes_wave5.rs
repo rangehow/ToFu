@@ -1280,6 +1280,21 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let all = send(server.addr, "GET", "/api/v4/oauth/status", &[ADMIN]).await;
     assert_eq!(all.json()["data"]["codex"], active.json()["data"]);
 
+    let cache_dir = data_dir.join("runtime-catalog-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join("antigravity_u1.json"),
+        json!({
+            "subscription": "antigravity",
+            "models": [
+                {"id": "fixture-model", "name": "Fixture model"},
+                {"id": "fixture-model", "name": "Duplicate"},
+                {"id": ""},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
     let directory_path = "/api/v4/oauth/subscriptions";
     let codex_subscription = |directory: &Value| {
         let codex = directory["data"]["subscriptions"]
@@ -1298,6 +1313,17 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     assert_eq!(directory.status, 200, "{}", directory.text());
     assert_eq!(codex_subscription(&directory.json()), (true, 1, 1));
     assert!(!directory.text().contains(ACCESS_TOKEN));
+    let cached_models = |directory: &Value| {
+        directory["data"]["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["provider"] == "antigravity")
+            .unwrap()["model_count"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(cached_models(&directory.json()), 0);
 
     record["expire"] = json!(now - 1);
     std::fs::write(&token_file, record.to_string()).unwrap();
@@ -1330,13 +1356,24 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
         "is_default": true,
         "expires_at": now + 1800,
     });
+    let cli_account = json!({
+        "provider": "antigravity",
+        "method": "local_cli",
+        "account_id": "oa_cli_fixture",
+        "is_default": true,
+        "expires_at": now + 1800,
+    });
     store.model_routing.lock().unwrap().insert(
         1,
-        json!({"revision": 9, "document": {"subscription_accounts": [owned_account]}}),
+        json!({
+            "revision": 9,
+            "document": {"subscription_accounts": [owned_account, cli_account]},
+        }),
     );
     let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
     assert_eq!(directory["data"]["revision"], 9);
     assert_eq!(codex_subscription(&directory), (true, 1, 1));
+    assert_eq!(cached_models(&directory), 1);
     let foreign_directory = send(
         server.addr,
         "GET",
@@ -1346,6 +1383,7 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     .await
     .json();
     assert_eq!(codex_subscription(&foreign_directory), (false, 0, 0));
+    assert_eq!(cached_models(&foreign_directory), 0);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

@@ -494,6 +494,17 @@ impl TradingMarketArchive {
         pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[symbol, date]).ok()?)
     }
 
+    /// The retired importer stored the SQLite primary key, a signed row ID.
+    pub fn legacy_id_key(&self, id: i64) -> Option<String> {
+        pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[id]).ok()?)
+    }
+
+    pub(crate) fn legacy_id_prefixes(&self) -> [String; 2] {
+        // A base64url-encoded JSON integer tuple starts with Wz for a digit
+        // after '[' and Wy0 for '-' followed by a digit.
+        [format!("{}Wz", self.key_prefix), format!("{}Wy0", self.key_prefix)]
+    }
+
     /// The archive key packs a JSON [symbol, date] tuple. Encode only its
     /// complete Base64 groups through the end of the symbol, so the prefix
     /// covers all dated keys for exactly this symbol.

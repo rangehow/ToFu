@@ -8,6 +8,7 @@ use super::{
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::json;
+use std::collections::BTreeMap;
 use tofu_contracts::utc::{format_utc_iso8601, local_utc_offset_seconds};
 use tofu_storage_client::contract::TRADING_LIST;
 use tofu_storage_client::trading_archive::{ArchiveBar, ArchiveScan};
@@ -46,8 +47,9 @@ pub(super) async fn handle(
     let Some(scan) = ArchiveScan::new(&code, &start, &end) else {
         return Some(invalid());
     };
-    Some(match history(routes, owner, scan).await {
-        Ok(bars) => {
+    Some(match read_market_archive(routes, owner, scan).await {
+        Ok(mut symbols) => {
+            let bars = symbols.remove(code.as_str()).unwrap_or_default();
             let observations: Vec<_> = bars
                 .into_iter()
                 .map(|day| {
@@ -123,28 +125,22 @@ async fn read_query(query: Option<&str>) -> Option<(String, String, String)> {
     }
 }
 
-async fn history(
+pub(super) async fn read_market_archive<'a>(
     routes: &NativeRoutes,
     owner: u64,
-    mut scan: ArchiveScan<'_>,
-) -> Result<Vec<ArchiveBar>, ReadError> {
-    let mut bars = Vec::new();
-    loop {
-        let response = match routes.query(TRADING_LIST, scan.query(owner)).await {
+    mut scan: ArchiveScan<'a>,
+) -> Result<BTreeMap<&'a str, Vec<ArchiveBar>>, ReadError> {
+    while let Some(query) = scan.query(owner) {
+        let response = match routes.query(TRADING_LIST, query).await {
             Err(error)
                 if error.code == PLUGIN_INCOMPATIBLE
                     && manifest_is_missing(routes, owner).await? =>
             {
-                return Ok(Vec::new())
+                return Ok(BTreeMap::new())
             }
             result => result?,
         };
-        let page = scan.accept(&response).ok_or(ReadError::InvalidReceipt)?;
-        bars.extend(page.bars);
-        if !page.has_more {
-            break;
-        }
+        scan.accept(&response).ok_or(ReadError::InvalidReceipt)?;
     }
-    bars.sort_unstable_by(|left, right| left.date.cmp(&right.date));
-    Ok(bars)
+    scan.finish().ok_or(ReadError::InvalidReceipt)
 }

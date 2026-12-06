@@ -37,6 +37,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 mod outbox_approval;
+#[cfg(unix)]
+mod registered_workspace;
 
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -1696,6 +1698,35 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn attachment_bytes_response(method: &Method, bytes: Vec<u8>, mime: &str) -> Response<BoxBody> {
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(val) = HeaderValue::from_str(mime) {
+        resp.headers_mut().insert(CONTENT_TYPE, val);
+    }
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut()
+        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    resp.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
 async fn handle_outbox_attachment(
     routes: &NativeRoutes,
     item_id: &str,
@@ -1769,7 +1800,31 @@ async fn handle_outbox_attachment(
             request_id,
         ));
     };
-    // Workspace-path attachments require Python's no-follow file_snapshot verification.
+    #[cfg(unix)]
+    if source.contains_key("path") && source.contains_key("project") {
+        let result = if principal.is_some_and(|actor| actor.tenant_id.is_none()) {
+            registered_workspace::read(routes, owner_id, source, record).await
+        } else {
+            Err("attachment_project_unknown")
+        };
+        return Some(match result {
+            Ok((bytes, mime)) => attachment_bytes_response(method, bytes, &mime),
+            Err(code) => {
+                let name = record.get("name").and_then(Value::as_str).unwrap_or("");
+                let detail = match code {
+                    "attachment_project_unknown" => {
+                        "The attachment's project is not registered under this owner".to_owned()
+                    }
+                    "attachment_changed" => {
+                        format!("{name} changed after it was queued; send it again")
+                    }
+                    _ => format!("{name} is not a readable registered workspace file"),
+                };
+                channel_error(method, code, &detail, path, request_id)
+            }
+        });
+    }
+    // Other workspace sources use a separate provenance boundary.
     if source.contains_key("path") {
         return None;
     }
@@ -1881,32 +1936,7 @@ async fn handle_outbox_attachment(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
-    let len = bytes.len();
-    let body = if *method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(bytes))
-    };
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
-    if let Ok(val) = HeaderValue::from_str(mime) {
-        resp.headers_mut().insert(CONTENT_TYPE, val);
-    }
-    resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    resp.headers_mut().insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    resp.headers_mut()
-        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
-    resp.headers_mut().insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
-    Some(resp)
+    Some(attachment_bytes_response(method, bytes, mime))
 }
 
 async fn handle_audit(

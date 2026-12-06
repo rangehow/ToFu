@@ -35,6 +35,11 @@ use tofu_resource_fabric::{
 
 pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
+struct WebServiceTargets<'a> {
+    pages: &'a [PublicPage],
+    named_http: &'a BTreeSet<ServiceId>,
+}
+
 #[derive(Clone, Copy)]
 struct WebRead {
     prefers_stream: bool,
@@ -85,16 +90,19 @@ impl NativeRoutes {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) async fn command_web_reviews(
+    pub(super) async fn command_web_service_reviews(
         &self,
         owner: i64,
         source: Option<(&NodeId, &str)>,
         pages: Vec<PublicPage>,
+        named_http: &BTreeSet<ServiceId>,
         config: &Map<String, Value>,
         inventory: Option<&Inventory>,
     ) -> std::io::Result<Vec<PublicWebReview>> {
         let pages: BTreeMap<_, _> = pages.into_iter().map(|page| (page.target().to_owned(), page)).collect();
-        let missing = self.missing_command_web_pages(owner, source, pages.into_values().collect(), config).await?;
+        let missing = self.check_command_web_routes(
+            owner, source, pages.into_values().collect(), named_http, config,
+        ).await?;
         if missing.is_empty() {
             return Ok(Vec::new());
         }
@@ -165,7 +173,7 @@ impl NativeRoutes {
         }
         let (config, _) = load_config(self, owner).await
             .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
-        if let Some(page) = self.missing_command_web_pages(owner, source, pages, &config).await?.first() {
+        if let Some(page) = self.check_command_web_routes(owner, source, pages, &BTreeSet::new(), &config).await?.first() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("No authorized webpage route is available to the command for {}.", page.target()),
@@ -175,27 +183,47 @@ impl NativeRoutes {
     }
 
     #[cfg(target_os = "linux")]
-    async fn missing_command_web_pages(
+    async fn check_command_web_routes(
         &self,
         owner: i64,
         source: Option<(&NodeId, &str)>,
         pages: Vec<PublicPage>,
+        named_http: &BTreeSet<ServiceId>,
         config: &Map<String, Value>,
     ) -> std::io::Result<Vec<PublicPage>> {
-        if pages.is_empty() {
+        if pages.is_empty() && named_http.is_empty() {
             return Ok(pages);
         }
+        let no_routes = || named_http.first().map_or(Ok(()), |id| Err(command_http_unavailable(id)));
         let read = WebRead::command(source.is_some());
-        let Some((inventory, bindings)) = self.public_web_inventory(
-            owner, "", source, &pages, read, &BTreeSet::new(), config,
-        ).await.map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))? else {
+        let targets = WebServiceTargets { pages: &pages, named_http };
+        let Some((inventory, bindings)) = self.web_service_inventory(
+            owner, "", source, targets, read.shared_export, &BTreeSet::new(), config,
+        ).await.map_err(|_| std::io::Error::other(if named_http.is_empty() {
+            "The shared webpage inventory is unavailable."
+        } else {
+            "The shared HTTP service inventory is unavailable."
+        }))? else {
+            no_routes()?;
             return Ok(pages);
         };
         let now = now_millis() as f64 / 1000.0;
         let Ok(placement) = PublicWebPlacement::new(&inventory, now) else {
+            no_routes()?;
             return Ok(pages);
         };
         let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
+        if !named_http.is_empty() {
+            let http = http_service::HttpServicePlacement::new(&inventory, placement.topology(), now);
+            for id in named_http {
+                let route = http.place_for(consumer, id, read.shared_export, |provider| {
+                    bindings.get(provider).is_some_and(|(binding, _)| self.supports_named_http(binding))
+                });
+                if route.is_none() {
+                    return Err(command_http_unavailable(id));
+                }
+            }
+        }
         let mut checked = BTreeSet::new();
         Ok(pages.into_iter().filter(|page| {
             checked.insert(page.target().to_owned())
@@ -309,8 +337,9 @@ impl NativeRoutes {
         failed: &BTreeSet<NodeId>,
         config: &Map<String, Value>,
     ) -> Result<Option<SelectedWebProvider>, RouteStorageError> {
-        let Some((inventory, mut bindings)) = self.public_web_inventory(
-            owner, tenant, source, std::slice::from_ref(page), read, failed, config,
+        let targets = WebServiceTargets { pages: std::slice::from_ref(page), named_http: &BTreeSet::new() };
+        let Some((inventory, mut bindings)) = self.web_service_inventory(
+            owner, tenant, source, targets, read.shared_export, failed, config,
         ).await? else {
             return Ok(None);
         };
@@ -358,15 +387,15 @@ impl NativeRoutes {
         Some((decision.provider_node_id, scope, delegated))
     }
 
-    /// Project only the scopes requested by this read or admission. Pages
-    /// covered by the same site share use one projection of that site's grant.
-    async fn public_web_inventory(
+    /// Project only the web services requested by this read or admission.
+    /// Public pages covered by one site share reuse its provider declarations.
+    async fn web_service_inventory(
         &self,
         owner: i64,
         tenant: &str,
         source: Option<(&NodeId, &str)>,
-        pages: &[PublicPage],
-        read: WebRead,
+        targets: WebServiceTargets<'_>,
+        shared_export: bool,
         failed: &BTreeSet<NodeId>,
         config: &Map<String, Value>,
     ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
@@ -375,20 +404,24 @@ impl NativeRoutes {
         }
         let exports: Vec<NetworkServiceExport> =
             registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
-        let scopes: BTreeMap<_, _> = pages.iter().flat_map(public_web_shares)
+        let scopes: BTreeMap<_, _> = targets.pages.iter().flat_map(public_web_shares)
             .map(|scope| (scope.target().to_owned(), scope)).collect();
         let mut exports: Vec<_> = exports
             .into_iter()
             .filter(|export| {
                 !failed.contains(&export.provider_node_id)
-                    && scopes.get(&export.target).is_some_and(|scope| scope.matches_export(export))
+                    && (scopes.get(&export.target).is_some_and(|scope| scope.matches_export(export))
+                        || (!targets.named_http.is_empty()
+                            && HttpService::from_export(export).is_some_and(|service| targets.named_http.contains(service.id()))))
                     && source.is_none_or(|(id, _)| {
                         export.allows_consumer(id)
-                            && (read.shared_export || export.provider_node_id != *id)
+                            && (shared_export || export.provider_node_id != *id)
                     })
             })
             .collect();
-        let grants = changes::delegated_public_web(config).map_err(super::integrity_err)?;
+        let grants = if scopes.is_empty() { Vec::new() } else {
+            changes::delegated_public_web(config).map_err(super::integrity_err)?
+        };
         let scopes_following_delegation: Vec<_> = grants.iter().filter_map(|grant| {
             if !tenant.is_empty() || (source.is_some() && !grant.paired_nodes) {
                 return None;
@@ -407,7 +440,7 @@ impl NativeRoutes {
             for (binding, manifest, credential) in available_web_providers(self, owner, tenant).await? {
                 let node = &manifest.node.id;
                 if failed.contains(node)
-                    || (!read.shared_export && source.is_some_and(|(consumer, _)| consumer == node))
+                    || (!shared_export && source.is_some_and(|(consumer, _)| consumer == node))
                 {
                     continue;
                 }
@@ -506,24 +539,20 @@ impl NativeRoutes {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) async fn check_command_http(
-        &self, owner: i64, source: Option<(&NodeId, &str)>, ids: BTreeSet<ServiceId>,
-    ) -> std::io::Result<()> {
-        for id in ids {
-            self.command_http_provider(owner, source, &id).await?;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
     pub(super) async fn command_http_provider(
         &self, owner: i64, source: Option<(&NodeId, &str)>, id: &ServiceId,
+        config: &Map<String, Value>,
     ) -> std::io::Result<(NodeId, HttpService)> {
-        self.select_http_service(owner, "", source, id, source.is_some(), &BTreeSet::new()).await
+        self.select_http_service_in_config(owner, "", source, id, source.is_some(), &BTreeSet::new(), config).await
             .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?
             .map(|(provider, service, _)| (provider, service))
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                format!("No authorized HTTP route is available to the command for {}.", http_service::address(id))))
+            .ok_or_else(|| command_http_unavailable(id))
+    }
+
+    #[cfg(unix)]
+    fn supports_named_http(&self, binding: &CommandBinding) -> bool {
+        self.desktop_commands.public_web_stream_available(binding)
+            && self.desktop_commands.web_feature_available(binding, http_service::FEATURE)
     }
 
     #[cfg(unix)]
@@ -568,22 +597,13 @@ impl NativeRoutes {
         &self, owner: i64, tenant: &str, source: Option<(&NodeId, &str)>,
         id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>, config: &Map<String, Value>,
     ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
-        let exports: Vec<NetworkServiceExport> =
-            registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
-        let candidates = exports.into_iter().filter(|export| {
-            !failed.contains(&export.provider_node_id)
-                && HttpService::from_export(export).is_some_and(|service| service.id() == id)
-                && source.is_none_or(|(node, _)| {
-                    export.allows_consumer(node) && (shared_export || export.provider_node_id != *node)
-                })
-        }).collect();
-        let Some((mut inventory, mut bindings)) = self.egress_provider_inventory(owner, tenant, source, candidates).await? else {
+        let targets = WebServiceTargets { pages: &[], named_http: &[id.clone()].into() };
+        let Some((mut inventory, mut bindings)) = self.web_service_inventory(
+            owner, tenant, source, targets, shared_export, failed, config,
+        ).await? else {
             return Ok(None);
         };
-        bindings.retain(|_, (binding, _)| {
-            self.desktop_commands.public_web_stream_available(binding)
-                && self.desktop_commands.web_feature_available(binding, http_service::FEATURE)
-        });
+        bindings.retain(|_, (binding, _)| self.supports_named_http(binding));
         inventory.network_exports.retain(|export| bindings.contains_key(&export.provider_node_id));
         let consumer = source.map_or(&inventory.home.node_id, |(node, _)| node);
         let now = now_millis() as f64 / 1000.0;
@@ -598,6 +618,12 @@ impl NativeRoutes {
         }))
     }
 
+}
+
+#[cfg(target_os = "linux")]
+fn command_http_unavailable(id: &ServiceId) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+        format!("No authorized HTTP route is available to the command for {}.", http_service::address(id)))
 }
 
 #[cfg(target_os = "linux")]

@@ -1,14 +1,12 @@
 //! Manage credentials on an existing, owner-bound OpenAI companion credit link.
 
 use crate::auth::AuthContext;
-use crate::routes::fernet::{seal_bound_secret, secret_hint};
+use crate::routes::fernet::secret_hint;
 use crate::routes::model_routing::{model_routing_boundary, validate_stored_document};
-use crate::routes::providers::MODEL_ROUTING_SECRET_PURPOSE;
 use crate::routes::resource_endpoint_probe::ModelCatalogProbe;
 use crate::routes::{
-    is_strict_int, now_seconds, random_hex, tenant_id_str, v4_bad_request, v4_conflict,
-    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
-    NativeRoutes,
+    is_strict_int, random_hex, tenant_id_str, v4_bad_request, v4_conflict, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
@@ -18,9 +16,8 @@ use tofu_model_routing::traversal::credential_authorization_val;
 use tofu_oauth::accounts::{
     accounts_apply_plan_add, accounts_apply_plan_rekey, accounts_check_duplicate_subject,
     build_credential, credential_for_account, credit_subject_fingerprint, plan_access,
-    secret_payload, validate_alias, ACCOUNT_FIELD,
+    validate_alias, ACCOUNT_FIELD,
 };
-use tofu_storage_client::CREDIT_ROTATION_STAGE_PREFIX;
 
 const COMPANION: &str = "sub_credit_codex";
 const BASE: &str = "https://api.openai.com/v1";
@@ -391,82 +388,26 @@ pub(super) async fn handle(
         candidate[ACCOUNT_FIELD] = update["rows"].clone();
         json!({"revision":next})
     };
-    let config_dir = routes.config_dir();
-    let payload = secret_payload(key);
-    let seal_ref = reference.clone();
-    let Ok(Ok(ciphertext)) = tokio::task::spawn_blocking(move || {
-        seal_bound_secret(
-            &config_dir,
-            &payload,
-            MODEL_ROUTING_SECRET_PURPOSE,
+    if let Err(response) = super::account_key_storage::publish(
+        routes,
+        method,
+        path,
+        request_id,
+        super::account_key_storage::KeyUpdate {
             owner,
-            &seal_ref,
-        )
-    })
+            tenant: &tenant,
+            key,
+            nonce: &nonce,
+            reference: &reference,
+            revision,
+            next,
+            document: candidate,
+            retired_reference: update["old_reference"].as_str(),
+        },
+    )
     .await
-    else {
-        return invalid();
-    };
-    let mut stage = scope.clone();
-    stage.insert("secret_reference".into(), json!(reference));
-    stage.insert("ciphertext".into(), json!(ciphertext));
-    stage.insert("key_hint".into(), json!(hint));
-    stage.insert("updated_at".into(), json!(now_seconds()));
-    match routes
-        .command(
-            "model_routing.secret.put",
-            stage,
-            Some(format!("{CREDIT_ROTATION_STAGE_PREFIX}{nonce}")),
-        )
-        .await
     {
-        Ok(receipt) if receipt["secret_reference"] == reference => {}
-        Ok(_) => return invalid(),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+        return response;
     }
-    candidate["revision"] = json!(next);
-    let mut commit = scope.clone();
-    commit.insert("expected_revision".into(), json!(revision));
-    commit.insert("document".into(), candidate);
-    commit.insert("updated_at".into(), json!(now_seconds()));
-    let retired = match routes
-        .command(
-            "model_routing.commit",
-            commit,
-            Some(format!("oauth.credit.commit:{nonce}")),
-        )
-        .await
-    {
-        Ok(receipt) if receipt["revision"] == next => update["old_reference"].as_str(),
-        Ok(_) => return invalid(),
-        Err(error) => {
-            // An uncertain commit may still reference the staged generation. Only a
-            // definite CAS rejection can schedule its guarded cleanup here.
-            if error.code == "database_conflict" {
-                cleanup_secret(routes, scope, &reference, &nonce).await;
-            }
-            return v4_storage_problem(method, &error, path, request_id, true);
-        }
-    };
-    if let Some(retired) = retired.filter(|reference| !reference.is_empty()) {
-        cleanup_secret(routes, scope, retired, &nonce).await;
-    }
-    routes.notify_model_routing_changed(owner);
     v4_json_response(method, StatusCode::OK, &response, request_id)
-}
-
-async fn cleanup_secret(
-    routes: &NativeRoutes,
-    mut scope: Map<String, Value>,
-    reference: &str,
-    nonce: &str,
-) {
-    scope.insert("secret_reference".into(), json!(reference));
-    let _ = routes
-        .command(
-            "model_routing.secret.delete",
-            scope,
-            Some(format!("oauth.credit.cleanup:{nonce}")),
-        )
-        .await;
 }

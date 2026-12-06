@@ -637,3 +637,105 @@ fn verify_first_link(
     json_response(&duplicate, 409);
     assert_eq!(catalog.calls(), "first-link\n");
 }
+
+#[test]
+#[ignore = "requires Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn sqlite_kimi_code_key_enrollment() {
+    let root = scratch("sqlite-kimi-code-key-enrollment");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    verify_kimi_code_key(
+        root,
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
+        "",
+        |op, payload, id| sidecar.seed(op, payload, id),
+        |op, payload| sidecar.query_fixture(op, payload),
+    );
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn tofudb_kimi_code_key_enrollment() {
+    let root = scratch("tofudb-kimi-code-key-enrollment");
+    let authority = start_native_authority(&root, false);
+    let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+    "ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify_kimi_code_key(
+        root,
+        connection,
+        "1",
+        |op, payload, id| {
+            client
+                .command(op, payload.as_object(), Some(id), None)
+                .unwrap()
+        },
+        |op, payload| client.query(op, payload.as_object(), None, None).unwrap(),
+    );
+}
+
+fn verify_kimi_code_key(
+    root: PathBuf,
+    connection: Value,
+    tenant: &str,
+    commit: impl Fn(&str, Value, &str) -> Value,
+    query: impl Fn(&str, Value) -> Value,
+) {
+    const KEY: &str = "kimi-plan-first-synthetic-only";
+    const INVENTORY: &str = "/api/v4/oauth/accounts?provider=kimi";
+    seed_operator(tenant, &commit);
+    let catalog = LocalCatalog::start(&root);
+    let config = root.join("data/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("server_config.json"), "{}").unwrap();
+    let start = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            catalog.configure(command);
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env(
+                    "TOFU_PROJECT_PATH",
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .canonicalize()
+                        .unwrap(),
+                );
+        })
+    };
+    let inventory = |server: &RunningServer| {
+        json_response(
+            &request_with_token(server.address, "GET", INVENTORY, Some(ADMIN)),
+            200,
+        )["data"]
+            .clone()
+    };
+    let server = start();
+    assert_eq!(inventory(&server)["accounts"], json!([]));
+    let body = json!({"action":"add","provider":"kimi","method":"api_key","api_key":KEY,
+        "alias":"Kimi Code membership","expected_revision":0});
+    let reply = request_with_body(
+        server.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    assert!(!reply.contains(KEY));
+    let added = json_response(&reply, 200)["data"].clone();
+    assert_eq!(added["revision"], 1);
+    let snapshot = query(
+        "model_routing.get",
+        json!({"owner_user_id":1,"tenant_id":tenant}),
+    );
+    assert_eq!(
+        snapshot["document"]["providers"][0]["provider_id"],
+        "kimi_code"
+    );
+    assert_eq!(catalog.calls(), "kimi-first\n");
+    drop(server);
+    let cold = inventory(&start());
+    assert_eq!(cold["revision"], 1);
+    assert_eq!(cold["accounts"][0]["account_id"], added["account_id"]);
+    assert_eq!(cold["accounts"][0]["method"], "api_key");
+}

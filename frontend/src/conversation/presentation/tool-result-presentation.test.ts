@@ -629,7 +629,10 @@ it('offers one explicit scope choice for several pages with the same approved si
   const selector = '[data-tool-resource-offer-review]';
   const render = (item: unknown, status = 'done') => presentation.renderGenericResultHtml({
     toolName: 'resource_query', status, roundNum: 3, _deferToolResultBody: true, toolContent: JSON.stringify({
-      evidence: 'authorized_resource_placement', execution: {
+      evidence: 'authorized_resource_placement',
+      network: { state: 'approval_required', reason: 'paired_audience_missing', consumer: 'node-1',
+        target: pages[0].endpoint, review_request: pages[0] },
+      execution: {
         state: 'approval_required', code: 'workspace_execution_approval_required',
         review_request: workspace, service_reviews: [item],
       },

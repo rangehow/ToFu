@@ -229,7 +229,15 @@ export function toolResourceReviewPresentation(
     if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return { reviews: [] };
     const reviews = new Map<string, ToolResourceReview>();
     const add = (review: ToolResourceReview | null) => {
-      if (review) reviews.set('request' in review ? JSON.stringify(review.request) : review.address, review);
+      if (!review) return;
+      if ('choices' in review && review.prompt === 'tool.choosePublicWebScope') {
+        for (const { request } of review.choices) {
+          if (request.operation === 'approve_command_access') {
+            for (const page of request.changes) reviews.delete(JSON.stringify(page));
+          }
+        }
+      }
+      reviews.set('request' in review ? JSON.stringify(review.request) : review.address, review);
     };
     if (webRead) {
       const includesNamedServices = result?.code === 'web_read_approval_required';

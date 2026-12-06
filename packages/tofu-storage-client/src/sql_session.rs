@@ -446,6 +446,7 @@ fn supported_kind(
         | "conversation.get"
         | "conversation.list"
         | "conversation.search"
+        | "conversation.turn_usage"
         | "compaction_archive.get"
         | "compaction_archive.list"
         | "model_routing.get"
@@ -2214,6 +2215,9 @@ impl SessionTransport for SqlSession {
                 || payload.contains_key("continue_plan"));
         if unscoped_owner
             || continuation_read_escaped
+            || (operation == "conversation.turn_usage"
+                && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                    || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
             || (operation.starts_with("project_brain.")
                 && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet

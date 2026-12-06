@@ -197,6 +197,8 @@ mod channel_outbox_workspace;
 mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
+#[path = "support/paper_local_discovery.rs"]
+mod paper_local_discovery;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]

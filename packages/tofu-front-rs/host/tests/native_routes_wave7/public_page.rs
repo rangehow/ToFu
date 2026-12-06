@@ -1311,7 +1311,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused
             else { panic!("The command entered before the owner chose a scope."); };
         let refusal = tofu_resource_fabric::workspace_execution::CommandServiceReviews(service_reviews).refusal();
-        assert_eq!(refusal["service_reviews"], *pending_reviews);
+        assert_eq!(refusal["service_reviews"].as_array().unwrap(), pending_reviews);
         assert!(!provider_root.join("unapproved-site-ran").exists());
 
         let ready_site = json!({"operation":"approve_command_access","changes":[

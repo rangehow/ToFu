@@ -95,6 +95,7 @@ mod trading_holdings_clear;
 mod trading_holdings_write;
 mod trading_market_coverage;
 mod trading_nav_history;
+pub mod trading_provider_history;
 mod trading_replay_jobs;
 mod trading_replays;
 mod trading_sim_archive;
@@ -333,6 +334,7 @@ pub struct NativeRoutes {
     pub(crate) workspace_bridge: Arc<desktop_workspace::WorkspaceBridge>,
     desktop_commands: Arc<devices::DesktopCommands>,
     trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
+    trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
@@ -463,6 +465,7 @@ impl NativeRoutes {
             workspace_bridge: Default::default(),
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
             trading_asset_search: None,
+            trading_provider_history: None,
             colab_transport: None,
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
@@ -600,6 +603,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("slide page writer attaches before routes are shared")
             .slide_page_patch = Some(patch);
+        self
+    }
+
+    pub fn with_trading_provider_history(
+        mut self: Arc<Self>,
+        transport: Arc<dyn trading_provider_history::TradingProviderHistoryPort>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("trading provider history attaches before routes are shared")
+            .trading_provider_history = Some(transport);
         self
     }
 
@@ -1527,6 +1540,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_market_coverage::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_provider_history::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

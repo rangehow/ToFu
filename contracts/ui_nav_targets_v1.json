@@ -333,8 +333,8 @@
         "en": "Daily Optimizer"
       },
       "description": {
-        "zh": "每天 03:30 分析日志并提出改进建议。",
-        "en": "Analyzes logs daily at 03:30 and suggests improvements."
+        "zh": "检查已保存的运行证据并提出改进建议。",
+        "en": "Reviews saved operational evidence and suggests improvements."
       }
     },
     {

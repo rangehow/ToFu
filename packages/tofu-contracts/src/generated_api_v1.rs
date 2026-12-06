@@ -7238,8 +7238,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "run_now",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_run_now",
     },
     Operation {
         method: "GET",
@@ -41326,9 +41326,24 @@ pub struct ApiV1OptimizerV4RunNow5PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RunNow5PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "summary")]
+    pub summary: ApiV1OptimizerV4RunNow5PostResponseN200DataSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OptimizerV4RunNow5PostResponseN200DataSummary {
+    #[serde(rename = "dry_run")]
+    pub dry_run: bool,
+    #[serde(rename = "evidence_summary")]
+    pub evidence_summary: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "proposals")]
+    pub proposals: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "pending_review")]
+    pub pending_review: Vec<serde_json::Map<String, serde_json::Value>>,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -41340,17 +41355,35 @@ pub type ApiV1OptimizerV4RunNow5PostResponseN400 = Problem;
 /// `401` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN401 = Problem;
 
+/// `402` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN402 = Problem;
+
 /// `403` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN409 = Problem;
+
+/// `422` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN422 = Problem;
+
 /// `429` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN501 = Problem;
+
+/// `502` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/scheduler/tasks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

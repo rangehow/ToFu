@@ -73,7 +73,7 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
             .count()
     };
     let before_run = optimizer_reads_before_run();
-    assert_run_now_refusal(&server);
+    assert_run_now_admission(&server);
     assert_eq!(optimizer_reads_before_run(), before_run);
     let detail = format!("{LIST}/{OWNED}");
     json_response(
@@ -173,7 +173,7 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
             .unwrap()
     });
     assert_action_receipts(&server);
-    assert_run_now_refusal(&server);
+    assert_run_now_admission(&server);
     assert_evidence(&server);
 }
 
@@ -396,7 +396,7 @@ fn assert_action_receipts(server: &RunningServer) {
     assert_eq!(std::fs::read(config_file).unwrap(), config);
 }
 
-fn assert_run_now_refusal(server: &RunningServer) {
+fn assert_run_now_admission(server: &RunningServer) {
     let post = |token: Option<&str>, body: Value| {
         request_with_body(
             server.address,
@@ -415,8 +415,8 @@ fn assert_run_now_refusal(server: &RunningServer) {
         json!({"dry_run":true,"window_hours":12}),
         json!({"dry_run":false,"window_hours":336}),
     ] {
-        let result = json_response(&post(Some(OWNER_TOKEN), input), 501);
-        assert_eq!(result["code"], "optimizer_execution_unavailable");
+        let result = json_response(&post(Some(OWNER_TOKEN), input), 503);
+        assert_eq!(result["code"], "optimizer_model_unavailable");
         assert!(result["data"].is_null(), "{result}");
     }
     let config_dir = server.data_dir.join("config");

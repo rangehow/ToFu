@@ -4221,6 +4221,11 @@ fn compile_record(
         return compile_device_policy_commit(admitted, &payload, now_unix_ms);
     }
     let namespace = required_text(&payload, "namespace", 128)?.to_owned();
+    if namespace == tofu_contracts::optimizer_run::NAMESPACE
+        && !tofu_contracts::optimizer_run::owns_record(admitted.request.owner_id, admitted.operation.name, &payload)
+    {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     let namespace_for_guard = namespace.clone();
     if namespace == facts::CONSUMERS
         && admitted.operation.name == "record.put"
@@ -5264,6 +5269,9 @@ fn compile_optimizer(
         "optimizer.proposal.update" => crate::optimizer::Request::ProposalUpdate {
             id: required_text(&payload, "proposal_id", 128)?.to_owned(),
             status: required_text(&payload, "status", 64)?.to_owned(),
+            expected_status: payload.get("expected_status")
+                .map(|_| required_text(&payload, "expected_status", 64).map(str::to_owned))
+                .transpose()?,
             reason: optional("reason", usize::MAX)?,
             updated_at_ms: now_unix_ms,
         },

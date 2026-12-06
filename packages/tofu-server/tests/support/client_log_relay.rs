@@ -87,7 +87,7 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(saved.contains("[WARNING] frontend"));
     assert!(saved.contains("[client:relay  fixture]"));
     assert!(saved.contains("continued ⏎ here."));
-    assert!(saved.contains("Bearer [redacted]"));
+    assert!(saved.contains("Authorization: [redacted]"));
     assert!(saved.contains("(×2)"));
     assert!(!saved.contains("test-only-credential"));
     assert!(!saved.contains("url-only-fixture"));

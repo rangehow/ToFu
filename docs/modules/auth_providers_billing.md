@@ -301,7 +301,12 @@ shows only the verification URL, user code and current outcome. Replacement,
 expiry and sign-out retire the old attempt. A successful exchange replaces the
 private Codex record only if the previously observed credential still matches,
 under the same locks as refresh. GET requests are read-only. Native Kimi device
-authorization remains unavailable pending a credential-consuming native route.
+authorization remains unavailable. The resident resolves OAuth secrets from the
+owner's model-routing aggregate. Kimi device login needs a protected enrollment
+that binds the stored grant to the official Kimi Code endpoint and the current
+credential generation. Refresh needs the original device identity, the fixed
+first-party token endpoint and a generation-checked update on both authorities.
+The SQLite transport currently exposes no scoped OAuth secret refresh write.
 Alternatives rejected: shortening the background poll, refreshing on every
 status repoll, adding a browser-owned discovery timer, writing tracked source
 templates at runtime, widening unscoped Codex grants, and treating a cached

@@ -951,9 +951,16 @@ impl StorageProjection for LiveProjection {
                     if let (Some(path), Some(task)) = (reference["path"].as_str(), reference["taskId"].as_str()) {
                         if guard.file_task.as_deref().is_none_or(|current| current == task) {
                             guard.file_task.get_or_insert_with(|| task.to_owned());
+                            let created = event["toolContent"].as_str().is_some_and(|result| {
+                                tofu_project::modifications_cmd_core::created_file_output(reference, result).is_some()
+                            });
+                            if created {
+                                guard.file_undo_exclusive = false;
+                            }
                             guard.file_changes.insert(path.to_owned(), json!({
                                 "changeId":reference["changeId"],"path":path,
-                                "rootPath":reference["basePath"],"action":"written",
+                                "rootPath":reference["basePath"],
+                                "action":if created { "created" } else { "written" },
                             }));
                         }
                     }

@@ -1293,6 +1293,15 @@ impl Loop<'_> {
                 (projected.1, true)
             }
         };
+        let creation_receipt = if call.name == "write_file" && !is_error {
+            effect.reconciliation.as_ref().and_then(|reference| {
+                let output = tofu_project::modifications_cmd_core::created_file_output(reference, &result)?;
+                let output = redact_tool_content(self.ports.redactor, owner, &output);
+                Some(tofu_project::modifications_cmd_core::created_file_receipt(reference, &output).to_string())
+            })
+        } else {
+            None
+        };
         let mut result = redact_tool_content(self.ports.redactor, owner, &result);
         if let Some(offloader) = self.runtime.artifact_offloader {
             let max_inline = self
@@ -1331,7 +1340,7 @@ impl Loop<'_> {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
                 "toolCallId": call.id, "executionEffect": effect.to_json(),
-                "toolContent": result, "isError": is_error,
+                "toolContent": creation_receipt.as_ref().unwrap_or(&result), "isError": is_error,
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.

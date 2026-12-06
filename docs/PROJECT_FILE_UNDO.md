@@ -27,6 +27,15 @@ the file's lock. The journal commits the modification receipt after the
 filesystem rename and directory sync. The Turn file change uses the same
 change ID and root.
 
+Within an existing managed directory, the native writer can also record a
+new file. It confirms the target has no directory entry, obtains the normal
+journal acknowledgment and records verified absence in the prepared
+intent. The existing descriptor boundary publishes the staged inode with
+an exclusive link. An intervening entry causes a conflict. The completed
+journal records explicit creation and the Turn displays the existing
+structured file receipt. Creation receipts keep file removal unavailable
+until the specific inverse has an anchored authority.
+
 An undo command first records its owner, tenant, Turn, Attempt, workspace,
 change ID and requested projection revision in the same per-path journal.
 The Turn revision CAS then admits the exact pending command. The file's

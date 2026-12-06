@@ -97,6 +97,17 @@ fn tofudb_managed_create_requires_ack_before_publication() {
     verify(false, Confirmation::Create);
 }
 
+#[test]
+fn sqlite_managed_create_preserves_concurrent_target() {
+    verify(true, Confirmation::CreateConflict);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_preserves_concurrent_target() {
+    verify(false, Confirmation::CreateConflict);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -107,11 +118,16 @@ enum Confirmation {
     Redo,
     RedoRestart,
     Create,
+    CreateConflict,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
     let cancel_before_ack = confirmation == Confirmation::Cancelled;
-    let creates = confirmation == Confirmation::Create;
+    let creates = matches!(
+        confirmation,
+        Confirmation::Create | Confirmation::CreateConflict
+    );
+    let create_conflict = confirmation == Confirmation::CreateConflict;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
         if confirmation == Confirmation::Lost {
@@ -183,7 +199,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         let _request = read_request(&mut wire);
         started.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         let args = json!({
-            "path":"synthetic-notes.txt","overwrite":!creates,"content":"updated fixture line\n"
+            "path":"synthetic-notes.txt","overwrite":!creates || create_conflict,"content":"updated fixture line\n"
         });
         send(
             &mut wire,
@@ -260,6 +276,9 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                     "{}",
                 );
                 json_response(&stopped, 200);
+            }
+            if create_conflict {
+                std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
             }
             release.send(()).unwrap();
             if cancel_before_ack {
@@ -339,6 +358,30 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     }
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
     provider.join().unwrap();
+    if create_conflict {
+        assert!(
+            ack_preceded_write,
+            "The creation did not acknowledge the absent target"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"concurrent synthetic file\n"
+        );
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
+        let session =
+            tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
+        let journal = root.join("data/project_sessions").join(&session[..12]);
+        assert!(std::fs::read_dir(journal.join("records"))
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(std::fs::read_dir(journal.join("write-intents-v1"))
+            .unwrap()
+            .next()
+            .is_none());
+        return;
+    }
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"updated fixture line\n",

@@ -170,7 +170,7 @@ pub(super) fn replace_scoped_edit(
 pub(super) fn replace_journaled_file(
     scope: &ScopedFilesystem<'_>,
     relative: &str,
-    previous: &[u8],
+    previous: Option<&[u8]>,
     content: &[u8],
     stage_name: &str,
     before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
@@ -181,7 +181,9 @@ pub(super) fn replace_journaled_file(
     publish_at(
         directory,
         name,
-        FileSource::ScopedEdit { previous, content },
+        previous.map_or(FileSource::ScopedCreate { content }, |previous| {
+            FileSource::ScopedEdit { previous, content }
+        }),
         Some((scope, relative)),
         Some((stage_name, before_publish)),
     )
@@ -249,6 +251,7 @@ fn matches_image(file: &File, expected: &[u8]) -> io::Result<bool> {
 enum FileSource<'a> {
     Mutation(FileMutation),
     Upload(FileUpload, &'a mut dyn Read),
+    ScopedCreate { content: &'a [u8] },
     ScopedEdit {
         previous: &'a [u8],
         content: &'a [u8],
@@ -285,6 +288,9 @@ fn publish_at(
         Err(Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
+    if matches!(source, FileSource::ScopedCreate { .. }) && entry.is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     let open_current = || -> io::Result<File> {
         let initial = entry.as_ref().ok_or(io::ErrorKind::NotFound)?;
         let file = File::from(openat(
@@ -354,6 +360,10 @@ fn publish_at(
                 ));
             }
             format!("wrote {bytes} bytes")
+        }
+        FileSource::ScopedCreate { content } => {
+            output.write_all(content)?;
+            format!("wrote {} bytes", content.len())
         }
         FileSource::ScopedEdit { previous, content } => {
             use sha2::{Digest, Sha256};

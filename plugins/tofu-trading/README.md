@@ -34,6 +34,10 @@ used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
 a pair of inclusive dates, or the legacy `days` range ending on the server’s
 local calendar date. It returns the observed close or NAV in date order.
 An unavailable opening price appears as an empty cell.
+The archive reader accepts the retired import’s signed integer primary keys
+and symbol/date keys. When a date has both, the symbol/date record wins.
+Repeated integer-key dates use the greatest original ID. Multi-symbol replay
+shares the legacy key scan and uses the same date selection as the page.
 
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json
@@ -105,6 +109,10 @@ decision journal. The page lists recent session IDs and accepts a bookmarked
 scan compact indexes over the existing migrated rows and preserve their
 original identifiers and order. The journal query parameter `type` selects
 entries such as `step_summary` in ascending date order.
+
+Open **归档策略** to read saved strategy definitions and their historical
+win rate, average return and observation count. Analytics join observations
+to an existing owned strategy before computing its results.
 
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day

@@ -12651,6 +12651,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/sim/strategies"),
+        rule: "/api/v4/trading/sim/strategies",
+        operation_id: Some("getTradingSimStrategies"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/transactions"),
         rule: "/api/v4/trading/transactions",
         operation_id: Some("getTradingTransactions"),
@@ -13601,6 +13617,81 @@ pub struct TradingHoldingEdit {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyArchive {
+    #[serde(rename = "strategies")]
+    pub strategies: Vec<TradingStrategyRecord>,
+    #[serde(rename = "performance")]
+    pub performance: std::collections::BTreeMap<String, TradingStrategyPerformance>,
+    #[serde(rename = "aggregate")]
+    pub aggregate: TradingStrategyAggregate,
+    #[serde(rename = "type_labels")]
+    pub type_labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyRecord {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(rename = "logic")]
+    pub logic: String,
+    #[serde(rename = "scenario")]
+    pub scenario: String,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "source")]
+    pub source: String,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyObservation {
+    #[serde(rename = "return_pct")]
+    pub return_pct: Option<serde_json::Number>,
+    #[serde(rename = "source")]
+    pub source: String,
+    #[serde(rename = "date")]
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyPerformance {
+    #[serde(rename = "win_rate")]
+    pub win_rate: Option<serde_json::Number>,
+    #[serde(rename = "avg_return")]
+    pub avg_return: Option<serde_json::Number>,
+    #[serde(rename = "best_return")]
+    pub best_return: Option<serde_json::Number>,
+    #[serde(rename = "worst_return")]
+    pub worst_return: Option<serde_json::Number>,
+    #[serde(rename = "total_uses")]
+    pub total_uses: i64,
+    #[serde(rename = "recent")]
+    pub recent: Vec<TradingStrategyObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyAggregate {
+    #[serde(rename = "total_strategies")]
+    pub total_strategies: i64,
+    #[serde(rename = "active_count")]
+    pub active_count: i64,
+    #[serde(rename = "with_performance_data")]
+    pub with_performance_data: i64,
+    #[serde(rename = "avg_win_rate")]
+    pub avg_win_rate: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59247,6 +59338,37 @@ pub type CancelTradingReplayJobResponseN502 = Problem;
 
 /// `503` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
 pub type CancelTradingReplayJobResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/sim/strategies`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimStrategiesResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingStrategyArchive,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/sim/sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

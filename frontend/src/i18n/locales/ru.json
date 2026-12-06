@@ -7511,5 +7511,11 @@
   "trading.simJournalEmpty": "Нет записей в журнале симуляции",
   "trading.simProfit": "Прибыль или убыток",
   "trading.simTrades": "Сделки",
-  "trading.simFees": "Комиссии"
+  "trading.simFees": "Комиссии",
+  "trading.strategyArchive": "Архив стратегий",
+  "trading.strategyEmpty": "Нет архивных стратегий",
+  "trading.strategyName": "Стратегия",
+  "trading.strategyWinRate": "Доля прибыльных",
+  "trading.strategyMeanReturn": "Средняя доходность",
+  "trading.strategyObservations": "Наблюдения"
 }

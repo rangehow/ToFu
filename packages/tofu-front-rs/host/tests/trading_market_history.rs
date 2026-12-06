@@ -35,9 +35,13 @@ impl ApiStoragePort for ArchiveStore {
             payload["filters"],
             json!({"logical_table":archive.table,"owner_user_id":archive.owner})
         );
-        assert_eq!(
-            payload["key_prefix"],
-            archive.symbol_prefix("FUND").unwrap()
+        let prefix = payload["key_prefix"].as_str().unwrap();
+        let unsigned = archive.legacy_id_key(7).unwrap();
+        let signed = archive.legacy_id_key(-7).unwrap();
+        assert!(
+            archive.symbol_prefix("FUND").as_deref() == Some(prefix)
+                || (unsigned.starts_with(prefix) && prefix.ends_with("Wz"))
+                || (signed.starts_with(prefix) && prefix.ends_with("Wy0"))
         );
         assert_eq!(payload["limit"], trading_list_limit());
         self.queries.fetch_add(1, Ordering::Relaxed);
@@ -48,7 +52,10 @@ impl ApiStoragePort for ArchiveStore {
         Ok(Value::Array(
             self.rows
                 .iter()
-                .filter(|row| row["document"]["key"].as_str().unwrap() > after)
+                .filter(|row| {
+                    let key = row["document"]["key"].as_str().unwrap();
+                    key.starts_with(prefix) && key > after
+                })
                 .take(trading_list_limit())
                 .cloned()
                 .collect(),
@@ -76,6 +83,17 @@ fn archive_fixture(count: usize, corrupt: bool) -> Arc<ArchiveStore> {
             "row":{"symbol":"FUND","date":date,"nav":(day + 10) as f64,"acc_nav":11,"change_pct":-0.25,"open":0},
         }})
     }).collect();
+    for (id, date, price) in [
+        (-7, "1999-12-30", 8),
+        (7, "1999-12-31", 9),
+        (11, "2000-01-01", 999),
+    ] {
+        rows.push(json!({"version":1, "document":{
+            "key":archive.legacy_id_key(id).unwrap(),"logical_table":archive.table,
+            "owner_user_id":archive.owner,"schema_version":1,
+            "row":{"id":id,"symbol":"FUND","date":date,"nav":price,"open":0},
+        }}));
+    }
     rows.sort_unstable_by(|first, second| {
         first["document"]["key"]
             .as_str()
@@ -132,16 +150,18 @@ async fn request(
 async fn trading_history_reads_archive_pages_and_publishes_only_the_requested_dates() {
     let store = archive_fixture(trading_list_limit() + 2, false);
     let routes = NativeRoutes::with_store(store.clone());
-    let query = "code=FUND&start_date=2000-01-01&end_date=2000-01-02";
+    let query = "code=FUND&start_date=1999-12-30&end_date=2000-01-02";
     let actor = principal(7);
     let (status, body) = request(&routes, Method::GET, query, &actor).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(store.queries.load(Ordering::Relaxed), 2);
+    assert_eq!(store.queries.load(Ordering::Relaxed), 4);
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         body["data"],
         json!({
             "code":"FUND","source":"retained_archive","history":[
+                {"date":"1999-12-30","nav":8.0,"open":null,"acc_nav":null,"change_pct":null},
+                {"date":"1999-12-31","nav":9.0,"open":null,"acc_nav":null,"change_pct":null},
                 {"date":"2000-01-01","nav":10.0,"open":null,"acc_nav":11.0,"change_pct":-0.25},
                 {"date":"2000-01-02","nav":11.0,"open":null,"acc_nav":11.0,"change_pct":-0.25}
             ]

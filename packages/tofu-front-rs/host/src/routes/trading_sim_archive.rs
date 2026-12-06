@@ -1,10 +1,7 @@
 //! Read-only simulation archive. The selected storage authority retains the
 //! migrated rows. This route verifies owner, identity and historical ordering.
 
-use super::trading::{
-    manifest_is_missing, require_trading_owner, retained_row, text, visit_owned_projection,
-    ReadError, PLUGIN_INCOMPATIBLE,
-};
+use super::trading::{require_trading_owner, retained_row, text, visit_sim_archive, ReadError};
 use super::{
     percent_decode_segment, v4_bad_request, v4_json_response, v4_problem_with_code,
     v4_storage_problem, NativeRoutes,
@@ -17,7 +14,7 @@ use tofu_contracts::generated_api_v1::{
     TradingSimIdentity, TradingSimJournal, TradingSimJournalEntry, TradingSimSessions,
     TradingSimStats, TradingSimSummary,
 };
-use tofu_contracts::trading_sim_read::{Archive, INDEX_ONLY};
+use tofu_contracts::trading_sim_read::Archive;
 use tofu_storage_client::contract::{trading_list_limit, trading_row_key, TRADING_GET};
 
 const SESSIONS: &str = "/api/v4/trading/sim/sessions";
@@ -174,6 +171,7 @@ impl Header {
                     .ok_or(ReadError::InvalidReceipt)?
                     .to_owned(),
             ),
+            Archive::Strategies | Archive::Performance => return Err(ReadError::InvalidReceipt),
         };
         let order_date = row[date_field]
             .as_str()
@@ -200,35 +198,21 @@ async fn ranked(
         return Ok(Vec::new());
     }
     let mut rows = BTreeMap::new();
-    let selected = visit_owned_projection(
-        routes,
-        owner,
-        archive.table(),
-        Some(INDEX_ONLY),
-        |row, _| {
-            let header = Header::project(row, archive)?;
-            if include(&header) {
-                rows.insert((header.order_date.clone(), header.id), header);
-                if rows.len() > limit {
-                    if newest_first {
-                        rows.pop_first();
-                    } else {
-                        rows.pop_last();
-                    }
+    visit_sim_archive(routes, owner, archive, |row, _| {
+        let header = Header::project(row, archive)?;
+        if include(&header) {
+            rows.insert((header.order_date.clone(), header.id), header);
+            if rows.len() > limit {
+                if newest_first {
+                    rows.pop_first();
+                } else {
+                    rows.pop_last();
                 }
             }
-            Ok(())
-        },
-    )
-    .await;
-    match selected {
-        Err(ReadError::Storage(error)) if error.code == PLUGIN_INCOMPATIBLE => {
-            if !manifest_is_missing(routes, owner).await? {
-                return Err(ReadError::Storage(error));
-            }
         }
-        result => result?,
-    }
+        Ok(())
+    })
+    .await?;
     let mut rows: Vec<_> = rows.into_values().collect();
     if newest_first {
         rows.reverse();

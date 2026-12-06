@@ -566,7 +566,7 @@ pub(crate) async fn handle(
             }
             if provider == "kimi" {
                 return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
-                    "device_login_unavailable", "Device login unavailable",
+                    "device_login_unavailable",
                     "Native Kimi device authorization is unavailable.", path, request_id));
             }
             if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)

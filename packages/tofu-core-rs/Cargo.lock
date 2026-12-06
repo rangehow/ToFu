@@ -2427,6 +2427,7 @@ dependencies = [
  "tofu-front-host",
  "tofu-knowledge-studio",
  "tofu-memory",
+ "tofu-oauth",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-process-identity",

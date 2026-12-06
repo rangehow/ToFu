@@ -1151,6 +1151,12 @@ its plan connection and grants while keeping the catalog model and other account
 The storage authority deletes retired secret generations that have no remaining
 reference after the account change commits.
 
+The Kimi tile reads primary account readiness from the subscription directory
+when Settings opens. Account edits update it through the existing inventory
+refresh, which takes precedence over a directory response at the same or an
+older revision. Retained OAuth sessions keep their own status and sign-out
+control.
+
 Native Settings enrollment accepts the first Kimi Code console key as
 `provider=kimi`, `method=api_key` through the account command API. It
 uses the maintained Kimi Code membership endpoint and confirms the exact

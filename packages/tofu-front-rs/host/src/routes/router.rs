@@ -313,7 +313,7 @@ pub(crate) fn router_home_location(routes: &NativeRoutes, owner_id: i64) -> Stri
     normalize_project_path(&resolved.to_string_lossy())
 }
 
-fn watchdog_location(routes: &NativeRoutes, owner_id: i64) -> String {
+pub(super) fn watchdog_location(routes: &NativeRoutes, owner_id: i64) -> String {
     let home = router_home_location(routes, owner_id);
     normalize_project_path(&format!("{home}/.tofu-watchdog"))
 }

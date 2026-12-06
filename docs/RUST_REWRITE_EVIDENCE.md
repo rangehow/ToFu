@@ -103,6 +103,14 @@ The remaining 26 cases were outside those runs. Both native execution gate
 checks passed. The five frozen executable digests matched after the default
 and supplemental runs.
 
+The Rust workspace test run on `16e215f96` passed 984 cases and ignored eight.
+An earlier run received `WouldBlock` when it tried to reacquire a transferred
+workspace lease. The same executable passed four subsequent package runs.
+An independent local fork fixture demonstrated that a close-on-exec lease
+can remain open in a child before exec. The isolated Linux integration test
+keeps unrelated test subprocesses from inheriting the descriptor during
+the lifetime check.
+
 The frontend gate on `4babc4c2` passed the runtime and contract checks, type
 checking, the Vite build and the browser bundle canary. The build generated
 248 assets and the main entry compressed to 604.5 KiB within the 628 KiB budget.

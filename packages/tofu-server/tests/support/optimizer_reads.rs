@@ -1,0 +1,220 @@
+//! Read existing Optimizer proposals and action evidence through the public API.
+
+use super::knowledge_batch_upload::json_response;
+use super::*;
+use sha2::{Digest, Sha256};
+
+const OWNED: &str = "optimizer-owned-proposal";
+const FOREIGN: &str = "optimizer-other-proposal";
+const OWNER_TOKEN: &str = "tofu_live_optimizer_fixture_owner";
+const TENANT_TOKEN: &str = "tofu_live_optimizer_fixture_other_tenant";
+const LIST: &str = "/api/v4/optimizer/proposals";
+
+#[test]
+fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
+    let root = scratch("sqlite-optimizer-reads");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let seed = |op: &str, data: Value, receipt: &str| sidecar.seed(op, data, receipt);
+    seed_proposal(
+        2,
+        FOREIGN,
+        "Foreign private proposal",
+        "pending_review",
+        seed,
+    );
+    seed_owned_proposals(seed);
+    seed(
+        "credential.create",
+        credential("optimizer-other-tenant", TENANT_TOKEN, "other-tenant"),
+        "optimizer-other-tenant",
+    );
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let reader = super::swarm_dispatch::connect_authority(&root, &connection);
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command
+            .env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFU_PROCESS_ROLE", "api");
+    });
+    assert_statuses(&server);
+    let detail = format!("{LIST}/{OWNED}");
+    json_response(
+        &request_with_token(server.address, "GET", &detail, Some(TENANT_TOKEN)),
+        403,
+    );
+    for (operation, payload) in [
+        (
+            "optimizer.proposal.get",
+            json!({"user_id":2,"proposal_id":FOREIGN}),
+        ),
+        (
+            "optimizer.action.for_proposal",
+            json!({"user_id":1,"tenant_id":"other-tenant","proposal_id":OWNED}),
+        ),
+    ] {
+        let failure = reader
+            .query(operation, payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(failure.code, "database_forbidden", "{failure}");
+    }
+    assert!(sidecar
+        .authority
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(operation, _)| {
+            !operation.starts_with("optimizer.")
+                || matches!(
+                    operation.as_str(),
+                    "optimizer.proposal.list"
+                        | "optimizer.proposal.get"
+                        | "optimizer.action.for_proposal"
+                )
+        }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
+    let root = scratch("tofudb-optimizer-reads");
+    {
+        let daemon = start_native_authority_for_owner(&root, 2, false);
+        let connection = json!({"host":"127.0.0.1","port":daemon.address.port(),"token":TOKEN,"ownerId":2,"tenantId":1});
+        let client = super::swarm_dispatch::connect_authority(&root, &connection);
+        seed_proposal(
+            2,
+            FOREIGN,
+            "Foreign private proposal",
+            "pending_review",
+            |op, data, receipt| {
+                client
+                    .command(op, data.as_object(), Some(receipt), None)
+                    .unwrap()
+            },
+        );
+    }
+    let daemon = serve_native_authority_for_owner(&root, 1, false);
+    let (connection, client) = super::swarm_dispatch::connect(&root, &daemon);
+    seed_owned_proposals(|op, data, receipt| {
+        client
+            .command(op, data.as_object(), Some(receipt), None)
+            .unwrap()
+    });
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command
+            .env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFU_PROCESS_ROLE", "api");
+    });
+    assert_statuses(&server);
+}
+
+fn credential(id: &str, token: &str, tenant: &str) -> Value {
+    json!({
+        "credential_id":id,"owner_user_id":1,"tenant_id":tenant,"name":id,"prefix":"tofu_live_",
+        "secret_hash":format!("{:x}", Sha256::digest(token)),"scopes":["admin"],
+        "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+    })
+}
+
+fn seed_proposal(
+    owner: u64,
+    id: &str,
+    title: &str,
+    status: &str,
+    seed: impl Fn(&str, Value, &str) -> Value,
+) {
+    let saved = seed(
+        "optimizer.proposal.create",
+        json!({
+            "user_id":owner,"proposal_id":id,"title":title,"rationale":"Stored proposal fixture",
+            "created_at":"2026-08-14T10:00:00Z","status":status,
+            "action_type":"block_search_domain","action_args":"{\"domain\":\"fixture.example\"}",
+            "severity":"low","confidence":0.9,"evidence":"[\"saved signal\"]",
+        }),
+        id,
+    );
+    assert_eq!(saved["proposal_id"], id);
+}
+
+fn seed_owned_proposals(seed: impl Fn(&str, Value, &str) -> Value) {
+    seed(
+        "credential.create",
+        credential("optimizer-owned", OWNER_TOKEN, ""),
+        "optimizer-owned",
+    );
+    seed_proposal(1, OWNED, "Owned applied proposal", "applied", &seed);
+    seed_proposal(
+        1,
+        "optimizer-pending",
+        "Owned pending proposal",
+        "pending_review",
+        &seed,
+    );
+    let receipt = seed(
+        "optimizer.action.record",
+        json!({
+            "user_id":1,"proposal_id":OWNED,"log_id":"optimizer-older-action",
+            "applied_at":"2026-08-14T10:00:00Z","expires_at":"2026-08-15T10:00:00Z",
+            "pre_metric":"{\"before\":100}",
+        }),
+        "optimizer-older-action",
+    );
+    assert_eq!(receipt["log_id"], "optimizer-older-action");
+    seed(
+        "optimizer.action.record",
+        json!({
+            "user_id":1,"proposal_id":OWNED,"log_id":"optimizer-latest-action",
+            "applied_at":"2026-08-14T11:00:00Z","expires_at":"2026-08-15T11:00:00Z",
+            "pre_metric":"{\"before\":10}",
+        }),
+        "optimizer-latest-action",
+    );
+    seed(
+        "optimizer.action.outcome",
+        json!({
+            "user_id":1,"log_id":"optimizer-latest-action","recorded_at":"2026-08-15T11:00:00Z",
+            "outcome_metric":"{\"after\":3}",
+        }),
+        "optimizer-latest-outcome",
+    );
+}
+
+fn assert_statuses(server: &RunningServer) {
+    let get = |route: &str| request_with_token(server.address, "GET", route, Some(OWNER_TOKEN));
+    json_response(&request_with_token(server.address, "GET", LIST, None), 401);
+    let list = json_response(&get(&format!("{LIST}?status=applied&limit=1")), 200);
+    assert_eq!(list["data"]["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"]["proposals"][0]["id"], OWNED);
+    assert_eq!(
+        list["data"]["proposals"][0]["action_args"]["domain"],
+        "fixture.example"
+    );
+    assert_eq!(
+        list["data"]["proposals"][0]["evidence"],
+        json!(["saved signal"])
+    );
+    let all = json_response(&get(LIST), 200);
+    assert_eq!(all["data"]["proposals"].as_array().unwrap().len(), 2);
+    let detail = format!("{LIST}/{OWNED}");
+    let saved = json_response(&get(&detail), 200);
+    assert_eq!(saved["data"]["proposal"]["id"], OWNED);
+    assert_eq!(saved["data"]["action_log"]["id"], "optimizer-latest-action");
+    assert_eq!(
+        saved["data"]["action_log"]["pre_metric"],
+        json!({"before":10})
+    );
+    assert_eq!(
+        saved["data"]["action_log"]["outcome_metric"],
+        json!({"after":3})
+    );
+    let missing_action = json_response(&get(&format!("{LIST}/optimizer-pending")), 200);
+    assert_eq!(missing_action["data"]["action_log"], Value::Null);
+    json_response(&get(&format!("{LIST}/{FOREIGN}")), 404);
+    let head = request_with_token(server.address, "HEAD", &detail, Some(OWNER_TOKEN));
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
+}

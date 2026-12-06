@@ -420,6 +420,7 @@ fn list_rows(
     table_spec: &Map<String, Value>,
     payload: &Map<String, Value>,
     limit_max: u64,
+    replay: Option<tofu_contracts::trading_replay_read::Projection<'_>>,
 ) -> io::Result<Vec<u8>> {
     let projection =
         tofu_contracts::trading_sim_read::Archive::requested(namespace, "list", payload)
@@ -546,6 +547,9 @@ fn list_rows(
             if let Some(coverage) = coverage {
                 coverage.project(&mut document).map_err(invalid_data)?;
             }
+            if let Some(replay) = replay {
+                replay.project(&mut document).map_err(invalid_data)?;
+            }
             result.push(Value::Object(json_map(&[
                 ("document", Value::Object(document)),
                 ("version", Value::from(version)),
@@ -625,9 +629,12 @@ pub(crate) fn execute(
     {
         return Err(invalid_input("Invalid trading coverage projection"));
     }
-    let status_only =
-        tofu_contracts::trading_replay_read::requested(namespace, action, &request.payload)
-            .map_err(invalid_input)?;
+    let replay = tofu_contracts::trading_replay_read::Projection::requested(
+        namespace,
+        action,
+        &request.payload,
+    )
+    .map_err(invalid_input)?;
     match action {
         "get" => {
             let primary_key = text_field(table, "primary_key_name")?;
@@ -635,9 +642,8 @@ pub(crate) fn execute(
             match read_row(database, transaction, namespace, table_name, key)? {
                 None => Ok(None),
                 Some(mut stored) => {
-                    if status_only {
-                        tofu_contracts::trading_replay_read::project(&mut stored.document)
-                            .map_err(invalid_data)?;
+                    if let Some(replay) = replay {
+                        replay.project(&mut stored.document).map_err(invalid_data)?;
                     }
                     row_response(stored).map(Some)
                 }
@@ -656,6 +662,7 @@ pub(crate) fn execute(
                 table,
                 &request.payload,
                 limit_max,
+                replay,
             )
             .map(Some)
         }

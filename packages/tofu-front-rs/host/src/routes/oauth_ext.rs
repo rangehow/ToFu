@@ -196,7 +196,7 @@ fn is_valid_account_id(s: &str) -> bool {
     s.strip_prefix("oa_").is_some_and(is_hex_32)
 }
 
-async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> {
+async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContext) -> Option<bool> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner));
     match routes.query("oauth_token.list", payload).await {
@@ -211,7 +211,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> 
         }
         Ok(Value::Null) => Some(false),
         Ok(_) => Some(true),
-        Err(_) => {
+        Err(_) if super::oauth::can_use_host_oauth_files(routes, ctx) => {
             // Fallback to checking legacy token file in data_dir/oauth_tokens.json.
             let p = routes.data_dir().join("oauth_tokens.json");
             if !p.is_file() {
@@ -224,6 +224,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> 
                 .unwrap_or(false);
             Some(!empty)
         }
+        Err(_) => Some(false),
     }
 }
 
@@ -371,7 +372,9 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            let has_tokens = has_any_oauth_token(routes, owner).await.unwrap_or(false);
+            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx)
+                .await
+                .unwrap_or(false);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             let stored_rows: Vec<Map<String, Value>> = if has_tokens {
@@ -500,7 +503,7 @@ pub(crate) async fn handle(
             if let Err(msg) = parse_json_body(body, headers, false, false, None) {
                 return Some(v4_bad_request(method, &msg, path, request_id));
             }
-            if has_any_oauth_token(routes, owner).await == Some(false) {
+            if has_any_oauth_token(routes, owner, auth_ctx).await == Some(false) {
                 let bytes = serde_json::to_vec(&json!({
                     "ok": false,
                     "error": "not_authenticated",

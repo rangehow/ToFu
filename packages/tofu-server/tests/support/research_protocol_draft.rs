@@ -10,6 +10,7 @@ enum PaidEndpoint {
     ResearchProtocolDraft,
     DirectChat,
     Optimizer,
+    OptimizerSchedule,
     AgentTools { anthropic: bool },
     AgentText,
 }
@@ -74,15 +75,27 @@ fn tofudb_paid_optimizer_seals_proposals_and_charges_once() {
     verify(false, PaidEndpoint::Optimizer);
 }
 
+#[test]
+fn sqlite_optimizer_schedule_adopts_and_settles_one_owned_slot() {
+    verify(true, PaidEndpoint::OptimizerSchedule);
+}
+
+#[test]
+fn tofudb_optimizer_schedule_adopts_and_settles_one_owned_slot() {
+    verify(false, PaidEndpoint::OptimizerSchedule);
+}
+
 fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     let direct_chat = endpoint != PaidEndpoint::ResearchProtocolDraft;
-    let optimizer = endpoint == PaidEndpoint::Optimizer;
+    let optimizer = matches!(endpoint, PaidEndpoint::Optimizer | PaidEndpoint::OptimizerSchedule);
     let anthropic = matches!(endpoint, PaidEndpoint::AgentText | PaidEndpoint::AgentTools { anthropic: true });
     let directory = scratch(match (sqlite, endpoint) {
         (true, PaidEndpoint::ResearchProtocolDraft) => "sqlite-paid-protocol-draft",
         (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
         (true, PaidEndpoint::Optimizer) => "sqlite-paid-optimizer",
         (false, PaidEndpoint::Optimizer) => "tofudb-paid-optimizer",
+        (true, PaidEndpoint::OptimizerSchedule) => "sqlite-optimizer-schedule",
+        (false, PaidEndpoint::OptimizerSchedule) => "tofudb-optimizer-schedule",
         (true, PaidEndpoint::DirectChat) => "sqlite-paid-direct-chat",
         (false, PaidEndpoint::DirectChat) => "tofudb-paid-direct-chat",
         (true, PaidEndpoint::AgentTools { anthropic: false }) => "sqlite-paid-headless-tools",
@@ -156,7 +169,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             "scopes": match endpoint {
                 PaidEndpoint::AgentText | PaidEndpoint::AgentTools { .. } => json!(["agents:run", "tasks"]),
                 PaidEndpoint::DirectChat => json!(["chat"]),
-                PaidEndpoint::Optimizer => json!(["admin"]),
+                PaidEndpoint::Optimizer | PaidEndpoint::OptimizerSchedule => json!(["admin"]),
                 PaidEndpoint::ResearchProtocolDraft => json!(["research"]),
             },
             "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
@@ -197,6 +210,10 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     if endpoint == PaidEndpoint::AgentText {
         verify_paid_headless_text(directory, connection, provider, owner, wallet, token, &seed, &client,
             authority.pause.as_ref());
+        return;
+    }
+    if endpoint == PaidEndpoint::OptimizerSchedule {
+        verify_optimizer_schedule(directory, owner, &seed, Arc::clone(&client), routing);
         return;
     }
     if optimizer {
@@ -554,6 +571,107 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         .map(|(_, payload)| payload["ref_id"].as_str().unwrap())
         .collect();
     assert_eq!(settlements.len(), 1);
+}
+
+fn verify_optimizer_schedule(
+    directory: PathBuf,
+    owner: u64,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    client: Arc<StorageV2Client>,
+    mut routing: Value,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tofu_front_host::routes::{
+        execution::{OptimizerRunRequest, TaskExecutionFailure, TaskExecutionPort},
+        optimizer::run_scheduled_optimizer,
+        NativeRoutes,
+    };
+
+    #[derive(Default)]
+    struct ScheduledExecution(AtomicUsize);
+    impl TaskExecutionPort for ScheduledExecution {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            unreachable!("a schedule uses the Optimizer port")
+        }
+
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            unreachable!("a schedule uses the Optimizer port")
+        }
+
+        fn run_daily_optimizer(&self, request: OptimizerRunRequest) -> Result<Value, TaskExecutionFailure> {
+            assert!(request.scope.account.is_empty());
+            assert!(request.billing.is_none());
+            assert_eq!(request.model.unwrap().offering, "local");
+            assert_eq!(request.evidence.as_ref().unwrap()["window_hours"], 24);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "text":json!({"proposals":[]}).to_string(),
+                "started_at":"2026-12-07T03:30:00Z",
+                "finished_at":"2026-12-07T03:30:01Z",
+                "evidence":request.evidence,
+            }))
+        }
+    }
+
+    const TASK: &str = "previous-daily-optimizer";
+    seed("scheduler.task.create", json!({
+        "task_id":TASK, "user_id":owner, "name":"Daily Optimizer", "task_type":"optimizer",
+        "command":"lib.optimizer.run_once()", "schedule":"30 3 * * *", "enabled":true,
+        "created_at":"2026-12-01T03:30:00", "updated_at":"2026-12-01T03:30:00"
+    }), "legacy-daily-optimizer");
+    seed("scheduler.task.record_result", json!({
+        "task_id":TASK, "user_id":owner, "now":"2026-12-01T03:30:00",
+        "result":"prior run", "success":true
+    }), "legacy-daily-optimizer-result");
+
+    let execution = Arc::new(ScheduledExecution::default());
+    let routes = || NativeRoutes::with_storage_client(Arc::clone(&client))
+        .with_data_dir(directory.join("data"))
+        .with_task_execution(execution.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let history_of = |id: &str| client.query("scheduler.task.get", json!({
+        "task_id":id, "user_id":owner, "history_limit":10
+    }).as_object(), None, None).unwrap();
+    let first = routes();
+    runtime.block_on(run_scheduled_optimizer(&first, owner, "2026-12-06")).unwrap();
+    let originally_paid = history_of(TASK);
+    assert_eq!(originally_paid["task"]["system_key"], "daily-optimizer");
+    assert_eq!(originally_paid["task"]["run_count"], 2);
+    assert_eq!(originally_paid["task"]["last_result"], "optimizer_free_model_unavailable");
+    assert_eq!(originally_paid["task"]["last_status"], "failed");
+    assert_eq!(execution.0.load(Ordering::SeqCst), 0);
+    drop(first);
+
+    routing["revision"] = json!(2);
+    routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+    seed("model_routing.commit", json!({
+        "owner_user_id":owner, "tenant_id":"", "expected_revision":1,
+        "document":routing,"updated_at":12.0
+    }), "free-daily-optimizer-model");
+    runtime.block_on(run_scheduled_optimizer(&routes(), owner, "2026-12-06")).unwrap();
+    assert_eq!(history_of(TASK), originally_paid);
+    for _ in 0..2 {
+        runtime.block_on(run_scheduled_optimizer(&routes(), owner, "2026-12-07")).unwrap();
+    }
+    assert_eq!(execution.0.load(Ordering::SeqCst), 1);
+    let settled = history_of(TASK);
+    assert_eq!(settled["task"]["run_count"], 3);
+    assert_eq!(settled["task"]["last_status"], "ok");
+    assert_eq!(settled["task"]["last_run"], "2026-12-07T03:30:00");
+    assert_eq!(settled["history"].as_array().unwrap().len(), 3);
+    assert!(history_of(&format!("daily-optimizer-{owner}")).is_null());
+    let history_bytes = serde_json::to_vec(&settled["history"][0]).unwrap().len();
+    eprintln!("Daily Optimizer scheduler result: {history_bytes} JSON bytes");
+
+    seed("scheduler.task.update", json!({
+        "task_id":TASK, "user_id":owner, "enabled":false,
+        "updated_at":"2026-12-07T09:00:00"
+    }), "pause-daily-optimizer");
+    let paused = history_of(TASK);
+    assert_eq!(paused["task"]["enabled"], 0);
+    runtime.block_on(run_scheduled_optimizer(&routes(), owner, "2026-12-08")).unwrap();
+    assert_eq!(history_of(TASK), paused);
+    assert_eq!(execution.0.load(Ordering::SeqCst), 1);
 }
 
 fn verify_paid_optimizer(

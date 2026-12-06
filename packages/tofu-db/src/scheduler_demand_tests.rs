@@ -122,6 +122,7 @@ fn complete_catalog_exceeds_count_page_and_response_quotas_with_late_occ() {
         &Request::Ensure {
             task_id: "default-candidate".into(),
             system_key: "large.builtin".into(),
+            optimizer_builtin: false,
             create_document: builtin,
             definition: json!({"name":"task 0", "task_type":"command"})
                 .as_object()

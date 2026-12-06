@@ -254,7 +254,9 @@ legacy engine breaker's queued-probe `recovery_cancelled` label or its
 background settlement of a dropped probe. The first search after a host start
 still waits for the full wave; later searches on the same long-lived host stop
 waiting for recently failed engines. The probe test is
-`failed_engine_becomes_a_probe_and_does_not_hold_the_wave`.
+`failed_engine_becomes_a_probe_and_does_not_hold_the_wave`. Wikipedia is now a
+default keyless engine; Hacker News and Stack Overflow remain explicit engine
+choices so they do not add latency to every general query.
 
 Race-to-N previously waited for twice the requested result count of any fetched
 page, adjusted by a pool-size heuristic. Fast off-topic pages could satisfy it

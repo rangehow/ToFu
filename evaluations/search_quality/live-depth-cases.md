@@ -34,17 +34,18 @@ so engine failure health survives between cases. Each row is one case;
 
 | Case | Question area | Wall ms | Sources | Coverage | Named facts present |
 |---|---|---:|---:|---|---|
-| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 21,177 | 15 | 10/10 | 2/2 |
-| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 14,576 | 7 | 9/9 | 2/2 |
-| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 9,262 | 7 | 1/9 | 2/2 |
-| `hko-typhoon` | Hong Kong Observatory signal names/directions | 7,895 | 6 | 15/19 | 2/2 |
-| `eu-data-act` | EU Data Act Article 50 dates | 17,069 | 36 | 8/8 | 2/2 |
-| `databricks-university` | Databricks university recruiting audiences | 13,825 | 6 | 6/6 | 2/2 |
+| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 28,405 | 15 | 10/10 | 2/2 |
+| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 15,828 | 7 | 9/9 | 2/2 |
+| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 17,287 | 6 | 2/9 | 2/2 |
+| `hko-typhoon` | Hong Kong Observatory signal names/directions | 16,321 | 6 | 14/19 | 2/2 |
+| `eu-data-act` | EU Data Act Article 50 dates | 10,397 | 40 | 8/8 | 2/2 |
+| `databricks-university` | Databricks university recruiting audiences | 12,476 | 5 | 6/6 | 2/2 |
 
 The first case is cold and pays the full engine wave; later cases stop waiting
 for recently failed engines after another engine returns a nonempty result. The
 previous six-case run with a fresh host per case took 230 s in total; this run
-took 84 s. The cases were not identical in engine state, so this is a delivery
+took 101 s. The Data Act case quoted 34 official ELI passages and 6 additional
+pages. The cases were not identical in engine state, so this is a delivery
 measurement, not a controlled latency benchmark.
 
 The facts were checked as literal text in the delivered dossier. For example,
@@ -80,7 +81,9 @@ entailment, and this run does not grade a model's final answer.
   remembers per-engine failure health for 120 s. An engine that failed recently
   still runs as a probe, but the wave stops waiting for it once another engine
   has returned a nonempty result. Later cases in the shared-host run took roughly
-  8-17 s instead of 22-49 s. The first cold case still pays the full wave.
+  10-17 s instead of 22-49 s. The first cold case still pays the full wave.
+  Wikipedia also joins the default keyless engines; Hacker News and Stack
+  Overflow remain explicit choices.
 
 ## Limits
 

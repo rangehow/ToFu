@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-use crate::fees::{FeeBook, FeeSchedule};
+use crate::fees::{AssetKind, FeeBook, FeeSchedule};
 use crate::market::{Bar, MarketHistory};
 use crate::replay::{Decision, Replay, ReplayConfig};
 use crate::session::{
@@ -27,6 +27,8 @@ struct Scenario {
     zero_cost: bool,
     #[serde(default)]
     fee_schedules: Vec<FeeSchedule>,
+    #[serde(default)]
+    listed_asset_types: BTreeMap<String, AssetKind>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +113,7 @@ pub fn run_controlled(
         decisions,
         zero_cost,
         fee_schedules,
+        listed_asset_types,
     } = serde_json::from_slice(bytes)
         .map_err(|error| ScenarioFailure::Invalid(format!("Invalid scenario JSON: {error}")))?;
     let run_id = Uuid::parse_str(&run_id)
@@ -128,6 +131,17 @@ pub fn run_controlled(
             ))
         }
     };
+    if !listed_asset_types.is_empty() {
+        let symbols: BTreeSet<_> = bars.iter().map(|bar| bar.symbol.as_str()).collect();
+        if listed_asset_types
+            .keys()
+            .any(|symbol| !symbols.contains(symbol.as_str()))
+        {
+            return Err(ScenarioFailure::Invalid(
+                "An instrument fee class has no matching bars".into(),
+            ));
+        }
+    }
     let history =
         MarketHistory::new(bars).map_err(|error| ScenarioFailure::Invalid(error.to_string()))?;
     Replay::new(&history, config.clone())
@@ -161,6 +175,16 @@ pub fn run_controlled(
             return Err(ScenarioFailure::Invalid(
                 "Scenario repeats a fee schedule for the same symbol".into(),
             ));
+        }
+    }
+    for (symbol, kind) in listed_asset_types {
+        let schedule = schedules
+            .entry(symbol.clone())
+            .or_insert_with(|| FeeSchedule::historical_default_for_kind(&symbol, kind));
+        if schedule.asset_type != kind {
+            return Err(ScenarioFailure::Invalid(format!(
+                "Fee class does not match the listed instrument {symbol}"
+            )));
         }
     }
     for schedule in schedules.values().cloned() {

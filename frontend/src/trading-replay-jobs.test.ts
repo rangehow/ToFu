@@ -10,12 +10,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('submits a scenario of its own, restores its URL and cancels only that run', async () => {
+it.each([
+  ['archive', {archive_symbols: ['600519']}],
+  ['provider', {provider_assets: [{market: 'SH', code: '600519'}]}],
+])('submits a %s scenario, restores its URL and cancels only that run', async (_source, market) => {
   window.history.replaceState(null, '', '/proxy/15000/trading.html');
   const markup = new DOMParser().parseFromString(shell, 'text/html');
   document.body.replaceChildren(...markup.body.childNodes);
   const run = '00000000-0000-0000-0000-000000000007';
-  const scenario = {run_id: run, config: {start_date: '2024-01-05', end_date: '2024-01-09'}, archive_symbols: ['600519']};
+  const scenario = {run_id: run, config: {start_date: '2024-01-05', end_date: '2024-01-09'}, ...market};
   const requests: string[] = [];
   const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
     requests.push(String(path));

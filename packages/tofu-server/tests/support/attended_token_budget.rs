@@ -217,7 +217,6 @@ fn verify(
             .unwrap(),
     };
     let successor_id = successor["attempt"]["attemptId"].as_str().unwrap();
-    let successor_task = successor["attempt"]["taskId"].as_str().unwrap();
     let successor_config = read_attempt(&client, 1, successor_id, true).unwrap();
     assert_eq!(
         successor_config["config"]["_resumeSource"]["attemptId"],
@@ -227,7 +226,7 @@ fn verify(
         successor_config["config"]["executionLimits"].is_null(),
         "{successor_config}"
     );
-    dispatch_attempt_worker(
+    let dispatched = dispatch_attempt_worker(
         &client,
         1,
         successor_id,
@@ -235,6 +234,8 @@ fn verify(
         "dispatch-unbounded-token-successor",
     )
     .unwrap();
+    let successor_task = dispatched["job"]["taskId"].as_str().unwrap();
+    assert_eq!(dispatched["attempt"]["taskId"], successor_task);
     let successor_limit = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     loop {
         let saved = read_attempt(&client, 1, successor_id, false).unwrap();

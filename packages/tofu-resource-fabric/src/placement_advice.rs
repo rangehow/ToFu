@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 pub fn schema() -> Value {
     let mut workspace_move = WorkspaceMoveSelection::schema(
-        "Check a move and its execution prerequisites. Omit destination_node to find a different node that meets all required runtimes and services. The automatic search accepts workspace, alias and workspace_exec. Use workspace_move.review_request to open the move review.",
+        "Check a move and its execution prerequisites. Omit destination_node to find a different node that meets all required runtimes and services. The automatic search accepts workspace, alias and workspace_exec. If workspace_move.state is network_approval_required, review the destination's service access and repeat the same placement request after approval. Use workspace_move.review_request when present to open the move review.",
     );
     workspace_move["required"] = json!(["workspace"]);
     json!({

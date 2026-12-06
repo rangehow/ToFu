@@ -1346,9 +1346,17 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let (mut child, loopback, path) = web_forward.take().unwrap();
         assert_eq!(read_forwarded_web(loopback, &path).await, (404, Vec::new()));
         child.kill().await.unwrap();
+        let mut revoked_input = named_inputs.clone();
+        revoked_input["execute"] = true.into();
+        let revoked = workspace_placement(&directory.0, revoked_input).await.unwrap();
+        let reviews = revoked["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["target"], url);
+        assert_eq!(reviews[0]["consumer"], "file-replacement");
+        assert!(revoked["execution"].get("run_command").is_none());
         let refused = workspace_command(&directory.0, &named_inputs, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None, service_reviews }
-            if detail.contains("is not approved for commands") && service_reviews.is_empty()));
+        assert!(matches!(&refused, WorkspaceExecReply::Refused { approval: None, service_reviews, .. }
+            if service_reviews.len() == 1 && service_reviews[0].advice() == reviews[0]), "{refused:?}");
         assert!(!replacement_root.join("unexpected-execution").exists());
     }
     if follows_delegation {

@@ -33,7 +33,8 @@ journal acknowledgment and records verified absence in the prepared
 intent. The existing descriptor boundary publishes the staged inode with
 an exclusive link. An intervening entry causes a conflict. The completed
 journal records explicit creation and the Turn displays the existing
-structured file receipt. Creation receipts keep file removal unavailable
+structured file receipt. The live fixture records 795 bytes for one created
+file with no previous image. Creation receipts keep file removal unavailable
 until the specific inverse has an anchored authority.
 
 An undo command first records its owner, tenant, Turn, Attempt, workspace,

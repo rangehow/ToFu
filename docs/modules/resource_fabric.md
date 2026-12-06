@@ -1571,6 +1571,11 @@ Commands still use the dependencies in their own request. Saving an
 address creates no grant. A change to the saved requirements invalidates
 a handoff from an older migration preflight.
 
+The paired TCP fixture stores 75 compact JSON bytes of dependency data
+inside its existing workspace registration. A move review pins the same
+profile in its existing change record. Clearing the profile removes that
+field from the workspace configuration.
+
 **Alternatives considered.** Remembering the last command could adopt
 incidental or untrusted values. Overwriting explicit request fields
 would change the scope of a one-off task. Saving the owner-reviewed

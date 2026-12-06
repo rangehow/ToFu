@@ -421,6 +421,9 @@ fn list_rows(
     payload: &Map<String, Value>,
     limit_max: u64,
 ) -> io::Result<Vec<u8>> {
+    let projection =
+        tofu_contracts::trading_sim_read::Archive::requested(namespace, "list", payload)
+            .map_err(invalid_input)?;
     let limit = match payload.get("limit") {
         None if limit_max >= 100 => 100_usize,
         None => return Err(invalid_input("plugin list limit is invalid")),
@@ -520,10 +523,11 @@ fn list_rows(
             PLUGIN_ROW_DOCUMENT_NAMESPACE,
             crate::generated_tofudb_ir::MAX_PLUGIN_ROW_DOCUMENT_BYTES + ENVELOPE_OVERHEAD_BYTES,
         )?;
-        let document = serde_json::from_slice::<Value>(&value_json)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .ok_or_else(|| invalid_data("plugin row document is malformed"))?;
+        let Value::Object(mut document) = serde_json::from_slice(&value_json)
+            .map_err(|_| invalid_data("plugin row document is malformed"))?
+        else {
+            return Err(invalid_data("plugin row document is malformed"));
+        };
         if !key_prefix.is_empty() {
             let key = key_string(document.get(primary_key)).unwrap_or_default();
             if !key.starts_with(&key_prefix) {
@@ -533,6 +537,9 @@ fn list_rows(
         if filters.iter().all(|(field, value)| {
             crate::plugin::python_value_eq(document.get(field).unwrap_or(&Value::Null), value)
         }) {
+            if let Some(projection) = projection {
+                projection.project(&mut document).map_err(invalid_data)?;
+            }
             result.push(Value::Object(json_map(&[
                 ("document", Value::Object(document)),
                 ("version", Value::from(version)),

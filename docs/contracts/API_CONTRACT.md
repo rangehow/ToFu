@@ -23,6 +23,17 @@ The generated route policy requires `tasks`. The handler checks the
 selected storage authority. It returns the retained status or the accepted
 day receipt through the standard v4 envelope.
 
+The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
+`/api/v4/trading/sim/session/{session_id}` and
+`/api/v4/trading/sim/journal/{session_id}`. These reads use the same
+owner, tenant, `tasks` and `agents:trading` checks.
+The list and journal default to 20 and 100 rows respectively and use the
+trading storage page size as the request limit. Filtering the journal by
+`type` returns matching entries in ascending simulated date and numeric ID
+order. Unfiltered entries are newest first. A missing session returns 404.
+The storage authorities omit reports and decision text from index pages.
+The route verifies and reads the chosen rows by canonical key.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore

@@ -62,13 +62,26 @@ pub fn decode_published_png(
     decoder.set_limits(png::Limits { bytes: usize::MAX });
     let mut png = decoder.read_info().map_err(|_| unavailable())?;
     let info = png.info();
-    if info.animation_control.is_some()
-        || metadata["width"].as_u64() != Some(u64::from(info.width))
+    if metadata["width"].as_u64() != Some(u64::from(info.width))
         || metadata["height"].as_u64() != Some(u64::from(info.height))
     {
         return Err(unavailable());
     }
-    while png.next_row().map_err(|_| unavailable())?.is_some() {}
+    let frame_count = info.animation_control.map_or(1, |animation| {
+        // IDAT may be a separate default image preceding the declared animation frames.
+        animation.num_frames + u32::from(info.frame_control.is_none())
+    });
+    for frame in 0..frame_count {
+        if frame != 0 {
+            png.next_frame_info().map_err(|_| unavailable())?;
+        }
+        while png.next_row().map_err(|_| unavailable())?.is_some() {}
+    }
+    let last_frame = png.info().frame_control.map(|frame| frame.sequence_number);
     png.finish().map_err(|_| unavailable())?;
+    // A new frame control here would indicate undeclared animation frames.
+    if png.info().frame_control.map(|frame| frame.sequence_number) != last_frame {
+        return Err(unavailable());
+    }
     Ok(PublishedPng { bytes, sha256 })
 }

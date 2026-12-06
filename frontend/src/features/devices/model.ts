@@ -584,7 +584,7 @@ export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { gra
 export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
   { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_public_page_from_site' | 'share_named_service' }>
   | ServiceAccessReviewRequest
-  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page'; paired_nodes: true };
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: true };
 
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';

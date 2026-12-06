@@ -1105,6 +1105,28 @@ recorded denial on the consumer remains a refusal.
 would create repeated reviews while a provider is offline. Proposing a whole
 site from an individual page query would enlarge the scope of that request.
 
+
+**Problem.** A paired command can require several pages from an origin
+already shared with Home. Independent page approvals make operators
+repeat the same scope decision as the command starts reading new paths.
+
+**Decision.** Placement and command refusal group two or more distinct
+requested pages when their missing audience can be inherited from the
+same Home-only site. The owner selects either the requested pages or
+the entire site in the conversation. The first choice follows the existing
+exact-page previews. The second uses `set_public_web_audience` on that
+canonical origin, retaining the site's existing provider policy and
+applying to current and future paired nodes. Both choices can join the
+other command prerequisites under one configuration revision. The scope
+choice creates no rows and sends no probes. Selecting the entire site
+updates its existing audience and uses one existing review receipt.
+A single requested page, separate origins, and a consumer denial use
+the existing per-page placement rules.
+
+**Alternatives considered.** Expanding the site automatically would make
+a request for two pages grant every path. Repeating the choice for each
+page would make the owner express an origin-wide decision several times.
+
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named HTTP or TCP service has an eligible route for the selected command node.

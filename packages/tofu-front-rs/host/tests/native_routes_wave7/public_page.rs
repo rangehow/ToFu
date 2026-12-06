@@ -1286,6 +1286,50 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(plan["execution"]["run_command"]["services"], plan_input["services"]);
         fixture_change(address, &admin, json!({"operation":"set_public_web_audience",
             "scope":"site", "endpoint":site, "paired_nodes":false})).await;
+        plan_input["services"]["OTHER_URL"] = json!(other_page);
+        let pending_site = workspace_placement(&directory.0, plan_input.clone()).await.unwrap();
+        let pending_reviews = pending_site["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(pending_reviews.len(), 2);
+        let choice = pending_reviews.iter().find(|item| item["reason"] == "site_access_choice_required").unwrap();
+        let other_review = pending_reviews.iter().find(|item| item["target"] == other_page).unwrap();
+        assert_eq!(choice["reason"], "site_access_choice_required");
+        assert_eq!(choice["target"], site);
+        assert_eq!(choice["consumer"], "file-provider");
+        let page_requests = choice["review_choices"]["pages"].as_array().unwrap();
+        assert_eq!(page_requests.len(), 2);
+        for endpoint in [public_file, another_shared_page.as_str()] {
+            assert!(page_requests.iter().any(|request| request == &json!({
+                "operation":"share_public_page_from_site", "endpoint":endpoint, "follow_delegated_providers":true,
+            })));
+        }
+        let site_request = &choice["review_choices"]["site"];
+        assert_eq!(site_request, &json!({
+            "operation":"set_public_web_audience", "scope":"site", "endpoint":site, "paired_nodes":true,
+        }));
+        assert!(pending_site["execution"].get("run_command").is_none());
+        let refused = workspace_command(&directory.0, &plan_input, "touch unapproved-site-ran").await;
+        let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused
+            else { panic!("The command entered before the owner chose a scope."); };
+        let refusal = tofu_resource_fabric::workspace_execution::CommandServiceReviews(service_reviews).refusal();
+        assert_eq!(refusal["service_reviews"], *pending_reviews);
+        assert!(!provider_root.join("unapproved-site-ran").exists());
+
+        let ready_site = json!({"operation":"approve_command_access","changes":[
+            site_request, other_review["review_request"],
+        ]});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, ready_site.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["changes"][0]["preview"]["intent"], *site_request);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, approval).await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["revision"].as_i64(), draft["data"]["base_revision"].as_i64().map(|rev| rev + 1));
+        let now_runnable = workspace_placement(&directory.0, plan_input).await.unwrap();
+        assert!(now_runnable["execution"]["run_command"].is_object());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":other_page})).await;
+        fixture_change(address, &admin, json!({"operation":"set_public_web_audience",
+            "scope":"site", "endpoint":site, "paired_nodes":false})).await;
         let mut exact_input = inputs.clone();
         exact_input["execute"] = true.into();
         let exact_plan = workspace_placement(&directory.0, exact_input.clone()).await.unwrap();

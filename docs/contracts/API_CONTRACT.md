@@ -41,7 +41,9 @@ individually and the final receipt remains readable through the same command.
 
 GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
 jobs from compact storage metadata in descending creation order. A suspended
-job appears as queued. The individual job route owns cancellation state.
+job appears as queued. The individual job route owns cancellation state. Inspecting a
+cancelled job also reports whether its retained replay can be opened. The
+cancellation reply remains available independently of that report lookup.
 When submitting a replay, an explicit null market source means the same
 thing as omitting that field. The other source must supply an array.
 

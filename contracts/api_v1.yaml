@@ -97805,6 +97805,9 @@ components:
         run_id: { type: string, format: uuid }
         status: { type: string, enum: [queued, running, complete, failed, cancelled] }
         cancel_requested: { type: boolean }
+        report_available:
+          type: boolean
+          description: A terminal replay record exists for this cancelled job. Returned when inspecting a cancelled job.
     TradingReplayScenario:
       type: object
       additionalProperties: false

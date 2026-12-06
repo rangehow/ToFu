@@ -222,6 +222,9 @@ mod password_session;
 #[cfg(unix)]
 #[path = "support/antigravity_status.rs"]
 mod antigravity_status;
+#[cfg(unix)]
+#[path = "support/legacy_subscription_directory.rs"]
+mod legacy_subscription_directory;
 #[path = "support/antigravity_conversation.rs"]
 mod antigravity_conversation;
 #[cfg(unix)]

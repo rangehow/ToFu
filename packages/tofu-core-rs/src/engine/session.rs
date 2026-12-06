@@ -111,6 +111,8 @@ pub struct RuntimeOptions<'a> {
     /// Speculatively execute safe `EffectClass::ReadOnly` tool calls on OS
     /// threads while the provider response is still streaming (attempt == 0).
     pub enable_streaming_tool_exec: bool,
+    /// Reject provider tool output before announcing or starting any call.
+    pub planner_text_only: bool,
     /// Emit contracted `round_usage` events after each accepted round.
     pub emit_round_usage: bool,
     /// Optional human-approval gate checked before mutating tool entry.
@@ -575,7 +577,7 @@ impl Loop<'_> {
                 .begin_request(in_refused_tool_loop)
                 .to_string();
             let mut request = ProviderRequest {
-                allow_tools: true,
+                allow_tools: !self.runtime.planner_text_only,
                 model,
                 messages: self.trace.messages.clone(),
                 round,
@@ -600,7 +602,8 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let enable_spec = self.runtime.enable_streaming_tool_exec
+            let planner_text_only = self.runtime.planner_text_only;
+            let enable_spec = !planner_text_only && self.runtime.enable_streaming_tool_exec
                 && attempt == 0
                 && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
@@ -631,6 +634,10 @@ impl Loop<'_> {
                             }
                         }
                         StreamItem::ToolCall(call) => {
+                            if planner_text_only {
+                                announced.push(call);
+                                return;
+                            }
                             // A round's first attempt announces each call as it
                             // streams, durably, before the stream ends.
                             if attempt == 0 {
@@ -719,6 +726,21 @@ impl Loop<'_> {
                     }
                 }
                 return RoundEnd::Stopped { partial: streamed };
+            }
+            if planner_text_only && (!announced.is_empty() || matches!(
+                &outcome,
+                ProviderOutcome::Completed { tool_calls, finish_reason, .. }
+                    if !tool_calls.is_empty() || finish_reason == "tool_calls"
+            )) {
+                if let ProviderOutcome::Completed { usage, .. } = &outcome {
+                    self.record_reply_usage(round, &request.model, usage);
+                }
+                self.reset_live_text(round, &streamed);
+                return RoundEnd::Failed {
+                    finish_reason: "error".into(),
+                    kind: "planning_tool_call".into(),
+                    detail: "Plan Mode admits text responses only".into(),
+                };
             }
             let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
             if let ProviderOutcome::Dropped { detail, .. } = outcome {

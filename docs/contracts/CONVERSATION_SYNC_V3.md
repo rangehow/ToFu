@@ -1878,6 +1878,12 @@ use the durable `planner` actor; an explicit compatible sidecar remains readable
 for imports and retries. Its `planId` is a content hash, and consumers never
 rediscover it from rendered HTML or a message index.
 
+Managed chat admits Plan Mode as a text-only planner Turn on the same owner
+and model route. The model request has an empty tool catalog. An unsolicited
+tool response fails the Turn before tool announcement or entry. Normal
+completion with a complete plan block stores the proposal for explicit
+acceptance.
+
 `planExecution` is server-authored. Ordinary create/attempt/settled inputs
 cannot mint it, and a generic turn update may only preserve the exact sidecar
 already stored by the server. Settled imports may carry a self-consistent

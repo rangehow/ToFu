@@ -805,6 +805,7 @@ mod signals {
 /// composed host can bind the same projection to `StorageV2DurableStore`
 /// instead of growing a second projection implementation.
 pub struct LiveProjection {
+    planner: bool,
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
     state: Mutex<ProjectionAccumulator>,
@@ -827,6 +828,7 @@ impl LiveProjection {
         initial_tool_rounds: Vec<Value>,
     ) -> Self {
         Self {
+            planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
             state: Mutex::new(ProjectionAccumulator {
@@ -841,6 +843,11 @@ impl LiveProjection {
 }
 
 impl LiveProjection {
+    fn with_planner(mut self, planner: bool) -> Self {
+        self.planner = planner;
+        self
+    }
+
     fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -973,6 +980,13 @@ impl StorageProjection for LiveProjection {
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
+            if self.planner && status == "completed" && finish_reason == "stop" {
+                if let Some(plan) = tofu_core_lib::turn_contracts::proposed_plan_document(
+                    None, true, projection.get("content"),
+                ) {
+                    projection.insert("proposedPlan".into(), plan);
+                }
+            }
             settlement_map.insert("finishReason".into(), finish_reason);
             if summary["usageComplete"] == false {
                 projection.insert("usageComplete".into(), Value::Bool(false));
@@ -2967,6 +2981,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    let planner = attempt_config.get("planMode") == Some(&Value::Bool(true));
     let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
@@ -3007,7 +3022,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !restricted_project && !deadline_notice
+    let conversation_input_allowed = !planner && !restricted_project && !deadline_notice
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
         && ctx.client.backend() == StorageBackend::Sqlite
@@ -3223,7 +3238,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = (!restricted_project)
+    let browser = (!planner && !restricted_project)
         .then(|| {
             super::tools::browser::BrowserTools::for_turn(
                 &ctx.browser,
@@ -3283,6 +3298,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             specs.retain(|spec| limit > 0 && spec["function"]["name"].as_str()
                 .is_some_and(super::session::attended_tool_budget::advertises));
         }
+    }
+    if planner {
+        attempt_config.remove("tools");
     }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
@@ -3466,7 +3484,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
-        (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
+        (None, None) if planner || consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
         (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
@@ -3551,6 +3569,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         enable_tool_input_repair: true,
         tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
         enable_streaming_tool_exec,
+        planner_text_only: planner,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
     };
@@ -3679,6 +3698,16 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(mut messages) => {
+                        if planner {
+                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            messages.insert(end, Message::text(Role::System, concat!(
+                                "Draft a plan using the supplied conversation context. ",
+                                "Only text is available. Do not call tools or perform the work. ",
+                                "When the plan is ready, finish with one complete <proposed_plan> block ",
+                                "containing the summary, key changes, test plan, and open questions. ",
+                                "The user accepts and starts execution in a separate action."
+                            )));
+                        }
                         if let Some(material) = automation_skill_material {
                             let end = messages.iter().take_while(|message| message.role == Role::System).count();
                             messages.insert(end, material);
@@ -3689,7 +3718,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             String::new(),
                             String::new(),
                             Vec::new(),
-                        ));
+                        ).with_planner(planner && turn["actor"] == "planner" && turn["kind"] == "plan"));
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
                             identity.clone(),

@@ -65,6 +65,7 @@ pub struct ToolDescriptor {
 /// Unknown tools default fail-closed to `EffectClass::Mutating`.
 pub fn effect_class_for_tool(name: &str) -> EffectClass {
     match name {
+        super::file_effect_inspection::NAME => EffectClass::ReadOnly,
         // Filesystem & search read-only
         "read_file"
         | "read_files"
@@ -142,6 +143,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
 /// Resolve the dispatch route for any registered ToFu tool name.
 pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
     match name {
+        super::file_effect_inspection::NAME => Some(ToolRoute::Storage),
         // ── Native filesystem, search, shell, patch, git ──────────────────────
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"

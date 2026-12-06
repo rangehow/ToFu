@@ -176,6 +176,28 @@ fn tofudb_managed_file_effect_reports_known_unpublished_creation() {
     verify(false, Confirmation::InspectUnpublished);
 }
 
+#[test]
+fn sqlite_model_inspects_committed_file_publication() {
+    verify(true, Confirmation::ModelInspectCommitted);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_model_inspects_committed_file_publication() {
+    verify(false, Confirmation::ModelInspectCommitted);
+}
+
+#[test]
+fn sqlite_model_inspects_known_unpublished_file_creation() {
+    verify(true, Confirmation::ModelInspectUnpublished);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_model_inspects_known_unpublished_file_creation() {
+    verify(false, Confirmation::ModelInspectUnpublished);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -193,6 +215,8 @@ enum Confirmation {
     CreateCancelled,
     InspectCommitted,
     InspectUnpublished,
+    ModelInspectCommitted,
+    ModelInspectUnpublished,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -210,11 +234,14 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             | Confirmation::CreateConflict
             | Confirmation::CreatePreparedConflict
             | Confirmation::InspectUnpublished
+            | Confirmation::ModelInspectUnpublished
             | Confirmation::CreateCancelled
     );
     let prepared_conflict = matches!(
         confirmation,
-        Confirmation::CreatePreparedConflict | Confirmation::InspectUnpublished
+        Confirmation::CreatePreparedConflict
+            | Confirmation::InspectUnpublished
+            | Confirmation::ModelInspectUnpublished
     );
     let create_conflict = confirmation == Confirmation::CreateConflict || prepared_conflict;
     let root = scratch("managed-file-write-history");
@@ -291,6 +318,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let mut server = start_api(legacy);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let model_inspector = matches!(
+        confirmation,
+        Confirmation::ModelInspectCommitted | Confirmation::ModelInspectUnpublished
+    )
+    .then(|| listener.try_clone().unwrap());
     let (proceed, started) = mpsc::channel();
     let (reported, result) = mpsc::channel();
     let provider = thread::spawn(move || {
@@ -569,6 +601,33 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                     b"concurrent synthetic file\n"
                 );
             }
+            if let Some(listener) = model_inspector {
+                let expected = inspect_file_effect(&server, token, conversation, turn_id, &change);
+                assert_eq!(expected["outcome"], "file_not_published", "{expected}");
+                let evidence = intents.join(format!("{change}.unpublished"));
+                let before = std::fs::read(&evidence).unwrap();
+                verify_model_file_effect(
+                    listener,
+                    &server,
+                    token,
+                    conversation,
+                    turn_id,
+                    &change,
+                    Some(expected),
+                    &client,
+                    &mut resident,
+                    &log,
+                );
+                assert_eq!(std::fs::read(evidence).unwrap(), before);
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    b"concurrent synthetic file\n"
+                );
+                assert_eq!(
+                    read_turn_record(&client, 1, conversation, turn_id).unwrap(),
+                    turn
+                );
+            }
             let root_identity = std::fs::metadata(&workspace).unwrap();
             let later = tofu_project::file_write_journal::Replacement {
                 change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -650,6 +709,46 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if let Some(listener) = model_inspector {
+        let change = prepared["changeId"].as_str().unwrap();
+        let expected = inspect_file_effect(&server, token, conversation, turn_id, change);
+        assert_eq!(expected["outcome"], "file_published", "{expected}");
+        let evidence = records[0].path();
+        let before = std::fs::read(&evidence).unwrap();
+        verify_model_file_effect(
+            listener.try_clone().unwrap(),
+            &server,
+            token,
+            conversation,
+            turn_id,
+            change,
+            Some(expected),
+            &client,
+            &mut resident,
+            &log,
+        );
+        verify_model_file_effect(
+            listener,
+            &server,
+            token,
+            "other-managed-inspection-conversation",
+            turn_id,
+            change,
+            None,
+            &client,
+            &mut resident,
+            &log,
+        );
+        assert_eq!(std::fs::read(evidence).unwrap(), before);
+        assert_eq!(
+            std::fs::read(workspace.join("synthetic-notes.txt")).unwrap(),
+            b"updated fixture line\n"
+        );
+        assert_eq!(
+            read_turn_record(&client, 1, conversation, turn_id).unwrap(),
+            turn
+        );
+    }
     if confirmation == Confirmation::InspectCommitted {
         let change = prepared["changeId"].as_str().unwrap();
         let read = |server: &RunningServer| {
@@ -1228,4 +1327,119 @@ fn inspect_file_effect(
         .to_ascii_lowercase()
         .contains("cache-control: private, no-store"));
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_model_file_effect(
+    listener: TcpListener,
+    server: &RunningServer,
+    token: &str,
+    conversation: &str,
+    source_turn: &str,
+    operation: &str,
+    expected: Option<Value>,
+    client: &tofu_storage_client::StorageV2Client,
+    resident: &mut RunningServer,
+    log: &Path,
+) {
+    let normal = json!({"operation_id":operation,"turn_id":source_turn});
+    let default_turn = json!({"operation_id":operation});
+    let with_path =
+        json!({"operation_id":operation,"turn_id":source_turn,"path":"outside-probe.txt"});
+    let provider = thread::spawn(move || {
+        let receive = || {
+            let (wire, _) = listener.accept().unwrap();
+            wire.set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT))
+                .unwrap();
+            let mut wire = BufReader::new(wire);
+            let request = read_request(&mut wire);
+            (wire, request)
+        };
+        let (mut wire, request) = receive();
+        let schema = request["tools"].as_array().and_then(|tools| {
+            tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == "inspect_tool_effect")
+                .cloned()
+        });
+        if schema.is_none() {
+            send(
+                &mut wire,
+                json!({"content":"The inspection tool is unavailable."}),
+                "stop",
+            );
+            return (None, Value::Null);
+        }
+        let calls = [
+            ("inspect-exact", normal),
+            ("inspect-path", with_path),
+            ("inspect-current", default_turn),
+        ];
+        let tool_calls = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, arguments))| {
+                json!({"index":index,"id":id,"type":"function","function":{
+                    "name":"inspect_tool_effect","arguments":arguments.to_string(),
+                }})
+            })
+            .collect::<Vec<_>>();
+        send(&mut wire, json!({"tool_calls":tool_calls}), "tool_calls");
+        let (mut wire, returned) = receive();
+        send(
+            &mut wire,
+            json!({"content":"File publication evidence checked."}),
+            "stop",
+        );
+        (schema, returned)
+    });
+    let request = json!({
+        "commandId":format!("inspect-file-publication-{conversation}"),
+        "message":"Check the prior file publication evidence.",
+        "conversation":{"allowCreate":true,"title":"Inspect file effect"},
+        "config":{"model":"fixture"},
+    });
+    let response = request_with_body(
+        server.address,
+        "POST",
+        &format!("/api/v4/conversations/{conversation}/turns"),
+        Some(token),
+        &request.to_string(),
+    );
+    let accepted = json_response(&response, 200);
+    let attempt = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    wait_for_resident_attempt(client, attempt, resident, log);
+    let (schema, returned) = provider.join().unwrap();
+    let schema = schema.expect("registered inspect_tool_effect on an ordinary managed Turn");
+    let parameters = &schema["function"]["parameters"];
+    assert_eq!(parameters["required"], json!(["operation_id"]));
+    assert_eq!(parameters["additionalProperties"], false);
+    assert_eq!(
+        parameters["properties"]["operation_id"]["pattern"],
+        "^[a-f0-9]{32}$"
+    );
+    assert!(parameters["properties"]["path"].is_null());
+    let response = |id| {
+        returned["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+            .unwrap_or_else(|| panic!("Missing result for {id}: {returned}"))["content"]
+            .as_str()
+            .unwrap()
+    };
+    let actual = response("inspect-exact");
+    if let Some(expected) = expected {
+        assert_eq!(serde_json::from_str::<Value>(actual).unwrap(), expected);
+    } else {
+        assert!(actual.contains("Tool occurrence not found"), "{actual}");
+        assert!(!actual.contains("file_published"), "{actual}");
+    }
+    let default = response("inspect-current");
+    assert!(default.contains("Tool occurrence not found"), "{default}");
+    let malformed = response("inspect-path");
+    assert!(malformed.contains("path"), "{malformed}");
+    assert!(!malformed.contains("file_published"), "{malformed}");
+    assert!(!malformed.contains("file_not_published"), "{malformed}");
 }

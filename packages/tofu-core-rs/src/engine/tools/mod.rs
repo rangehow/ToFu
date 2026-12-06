@@ -20,6 +20,7 @@ pub mod browser;
 pub mod command;
 #[cfg(unix)]
 pub(in crate::engine) mod managed_file_write;
+pub(in crate::engine) mod file_effect_inspection;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_records;
@@ -1021,6 +1022,15 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                #[cfg(unix)]
+                file_effect_inspection::NAME => match &self.managed_file_write {
+                    Some(binding) => self.run_storage_tool(call, |context| {
+                        file_effect_inspection::run(context, binding, &args, cancel)
+                    }),
+                    None => ToolRun::RefusedBeforeEntry {
+                        reason: "File publication inspection requires an owned managed conversation Turn".into(),
+                    },
+                },
                 "produce_research" => match self.research_discovery_model.as_deref() {
                     Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, &args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "Research discovery requires a resident owner-scoped Turn".into() },

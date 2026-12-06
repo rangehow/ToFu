@@ -41,6 +41,43 @@ impl WorkspaceBinding {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceRequirements {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub runtimes: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub services: std::collections::BTreeMap<String, String>,
+}
+
+impl WorkspaceRequirements {
+    pub fn is_empty(&self) -> bool {
+        self.runtimes.is_empty() && self.services.is_empty()
+    }
+
+    pub fn command_services(&self) -> Result<crate::command_services::CommandServices> {
+        crate::command_services::CommandServices::from_tool(Some(&serde_json::json!(self.services)))
+            .map_err(|error| FabricError::invalid(error.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for runtime in &self.runtimes {
+            crate::ids::validate_alias(runtime).map_err(|_| FabricError::invalid(
+                format!("Use a runtime identifier such as git or cargo instead of {runtime:?}."),
+            ))?;
+        }
+        self.command_services()?;
+        Ok(())
+    }
+
+    pub fn schema() -> serde_json::Value {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/distributed_workspace_v1.schema.json"
+        )).expect("distributed workspace contract");
+        contract["$defs"]["requirements"].clone()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DistributedWorkspace {
@@ -49,6 +86,8 @@ pub struct DistributedWorkspace {
     pub bindings: Vec<WorkspaceBinding>,
     #[serde(default)]
     pub default_policy: PlacementMode,
+    #[serde(default, skip_serializing_if = "WorkspaceRequirements::is_empty")]
+    pub requirements: WorkspaceRequirements,
 }
 
 impl DistributedWorkspace {
@@ -59,6 +98,7 @@ impl DistributedWorkspace {
                 format!("workspace {} name must be 1..=128 bytes", self.id),
             ));
         }
+        self.requirements.validate()?;
         if self.bindings.is_empty() {
             return Err(FabricError::new(
                 codes::INVALID,
@@ -218,6 +258,41 @@ pub struct WorkspaceSelector {
     pub path: Option<String>,
 }
 
+pub(crate) fn workspace_by_reference<'a>(
+    reference: &str, workspaces: &'a [DistributedWorkspace],
+) -> Result<&'a DistributedWorkspace> {
+    let reference = reference.trim();
+    if reference.starts_with(WORKSPACE_URI_PREFIX) {
+        let (id, alias, relative) = parse_workspace_uri(reference)?;
+        if !relative.is_empty() {
+            return Err(FabricError::invalid("Choose the workspace binding root."));
+        }
+        return workspaces.iter()
+            .find(|workspace| workspace.id == id && workspace.binding_for_alias(&alias).is_some())
+            .ok_or_else(|| FabricError::new(codes::UNKNOWN_ALIAS, "Choose a registered workspace binding address."));
+    }
+    workspace_by_name_or_id(reference, workspaces)
+}
+
+fn workspace_by_name_or_id<'a>(
+    reference: &str, workspaces: &'a [DistributedWorkspace],
+) -> Result<&'a DistributedWorkspace> {
+    if let Some(workspace) = workspaces.iter().find(|workspace| workspace.id.as_str() == reference) {
+        return Ok(workspace);
+    }
+    let folded = reference.to_lowercase();
+    let mut matches = workspaces.iter().filter(|workspace| workspace.name.to_lowercase() == folded);
+    let workspace = matches.next().ok_or_else(|| {
+        FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
+    })?;
+    if let Some(second) = matches.next() {
+        return Err(FabricError::invalid(
+            "Several workspaces have that name. Choose its ID or binding address.",
+        ).with_reasons([workspace, second].into_iter().chain(matches).map(|workspace| workspace.id.to_string())));
+    }
+    Ok(workspace)
+}
+
 impl WorkspaceSelector {
     /// Select a stable binding without using or authorizing its physical path.
     pub fn resolve(
@@ -250,32 +325,7 @@ impl WorkspaceSelector {
             }
             return Ok(target);
         }
-        let workspace = if let Some(workspace) = workspaces
-            .iter()
-            .find(|workspace| workspace.id.as_str() == reference)
-        {
-            workspace
-        } else {
-            let folded = reference.to_lowercase();
-            let mut matches = workspaces
-                .iter()
-                .filter(|workspace| workspace.name.to_lowercase() == folded);
-            let workspace = matches.next().ok_or_else(|| {
-                FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
-            })?;
-            if let Some(second) = matches.next() {
-                return Err(FabricError::invalid(
-                    "Several workspaces have that name. Choose its ID or binding address.",
-                )
-                .with_reasons(
-                    [workspace, second]
-                        .into_iter()
-                        .chain(matches)
-                        .map(|workspace| workspace.id.to_string()),
-                ));
-            }
-            workspace
-        };
+        let workspace = workspace_by_name_or_id(reference, workspaces)?;
         let path = path.unwrap_or_default();
         let binding_path = if path.is_empty() {
             workspace

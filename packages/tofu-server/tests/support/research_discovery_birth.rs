@@ -39,6 +39,7 @@ enum SurveyFixture {
     MultiSynthesisSettlementFault,
     DirectMultiSynthesis,
     MapProbeFailure,
+    QueuedMapWithoutResident,
 }
 
 impl SurveyFixture {
@@ -53,7 +54,8 @@ impl SurveyFixture {
     }
 
     fn second_map(self) -> bool {
-        matches!(self, Self::SecondMap | Self::SecondMapMissingUsage | Self::SecondMapSettlementFault | Self::DirectMultiSynthesis | Self::MapProbeFailure)
+        matches!(self, Self::SecondMap | Self::SecondMapMissingUsage | Self::SecondMapSettlementFault
+            | Self::DirectMultiSynthesis | Self::MapProbeFailure | Self::QueuedMapWithoutResident)
     }
 
     fn synthesis(self) -> bool {
@@ -245,6 +247,17 @@ fn native_survey_reports_retryable_error_when_next_batch_probe_fails() {
     verify(false, Some(SurveyFixture::MapProbeFailure));
 }
 
+#[test]
+fn sqlite_survey_replays_the_durable_queued_batch_without_a_resident() {
+    verify(true, Some(SurveyFixture::QueuedMapWithoutResident));
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_survey_replays_the_durable_queued_batch_without_a_resident() {
+    verify(false, Some(SurveyFixture::QueuedMapWithoutResident));
+}
+
 fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let multi_synthesis = matches!(survey, Some(SurveyFixture::MultiSynthesis | SurveyFixture::MultiSynthesisMissingUsage
         | SurveyFixture::MultiSynthesisSettlementFault | SurveyFixture::DirectMultiSynthesis));
@@ -394,7 +407,8 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let (release_map, wait_for_intent) = mpsc::channel();
     let (release_followup, wait_for_followup_intent) = mpsc::channel();
     let synthesize = survey.is_some_and(SurveyFixture::synthesis);
-    let map_calls = if reduce {7} else if second_map {2} else {usize::from(survey.is_some())};
+    let queued_without_resident = matches!(survey, Some(SurveyFixture::QueuedMapWithoutResident));
+    let map_calls = if reduce {7} else if second_map && !queued_without_resident {2} else {usize::from(survey.is_some())};
     let mock = thread::spawn(move || {
                 let calls = 2 + map_calls + usize::from(synthesize || reduce) + usize::from(remaining_reduce) + usize::from(multi_synthesis);
         for call_index in 0..calls {
@@ -694,6 +708,38 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         }
         if reduce || synthesize || second_map {
             wait_for_survey_resume_ready(server.address, task);
+        }
+        if queued_without_resident {
+            use tofu_contracts::research_survey_map::Phase;
+
+            resident.child.kill().unwrap();
+            resident.child.wait().unwrap();
+            let phase = Phase::MapBatch(2);
+            let job_id = phase.job_id(1, task);
+            let queued_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+            let admission = json!({
+                "task_id":job_id,"user_id":1,"task_kind":phase.kind(),
+                "idempotency_key":job_id,"now_ms":queued_at,
+                "payload":{"researchTaskId":task,"surveyBatchOrdinal":2},
+            });
+            let receipt = command("worker_job.enqueue", admission, "queued-survey-batch").unwrap();
+            assert_eq!(receipt["created"], true, "{receipt}");
+            let job = json!({"task_id":job_id,"user_id":1});
+            assert_eq!(query("worker_job.get", job.clone())["status"], "queued");
+            assert!(!survey_resume_hint(server.address, task));
+            let replay = request_with_body(server.address, "POST", &route, None, "{}");
+            let replay = knowledge_batch_upload::json_response(&replay, 202);
+            assert_eq!(replay["data"], json!({
+                "task_id":task,"stage":"survey","survey_map":"queued","queued":true,"deduped":true,
+            }));
+            assert_eq!(query("worker_job.get", job), receipt["job"]);
+            assert_eq!(query("record.get", json!({"namespace":"research.runs.v1","key":key})), run);
+            assert_eq!(journal_rows(), rows);
+            assert_eq!(
+                mock.join().unwrap().accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            return;
         }
         if matches!(survey, SurveyFixture::MapProbeFailure) {
             let connector = TcpListener::bind("127.0.0.1:0").unwrap();

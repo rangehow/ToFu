@@ -67,6 +67,53 @@ export interface TradingReplayJob {
   cancel_requested: boolean;
 }
 
+interface TradingStrategyRecord {
+  id: string;
+  name: string;
+  type: string;
+  logic: string;
+  scenario: string;
+  status: string;
+  source: string;
+  created_at: string;
+}
+
+interface TradingStrategyPerformance {
+  win_rate: number | null;
+  avg_return: number | null;
+  best_return: number | null;
+  worst_return: number | null;
+  total_uses: number;
+  recent: Array<{return_pct: number | null; source: string; date: string}>;
+}
+
+interface TradingStrategyArchive {
+  strategies: TradingStrategyRecord[];
+  performance: Record<string, TradingStrategyPerformance>;
+  aggregate: {
+    total_strategies: number;
+    active_count: number;
+    with_performance_data: number;
+    avg_win_rate: number | null;
+  };
+  type_labels: Record<string, string>;
+}
+
+interface TradingCoverage {
+  source: 'retained_archive';
+  date_range: {start: string; end: string};
+  prices: Record<string, {count: number; first: string | null; last: string | null}>;
+  indices: Record<string, {count: number}>;
+  macro: Record<string, {count: number}>;
+  intel: {
+    total_items: number;
+    dates_covered: number;
+    total_days: number;
+    coverage_pct: number;
+    avg_items_per_day: number;
+  };
+}
+
 interface TradingSimIdentity {
   session_id: string;
   status: string;
@@ -169,6 +216,13 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     cancelReplay: (runId: string, signal?: AbortSignal) => request<TradingReplayJob>(
       `${_TRADING_BASE}/replay-jobs/${encodeURIComponent(runId)}/cancel`, {method: 'POST', parse: 'json', signal},
     ),
+    strategyArchive: (signal?: AbortSignal) => request<TradingStrategyArchive>(
+      `${_TRADING_BASE}/sim/strategies`, {method: 'GET', parse: 'json', signal},
+    ),
+    simulationCoverage: (symbols: string, start: string, end: string, signal?: AbortSignal) => {
+      const query = new URLSearchParams({symbols, start_date: start, end_date: end});
+      return request<TradingCoverage>(`${_TRADING_BASE}/sim/coverage?${query}`, {method: 'GET', parse: 'json', signal});
+    },
     simulationSessions: (signal?: AbortSignal) => request<{sessions: TradingSimSummary[]}>(
       `${_TRADING_BASE}/sim/sessions`, {method: 'GET', parse: 'json', signal},
     ),

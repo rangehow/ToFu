@@ -89,10 +89,12 @@ mod trading;
 mod trading_cash;
 mod trading_holdings;
 mod trading_holdings_write;
+mod trading_market_coverage;
 mod trading_nav_history;
 mod trading_replay_jobs;
 mod trading_replays;
 mod trading_sim_archive;
+mod trading_strategy_archive;
 mod trading_transactions;
 pub mod paper_pipeline;
 pub mod pricing;
@@ -1495,12 +1497,22 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
+            trading_market_coverage::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
             trading_nav_history::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }
         if let Some(response) =
             trading_replay_jobs::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_strategy_archive::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

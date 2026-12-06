@@ -1212,9 +1212,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let before = node_reads.count.load(Ordering::SeqCst);
         let origin_reads = (heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst));
         let preview = workspace_placement(&directory.0, dependencies.clone()).await.unwrap();
-        // One node scan for workspace placement and one for the shared web
-        // routes. Both authorized URLs use the same site grant and snapshot.
-        assert_eq!(node_reads.count.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(node_reads.count.load(Ordering::SeqCst) - before, 1);
         assert_eq!(preview["execution"]["state"], "approval_required");
         assert!(preview["execution"].get("run_command").is_none());
         let routes = preview["execution"]["service_reviews"].as_array().unwrap();
@@ -1225,6 +1223,23 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(routes[1]["reason"], "paired_audience_missing");
         assert_eq!(routes[1]["review_request"], audience_request);
         assert!(routes.iter().all(|route| route["review_request"]["paired_nodes"] == true));
+
+        std::fs::create_dir_all(directory.0.join("data")).unwrap();
+        let home_root = directory.0.join("home-downloads");
+        std::fs::create_dir(&home_root).unwrap();
+        fixture_change(address, &admin, json!({
+            "operation":"register_workspace","name":"Home downloads","workspace_root":home_root,
+            "workspace_write":true,"workspace_exec":true
+        })).await;
+        let before = node_reads.count.load(Ordering::SeqCst);
+        let alternative = workspace_placement(&directory.0, json!({
+            "workspace_candidates":["Resource downloads","Home downloads"], "execute":true,
+            "services":{"HOME_URL":home_only,"DOWNLOAD_URL":public_file}
+        })).await.unwrap();
+        assert_eq!(node_reads.count.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(alternative["execution"]["node"], "home");
+        assert_eq!(alternative["execution"]["run_command"]["services"]["HOME_URL"], home_only);
+
         let refused = workspace_command(&directory.0, &dependencies, "touch unexpected-execution").await;
         let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused else {
             panic!("The command should ask for the same page reviews as placement.");

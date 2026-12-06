@@ -1,9 +1,9 @@
 //! TCP service identities and placement for explicitly shared byte streams.
 
 use super::http_service::{address, parse_address};
-use super::placement::{place_network_with_exports, NetworkPlacementRequest, PlacementPaths};
+use super::placement::{place_network_in_topology, NetworkPlacementRequest, PlacementPaths};
 use super::public_page::MAX_TARGET_BYTES;
-use super::{BridgeKind, DataClassification, NetworkServiceExport};
+use super::{BridgeKind, DataClassification, NetworkServiceExport, NetworkTopology};
 use crate::{discovery::NodeManifest, domain::Inventory, NodeId, ServiceId};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
@@ -135,6 +135,18 @@ pub fn place_tcp_service<'a>(
     id: &ServiceId,
     now: f64,
 ) -> Option<(NodeId, TcpService, &'a NetworkServiceExport)> {
+    let topology = NetworkTopology::build(inventory, now).ok()?;
+    place_tcp_service_with_topology(inventory, &topology, consumer, id, now, |_| true)
+}
+
+pub fn place_tcp_service_with_topology<'a>(
+    inventory: &'a Inventory,
+    topology: &NetworkTopology,
+    consumer: &NodeId,
+    id: &ServiceId,
+    now: f64,
+    provider_supports_tcp: impl Fn(&NodeId) -> bool,
+) -> Option<(NodeId, TcpService, &'a NetworkServiceExport)> {
     let request = NetworkPlacementRequest {
         task_id: None,
         task_scope: None,
@@ -148,21 +160,24 @@ pub fn place_tcp_service<'a>(
         preferred_provider_nodes: Vec::new(),
         excluded_provider_nodes: Default::default(),
     };
-    let selected = place_network_with_exports(
+    let selected = place_network_in_topology(
         inventory,
+        topology,
         &request,
         now,
         PlacementPaths::ApprovedRelay,
         |_| false,
-        |export| {
+        |export| export.target.as_str(),
+        inventory.network_exports.iter().filter(|export| {
             export.data_policy.allowed_environments.is_empty()
                 && TcpService::from_export(export).is_some_and(|service| {
                     service.id() == id
+                        && provider_supports_tcp(&export.provider_node_id)
                         && inventory
                             .manifest(&export.provider_node_id)
                             .is_some_and(|manifest| service.is_declared_by(manifest, now))
                 })
-        },
+        }),
     )
     .ok()?;
     let export = inventory

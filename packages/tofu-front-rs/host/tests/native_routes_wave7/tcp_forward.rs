@@ -547,11 +547,14 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     check_workspace_tcp(&directory.0, &updated, "tcp-consumer", None).await;
     let direct = json!({"execution":{"run_command":{
         "workspace_candidates":["Home project", "Consumer project", "Provider project"],
-        "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+        "runtimes":["git"], "services":{
+            "SERVICE_ADDR":"tofu://service/fixture",
+            "ASSET_URL":"https://unshared.example.test/file",
+        }
     }}});
     check_workspace_tcp(&directory.0, &direct, "tcp-consumer", Some(&cwd)).await;
     let failed = workspace_command(&directory.0, &direct["execution"]["run_command"],
-        "touch workspace-choice-ran; exit 19").await;
+        r#"case "$ASSET_URL" in http://127.0.0.1:*) ;; *) exit 18 ;; esac; touch workspace-choice-ran; exit 19"#).await;
     assert!(matches!(failed, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Finished {
         workspace: Some(address), node, output,
     } if address == cwd && node.as_str() == "tcp-consumer" && output.exit_code == Some(19)));

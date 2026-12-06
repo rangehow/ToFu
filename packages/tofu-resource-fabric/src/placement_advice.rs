@@ -120,6 +120,11 @@ impl AdviceRequest {
             .map_err(|_| FabricError::invalid("Invalid resource placement requirements."))
     }
 
+    pub fn has_shared_network_requirements(&self) -> bool {
+        matches!(self.network, Some(Network::Address(_)))
+            || self.services.as_ref().and_then(Value::as_object).is_some_and(|services| !services.is_empty())
+    }
+
     pub fn take_workspace_alternatives(
         &mut self, inventory: &Inventory, now: f64,
     ) -> Result<Option<WorkspaceAlternatives>> {

@@ -134,6 +134,22 @@ where
 }
 
 impl WorkspaceMoveSelection {
+    pub fn schema(description: &str) -> Value {
+        json!({
+            "type":"object",
+            "description": description,
+            "properties":{
+                "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace root binding address."},
+                "destination_node":{"type":"string","description":"Destination node name or ID."},
+                "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
+                "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
+                "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
+            },
+            "required":["workspace","destination_node"],
+            "additionalProperties":false
+        })
+    }
+
     pub fn destination_node<'a>(&self, inventory: &'a Inventory) -> Result<&'a Node> {
         let reference = self.destination_node.trim();
         if let Some(node) = inventory

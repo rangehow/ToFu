@@ -12839,6 +12839,24 @@
       "handler": "handle"
     },
     {
+      "method": "DELETE",
+      "path": "/api/v4/trading/holdings/all",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Clear the selected portfolio holdings",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs",
+      "handler": "handle"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/trading/nav_history",
       "transport": "http",

@@ -7527,5 +7527,9 @@
   "trading.coverageIntel": "Datierte Nachrichten",
   "trading.coverageIntelDays": "Für {covered} von {days} Tagen liegen Nachrichten vor ({percentage} %).",
   "trading.activeReplayJobs": "Aktive Wiedergaben",
-  "trading.activeReplayEmpty": "Keine aktiven Wiedergaben"
+  "trading.activeReplayEmpty": "Keine aktiven Wiedergaben",
+  "trading.clearHoldings": "Angezeigte Positionen entfernen",
+  "trading.resumeClearHoldings": "Entfernung fortsetzen",
+  "trading.confirmClearHoldings": "Diese {count} Buchpositionen entfernen und die Verkäufe erfassen?",
+  "trading.clearHoldingsResult": "Entfernt: {deleted}. Zu prüfen: {conflicts}."
 }

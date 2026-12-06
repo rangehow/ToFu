@@ -1,7 +1,9 @@
 /** Owner-scoped book positions loaded when the portfolio is opened. */
 
-import type { TradingHolding } from './api/endpoint-registry/trading';
+import type { TradingHolding, TradingHoldingClearSelection } from './api/endpoint-registry/trading';
 import { newIdempotencyKey } from './api/transport';
+import { ApiError } from './api/errors';
+import { readBrowserStorage, removeBrowserStorage, writeBrowserStorage } from './core/browser-storage';
 import { t } from './i18n';
 import type { PluginHostV1 } from './plugins/ports';
 
@@ -13,6 +15,8 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
   const cash = cashForm?.querySelector<HTMLInputElement>('#tradingPortfolioCash');
   const save = cashForm?.querySelector<HTMLButtonElement>('button');
   const rows = root.querySelector<HTMLTableSectionElement>('#tradingPortfolioRows');
+  const clear = root.querySelector<HTMLButtonElement>('#tradingClearHoldings');
+  const clearStatus = root.querySelector<HTMLElement>('#tradingClearHoldingsStatus');
   const editor = root.querySelector<HTMLDetailsElement>('#tradingHoldingEditor');
   const editorLabel = editor?.querySelector('summary');
   const holdingForm = root.querySelector<HTMLFormElement>('#tradingAddHolding');
@@ -27,6 +31,22 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
   let cashVersion: string | null = null;
   let pendingHolding: { input: string; key: string } | null = null;
   let editing: TradingHolding | null = null;
+  const clearStorageKey = 'tofu.trading.clear:' + window.location.pathname;
+  let clearKey = readBrowserStorage(clearStorageKey, 'session');
+  let clearSelection: TradingHoldingClearSelection[] | null = null;
+  let holdingsSnapshot: TradingHolding[] = [];
+  const updateClear = (): void => {
+    if (!clear) return;
+    const label = clearKey ? 'trading.resumeClearHoldings' : 'trading.clearHoldings';
+    clear.dataset.i18n = label;
+    clear.textContent = t(label);
+    clear.disabled = pending !== null || (!clearKey && holdingsSnapshot.length === 0);
+  };
+  const resetClear = (): void => {
+    clearKey = null;
+    clearSelection = null;
+    removeBrowserStorage(clearStorageKey, 'session');
+  };
   const pendingRemovals = new Map<string, string>();
   const setEditing = (holding: TradingHolding | null): void => {
     editing = holding;
@@ -78,10 +98,13 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
     const controller = new AbortController();
     pending = controller;
     content.hidden = true;
+    holdingsSnapshot = [];
+    updateClear();
     status.textContent = t('compactionViewer.loading');
     try {
       const result = await host.api.trading.holdings(controller.signal);
       if (controller.signal.aborted) return;
+      holdingsSnapshot = result.holdings;
       cash.value = String(result.available_cash);
       cashVersion = result.cash_version;
       save.disabled = false;
@@ -126,8 +149,39 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
       status.textContent = error instanceof Error ? error.message : t('context.loadFailed');
     } finally {
       if (pending === controller) pending = null;
+      updateClear();
     }
   };
+
+  clear?.addEventListener('click', async () => {
+    if (pending || !clearStatus) return;
+    if (!clearKey) {
+      if (!holdingsSnapshot.length || !window.confirm(t('trading.confirmClearHoldings', {count: holdingsSnapshot.length}))) return;
+      clearSelection = holdingsSnapshot.map(holding => ({holding_id: holding.id, expected_version: holding.version}));
+      clearKey = newIdempotencyKey();
+      writeBrowserStorage(clearStorageKey, clearKey, 'session');
+    }
+    const controller = new AbortController();
+    pending = controller;
+    updateClear();
+    clearStatus.textContent = t('compactionViewer.loading');
+    try {
+      const result = await host.api.trading.clearHoldings(clearSelection, clearKey, controller.signal);
+      if (controller.signal.aborted) return;
+      resetClear();
+      setEditing(null);
+      clearStatus.textContent = t('trading.clearHoldingsResult', {deleted: result.deleted, conflicts: result.conflicts.length});
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 404 && error.code === 'trading_holding_clear_not_found') resetClear();
+      clearStatus.textContent = error instanceof Error ? error.message : t('context.saveFailed');
+      return;
+    } finally {
+      if (pending === controller) pending = null;
+      updateClear();
+    }
+    await Promise.all([load(), refreshJournal?.()]);
+  });
 
   cashForm.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -194,6 +248,7 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
     void submitHolding();
   });
   cancelEdit.addEventListener('click', () => setEditing(null));
+  updateClear();
   details.addEventListener('toggle', () => void load());
   window.addEventListener('pagehide', () => pending?.abort());
   if (details.open) void load();

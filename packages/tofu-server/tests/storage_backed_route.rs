@@ -79,6 +79,8 @@ mod trading_replay_activity;
 mod trading_replay_job;
 #[path = "support/trading_market_coverage.rs"]
 mod trading_market_coverage;
+#[path = "support/trading_holdings_clear.rs"]
+mod trading_holdings_clear;
 #[path = "support/trading_sim_archive.rs"]
 mod trading_sim_archive;
 #[path = "support/conversation_diagnostic.rs"]

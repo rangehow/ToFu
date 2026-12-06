@@ -7527,5 +7527,9 @@
   "trading.coverageIntel": "Dated intelligence",
   "trading.coverageIntelDays": "Intelligence is available on {covered} of {days} days ({percentage}%).",
   "trading.activeReplayJobs": "Active replays",
-  "trading.activeReplayEmpty": "No active replay jobs"
+  "trading.activeReplayEmpty": "No active replay jobs",
+  "trading.clearHoldings": "Clear displayed holdings",
+  "trading.resumeClearHoldings": "Resume clearing holdings",
+  "trading.confirmClearHoldings": "Remove these {count} book positions and record their sales?",
+  "trading.clearHoldingsResult": "Removed: {deleted}. Selections requiring review: {conflicts}."
 }

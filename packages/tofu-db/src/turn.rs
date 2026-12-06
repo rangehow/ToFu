@@ -8903,10 +8903,17 @@ fn stage_projection_update(
         .cloned()
         .ok_or_else(|| invalid_data("turn projection is malformed"))?;
 
-    let next_projection = serde_json::from_slice::<Value>(&request.projection_json)
+    let mut next_projection = serde_json::from_slice::<Value>(&request.projection_json)
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_input("turn projection must be an object"))?;
+
+    if mode == ProjectionUpdateMode::TypedSettledEdit {
+        tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(
+            &previous_projection,
+            &mut next_projection,
+        );
+    }
 
     if crate::model_continuation::model_projections_equal(&previous_projection, &next_projection) {
         let context_revision = model_context_revision(&document)?;

@@ -18,6 +18,9 @@
 //!   (outbound ClawHub/HTTPS fetch + zip installer)
 //! Installed packages use the native frontmatter and sidecar policy readers.
 
+#[cfg(target_os = "linux")]
+mod install_zip;
+
 use crate::auth::AuthContext;
 use crate::routes::memory::{
     coerce_str_list, has_pending_legacy_migration, has_pending_server_legacy_migration,
@@ -1208,9 +1211,7 @@ fn toggle_skill_record(
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, line)| {
-            line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t')
-        })
+        .find(|(_, line)| line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t'))
         .map(|(i, _)| i);
     let Some(closing_idx) = closing else {
         return Err(SkillToggleError::Unavailable);
@@ -1255,7 +1256,10 @@ fn toggle_skill_record(
         filepath,
         scope,
         Path::new(pkg_dir_str),
-        skill.get("id").and_then(Value::as_str).ok_or(SkillToggleError::Unavailable)?,
+        skill
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(SkillToggleError::Unavailable)?,
         owner_user_id,
         metadata,
     ) else {
@@ -2125,7 +2129,7 @@ const INSTALL_MAX_BYTES: usize = 25 * 1024 * 1024;
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_install(
-    _routes: &NativeRoutes,
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -2134,9 +2138,11 @@ async fn handle_install(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some((principal, owner)) = principal
+        .and_then(|principal| require_owner_id(Some(principal)).map(|owner| (principal, owner)))
+    else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     if multipart_boundary(headers).is_none() {
         return Some(v4_bad_request(
             method,
@@ -2180,7 +2186,7 @@ async fn handle_install(
     if scope == "project" {
         let project_path = query_param(query, "project_path").unwrap_or_default();
         let p = Path::new(&project_path);
-        if project_path.is_empty() || !p.is_absolute() || !p.is_dir() {
+        if project_path.is_empty() || !p.is_absolute() {
             return Some(v4_bad_request(
                 method,
                 "Select an existing absolute project directory",
@@ -2197,7 +2203,70 @@ async fn handle_install(
             request_id,
         ));
     }
-    None
+    let overwrite = parts
+        .iter()
+        .find(|p| p.name == "overwrite")
+        .and_then(|p| std::str::from_utf8(&p.data).ok())
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if scope != "global" || overwrite {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_install_requires_package_workflow",
+            "Project installation and package replacement require their own installation workflow.",
+            path,
+            request_id,
+        ));
+    }
+    let tenant = principal.tenant_id.as_deref();
+    let owner_matches = if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        u64::try_from(owner).ok() == Some(bound_owner) && tenant.is_none()
+    } else if let Some(bound_tenant) = routes.store.bound_tofudb_tenant() {
+        tenant.is_none_or(|id| id == bound_tenant.to_string())
+    } else {
+        false
+    };
+    if !super::is_personal_deployment() || owner != PERSONAL_USER_ID || !owner_matches {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "skill_install_owner_scope_required",
+            "This upload requires the personal Home package owner.",
+            path,
+            request_id,
+        ));
+    }
+
+    let unavailable = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "skill_install_unavailable",
+            "The native package store could not install the archive.",
+            path,
+            request_id,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let data_dir = routes.data_dir();
+        let bytes = file_part.data.clone();
+        Some(
+            match tokio::task::spawn_blocking(move || install_zip::install(&data_dir, owner, bytes))
+                .await
+            {
+                Ok(Ok(result)) => {
+                    v4_json_response(method, StatusCode::CREATED, &result, request_id)
+                }
+                Ok(Err(install_zip::Error::Invalid(detail))) => {
+                    v4_bad_request(method, &detail, path, request_id)
+                }
+                Ok(Err(install_zip::Error::Unavailable)) | Err(_) => unavailable(),
+            },
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    Some(unavailable())
 }
 
 fn handle_catalog_search(

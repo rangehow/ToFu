@@ -26,6 +26,13 @@ This domain owns discoverable instruction packages. A skill can improve model be
 Settings library discovery, source identity and explicit filesystem destinations
 are specified in [Skill library and filesystem scope](../SKILL_LIBRARY.md).
 
+On Linux, the personal Home owner can upload a global ZIP through the Skills
+settings. The shared installer validates the archive and skill metadata,
+verifies the staged content digest, and activates the owner's package with
+an atomic no-replace rename. A name already in use receives a numbered suffix.
+Upload never executes package scripts. Project-scoped upload and explicit
+replacement require separate installation workflows.
+
 ## Context lifecycle
 
 At task composition the runtime builds a deterministic, token-bounded index of

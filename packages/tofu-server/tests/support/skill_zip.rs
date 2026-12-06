@@ -52,6 +52,19 @@ fn check(root: PathBuf, connection: Value) {
     assert!(std::fs::read_to_string(instructions)
         .unwrap()
         .contains("Fixture instructions are kept as text."));
+    let overwrite = multipart(
+        &server,
+        INSTALL,
+        &[
+            ("file", "fixture.zip", &archive),
+            ("overwrite", "", b"true"),
+        ],
+    );
+    assert_eq!(
+        json_response(&overwrite, 409)["code"],
+        "skill_install_requires_package_workflow"
+    );
+    assert_eq!(std::fs::read_dir(&owner_store).unwrap().count(), 2);
     let duplicate = json_response(&install(), 201);
     assert_eq!(duplicate["data"]["memory"]["id"], format!("{id}_2"));
     assert_eq!(duplicate["data"]["replaced"], false);

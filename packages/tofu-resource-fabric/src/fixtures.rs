@@ -399,6 +399,7 @@ pub fn fixture_inventory() -> Inventory {
             },
         ],
         default_policy: Default::default(),
+        requirements: Default::default(),
     };
 
     let docs = DistributedWorkspace {
@@ -412,6 +413,7 @@ pub fn fixture_inventory() -> Inventory {
             primary: true,
         }],
         default_policy: Default::default(),
+        requirements: Default::default(),
     };
 
     Inventory {

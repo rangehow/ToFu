@@ -74,6 +74,19 @@ export function openResourceChange(
       if (access !== null) renderApproval(current, access);
       return;
     }
+    if (intent.operation === 'set_workspace_requirements') {
+      const { runtimes = [], services = {} } = intent.workspace_requirements;
+      const serviceRows = Object.entries(services);
+      body.append(el('h3', '', t('devicesPage.change.workspaceRequirements')));
+      renderFacts([
+        [t('devicesPage.resources.workspace'), intent.workspace],
+        ...(runtimes.length ? [[t('devicesPage.fabric.runtimes'), runtimes.join(', ')] as [string, string]] : []),
+        ...serviceRows.map(([name, address]): [string, string] => [name, address]),
+      ]);
+      renderApproval(current, t(runtimes.length || serviceRows.length
+        ? 'devicesPage.change.workspaceRequirementsReview' : 'devicesPage.change.workspaceRequirementsClear'));
+      return;
+    }
     if (intent.operation === 'register_workspace') {
       body.append(el('h3', '', t('devicesPage.change.registerWorkspace')));
       renderFacts([

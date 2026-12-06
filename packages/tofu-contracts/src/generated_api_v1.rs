@@ -14179,6 +14179,23 @@ pub type TradingReplayScenario = serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TradingReplayProviderAsset {
+    #[serde(rename = "market")]
+    pub market: TradingReplayProviderAssetMarket,
+    #[serde(rename = "code")]
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayProviderAssetMarket {
+    #[serde(rename = "SH")]
+    SH,
+    #[serde(rename = "SZ")]
+    SZ,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingReplayConfiguration {
     #[serde(rename = "start_date")]
     pub start_date: String,
@@ -59840,6 +59857,9 @@ pub type SubmitTradingReplayResponseN409 = Problem;
 
 /// `413` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN413 = Problem;
+
+/// `422` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN422 = Problem;
 
 /// `429` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN429 = Problem;

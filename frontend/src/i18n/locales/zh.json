@@ -7509,6 +7509,7 @@
   "trading.openPrice": "开盘价",
   "trading.historyEmpty": "这个日期范围内没有归档行情",
   "trading.startReplay": "运行历史回放",
+  "trading.replayProviderHint": "按所选日期下载行情时，在场景的 provider_assets 中填写交易所和证券代码。决策中的标的使用 SH.600000 这样的代码。",
   "trading.scenarioFile": "场景文件（JSON）",
   "trading.refreshReplay": "刷新状态",
   "trading.replayQueued": "排队中",

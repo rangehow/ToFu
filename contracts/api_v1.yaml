@@ -77915,7 +77915,7 @@ paths:
       operationId: submitTradingReplay
       tags: [trading]
       summary: Submit a scripted historical replay
-      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. Requires the trading capability.
+      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. A provider source snapshots listed securities before admission. Requires the trading capability.
       requestBody:
         required: true
         content:
@@ -77966,6 +77966,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '422':
+          description: At least one selected security has no bars in the requested period.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           content:
@@ -77979,13 +77985,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '502':
-          description: Invalid storage receipt
+          description: Invalid provider bars or storage receipt
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
         '503':
-          description: Service or replay worker unavailable
+          description: Market provider or replay worker unavailable
           content:
             application/problem+json:
               schema:
@@ -98044,6 +98050,9 @@ components:
       - required: [archive_symbols]
         properties:
           archive_symbols: { type: array }
+      - required: [provider_assets]
+        properties:
+          provider_assets: { type: array }
       properties:
         run_id: { type: string, format: uuid }
         config:
@@ -98055,6 +98064,13 @@ components:
         archive_symbols:
           type: [array, 'null']
           items: { type: string, minLength: 1 }
+        provider_assets:
+          type: [array, 'null']
+          minItems: 1
+          uniqueItems: true
+          description: Listed securities whose unadjusted open and close are fetched and frozen by the server. Decisions and fees use the qualified symbol MARKET.CODE.
+          items:
+            $ref: '#/components/schemas/TradingReplayProviderAsset'
         decisions:
           type: object
           description: Explicit decisions indexed by the ISO calendar date of a decision step.
@@ -98067,6 +98083,13 @@ components:
           type: array
           items: { type: object }
           description: Frozen per-symbol fee schedules in the native replay scenario format.
+    TradingReplayProviderAsset:
+      type: object
+      additionalProperties: false
+      required: [market, code]
+      properties:
+        market: { type: string, enum: [SH, SZ] }
+        code: { type: string, pattern: '^[0-9]{6}$' }
     TradingReplayConfiguration:
       type: object
       additionalProperties: false

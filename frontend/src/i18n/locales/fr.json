@@ -7509,6 +7509,7 @@
   "trading.openPrice": "Cours d’ouverture",
   "trading.historyEmpty": "Aucune donnée de marché archivée sur cette période",
   "trading.startReplay": "Lancer la simulation historique",
+  "trading.replayProviderHint": "Pour télécharger les cours aux dates choisies, indiquez la place et le code du titre dans provider_assets. Utilisez un symbole comme SH.600000 dans les décisions.",
   "trading.scenarioFile": "Fichier du scénario (JSON)",
   "trading.refreshReplay": "Actualiser le statut",
   "trading.replayQueued": "En attente",

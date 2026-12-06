@@ -20,6 +20,14 @@ supply the same market and configuration fingerprint before it can resume the
 pending opens. The checkpoint's numeric state retains its exact encoding across
 the storage transport.
 
+The replay API also accepts `provider_assets` for listed securities. The
+server fetches unadjusted open and close for the configured dates through the
+existing market adapter, validates the source and stores the complete snapshot
+in the owner's replay job before returning acceptance. Decisions and per-asset
+fees refer to qualified symbols such as `SH.600000`. A retry of an accepted job
+uses the stored prices even if the market provider changes or becomes unavailable.
+Fund NAV lacks an exchange opening print and is outside this acquisition mode.
+
 Final liquidation uses the last available mark. `make test-trading` proves
 these boundaries with fixed local bars and with both storage authorities,
 including an overnight gap that reverses the stop or target outcome, a restored

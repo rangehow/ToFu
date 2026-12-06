@@ -7509,6 +7509,7 @@
   "trading.openPrice": "Цена открытия",
   "trading.historyEmpty": "За этот период архивных котировок нет",
   "trading.startReplay": "Запустить историческую симуляцию",
+  "trading.replayProviderHint": "Чтобы загрузить цены за выбранные даты, укажите биржу и код бумаги в provider_assets. В решениях используйте символ вида SH.600000.",
   "trading.scenarioFile": "Файл сценария (JSON)",
   "trading.refreshReplay": "Обновить статус",
   "trading.replayQueued": "В очереди",

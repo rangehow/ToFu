@@ -7509,6 +7509,7 @@
   "trading.openPrice": "Open price",
   "trading.historyEmpty": "No archived market data for this period",
   "trading.startReplay": "Run historical replay",
+  "trading.replayProviderHint": "To download prices for the selected dates, put the exchange and security code in provider_assets. Use a symbol such as SH.600000 in decisions.",
   "trading.scenarioFile": "Scenario file (JSON)",
   "trading.refreshReplay": "Refresh status",
   "trading.replayQueued": "Queued",

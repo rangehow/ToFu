@@ -24,7 +24,7 @@ pub fn schema() -> Value {
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "workspace_candidates":WorkspaceCandidates::schema("With execute, find a runnable workspace. Omit workspace, workspace_id and path."),
-            "workspace_move":WorkspaceMoveSelection::schema("Check a proposed workspace move and its destination execution prerequisites. Use on its own or with services and runtimes. When the owner requests the move, pass this selector to resource_change with operation move_workspace."),
+            "workspace_move":WorkspaceMoveSelection::schema("Check a proposed workspace move and its destination execution prerequisites. Use on its own or with services and runtimes. When the owner requests the move, pass the returned workspace_move.review_request to resource_change."),
 
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},

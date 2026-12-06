@@ -7511,6 +7511,7 @@
   "trading.openPrice": "始値",
   "trading.historyEmpty": "この期間の相場データはありません",
   "trading.startReplay": "履歴リプレイを実行",
+  "trading.replayProviderHint": "指定期間の価格を取得するには、provider_assets に取引所と証券コードを記入してください。判断には SH.600000 のようなシンボルを使います。",
   "trading.scenarioFile": "シナリオファイル（JSON）",
   "trading.refreshReplay": "状態を更新",
   "trading.replayQueued": "待機中",

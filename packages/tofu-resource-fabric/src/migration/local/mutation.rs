@@ -207,6 +207,9 @@ pub(super) fn resume_journaled_file(
     require_stage_name(stage)?;
     scope.require(FileAccess::Write(relative))?;
     let (directory, name) = scope.parent(relative, false)?;
+    if stage == name {
+        return Err(invalid("The file name is reserved for its write stage"));
+    }
     flock(&directory, FlockOperation::LockExclusive)?;
     let current = open_regular_file(&directory, name)?;
     let before = fstat(&current)?;
@@ -216,6 +219,7 @@ pub(super) fn resume_journaled_file(
     reject_special_modes(staged_before.st_mode)?;
     if before.st_nlink != 1
         || staged_before.st_nlink != 1
+        || permissions(before.st_mode) != permissions(staged_before.st_mode)
         || [staged_before.st_dev as u64, staged_before.st_ino as u64] != staged_identity
         || !matches_image(&current, previous)?
         || !matches_image(&staged, content)?

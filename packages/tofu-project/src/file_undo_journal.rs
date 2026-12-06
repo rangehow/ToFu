@@ -184,6 +184,8 @@ impl UndoJournal {
         };
         wi_validate_record(&record).map_err(io::Error::other)?;
         if record["changeId"] != self.operation
+            || record["state"] != "prepared"
+            || record["stageName"] != format!(".tofu_atomic_{}", self.operation)
             || record["basePath"] != self.quote.workspace
             || record["rootPath"] != self.quote.workspace
             || record["path"] != self.quote.path

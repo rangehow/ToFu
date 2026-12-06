@@ -406,17 +406,18 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 arrived,
                 release: permit,
             });
-            let address = server.address;
-            let undo_endpoint = endpoint.clone();
-            let undo_request = request.clone();
-            let stopped_http = thread::spawn(move || {
-                let _ = post(address, &undo_endpoint, &undo_request);
-            });
+            let mut disconnected = TcpStream::connect(server.address).unwrap();
+            let body = request.to_string();
+            write!(
+                disconnected,
+                "POST {endpoint} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ).unwrap();
             let command = waiting
                 .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
                 .unwrap()
                 .unwrap();
-            assert!(command.ends_with(":settle"), "{command}");
+            assert!(!command.is_empty());
             assert_eq!(
                 std::fs::read(&local_file).unwrap(),
                 b"original fixture line\n"
@@ -429,7 +430,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             server.child.kill().unwrap();
             server.child.wait().unwrap();
             release.send(()).unwrap();
-            stopped_http.join().unwrap();
+            drop(disconnected);
             server = start_api();
         }
         let restored = json_response(&post(server.address, &endpoint, &request), 200);

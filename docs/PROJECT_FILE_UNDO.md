@@ -35,7 +35,10 @@ A retry can resume the verified stage or recognize its completed rename.
 The journal records a successful inverse before settling the Turn. Once
 recorded, retrying the same command returns its outcome without touching a
 later user edit. The original replacement record remains available to verify
-the source change. Recovery evidence is stored for each admitted command.
+the source change. The live fixtures retained 2,068–2,070 bytes of command
+metadata per completed undo. The temporary inverse write intent is removed
+after its committed outcome is durable. The original file bytes stay in
+the retained write journal.
 
 A lost writer confirmation can be retried with the exact storage command.
 SQLite replays its receipt. If TofuDB reports a stale projection after

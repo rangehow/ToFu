@@ -7535,5 +7535,10 @@
   "trading.clearHoldingsResult": "Removed: {deleted}. Selections requiring review: {conflicts}.",
   "trading.assetSearch": "Search assets",
   "trading.assetSearchPartial": "One market catalogue is unavailable.",
-  "trading.assetSearchEmpty": "No matching assets found."
+  "trading.assetSearchEmpty": "No matching assets found.",
+  "trading.replayPerformance": "Replay performance",
+  "trading.replayEquity": "Final equity",
+  "trading.replayReturn": "Total return",
+  "trading.replayDrawdown": "Maximum drawdown",
+  "trading.replayDailyEquity": "Equity"
 }

@@ -69,6 +69,12 @@ The status endpoint requests a thin projection from the selected authority.
 It reads the retained run’s status without transmitting the replay checkpoint
 over storage.v2. Older authorities can still return their existing run row.
 
+Open **回放表现** after a run completes or is cancelled to view the accepted
+equity and cash curve and cumulative fees. The report API uses first observed
+equity for return and the shared observed-equity drawdown calculation.
+Lost or inconsistent accepted receipts cause an integrity error.
+
+
 Install the compiled `tofu-trading` executable next to the resident executable
 or on its startup PATH to enable **运行历史回放**. Upload the same scenario JSON
 used by the command line. The server admits an owner-bound job through

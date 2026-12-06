@@ -590,6 +590,18 @@ pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
     uuid::Uuid::parse_str(raw).ok().map(|id| id.to_string())
 }
 
+/// The composite day receipts of exactly one canonical run. The JSON prefix
+/// ends at a base64 group boundary, so seeking it matches every run day key.
+pub fn trading_replay_step_prefix(owner: u64, run: &str) -> Option<String> {
+    if canonical_trading_run_id(run)?.as_str() != run {
+        return None;
+    }
+    let scope = trading_owner_prefix(owner, tofu_db::trading_replay_read::STEP_TABLE)?;
+    let tuple_prefix = format!("[\"{run}\"");
+    debug_assert_eq!(tuple_prefix.len() % 3, 0);
+    pack_trading_row_key(&scope, tuple_prefix.as_bytes())
+}
+
 /// Encode the original versioned trading row identity.
 pub fn trading_row_key(owner: u64, table: &str, primary: &[serde_json::Value]) -> Option<String> {
     let prefix = trading_owner_prefix(owner, table)?;

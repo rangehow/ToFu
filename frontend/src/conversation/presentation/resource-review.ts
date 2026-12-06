@@ -93,13 +93,18 @@ function moveReviewRequest(value: unknown): WorkspaceMoveReviewRequest | null {
   if (!value || typeof value !== 'object') return null;
   const { operation, selection } = value as Record<string, unknown>;
   if (operation !== 'move_workspace' || !selection || typeof selection !== 'object') return null;
-  const { workspace, destination_node, destination_directory, placement_digest } = selection as Record<string, unknown>;
+  const { workspace, destination_node, destination_directory, placement_digest, workspace_exec } =
+    selection as Record<string, unknown>;
   const isId = (id: unknown): id is string => typeof id === 'string'
     && /^[A-Za-z0-9_.-]{1,128}$/u.exec(id)?.[0] === id && id !== '.' && id !== '..';
   if (!isWorkspaceBindingAddress(workspace) || !isId(destination_node) || !isId(destination_directory)
       || typeof placement_digest !== 'string' || !/^[a-f0-9]{64}$/u.test(placement_digest)
-      || placement_digest.length !== 64 || Object.keys(selection).length !== 4 || Object.keys(value).length !== 2) return null;
-  return { operation, selection: { workspace, destination_node, destination_directory, placement_digest } };
+      || placement_digest.length !== 64 || (workspace_exec !== undefined && workspace_exec !== true)
+      || Object.keys(selection).length !== (workspace_exec ? 5 : 4) || Object.keys(value).length !== 2) return null;
+  return { operation, selection: {
+    workspace, destination_node, destination_directory, placement_digest,
+    ...(workspace_exec ? { workspace_exec: true } : {}),
+  } };
 }
 
 export function parseToolResourceReviewRequest(encoded: string | undefined): ToolResourceReviewRequest | null {

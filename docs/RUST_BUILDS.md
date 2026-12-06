@@ -26,6 +26,8 @@ checkout and uses Cargo’s reported executable path. A supplied
 The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
+The front-host Turn fixture exercises retained legacy projections through
+Rust and checks that every route in the fixture stays on the native host.
 The composed server fixture closes its in-process storage listener at the end
 of each case. Subsequent cases do not inherit those blocked accept threads.
 The SQLite fault relay forwards idle upstream socket closure to the client.

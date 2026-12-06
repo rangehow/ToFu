@@ -1,6 +1,7 @@
 //! Owner admission for the existing tofu.trading plugin manifest on SQLite.
 
 use serde_json::{Map, Value};
+use tofu_db::trading_market_coverage_contract::{self, Dataset};
 
 use crate::contract::{
     trading_key_in_owner_scope, trading_market_archive, trading_owner_prefix,
@@ -13,6 +14,14 @@ pub(super) fn operation_kind(
     operation: &str,
     payload: &Map<String, Value>,
 ) -> Result<Option<&'static str>, ()> {
+    if payload.contains_key(trading_market_coverage_contract::projection()) {
+        if operation != TRADING_LIST {
+            return Err(());
+        }
+        return Dataset::requested("tofu.trading", "list", payload)
+            .map(|dataset| dataset.map(|_| "query"))
+            .map_err(|_| ());
+    }
     if operation == "plugin.register" {
         let manifest = trading_storage_manifest();
         let submitted = payload.get("manifest").unwrap_or(&Value::Null);

@@ -444,6 +444,8 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
         return fail("database_protocol_error", "Plugin operation kind mismatch");
     }
     let action = python_str(&spec["action"]);
+    let coverage = tofu_contracts::trading_market_coverage::Dataset::requested(&namespace, &action, payload)
+        .map_err(StorageError::protocol)?;
     let status_only = tofu_contracts::trading_replay_read::requested(&namespace, &action, payload)
         .map_err(|message| crate::error::StorageError::protocol(message))?;
     let table_name = python_str(&table["name"]);
@@ -526,6 +528,9 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                     if let Some(projection) = projection {
                         projection.project(document_map)
                             .map_err(|message| StorageError::new("database_protocol_error", message))?;
+                    }
+                    if let Some(coverage) = coverage {
+                        coverage.project(document_map).map_err(StorageError::protocol)?;
                     }
                     result.push(json!({
                         "document": document,

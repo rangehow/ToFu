@@ -1093,9 +1093,13 @@ live pairing, device policy and provider manifest reads. Named HTTP admission
 could also read permissions from different configuration revisions within one
 command.
 
-**Decision.** Each command admission evaluates approved named HTTP services
-and requested public URLs using the command's configuration snapshot, one
-live web provider view, and one reachability index. URLs covered by the same
+**Decision.** Approved named HTTP services, requested public URLs and TCP
+dependencies requiring a preflight share the command's configuration
+snapshot, live provider view and reachability index. TCP keeps its own
+approved audience and requires the provider's TCP feature. Each route uses
+the declaration, delegation and reachability rules for its transport. The
+paired-node fixture dispatches a command using both an authorized public URL
+and a named TCP service from one candidate decision. URLs covered by the same
 site use one projection of its grant. Each service or URL still checks its own
 permissions and route evidence, and missing access keeps its existing review
 or refusal. The native paired-node fixture places two approved named HTTP
@@ -1113,20 +1117,27 @@ command as one destination would hide per-page policy and approval decisions.
 permission error. The caller had to discover the offer and prepare a second
 request with the same service ID.
 
-**Decision.** Read-only placement and command admission can return a named
-service review for an unambiguous offer only when a current paired provider
-advertises usable reachability and supports the required transport. It uses
-the same `share_named_service` review as the resource catalog. The advice
-carries the logical address and the current command audience. The exact
-endpoint appears in the owner confirmation. A separate `placement.network`
+**Decision.** Read-only placement and command admission choose among offers
+from current paired providers with usable reachability and support for the
+offer's transport. One remaining endpoint produces a `share_named_service`
+review even if another advertised endpoint is unavailable. Several usable
+endpoints require an explicit selection. The advice carries the logical
+address, current command audience and a digest of the exact endpoint selected
+by placement. Opening the review uses that digest to keep the selected
+endpoint, including when another provider serves it. The exact address
+appears in the owner confirmation. A separate `placement.network`
 query for that address can return the same review. Commands with both
 named service and public page dependencies return the pending reviews
 together before opening listeners or launching a command. Current grants,
 provider readiness and paired tool features are checked again on a later
 command attempt.
 
-**Alternatives considered.** Choosing among several endpoints could share
-a different service than the caller expected. Reopening a review for every
+The digest adds 82 bytes to a compact JSON request that pins a command offer.
+An individual draft may retain that request in its existing selector field.
+A combined draft stores the resolved endpoint in its existing intent.
+
+**Alternatives considered.** Choosing among several usable endpoints could
+share a different service than the caller expected. Reopening a review for every
 unavailable or audience-restricted grant would hide the actual refusal.
 
 **Problem.** A registered named service may be approved for Home while a

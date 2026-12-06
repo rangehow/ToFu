@@ -39,6 +39,10 @@ and symbol/date keys. When a date has both, the symbol/date record wins.
 Repeated integer-key dates use the greatest original ID. Multi-symbol replay
 shares the legacy key scan and uses the same date selection as the page.
 
+Open **归档数据覆盖** to check a set of symbols and an inclusive interval
+before running a replay. The report uses the retained archive to count
+prices, indices, macro observations and dated intelligence.
+
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json
 tofu-trading status STORAGE.json RUN_ID

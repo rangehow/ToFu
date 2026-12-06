@@ -7518,6 +7518,14 @@
   "trading.strategyWinRate": "Gewinnquote",
   "trading.strategyMeanReturn": "Durchschnittsrendite",
   "trading.strategyObservations": "Beobachtungen",
+  "trading.coverage": "Archivabdeckung",
+  "trading.coverageSymbols": "Symbole (durch Kommas getrennt)",
+  "trading.coverageDataset": "Daten",
+  "trading.coverageRecords": "Einträge",
+  "trading.coverageFirst": "Erstes Datum",
+  "trading.coverageLast": "Letztes Datum",
+  "trading.coverageIntel": "Datierte Nachrichten",
+  "trading.coverageIntelDays": "Für {covered} von {days} Tagen liegen Nachrichten vor ({percentage} %).",
   "trading.activeReplayJobs": "Aktive Wiedergaben",
   "trading.activeReplayEmpty": "Keine aktiven Wiedergaben"
 }

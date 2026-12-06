@@ -1346,7 +1346,7 @@ the notification robot keeps posting the text.
   state, the original of a preview copy); original images show a thumbnail
   read through `GET /api/v4/channels/outbox/{id}/attachments/{index}`
   (owner-scoped, re-read and verified like a send).
-  The Rust route reads published PNG and JPEG originals through the artifact
+  The Rust route reads published PNG, JPEG and GIF originals through the artifact
   store. It verifies the owner, conversation, MIME type, dimensions, and both
   SHA-256 digests. It decodes every PNG frame, including a separate default
   frame when present, and verifies baseline and progressive JPEG codestreams
@@ -1359,10 +1359,9 @@ the notification robot keeps posting the text.
   For coordination-only roots, the binding revision and coordinator identity
   must agree across both reads. The complete snapshot must match the queued
   size and SHA-256.
-  Published GIF response assets still return `attachment_not_found` from the
-  Rust route. The server's dependency lock has no `gif` decoder or `weezl`
-  LZW dependency for the complete frame verification the retired Pillow
-  reader performed. The channel attachment type contract still includes GIF.
+  GIF originals use the existing channel attachment byte limit. The
+  maintained `gif` decoder verifies all frames and their LZW end codes, and
+  requires the file trailer before the route returns the original bytes.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,
 credentials and permissions the owner must provision, puts files behind URLs

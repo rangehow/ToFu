@@ -12966,6 +12966,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/sim/coverage",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained simulation data coverage",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/sim/journal/<session_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",

@@ -424,6 +424,9 @@ fn list_rows(
     let projection =
         tofu_contracts::trading_sim_read::Archive::requested(namespace, "list", payload)
             .map_err(invalid_input)?;
+    let coverage =
+        tofu_contracts::trading_market_coverage::Dataset::requested(namespace, "list", payload)
+            .map_err(invalid_input)?;
     let limit = match payload.get("limit") {
         None if limit_max >= 100 => 100_usize,
         None => return Err(invalid_input("plugin list limit is invalid")),
@@ -540,6 +543,9 @@ fn list_rows(
             if let Some(projection) = projection {
                 projection.project(&mut document).map_err(invalid_data)?;
             }
+            if let Some(coverage) = coverage {
+                coverage.project(&mut document).map_err(invalid_data)?;
+            }
             result.push(Value::Object(json_map(&[
                 ("document", Value::Object(document)),
                 ("version", Value::from(version)),
@@ -612,8 +618,16 @@ pub(crate) fn execute(
     let table = &normalize_table_spec(table)?;
     let namespace = request.namespace.as_str();
     let action = text_field(spec, "action")?;
-    let status_only = tofu_contracts::trading_replay_read::requested(namespace, action, &request.payload)
-        .map_err(invalid_input)?;
+    if action != "list"
+        && request
+            .payload
+            .contains_key(tofu_contracts::trading_market_coverage::projection())
+    {
+        return Err(invalid_input("Invalid trading coverage projection"));
+    }
+    let status_only =
+        tofu_contracts::trading_replay_read::requested(namespace, action, &request.payload)
+            .map_err(invalid_input)?;
     match action {
         "get" => {
             let primary_key = text_field(table, "primary_key_name")?;

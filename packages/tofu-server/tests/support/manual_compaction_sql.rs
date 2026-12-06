@@ -147,6 +147,28 @@ impl Sidecar {
         }
     }
 
+    /// Populate a synthetic retained market row as the fixture's importer.
+    /// Application clients still enter through the ordinary authenticated relay.
+    pub(super) fn seed_shared_market_observation(&self, payload: &Value) {
+        use tofu_storage_client::contract::TRADING_PUT;
+        let seed = tofu_sql_authority::ops::plugins::dynamic(TRADING_PUT, "command")
+            .unwrap()
+            .after
+            .unwrap();
+        let key = payload["document"]["key"].as_str().unwrap();
+        self.backend
+            .command(
+                TRADING_PUT,
+                &format!("{:x}", Sha256::digest(payload.to_string())),
+                Some(key),
+                &|session| seed(session, TRADING_PUT, payload.as_object().unwrap(), Value::Null),
+                Instant::now() + Duration::from_secs(10),
+                true,
+                None,
+            )
+            .unwrap();
+    }
+
     pub(super) fn query_fixture(&self, operation: &str, payload: Value) -> Value {
         let handler = tofu_sql_authority::ops::registry()[operation].handler;
         self.backend

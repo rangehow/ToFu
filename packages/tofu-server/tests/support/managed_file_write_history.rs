@@ -75,6 +75,17 @@ fn tofudb_managed_single_file_redo_restores_exact_image() {
     verify(false, Confirmation::Redo);
 }
 
+#[test]
+fn sqlite_managed_single_file_redo_reconciles_after_api_restart() {
+    verify(true, Confirmation::RedoRestart);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_redo_reconciles_after_api_restart() {
+    verify(false, Confirmation::RedoRestart);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -83,6 +94,7 @@ enum Confirmation {
     Undo,
     UndoRestart,
     Redo,
+    RedoRestart,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -362,7 +374,10 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
     if matches!(
         confirmation,
-        Confirmation::Undo | Confirmation::UndoRestart | Confirmation::Redo
+        Confirmation::Undo
+            | Confirmation::UndoRestart
+            | Confirmation::Redo
+            | Confirmation::RedoRestart
     ) {
         let endpoint =
             format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
@@ -411,42 +426,55 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         );
         std::fs::write(&local_file, b"updated fixture line\n").unwrap();
 
-        if confirmation == Confirmation::UndoRestart {
-            let (arrived, waiting) = mpsc::channel();
-            let (release, permit) = mpsc::channel();
-            *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
-                operation: "turn.projection.update",
-                kind: Some("undone"),
-                disconnect: true,
-                arrived,
-                release: permit,
-            });
-            let mut disconnected = TcpStream::connect(server.address).unwrap();
-            let body = request.to_string();
-            write!(
+        let restart_before_settlement =
+            |server: &mut RunningServer,
+             endpoint: &str,
+             request: &Value,
+             settling_state: &'static str,
+             pending_state: &str,
+             pending_content: &[u8]| {
+                let (arrived, waiting) = mpsc::channel();
+                let (release, permit) = mpsc::channel();
+                *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+                    operation: "turn.projection.update",
+                    kind: Some(settling_state),
+                    disconnect: true,
+                    arrived,
+                    release: permit,
+                });
+                let mut disconnected = TcpStream::connect(server.address).unwrap();
+                let body = request.to_string();
+                write!(
                 disconnected,
                 "POST {endpoint} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len(),
             ).unwrap();
-            let command = waiting
-                .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
-                .unwrap()
-                .unwrap();
-            assert!(!command.is_empty());
-            assert_eq!(
-                std::fs::read(&local_file).unwrap(),
-                b"original fixture line\n"
+                let command = waiting
+                    .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+                    .unwrap()
+                    .unwrap();
+                assert!(!command.is_empty());
+                assert_eq!(std::fs::read(&local_file).unwrap(), pending_content);
+                assert_eq!(
+                    read_turn_record(&client, 1, conversation, turn_id).unwrap()["projection"]
+                        ["fileChanges"]["state"],
+                    pending_state
+                );
+                server.child.kill().unwrap();
+                server.child.wait().unwrap();
+                release.send(()).unwrap();
+                drop(disconnected);
+                *server = start_api();
+            };
+        if confirmation == Confirmation::UndoRestart {
+            restart_before_settlement(
+                &mut server,
+                &endpoint,
+                &request,
+                "undone",
+                "undoing",
+                b"original fixture line\n",
             );
-            assert_eq!(
-                read_turn_record(&client, 1, conversation, turn_id).unwrap()["projection"]
-                    ["fileChanges"]["state"],
-                "undoing"
-            );
-            server.child.kill().unwrap();
-            server.child.wait().unwrap();
-            release.send(()).unwrap();
-            drop(disconnected);
-            server = start_api();
         }
         let restored = json_response(&post(server.address, &endpoint, &request), 200);
         assert_eq!(block["undoAvailable"], true, "{block}");
@@ -460,13 +488,47 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             b"original fixture line\n"
         );
 
-        if confirmation == Confirmation::Redo {
+        if matches!(confirmation, Confirmation::Redo | Confirmation::RedoRestart) {
             let endpoint =
                 format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
             let request = json!({
                 "commandId":"redo-synthetic-file-write",
                 "expectedProjectionRevision":restored["turn"]["projectionRevision"],
             });
+            if confirmation == Confirmation::RedoRestart {
+                let images = journal.join("undo-commands-v1");
+                let witness = images.join(format!(
+                    "{}.redo-image.json",
+                    prepared["changeId"].as_str().unwrap()
+                ));
+                let withheld = images.join("withheld-redo-evidence");
+                std::fs::rename(&witness, &withheld).unwrap();
+                let unavailable = json_response(&post(server.address, &endpoint, &request), 501);
+                assert_eq!(unavailable["code"], "file_history_mutation_unsupported");
+                assert_eq!(
+                    std::fs::read(&local_file).unwrap(),
+                    b"original fixture line\n"
+                );
+                std::fs::rename(&withheld, &witness).unwrap();
+
+                let mut stale = request.clone();
+                stale["expectedProjectionRevision"] =
+                    json!(restored["turn"]["projectionRevision"].as_u64().unwrap() - 1);
+                json_response(&post(server.address, &endpoint, &stale), 409);
+                std::fs::write(&local_file, b"edited after undo\n").unwrap();
+                let conflict = json_response(&post(server.address, &endpoint, &request), 409);
+                assert_eq!(conflict["code"], "file_history_image_changed");
+                assert_eq!(std::fs::read(&local_file).unwrap(), b"edited after undo\n");
+                std::fs::write(&local_file, b"original fixture line\n").unwrap();
+                restart_before_settlement(
+                    &mut server,
+                    &endpoint,
+                    &request,
+                    "applied",
+                    "redoing",
+                    b"updated fixture line\n",
+                );
+            }
             let redone = json_response(&post(server.address, &endpoint, &request), 200);
             assert_eq!(redone["effect"]["redone"], 1, "{redone}");
             assert_eq!(
@@ -482,6 +544,12 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             let replay = json_response(&post(server.address, &endpoint, &request), 200);
             assert_eq!(replay["idempotentReplay"], true, "{replay}");
             assert_eq!(replay["effect"], redone["effect"]);
+            let inverse_commands = std::fs::read_dir(journal.join("undo-commands-v1"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|row| row.file_name().to_string_lossy().ends_with(".applied.json"))
+                .count();
+            assert_eq!(inverse_commands, 2);
             assert_eq!(
                 std::fs::read(&local_file).unwrap(),
                 b"the next synthetic edit\n"

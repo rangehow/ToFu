@@ -9,7 +9,8 @@ state and are never rewritten by log compaction.
 ## Native runtime
 
 Rust can undo one owned managed replacement of an existing local regular
-file and replay a settled Turn receipt. Broader file mutations require their
+file, redo it from the verified image retained by Undo, and replay a settled
+Turn receipt. Broader file mutations require their
 corresponding journal and snapshot authority and return
 `file_history_mutation_unsupported` when that authority is unavailable.
 The [project undo contract](../PROJECT_FILE_UNDO.md#native-http-status)

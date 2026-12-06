@@ -18,7 +18,7 @@ state, durable Turns or the browser renderer.
 | Reasoning / encrypted-state compilation and replay | `packages/tofu-llm/src/`, `packages/tofu-core-rs/src/engine/provider_adapters.rs` |
 | Dispatch planning, slot scoring, retry and quota | `packages/tofu-llm-dispatch/src/` |
 | Model routing, candidate compiler and route snapshot | `packages/tofu-model-routing/src/` |
-| Provider credentials, subscriptions and OAuth accounts | `packages/tofu-oauth/src/`, `packages/tofu-front-rs/host/src/routes/oauth*` |
+| Provider credentials, subscriptions and OAuth accounts | `packages/tofu-oauth/src/`, `packages/tofu-front-rs/host/src/routes/*` |
 | Resident provider round composition | `packages/tofu-core-rs/src/engine/provider_wire.rs`, `provider_routing.rs`, `stream/` |
 | Model registry data and media facts | `packages/tofu-mcp-and-tooling/src/model_info/`, retained `lib/model_info/` data |
 | Outbound HTTP policy | `packages/tofu-storage-client/` only for storage; provider transport uses the shared network authority |
@@ -138,7 +138,6 @@ events the engine used; it does not reconstruct a second request.
 
 ## Verification
 
-```sh
 cargo test --locked --offline --manifest-path packages/tofu-llm/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-llm-dispatch/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-model-routing/Cargo.toml

@@ -1,11 +1,11 @@
 # 新 Agent 能力上手指南 — 挂在共享底盘上,不要重造轮子
 
 > **铁律(charter 2026-07-27,owner 拍板):** 新增任何 agent 驱动的功能 MUST 建在共享底盘上:
-> agent 循环用 `lib/agent_loop/agent_loop.py` 的 `run_agent_loop`(+ `AbortSignal`),
-> 「一句话 → 成品」类能力用 `lib/production/` 的 ProductionRuntime +
+> agent 循环用 `packages/tofu-lib-tail/` 的 `run_agent_loop`(+ `AbortSignal`),
+> 「一句话 → 成品」类能力用 `packages/tofu-server-platform/src/production/` 的 ProductionRuntime +
 > `AgentToolWorkflow` 固定节点契约，编译到共享阶段图。
 > **禁止**新增私有的多轮工具调用循环、私有的中止逻辑、私有的崩溃恢复。
-> 棘轮 `tests/agent_core/test_agent_loop_adoption_guard.py` 会把新私有循环打成红。
+> 棘轮 the owning crate's test suite 会把新私有循环打成红。
 > 底盘缺能力时**改底盘**,不在调用方打补丁。
 
 ---
@@ -34,7 +34,6 @@
 底盘拥有**控制流 + 三处中止检查**(轮前 / 流后 / 工具间——第三处修过「Stop 点了没反应」的真 bug,不可省);
 你的引擎只提供几个钩子,所有引擎特定的 I/O(事件、内容缓冲、usage 累加)都留在钩子里。
 
-```python
 from lib.agent_loop.agent_loop import AbortSignal, LoopDirective, run_agent_loop
 
 # ① 中止信号:三种存量机制统一成一个谓词,按你的场景选一个构造器
@@ -77,7 +76,7 @@ if outcome.aborted:
 
 ## 3. 现成的 `execute_tool` 范本:别重抄
 
-`lib/paper/tools.py` 的 **`make_research_tool_executor`** 是共享闭包工厂:
+`packages/tofu-paper/` 的 **`make_research_tool_executor`** 是共享闭包工厂:
 解析+schema 修复参数 → 发 `tool_start` → 跑 `_execute_report_tool` → 发 `tool_done`(带
 engineBreakdown/verticals)→ 经 `ToolResultEnvelopeV2` 追加 8k 单结果/24k 轮聚合上限的
 tool 消息，超限证据转 owner-scoped artifact。paper 的 insight 与 recommend
@@ -90,17 +89,17 @@ web_search / fetch_url 工具,**直接复用** `_execute_report_tool`(它复用 
 
 | 调用方 | 文件 | 特点 |
 |---|---|---|
-| paper 报告引擎 | `lib/paper/report_engine/__init__.py` | threading.Event 中止 + 内容缓冲 + 事件投影,最全范本 |
-| paper QA 引擎 | `lib/paper/qa_engine.py` | 最小接入,适合入门抄 |
+| paper 报告引擎 | `packages/tofu-paper/` | threading.Event 中止 + 内容缓冲 + 事件投影,最全范本 |
+| paper QA 引擎 | `packages/tofu-paper/` | 最小接入,适合入门抄 |
 | paper 综述/洞察/立意/自由检索 | `survey.py` / `insight_engine/_synthesize.py` / `ideate.py` / `recommend_engine/_research.py` | facade 打补丁纪律(测试 patch 引擎属性而非 dispatch 本体) |
-| scheduler timer | `lib/scheduler/timer/_poll.py` | `AbortSignal.never()` 的无中止路径范本 |
-| 视频分镜作者 | `lib/motion_video/_scene_author.py` | 窄工具集 + 每场景 token 预算 + 失败降级范本 |
-| root chat | `lib/tasks_pkg/orchestrator/_root_agent_loop.py` | typed policy hooks + task wire/event 投影；主迁移范本 |
+| scheduler timer | `packages/tofu-scheduler/` | `AbortSignal.never()` 的无中止路径范本 |
+| 视频分镜作者 | `packages/tofu-media-studio/` | 窄工具集 + 每场景 token 预算 + 失败降级范本 |
+| root chat | `packages/tofu-tasks-core/` | typed policy hooks + task wire/event 投影；主迁移范本 |
 
 ## 5. 私有循环零豁免
 
 生产代码中已没有祖父豁免的 LLM↔tool 私有循环。
-`tests/agent_core/test_agent_loop_adoption_guard.py` 扫描所有受管代码，并用合成 AST
+the owning crate's test suite 扫描所有受管代码，并用合成 AST
 样例自测检测器；检测器不再依赖一个真实违规循环留在仓库里。
 
 ## 6.  checklist(提交前自查)
@@ -108,5 +107,5 @@ web_search / fetch_url 工具,**直接复用** `_execute_report_tool`(它复用 
 - [ ] 没有新写 `while` + LLM 调用 + 工具处理的循环(棘轮会红)。
 - [ ] 中止走 `AbortSignal` 三个构造器之一,没有自己读 `task['aborted']` / 自造 Event 谓词。
 - [ ] 工具执行复用或仿照 `make_research_tool_executor`,没有平行实现 search/fetch。
-- [ ] 崩溃恢复/去重/进度若是「成品类」能力,走 `lib/production/` 而非自建 TaskRuntime。
-- [ ] 跑了 `tests/agent_core/test_agent_loop_adoption_guard.py` 与 `tests/agent_core/test_agent_loop.py`。
+- [ ] 崩溃恢复/去重/进度若是「成品类」能力,走 `packages/tofu-server-platform/src/production/` 而非自建 TaskRuntime。
+- [ ] 跑了 the owning crate's test suite 与 the owning crate's test suite。

@@ -63,8 +63,8 @@ renewal, release and eviction across processes. Expiry is checked on access and
 admission, with no resident cleanup worker. Invalid recent reader metadata stays
 protected until its bounded expiry; failed updates retain the previous file.
 
-Verify with `tests/paper/test_paper_build_*.py`,
-`tests/api/test_api_v1_paper_builds.py` and resource/shutdown neighbor tests.
+Verify with `tests/*.py`,
+the owning crate's test suite and resource/shutdown neighbor tests.
 
 ## Native compiler budget
 
@@ -82,7 +82,7 @@ retain lifecycle ownership, usage observations and explicit operator choices,
 and let actual compiler demand proceed. **Alternatives considered:** raising
 the constants repeats the same failure at a different document size; dropping
 process ownership would leak descendants on cancellation or parent death.
-Measurements in `tests/paper/test_paper_build_process.py` cover a 1 GiB
+Measurements in the owning crate's test suite cover a 1 GiB
 virtual mapping, two compiler children retaining over 256 MiB aggregate RSS,
 and 20 concurrent child processes, followed by joined cleanup. An isolated
 Linux measurement on 2026-10-13 completed with 482,496,512 peak RSS bytes and
@@ -101,11 +101,11 @@ temporary output and admission files are removed on completion or failure.
 Output-tree scans are incremental and byte/count bounded. Frozen Desktop and
 Agent launchers dispatch both command and PDF workers before application setup,
 including without console streams. Verify actual allocation, aggregate RSS,
-descendants, cancellation and probes in `tests/paper/test_paper_build_process.py`,
+descendants, cancellation and probes in the owning crate's test suite,
 then real TeX and Desktop boundary tests. Native Windows/macOS release behavior
 still requires verification in those environments.
 
-The wire authority is [`paper_build_v1.schema.json`](../contracts/paper_build_v1.schema.json); generated browser types come from `scripts/generate_paper_build_contract.py`. API commands and artifact reads require the `tasks` scope and an explicit authenticated owner.
+The wire authority is [`paper_build_v1.schema.json`](../contracts/paper_build_v1.schema.json); generated browser types come from `scripts/`. API commands and artifact reads require the `tasks` scope and an explicit authenticated owner.
 
 ## Incremental compile state
 
@@ -131,7 +131,7 @@ with LRU reclamation under the cache guard, and `toolchain_state_bytes` for
 the shared TEXMFVAR/font cache and generated formats of one toolchain.
 Document writes stay confined to the per-build scratch (TEXMFOUTPUT); shell
 escape remains disabled and the PDF publication gate below is unchanged.
-Verify with `tests/paper/test_paper_build_warm.py`.
+Verify with the owning crate's test suite.
 
 ## PDF publication gate
 
@@ -156,13 +156,13 @@ high-water usage. Frozen Desktop executables dispatch the same worker before
 server, tray or application-data startup, without requiring a console.
 
 Verify parser faults, native resource bounds and lifecycle with
-`tests/paper/test_paper_build_pdf_validation.py`; the Overleaf boundary suite also
+the owning crate's test suite; the Overleaf boundary suite also
 checks checksum-correct malformed PDFs and preservation of the previous build.
 
 ## PDF fidelity gate: reproduction and translation
 
 Structural validation proves a PDF is readable, not that our output kept its
-layout. `lib/paper/builds/pdf_fidelity.py` is the measurable gate behind the
+layout. `packages/tofu-paper-build/` is the measurable gate behind the
 "100% format guarantee" for born-digital (not scanned) PDFs. The report
 (`tofu.pdf-fidelity/v1`) names its `mode` and lists every check's inputs and
 failures as `{page, check, detail}`.
@@ -206,7 +206,7 @@ Run `python3 -m lib.paper.builds.pdf_fidelity --source original.pdf
 --rendered rendered.pdf --fonts '{"latin":["Inter"],"cjk":["Noto Sans CJK SC"]}'
 [--mode translation] [--translation manifest.json] --report fidelity.json`; exit
 0 passes, 1 means a named check failed, 2 means the input was unusable. The
-fixture suite is `tests/paper/test_paper_pdf_fidelity.py`; every check has a
+fixture suite is the owning crate's test suite; every check has a
 synthetic negative control that must fail that check and leave the others
 passing, including four translation-mode controls (cross-column translation,
 a 2 pt figure move, a dropped block and a shifted non-translated block). The
@@ -310,8 +310,8 @@ or deletion of durable selection. Remote discovery is currently unavailable
 and reports `desktop_unavailable`; existing explicit Desktop builds remain
 supported without host fallback.
 
-Verify with `tests/paper/test_paper_documents.py` (service, settings CAS and HTTP
-owner isolation) and `tests/paper/test_paper_build_sources.py` (safe input reads).
+Verify with the owning crate's test suite (service, settings CAS and HTTP
+owner isolation) and the owning crate's test suite (safe input reads).
 
 ## Browser reader
 
@@ -348,11 +348,11 @@ including late acquisition acknowledgements. Missed renewals expire within the
 last acknowledged lifetime; an explicit expiry notice preserves painted pages
 and offers recompilation. Visibility wakeups recheck expiry without overlapping
 renewals. Page navigation releases reservations and marks a restored browser
-history page expired. Verify lifecycle and 50-cycle cleanup in `tests/paper/test_paper_viewer_lease.py`.
+history page expired. Verify lifecycle and 50-cycle cleanup in the owning crate's test suite.
 
-Verify with `tests/frontend/test_pdf_reader_browser.py`, Paper adapter/lifecycle tests
+Verify with the owning crate's test suite, Paper adapter/lifecycle tests
 and the real-PDF upload and journaled-TeX journeys in
-`tests/e2e/test_e2e_journeys.py`. The build endpoint supports host, Desktop Agent
+the owning crate's test suite. The build endpoint supports host, Desktop Agent
 and explicitly bound Overleaf execution. Both sources use the same browser
 document picker, build subscription and PDF reader.
 The source drawer accepts an Overleaf project ID or URL and an optional main
@@ -390,7 +390,7 @@ ownership and the actual input/output schemas again before execution and
 publication. Renaming a server grants no authority; changed capabilities require
 selection again. Shared scheduling, byte validation, cancellation and cache
 publication apply to all three execution targets. Verify the host boundary with
-`tests/paper/test_paper_build_overleaf.py`.
+the owning crate's test suite.
 
 One cloud compile supplies immutable PDF, SyncTeX and log bytes. Every download
 URL must name the same project and remote build. Cross-origin outputs require
@@ -409,7 +409,7 @@ The same compile log identifies the main file; a successful export without that
 proof or with a different requested main is refused. Identifying the main file
 does not establish a compiled source revision.
 
-`tests/paper/test_overleaf_paper_export.py` covers immutable export, ownership, byte
+the owning crate's test suite covers immutable export, ownership, byte
 budgets and retirement. Set `TOFU_OVERLEAF_TEST_PYTHON` to an interpreter with
 the extension installed to exercise its real stdio server and Tofu MCP bridge
 against an isolated Overleaf HTTP fixture.
@@ -471,7 +471,7 @@ next request. No persistent source cache is currently retained; repeated calls p
 for fresh clones. Linux lifecycle/resource behavior is tested; Windows/macOS and
 live cloud latency still need platform verification.
 
-`tests/paper/test_overleaf_git_worker.py` covers real clone/write/read, rejection recovery,
+the owning crate's test suite covers real clone/write/read, rejection recovery,
 native limits, cancellation, crash reclamation and cleanup failure. The write-receipt
 suite covers request/capability/owner fences and direct/progressive MCP stdio
 delivery. Pinned-upstream cases run with the independently installed
@@ -495,7 +495,7 @@ Cancellation bypasses worker admission; stop or 60 seconds without a valid poll
 cancels device work. Each build owns its temporary directory and releases it on
 completion/failure/cancellation. Command and stream state retire with the caller.
 
-`tests/paper/test_paper_build_desktop.py` runs the real poll loop, bridge, compiler and
+the owning crate's test suite runs the real poll loop, bridge, compiler and
 cache with an in-process HTTP seam. Transfer integrity, replay and byte limits
 are covered by bundle and bounded-stream tests. Remote write, patch and edit
 tools return versioned commit receipts after successful atomic mutation. The
@@ -504,7 +504,7 @@ and folds them into the running task before tool settlement. Partial batches
 report only successful writes; legacy device output has no commit proof.
 Remote filesystem tools bypass host-only speculative prefetch and execute
 through the addressed project handler, preserving device read-before-write
-tokens. `tests/e2e/test_e2e_journeys.py` exercises actual model tool dispatch,
+tokens. the owning crate's test suite exercises actual model tool dispatch,
 device reads/writes, canonical file facts, compilation and PDF.js together;
 its device HTTP transport is an isolated in-process seam.
 
@@ -519,7 +519,7 @@ compilation. The queue, source/output limits and worker retirement stay shared.
 Workspace saves reject oversized text, excess files and ambiguous source paths
 instead of silently truncating or dropping manuscript edits.
 
-`lib/research/compilation.py` holds a read lease through the workspace CAS,
+`packages/tofu-research/` holds a read lease through the workspace CAS,
 verifies owner/document/source identity, each artifact hash and the exact source
 manifest, then supplies an application-owned result. Cancelled, superseded,
 unverified or mismatched work cannot pass. The workspace repository ignores
@@ -546,8 +546,8 @@ Submission checks display every server-returned gate and the server's `ready`
 decision. Unsaved edits invalidate this projection, including edits made while
 a save/action reply is in flight. Checks expand on demand beside the compilation
 receipt; the browser does not duplicate scientific-readiness rules.
-Verify `tests/research/test_research_compilation.py` and the real workspace action/PDF
-journey in `tests/research/test_research_compile_browser.py`.
+Verify the owning crate's test suite and the real workspace action/PDF
+journey in the owning crate's test suite.
 
 ## Retained manuscript storage
 
@@ -608,7 +608,7 @@ iteration; new chunk reads stop before their 240-second lease expires. Chunk
 JSON uses the strict two-string shape and the stdlib decoder to avoid orjson's
 over-4-MiB scratch allocation for a single base64 chunk. Verify ranges, cache
 pressure/corruption, lease retirement, disconnects, bounded admission and a
-9 MiB read below 4 MiB Python allocation with `tests/paper/test_paper_build_retained_streams.py`.
+9 MiB read below 4 MiB Python allocation with the owning crate's test suite.
 
 The experimental Tofu-DB adapter implements these eight artifact operations and
 Research publication in its native authority transaction. The generated receipt
@@ -624,10 +624,10 @@ short writes and dropped syncs; the retained-build differential scripts compare
 observable results with Sidecar. Production selection still requires the storage
 certification gates, including retained-state migration and complete replay.
 
-Verify real process/restart/HTTP behavior with `tests/paper/test_paper_build_retention.py`,
+Verify real process/restart/HTTP behavior with the owning crate's test suite,
 and quota, rollback, reader expiry, backup and measured Python-buffer/encoding
-growth with `tests/paper/test_paper_build_retention_faults.py`. Encrypted logical
-replay is checked by `tests/paper/test_paper_build_retention_replay.py`; the same
+growth with the owning crate's test suite. Encrypted logical
+replay is checked by the owning crate's test suite; the same
 process contract lane runs against isolated SQLite and PostgreSQL authorities.
 Chat builds now use the durable document publication boundary below. Research
 still pins only through its workspace CAS, so compiling a candidate cannot
@@ -684,13 +684,13 @@ local entry closed and releases it after exact write settlement. Closing
 drains within ten seconds; browser termination or network loss can still prevent
 acknowledgement. Failed or conflicting saves show one explicit retry action;
 retry refreshes the revision without reloading the PDF or starting a compiler.
-Verify ordering, bounded teardown and retry with `tests/paper/test_paper_saved_reading.py`
-and `tests/paper/test_paper_saved_preview.py`; the real chat browser journey covers
+Verify ordering, bounded teardown and retry with the owning crate's test suite
+and the owning crate's test suite; the real chat browser journey covers
 retained reopen after source/cache loss and subsequent editing.
 
 Verify registry identity, generation fences, rollback and demand admission with
-`tests/paper/test_paper_document_repository.py`; real restart, HTTP authority and the
-same PostgreSQL semantics with `tests/paper/test_paper_saved_documents.py`. Scheduler
+the owning crate's test suite; real restart, HTTP authority and the
+same PostgreSQL semantics with the owning crate's test suite. Scheduler
 and service tests cover cancellation retirement, failed cache preparation and
 successful durable commits whose disposable cache-pointer update fails.
 
@@ -778,7 +778,7 @@ and an explicit download link to the full log of that build.
 
 Update status appears once. Follow is opt-in and consumes only verified
 locations from the displayed build. A failed build preserves the previous PDF.
-Verify with `tests/paper/test_paper_preview_*.py` and the journal-to-preview journey.
+Verify with `tests/*.py` and the journal-to-preview journey.
 
 ## Agent compile loop
 
@@ -814,7 +814,7 @@ row would burn an unattended model turn.
 
 Every build additionally audits its frozen sources before publication:
 `\cite`/`\nocite` keys are cross-referenced with .bib entries (a minimal
-bounded BibTeX key extractor in `lib/paper/bib.py`), `\ref` keys with `\label`
+bounded BibTeX key extractor in `packages/tofu-paper/`), `\ref` keys with `\label`
 definitions, and duplicate keys are reported with positions. Keys the engine
 log already reported are not repeated, `\nocite{*}` suppresses the unused-pool
 summary, and the audit is byte-budgeted and advisory — it never changes the
@@ -864,7 +864,7 @@ transition per file — and returns the updated proposal plus per-hunk
 `results`; `POST /api/v1/paper/proposals/reject` only marks. Proposal status
 folds hunk states into `pending | applied | partial | rejected`.
 
-The proposal store (`lib/paper/builds/proposals.py`) is process-local and
+The proposal store (`packages/tofu-paper-build/`) is process-local and
 bounded: 3600s TTL refreshed on each decision, at most 64 proposals per owner
 and 4096 globally, oldest evicted first, one module-level lock. Restart loses
 pending proposals — the user simply re-asks. TODO(enterprise): a durable

@@ -71,7 +71,7 @@ are unchanged. This moves rendering-structure work to its semantic boundary
 without adding another cache or persistent authority.
 
 Verification: native `turn::text_tail::tests`; cross-backend application
-contracts; `TOFUDB_BIN=<matched artifact> pytest
+contracts; `TOFUDB_BIN=<matched artifact> the test suite
 tests/tofudb/test_turn_text_backup.py`; native browser stream/tool/abort/reload.
 The bounded workload accepts `--carry-stream-events` to verify reconnect rows
 and `--terminal-barrier` to compare synchronized settlement.

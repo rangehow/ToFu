@@ -12,10 +12,10 @@ runner reports no difference beyond the tolerance list below.
 | Tolerance list (machine-readable) | [`tests/fixtures/golden_documents/tolerances.json`](../tests/fixtures/golden_documents/tolerances.json) |
 | Public inputs and expected outputs | `tests/fixtures/golden_documents/{inputs,expected}/` |
 | Private inputs and expected outputs | `data/golden_documents/{inputs,expected}/` of the main checkout (gitignored) |
-| Runner | [`scripts/golden_documents.py`](../scripts/golden_documents.py) |
-| Executable specification | [`tests/golden_documents/test_golden_document_corpus.py`](../tests/golden_documents/test_golden_document_corpus.py) |
-| Inert, single-operation candidate checker (not a Rust producer) | [`tests/golden_documents/check_rust_document_candidate.py`](../tests/golden_documents/check_rust_document_candidate.py), [`test_rust_document_candidate.py`](../tests/golden_documents/test_rust_document_candidate.py) |
-| How the synthetic inputs were made | [`tests/fixtures/golden_documents/synthetic/build_inputs.py`](../tests/fixtures/golden_documents/synthetic/build_inputs.py) |
+| Runner | `scripts/` |
+| Executable specification | the owning crate's test suite |
+| Inert, single-operation candidate checker (not a Rust producer) | the owning crate's test suite, `test_rust_document_candidate.py` |
+| How the synthetic inputs were made | the owning crate's test suite |
 
 ## Operations
 
@@ -39,7 +39,7 @@ referenced from it as `{"$blob": "<relative path>", "kind": "<kind>"}`.
 
 The manifest lists 21 cases (60 operations; 15 public, 6 private). Each case names its features and
 the existing tests it mirrors (`mirrors`), so the corpus carries the cases
-`tests/slides`, `tests/pdf_parser` and `tests/doc_parser` exercise as frozen
+the owning crate's test suite and the owning crate's test suite exercise as frozen
 documents rather than as in-test constructions.
 
 - **Synthetic, committed** (project-owned): a DOCX with tables, merged cells,
@@ -75,7 +75,6 @@ digest.
 
 ## Implementation protocol
 
-```
 python3 scripts/golden_documents.py check [--impl-cmd 'CMD {op} {input} {out} {params}'] \
     [--case GLOB] [--out DIR] [--report report.json] [--require-private]
 python3 scripts/golden_documents.py produce --impl-cmd ... --out DIR
@@ -106,9 +105,8 @@ expected trees and manifest digests. A freeze is a reviewed change: the diff of
 
 For `synthetic-pptx-import-fidelity` / `slides.import_pptx` only:
 
-```sh
-PYTHONPATH=$PWD .venv/bin/python3 -m tests.golden_documents.check_rust_document_candidate \
-    --candidate-dir <already-produced-operation-directory>
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 This test-only checker runs no implementation and accepts no private-case
@@ -155,7 +153,7 @@ section and that file together.
 
 The expected outputs depend on the pinned document libraries (PyMuPDF and
 pymupdf4llm, python-pptx, python-docx), the registered design-system fonts
-(fixed-size sources from `lib/design_sys/fonts.py`, fetched into the font
+(fixed-size sources from lib/design_sys/fonts.py, fetched into the font
 cache on first use), and Playwright Chromium for `slides.pptx_preview` and
 `slides.render_png`. Untrusted previews (`slides.import_html`,
 `slides.pptx_preview`) never download fonts and fall back to host fonts,

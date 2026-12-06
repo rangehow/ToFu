@@ -25,7 +25,6 @@ Redis endpoint is outside the supported distributed topology.
 
 Every distributed Pod sets:
 
-```text
 TOFU_DEPLOYMENT_MODE=distributed
 TOFU_DISTRIBUTED_PREVIEW_MODE=read-only
 TOFU_PROCESS_ROLE=api|worker|scheduler
@@ -34,7 +33,7 @@ TOFU_REDIS_URL_FILE=/run/secrets/tofu/redis-url
 TOFU_REPLICA_ID=<stable-pod-id>
 ```
 
-The process role maps to owners in `lib/process_roles.py`:
+The process role maps to owners in lib/process_roles.py:
 
 | Role | Owned work |
 |---|---|
@@ -72,7 +71,7 @@ acceptance gates in this runbook plus an explicit release change.
 ## Rollout sequence
 
 1. Render and validate `deploy/helm/tofu` with both image digests. The chart
-   must pass `helm lint` and `scripts/check_helm_render.py`; it deliberately
+   must pass `helm lint` and `scripts/`; it deliberately
    refuses an omitted digest and never creates the external-services Secret.
 2. Build both digest-pinned, non-root image targets. Verify the `api` image has
    no Playwright, compiler, or PostgreSQL server binaries; verify the `worker`
@@ -104,7 +103,6 @@ acceptance gates in this runbook plus an explicit release change.
 
 The importer is plan-only by default and does not connect to PostgreSQL:
 
-```bash
 python scripts/migrate_sqlite_to_postgres.py \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \
@@ -114,7 +112,6 @@ python scripts/migrate_sqlite_to_postgres.py \
 Run the copy only inside the approved stop-write window, after the Sidecar and
 Web process are stopped:
 
-```bash
 python scripts/migrate_sqlite_to_postgres.py \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \

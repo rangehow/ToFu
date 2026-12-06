@@ -1,7 +1,7 @@
 # Logging and incident diagnostics contract
 
 This document is the operating contract for Tofu diagnostics. The policy
-registry in `lib/logging_pkg/log_policy.py`, the incident record schema in
+registry in `packages/tofu-server-platform/src/logging_pkg/`, the incident record schema in
 `contracts/log_incident_v1.schema.json`, and the OpenAPI metadata on
 `GET /api/v4/logs/diagnostics` are the machine-readable authorities.
 
@@ -10,7 +10,7 @@ registry in `lib/logging_pkg/log_policy.py`, the incident record schema in
 1. A request thread never performs durable application-log I/O. It stamps
    context, applies flood control, and uses a bounded non-blocking queue.
 2. Every core durable stream has a per-file ceiling, backup count, family
-   budget, retention age, and priority in `lib/logging_pkg/log_policy.py`; none
+   budget, retention age, and priority in `packages/tofu-server-platform/src/logging_pkg/`; none
    of them deletes a rotation of the current local day ("Rotations of the
    current day are never deleted" below). A direct child
    stdout file outside `logs/` must call `register_external_log`; an
@@ -99,7 +99,7 @@ spool (it sits on the same failing filesystem); a retry count or backoff
 setting (a knob, where demand and the maintenance cadence already exist);
 blocking the caller (the queue exists so a mount fault never stalls a
 request). Spec:
-`tests/log/test_audit_log_nonblocking.py::test_transient_storage_fault_retains_and_later_writes_every_record`.
+`tests/::test_transient_storage_fault_retains_and_later_writes_every_record`.
 
 ## Shared rotating files
 
@@ -117,7 +117,7 @@ its own bytes, the rest of its lines were lost. On 2026-11-06 the holes were
 peer could also repeat a time rollover or race a rename (`FileNotFoundError`,
 dropped records).
 
-**Decision.** `lib/logging_pkg/log_shared_rotation.SharedRotationMixin` wraps
+**Decision.** `packages/tofu-server-platform/src/logging_pkg/` wraps
 the rotating handlers (`_SizeAndTimeRotatingFileHandler`,
 `_PrivateRotatingFileHandler` and the incident sink). Every record and rollover
 holds an exclusive `flock` on the file currently at the path. Holding it, a
@@ -139,9 +139,9 @@ lived and the API host blocked on its next record (silent from 2026-11-18
 listener stop removes that sink from `logging.shutdown`'s exit flush, so the
 process still exits (next to the drain contract in
 [infra_runtime](modules/infra_runtime.md), "Exit after the lifespan"). Specs:
-`tests/server/test_logging_shared_rotation.py`
+the owning crate's test suite
 (`test_a_forked_writer_never_leaves_a_rolled_file_locked`),
-`tests/server/test_logging_nonblocking_queue.py`. File
+the owning crate's test suite. File
 names, policies and readers are unchanged; platforms without `fcntl` keep the
 stock handlers. Files damaged before the fix are left as they are. The native
 storage host is a third writer of `app.log`, `error.log` and `incident.jsonl`
@@ -162,14 +162,14 @@ runs, 1.74 MB), lost 424 records and raised 72 handler errors; with the mixin,
 three runs had no NUL byte, missing or duplicated record, or handler error. The
 lock and identity check cost about 0.66 ms per record against 0.49–0.75 ms for
 the write alone on that mount. Specification:
-`tests/server/test_logging_shared_rotation.py`.
+the owning crate's test suite.
 
 ## The native storage host's logs
 
 In a manager deployment the tofu-db engine is a child of
 `serverctl_pkg.native_storage_host`, so that process runs the engine's stderr
 drainer and its storage supervision. Its `install_logging()` gives it the app
-sinks of the other hosts: `lib/server/server_logging.build_storage_host_logging_runtime`
+sinks of the other hosts: lib/server/server_logging.build_storage_host_logging_runtime
 writes `app.log`, `error.log` and the incident index through the same handlers,
 plus the host's console: its stderr, which the manager appends to
 `server-console.log`. The console keeps its lines: the host's records as
@@ -228,9 +228,9 @@ Measured: on production's console from 2026-11-08 07:14 to 2026-11-14 03:44
 (140.5 h) the host wrote 6,496 records (0.79 MB), so `app.log` gains 46 records
 an hour on average (319 in the busiest hour), and `error.log` and the incident
 index 18 an hour (92 at most), mostly its liveness warnings about its engine.
-Specs: `tests/server/test_native_storage_host_logging.py`.
+Specs: the owning crate's test suite.
 
-The host's logging code (`lib/server/server_logging.py`, `lib/logging_pkg/`) is
+The host's logging code (lib/server/server_logging.py, `packages/tofu-server-platform/src/logging_pkg/`) is
 not part of its replacement identity (`native_storage_host.prepare_plan`): a
 logging-only change reaches the host at its next drained replacement instead of
 forcing one. The shared-rotation protocol therefore has to stay compatible with
@@ -271,8 +271,8 @@ evicts it, oldest first. Alternatives rejected: a larger budget is a knob that a
 exhausts again; protecting only `app.log` leaves error/incident/audit
 evidence of the same incident exposed; a time window ("the last N hours") is
 a knob, while the calendar day is the unit the daily handlers already rotate
-by. Specs: `tests/log/test_log_retention_eviction.py` and
-`tests/server/test_logging_retention_bounds.py`.
+by. Specs: the owning crate's test suite and
+the owning crate's test suite.
 
 **Crash evidence of the current and previous generation is kept.** A
 per-process faulthandler dump (`tofu_faulthandler_<pid>.log`, written by the
@@ -378,7 +378,7 @@ are paired with the same task without passing identifiers into the memory
 or compaction package. Each start/complete contains only
 bounded conversation/Turn/Attempt/task/owner identifiers, a fixed stage, wall-clock
 `observedAtMs`, completion outcome/monotonic `durationMs` and the closed
-completion details above (`_TASK_STARTUP_DETAILS` in `lib/observability.py`).
+completion details above (`_TASK_STARTUP_DETAILS` in lib/observability.py).
 Identity never becomes metric labels. No config, prompt, file list, error text,
 polling loop or new durable store is introduced. Existing model/tool/compaction execution clocks
 and browser perception receipts cover the subsequent boundaries.
@@ -399,11 +399,11 @@ the mark. **Alternatives rejected:** a per-stage logger (its own budget still
 drops a burst), raising the budget (a knob that moves the cliff), WARNING level
 (misfiles routine timing as incidents) and the metric alone (it cannot join a
 stage to its attempt). Spec: `test_paired_anchors_survive_the_app_log_budget`
-in `tests/observability/test_task_startup_metrics.py`.
+in the owning crate's test suite.
 
 Workspace isolation records `workspace_snapshot` and each `workspace_snapshot_observation`, `workspace_input_ref`, `workspace_metadata`, `workspace_checkout` and `workspace_registration`. Repository/destination admission has separate `*_lock_wait` and `*_lock_hold` stages; wait starts before lockfile filesystem I/O, and hold starts only after admission. Nested stages inherit only the outer caller's explicitly bounded identity through a reset-on-exit context, never config or paths. Startup histograms retain finite buckets through 600 seconds; longer observations remain in the count/sum and infinity bucket. **Problem:** the former inclusive binding/materialization timers exposed latency but could not attribute it to contention, snapshot CPU/I/O or checkout. **Decision:** reuse the paired anchors and closed stage registry rather than another watchdog, lock-owner database or polling thread. Missing completions still do not prove a hang, and these new records certify production coverage only after code reload. Tool `project_admission` is an inclusive total of root registration, argument routing and scoped-guidance acquisition, not pure lock wait; `undo_journal_lock_wait` measures journal admission while `post_commit_wait` and `post_commit_callback` distinguish ordered presentation delay after release.
 
-Workspace tools distinguish registry-lock acquisition (`workspace_registry_wait`), lockfile filesystem setup (`workspace_lock_io`), local condition sleeping (`workspace_local_wait`) and blocked cross-process flock backoff (`workspace_flock_wait`). The sleep timers are measured backoff, not blocker identity or the total kernel-call duration. Lockfile filesystem work runs outside registry ownership; an active-opening counter under the same registry lock fences fork until each FD is registered or closed. Fork waits on the registry condition (releasing it while waiting), then retains the lock across fork. Cancellation cannot interrupt a filesystem syscall, but unrelated edits can now acquire/release their leases while it is blocked. No namespace migration, new thread, queue or durable lock-owner registry is introduced. A call scope keeps its first 20 phase names; a later name is omitted rather than growing state. The owner-defined vocabulary is larger, but only tools with an execution budget open a scope and none of them takes a workspace lease (`run_command` dependency setup can, but `run_command` has no budget), so one timed call records at most 20 names. Slow-tool records are completion-only and over-budget-only, not an all-call latency population. Specs: `tests/observability/test_task_startup_metrics.py` and the real-Git startup evidence case in `test_integration_delivery.py`.
+Workspace tools distinguish registry-lock acquisition (`workspace_registry_wait`), lockfile filesystem setup (`workspace_lock_io`), local condition sleeping (`workspace_local_wait`) and blocked cross-process flock backoff (`workspace_flock_wait`). The sleep timers are measured backoff, not blocker identity or the total kernel-call duration. Lockfile filesystem work runs outside registry ownership; an active-opening counter under the same registry lock fences fork until each FD is registered or closed. Fork waits on the registry condition (releasing it while waiting), then retains the lock across fork. Cancellation cannot interrupt a filesystem syscall, but unrelated edits can now acquire/release their leases while it is blocked. No namespace migration, new thread, queue or durable lock-owner registry is introduced. A call scope keeps its first 20 phase names; a later name is omitted rather than growing state. The owner-defined vocabulary is larger, but only tools with an execution budget open a scope and none of them takes a workspace lease (`run_command` dependency setup can, but `run_command` has no budget), so one timed call records at most 20 names. Slow-tool records are completion-only and over-budget-only, not an all-call latency population. Specs: the owning crate's test suite and the real-Git startup evidence case in `test_integration_delivery.py`.
 
 A record carries only identity that exists when it is written. A stage's start
 keeps the identity known at entry; identity the stage creates joins its
@@ -455,7 +455,7 @@ Decision: extend this one family to both windows instead of adding a second
 startup log. The Turn Trace names the same windows from the startup prompts as
 `startup` stage spans (`docs/contracts/TURN_TRACE_CONTRACT.md`, 编排窗口与锚点身份),
 so a settled task explains them without these log lines. Specs:
-`tests/tasks_pkg/test_startup_timing_anchors.py` and
+the owning crate's test suite and
 `test_spawn_serving_loop.py`.
 
 ## Per-task Turn timing summary
@@ -463,7 +463,6 @@ so a settled task explains them without these log lines. Specs:
 Terminal trace settlement (`lib.tasks_pkg.turn_trace.finalize_trace_projection`)
 logs exactly one INFO `[TurnTraceSummary]` record per task (one physical line):
 
-```text
 [TurnTraceSummary] task=<full task id> conv=<conversation id> status=done totalMs=191521 llmMs=110377 toolMs=21631 waitMs=36194 admissionWaitMs=33000 retryWaitMs=0 compactionMs=0 approvalWaitMs=0 unattributedMs=0 ttftMs=71258 rounds=6 spawnWaitMs=3194 flowStepMs=0 orchestrationMs=23319 startupMs=17200 roundPrepMs=3600 roundSettleMs=2400 finalizeMs=119 failedAttemptMs=0 coverage=full
 ```
 
@@ -484,12 +483,12 @@ roundPrepMs + roundSettleMs + finalizeMs == orchestrationMs`, that fold's own
 disjoint priority attribution) are read from its persisted `summary`, so the line cannot
 disagree with the Request Inspector or the API audit. The durable summary keeps
 the split even when the bounded spans list dropped evidence, so API mode of
-`debug/turn_trace_audit.py` is exact after these lines rotate away. A rebuilt terminal projection (CAS rebase, retained-receipt
+`debug/` is exact after these lines rotate away. A rebuilt terminal projection (CAS rebase, retained-receipt
 retry) does not log again. The record is INFO — below the WARNING+ duplicate
 coalescer — and carries the full task id, so distinct tasks are never merged;
 per-module INFO flood insurance (`LogBudgetFilter`) still applies. Keys are
 `key=value` tokens; parsers must ignore unknown keys. Aggregate retained lines
-without API access with `python3 debug/turn_trace_audit.py --logs logs/`; re-fold
+without API access with `python3 debug/ --logs logs/`; re-fold
 exported event logs with the checkout's fold (startup stages and remaining gaps by
 phase) with `--events FILE ...`.
 
@@ -497,7 +496,6 @@ A settlement whose event read failed has no fold to report. Its record carries
 only the coverage marker and no number an aggregator could sum, so `--logs`
 skips it instead of counting the whole run as unattributed:
 
-```text
 [TurnTraceSummary] task=<full task id> conv=<conversation id> status=done coverage=partial coverageReason=event-read-failed
 ```
 
@@ -506,7 +504,7 @@ rebuild logs the normal record once. The read failure itself is the WARNING
 `[TurnTrace] Sidecar event read failed task=<full task id> code=... message='...'
 retryable=...`, rendered by `describe_storage_failure` and bounded to 400
 characters, because a bare storage code is not a diagnosis.
-Specs: `tests/turn_lifecycle/test_turn_trace.py` (summary line, coalescing).
+Specs: the owning crate's test suite (summary line, coalescing).
 
 ## Round preparation timing
 
@@ -516,7 +514,7 @@ slow storage writes. Decision: observability only; durability, barrier,
 ordering and retry semantics are unchanged, and no task event or phase is
 emitted (it would queue behind the durable FIFO being measured).
 
-- INFO `[RoundPrepTiming] {json}` (`lib/tasks_pkg/round_prep_timing.py`): at
+- INFO `[RoundPrepTiming] {json}` (`packages/tofu-tasks-core/`): at
   most one per root round, logged by the logical request start when the window
   is >= 1 s; faster rounds and rounds whose request never starts log nothing.
   Keys: `task_id` (full), `conversation_id`, `turn_id`, `attempt_id`,
@@ -570,7 +568,7 @@ emitted (it would queue behind the durable FIFO being measured).
   reports the cost it observed.
 - WARNING `storage.v2 slow <query|command> <operation> succeeded
   elapsedMs=<ms> attempts=<n> task=<id|-> conv=<id|->` (event
-  `storage_rpc_slow`, `lib/storage/v2_client.py`): a successful call >= 2 s,
+  `storage_rpc_slow`, `packages/tofu-storage-client/`): a successful call >= 2 s,
   at most once per kind+operation per 30 s (`RetryLogThrottle`); identity
   comes from the ambient log context. `tofu_storage_rpc_seconds` keeps exact
   counts.
@@ -619,8 +617,7 @@ quarter of preparation. Alternative rejected: wrapping each call in
 `round_prep_step` re-indents code that other latency work edits and names
 nothing more. Each lap costs one monotonic read and a sum over at most a dozen
 steps.
-Specs: `tests/tasks_pkg/test_round_prep_timing.py`,
-`tests/storage/test_storage_v2_client.py` (slow RPC warning).
+Specs: the owning crate's test suite (slow RPC warning).
 
 ## Durable lead-audit stream
 
@@ -629,7 +626,7 @@ than about a day (the global `logs/` budget evicted `app.log.2026-11-17` 24 h
 after it was written), and the 256-span trace cap dropped most per-round detail
 of long lead attempts. Decision: lead evidence also goes to one compact JSONL
 stream, `logs/lead-audit/lead-audit-YYYY-MM-DD.jsonl`
-(`lib/logging_pkg/lead_audit.py`), one file per local day. It is a
+(`packages/tofu-server-platform/src/logging_pkg/`), one file per local day. It is a
 subdirectory, so the global budget, which inventories only direct files of
 `logs/`, never counts or evicts it; it expires by age only: files of today and
 the previous `LEAD_AUDIT_RETENTION_DAYS` (7) local days are kept, older ones
@@ -658,7 +655,7 @@ for the eight retained files. Alternatives rejected: a larger global budget
 (a knob that moves the cliff and still evicts by size); an exemption marker
 inside `app.log` (the whole rotation is still evicted); persisting per-round
 rows in the trace document (bounded at 96 KiB per attempt). Specs:
-`tests/log/test_lead_audit_stream.py`, `tests/server/test_server_manager.py`
+the owning crate's test suite
 (`test_a_settled_restart_outcome_joins_the_durable_lead_audit_stream`).
 
 ## Repeated tool-call evidence
@@ -701,7 +698,7 @@ archive writer) therefore sat on every round's critical path. Measured
 provider rounds; a refused commit held its provider call p50 47 s, p90 290 s
 (27,349 s in total), and a capacity refusal cannot succeed on replay.
 Decision: `RawArchiveCapture.commit` is a non-blocking handoff to one
-background writer in `lib/raw_archive.py` that persists captures in
+background writer in lib/raw_archive.py that persists captures in
 submission order. One writer, because the authority serializes commits;
 parallel writers would contend with the event and turn writes sharing it.
 Pending captures are bounded by resident bytes (request document plus the
@@ -716,7 +713,7 @@ reference still proves only a capture attempt. Alternatives rejected:
 retrying in place keeps the stall on the user's path; a per-call thread or
 the demand executor would fan out against an authority that is already
 refusing; silently disabling capture hides missing evidence. Specs:
-`tests/storage/test_raw_archive.py`.
+the owning crate's test suite.
 
 ## Swarm sub-agent rounds are not raw-archived
 
@@ -815,7 +812,7 @@ or parts above the whole budget, else `attempt_limit` while the Attempt is
 still above its budget, else `quota_exhausted` for the tenant budget. A
 request/response pair whose compressed parts exceed 16 MiB never reaches the
 engine whole: the capture stores a compressed prefix marked `attempt_limit`
-(`lib/raw_archive.py`).
+(lib/raw_archive.py).
 
 Archives written before the age index existed are indexed from the
 conversation removal index by a persistent owner cursor, and bodies written
@@ -868,7 +865,7 @@ unable to retire them; dropping placeholders entirely loses the record that a
 request happened. Extending the SQL sidecar with Attempt-only reclamation
 would contradict its scrub-only lifecycle without its owner reclamation.
 Specs: `raw_archive::tests::lifecycle`, `raw_archive::migration::tests`,
-`tests/storage/test_raw_archive.py`.
+the owning crate's test suite.
 
 ## 搜索诊断与统计
 
@@ -876,7 +873,7 @@ Specs: `raw_archive::tests::lifecycle`, `raw_archive::migration::tests`,
 
 记录保留至多 512 字符查询（超限显式标记）、128 字符 namespace/身份、模型、owner、会话/task/attempt、call_id、llm_round、目录名称指纹、可见/已披露/隐藏数量、返回数量和耗时，额外保留搜索器返回的 resolved_name 与 repeated_query。可见/已披露集合按搜索器的大小写无关规则投影且互斥，目录中的单词名称也识别为精确名查询。名称形状和当前目录成员事实仅作证据；不得由此直接认定上下文污染或幻觉。使用 task/attempt/round 回查既有 Request Inspector 请求，再核对上下文来源；不复制提示词、schema、工具结果或异常消息。审计失败不改变工具结果、异常传播、审批或 fail-open 行为，不新增缓存、数据库或保留周期。**Alternatives:** 只记精确 miss 漏掉自然语言和程序入口；把零结果全当污染则混淆正常过滤，均不采用。
 
-`python3 scripts/report_tool_search_outcomes.py logs/audit.log [旧日志...] --query steer_agent_run` 汇总保留记录的 matched/empty/error、按模型/入口/原因分组、每模型命中/空结果/检索错误比例、高频非命中查询和最近 20 条非命中记录。already_visible / all_tools_disclosed / page_exhausted 单列为 redundant_lookups，不等同检索故障；repeated_searches 只计有搜索器重复证据的调用。最近记录按日志时间排序，重复文件参数及同文件 symlink 不重复计数；无有效时间的行按读取顺序排在有效时间之前。脚本流式读取，单行 32 Ki 字符；原因、模型、查询各保留至多 1,024 身份加 overflow，超限由 aggregation_overflow 声明，总样本计数仍完整。原因/模型输出前 50 组，查询前 20 组；异常/过深 JSON 行单独计数。统计范围仅为本地入口、现存日志和成功入队的记录，不包含 hosted provider 搜索、不保证完整历史。既有异步审计队列与轮转限制仍生效。
+`python3 scripts/ logs/audit.log [旧日志...] --query steer_agent_run` 汇总保留记录的 matched/empty/error、按模型/入口/原因分组、每模型命中/空结果/检索错误比例、高频非命中查询和最近 20 条非命中记录。already_visible / all_tools_disclosed / page_exhausted 单列为 redundant_lookups，不等同检索故障；repeated_searches 只计有搜索器重复证据的调用。最近记录按日志时间排序，重复文件参数及同文件 symlink 不重复计数；无有效时间的行按读取顺序排在有效时间之前。脚本流式读取，单行 32 Ki 字符；原因、模型、查询各保留至多 1,024 身份加 overflow，超限由 aggregation_overflow 声明，总样本计数仍完整。原因/模型输出前 50 组，查询前 20 组；异常/过深 JSON 行单独计数。统计范围仅为本地入口、现存日志和成功入队的记录，不包含 hosted provider 搜索、不保证完整历史。既有异步审计队列与轮转限制仍生效。
 
 256 个合成目录名称、1,000 次诊断构造（含 JSON 编码）本机测量：中位 0.129 ms、p95 0.168 ms；单条 645 bytes（不含 sink 时间/请求字段），Python 临时分配峰值 40,834 bytes。测量不含检索与磁盘写入；队列、文件和日志家族仍使用既有资源上限。 互斥计数以单次目录遍历替代多份临时集合；同机 256 名称/1,000 次 JSON 编码对比，优化前/后中位均为 0.074 ms，p95 为 0.080/0.079 ms，单次 Python 临时分配峰值为 40,378/18,083 bytes。新增汇总状态只存在于离线命令，随命令退出释放。
 
@@ -982,7 +979,7 @@ page before it can report anything, so it left no server-side trace and was
 known only from the owner's screenshot. **Decision:** two channels feed one
 typed, owner-scoped record kind (`schema: tofu.client-crash/v1`,
 [`contracts/client_crash_v1.schema.json`](../contracts/client_crash_v1.schema.json))
-in the client-report store (`lib/logging_pkg/client_crash.py`, `lib/client_report_store.py`):
+in the client-report store (`packages/tofu-server-platform/src/logging_pkg/`, lib/client_report_store.py):
 
 - **Unclean exit, detected by the next page.** `frontend/src/core/page-crash-journal.ts`
   writes an alive marker (`tofu.crash.v1.alive`) into this tab's
@@ -1094,7 +1091,7 @@ retry, refuses malformed input with 400 and bodies over `maxBodyBytes` with
 (`GET /api/v4/mobile/client-report`). Every crash classification
 (`renderer_crash`, `renderer_crash_suspected`) with a page instance id calls
 the Router Watchdog producer `report_client_crash`
-(`lib/router/watchdog/signals.py`). It records one `client` signal per page
+(`packages/tofu-channels-router/src/router/`). It records one `client` signal per page
 instance (subject role `browser` with the `pageInstanceId`) and wakes the
 Watchdog once, so the reloaded tab's report and Chrome's report of the same
 crash open one signal, whichever arrives first. The signal's detail carries
@@ -1162,17 +1159,16 @@ browsers and Chrome before 139 deliver no browser reports (before 145 they
 carry no page instance id, so they are stored but never signalled); a browser
 or OS crash followed by session restore is classified `session_restored`.
 Specs: `frontend/src/core/page-crash-journal.test.ts`,
-`tests/api/test_api_v1_client_crash.py`, `tests/visual/test_visual_client_crash_capture.py`.
+the owning crate's test suite.
 
 The separate `/api/client-error` beacon sends only its declared `message`,
 `url`, `conversationCount`, and optional `extra` fields. Its producer omits
 browser-only timestamp and user-agent fields: the request boundary rejects
 unknown fields, and a rejected beacon loses the original error evidence.
 This beacon and `/api/{v1,v4}/logs/client` write only log files, so the storage
-write fence (`lib/http_transport/request_lifecycle.py`) exempts them: browser
+write fence (`packages/tofu-server-platform/src/http_transport/`) exempts them: browser
 evidence keeps arriving during a storage outage.
 
-```text
 producer
   -> request/principal/task context
   -> original diagnostic values + 16 KiB record bound
@@ -1203,7 +1199,7 @@ Other client and server failures retain their normal WARNING/ERROR severity.
 
 The managed storage child (the exec'd tofu-db engine, or the Python sidecar)
 is spawned with its stderr piped to a dedicated supervisor drainer thread
-(`lib/storage/supervisor.py`). The pipe always drains, so the child can never
+(`packages/tofu-storage-client/`). The pipe always drains, so the child can never
 block on a full stderr buffer; one physical line costs one read, capped at
 16 KiB with a `…[truncated]` marker. Every line is also forwarded verbatim
 to the owner's console (its inherited stderr; the native storage host routes it
@@ -1278,7 +1274,7 @@ CRITICAL trip plus heartbeat reminders while the runtime stays `degraded`,
 and one WARNING per stop or breaker episode when it first fails a call
 waiting out a transient failure (`calls mid-retry`), naming the state:
 `stopping`, or `degraded` with the breaker's reason. These logger names sit inside the `tofu.`
-business prefix admitted by `lib/server_logging._BIZ_PREFIXES`, so every
+business prefix admitted by lib/server_logging._BIZ_PREFIXES, so every
 transition lands in app.log (INFO+) and error.log/incident.jsonl (WARNING+);
 a storage authority outage must never be invisible in the standard
 pipeline.
@@ -1287,7 +1283,6 @@ pipeline.
 
 Start every broad investigation with the bounded report:
 
-```bash
 python3 -m lib.logging_pkg.log_diagnostics --pretty
 python3 -m lib.logging_pkg.log_diagnostics --conversation-id <id> --max-bytes 16384
 python3 -m lib.logging_pkg.log_diagnostics --task-id <id> --window-hours 2
@@ -1330,7 +1325,6 @@ because it leaves stale caller fields available to the next pooled task.
 
 The HTTP equivalent is admin-only:
 
-```text
 GET /api/v4/logs/diagnostics?window_hours=24&max_items=20&max_bytes=32768
 GET /api/v4/logs/diagnostics?request_id=<id>
 GET /api/v4/logs/diagnostics?conversation_id=<id>
@@ -1341,7 +1335,6 @@ GET /api/v4/logs/diagnostics?trace_id=<id>
 When storage is healthy and the investigation centers on one conversation, read
 the durable transcript itself before correlating log slices:
 
-```bash
 python3 debug/inspect_conversation.py <conversation_id>
 ```
 
@@ -1356,7 +1349,6 @@ turn-trace contract (`GET /api/v4/tasks/<task_id>/trace`; see
 
 Inspect retention without mutation, then apply it explicitly if needed:
 
-```bash
 python3 -m lib.logging_pkg.log_diagnostics --maintenance dry-run --pretty
 python3 -m lib.logging_pkg.log_diagnostics --maintenance apply --pretty
 ```
@@ -1392,7 +1384,7 @@ file.
 Problem: a GIL-independent faulthandler timer traverses interpreter frames
 while other threads execute, return, and destroy generators; the diagnostic
 itself can fault while reading stale code metadata. Decision: recoverable
-stalls use `lib/server/server_fault_watchdog.py`, retaining Python frame objects
+stalls use lib/server/server_fault_watchdog.py, retaining Python frame objects
 with `sys._current_frames()` and formatting only filename/function/line
 metadata. No locals or source files are read. The loop thread is prioritized;
 all other threads fit the existing per-process byte budget, with explicit
@@ -1417,7 +1409,7 @@ is shared by every instance on the host, but the tmpfs sink was named
 family, so a lane, test or second-data-root boot evicted another instance's
 newest stall dump as over budget. Decision: the tmpfs sink is
 `tofu_faulthandler_<namespace>_<pid>.log`, where `<namespace>` is the data
-root's `workspace_namespace` (`serverctl_pkg/local_placement.py`, the identity
+root's `workspace_namespace` (`packages/tofu-manager/`, the identity
 that already separates its task checkouts). `arm_faulthandler_sinks` derives
 it once from `data_root()` and records it as `FaultSinks.shm_prefix`;
 `prune_boot_fault_dumps` and the legacy `_prune_stale_fault_dumps` select only
@@ -1433,7 +1425,7 @@ leaves with tmpfs at host restart. Alternatives rejected: an instance-id
 setting (a new knob duplicating the data root's identity); scoping the durable
 name too (three log-directory readers change for no isolation gain); pruning
 unscoped leftovers (nothing says whose evidence they are). Verification:
-`TestInstanceScopedFaultDumps` in `tests/cgroup_guard/test_loop_stall_watchdog.py`.
+`TestInstanceScopedFaultDumps` in the owning crate's test suite.
 
 The manager retains an identity-checked zombie's OS exit evidence in
 `lastWorkerProcessExit` when it retires a generation, planned or failed. The
@@ -1446,7 +1438,6 @@ health-wedge and shared-cgroup OOM accounting retain their existing authority.
 
 Inspect an explicit saved core offline:
 
-```bash
 python3 scripts/inspect_native_crash.py --core /path/to/core --executable /path/to/python3 --output /path/to/new-report.json
 ```
 
@@ -1501,11 +1492,11 @@ does not prove that an existing browser tab has adopted it.
   dropped; a swarm child keeps its `#agent:…` suffix), any other id whole.
   Persisted ids, event payloads and API fields keep the full task id; HTTP
   request ids stay short (8 hex, or `<page>-<n>` from the browser), so a UUID
-  `[rid:]` is a task's attempt. `tests/log/test_log_full_ids.py` rejects a
+  `[rid:]` is a task's attempt. the owning crate's test suite rejects a
   logging call that shortens one. Problem: every Worker id starts with
   `worker-`, every Coordinator id with `coordinator-` and every durable task id
   with `conversation-attempt:`, so an 8-character prefix named about one Worker
-  in sixteen; `debug/inspect_conversation.py --logs` showed other Workers'
+  in sixteen; `tofu inspect-conversation --logs` showed other Workers'
   lines, and an analysis blamed 42 cache misses on checkpoint rebuilds that
   belonged to other Workers (2026-11-09). Decision: whole ids in log text, read
   by the inspector as described in
@@ -1533,7 +1524,7 @@ does not prove that an existing browser tab has adopted it.
 - Message-wire repair warnings follow the same rule: retain role/index and
   content shape or length, never a user/assistant text preview.
 - If a subprocess must retain an append-only stdout file, add its stream to
-  `lib/logging_pkg/log_policy.py` and register the exact path with
+  `packages/tofu-server-platform/src/logging_pkg/` and register the exact path with
   `register_external_log` before opening/spawning it.
 - Add tests for original-value preservation, size/count retention, correlation, storage-outage
   behavior, and the model output byte ceiling.
@@ -1553,7 +1544,7 @@ does not prove that an existing browser tab has adopted it.
 
 ## Tool result inspection
 
-Use `python3 debug/inspect_conversation.py CONVERSATION --tool-results --no-logs`
+Use `python3 tofu inspect-conversation CONVERSATION --tool-results --no-logs`
 to compare retained model content, frontend renderer inputs, canonical evidence
 references and format-audit findings in one read-only pass. Narrow to an
 occurrence with `--tool-call-id CALL`; repeated provider IDs retain Turn indices.
@@ -1646,7 +1637,7 @@ alerting on provider thinking/shell workloads produces misleading incidents;
 a private watchdog would duplicate lifecycle and retention owners; copying the
 stream's context into the prefetch worker adds no phase, since the scope opens
 there; prefetch-only call-site anchors would give the two paths different names.
-Verification: `tests/tools/test_tool_execution_timing.py` covers the real
+Verification: the owning crate's test suite covers the real
 executor boundary, the streaming prefetch worker for read/search/find, shared
 trace budget, redaction, failure, nested scopes, phase bounds and unavailable
 sinks.
@@ -1660,7 +1651,6 @@ gone. The `[WorkspaceLease] wait` line remains for Tofu's own operations
 (delivery, integration snapshots, checkpoints, dependency setup) and names
 both sides of a stalled acquisition:
 
-```text
 [WorkspaceLease] wait 12s mode=write root=tree:/…/tofu waiter(pid=… thread=…
   thread_name=tofu-integration tool=- task=- conv=- claims=file:/…/a.py,…
   cmd="…") [holder: pid=…, thread=…, held_seconds=12.0, mode=file-write,
@@ -1677,7 +1667,7 @@ of at most 160 characters. The `workspace_admission_wait` event carries the
 same facts. The decision record is "Both sides named" in
 `docs/runbooks/GIT_WORKSPACE_GUARD.md`.
 
-Verification: `tests/project_mod/test_workspace_admission_wait_both_sides.py`.
+Verification: the owning crate's test suite.
 Each command execution logs one `run_command: cmd_bytes=… cmd_sha256=… root=…
 conv=… turn=… call=… (timeout=…, interactive=…)` line, never the command
 text (next section).
@@ -1685,10 +1675,10 @@ text (next section).
 
 ## Commands are logged by identity
 
-**Problem (MEMORY-SELF-QUERY, 2026-11-12).** `lib/project_mod/run_command.py`
+**Problem (MEMORY-SELF-QUERY, 2026-11-12).** `packages/tofu-project/`
 logged every command's full text at INFO (`run_command: $ <command>`). Its
 guard, splice and kill lines, the snapshot and lone-cp lines of
-`lib/project_mod/tools.py`, code_exec's stdin-wait and not-run lines, the
+`packages/tofu-project/`, code_exec's stdin-wait and not-run lines, the
 scheduler's task, predicate and timer lines and two audit records carried up to
 500 characters of it. Anything a model typed into a command (a heredoc script,
 personal text, a search key) therefore persisted in `logs/app.log`,
@@ -1697,9 +1687,8 @@ memory the owner ordered deleted that day was still there. Only vault
 credentials escaped, because they are injected through the environment.
 
 **Decision.** A command reaches application, error and audit logs only as its
-identity, rendered by `lib/project_mod/command_log.py`:
+identity, rendered by `packages/tofu-project/`:
 
-```text
 run_command: cmd_bytes=37 cmd_sha256=1136c4cdd1a4d7e1 root=tofu conv=<conversation id> turn=<Turn id> call=<tool-call id> (timeout=unlimited, interactive=False)
 ```
 
@@ -1720,7 +1709,7 @@ run_command: cmd_bytes=37 cmd_sha256=1136c4cdd1a4d7e1 root=tofu conv=<conversati
   promotion and demotion). Structured error fields stay: refusal reason codes,
   counts, backends, PIDs, exit codes and exceptions.
 - The text stays where it already is: the conversation transcript keeps it as
-  the tool call's argument. `debug/inspect_conversation.py` attributes a
+  the tool call's argument. `tofu inspect-conversation` attributes a
   command line to its conversation by `conv=` and prints `call=<id>` on every
   `--tools` round, so a log line joins its call by id; `rg -a 'call=<id>'`
   finds every line of one command. Guard and parser measurements that replayed
@@ -1728,17 +1717,17 @@ run_command: cmd_bytes=37 cmd_sha256=1136c4cdd1a4d7e1 root=tofu conv=<conversati
   ([tools_execution.md](modules/tools_execution.md)) draw their commands from
   transcripts from now on.
 - Existing log files are not rewritten; their lines age out under the
-  retention of `lib/logging_pkg/log_policy.py`.
+  retention of `packages/tofu-server-platform/src/logging_pkg/`.
 
 This is not a content scrubber, so invariant 4 stands: these call sites never
 write the text, and nothing is detected, matched or rewritten.
-`tests/project_mod/test_run_command_log_privacy.py` runs a foreground and a
+the owning crate's test suite runs a foreground and a
 background command carrying a unique marker and asserts that no log record
 holds it while the size, digest, root and ids are present; it checks the
 tool-argument preview and scans every log and audit call of the modules that
 run or schedule commands for command text. The inspector's join is
 `test_a_command_log_line_joins_its_tool_call_by_ids` in
-`tests/storage_authority_sql/test_inspect_conversation.py`.
+the owning crate's test suite.
 
 **Alternatives rejected.** Redacting credential-shaped values: personal text is
 not credential-shaped. Truncating or escaping the text, as the 600-character
@@ -1762,7 +1751,6 @@ outside tracked source and do not include credentials or conversation contents.
 
 Compare the saved observations without importing or starting the application:
 
-```sh
 python3 scripts/analyze_agent_load.py before.prom after.prom --elapsed-seconds 60
 ```
 
@@ -1799,7 +1787,7 @@ and profiled runs cannot serve as uninstrumented performance comparisons.
 Use the application workload and failure matrix in the architecture map before
 claiming improved multi-agent throughput or capacity.
 
-Verification: `tests/meta/test_analyze_agent_load.py` covers interval arithmetic,
+Verification: the owning crate's test suite covers interval arithmetic,
 quiet/missing/reset series, malformed evidence and a standalone offline CLI.
 
 ## Metric work on storage RPCs
@@ -1843,8 +1831,7 @@ For the 16-name fixture (128 histograms), traced retained Python allocations
 changed from 155,880 to 156,200 bytes; the peak including a detached snapshot
 changed from 215,024 to 218,120 bytes. These are Python allocations, not RSS;
 no worker, queue, persistent record or tuning parameter was introduced.
-Verify `tests/observability/test_metric_store.py`,
-`tests/storage/test_storage_rpc_metrics.py` and the metrics route suite.
+Verify the owning crate's test suite and the metrics route suite.
 
 Explicit provider-payload capture
 ---------------------------------
@@ -1872,9 +1859,9 @@ that probe, not process RSS or default transport overhead.
 **Problem:** one `Translate:trace elapsed` and its outer attempt count could not
 separate local routing, backpressure, nested HTTP retries, provider response wait,
 body transfer, content validation, or storage contention. **Decision:**
-`lib/llm/diagnostic_timing.py` owns monotonic, inclusive phase evidence;
-`lib/translate/observability.py` admits scopes and explicitly transfers only this
-diagnostic context to translation workers. `lib/http_transport/client.py` and LLM dispatch
+`packages/tofu-llm/` owns monotonic, inclusive phase evidence;
+`packages/tofu-knowledge-studio/` admits scopes and explicitly transfers only this
+diagnostic context to translation workers. `packages/tofu-server-platform/src/http_transport/` and LLM dispatch
 consume the generic observer and never import translation policy. No model,
 retry, admission, request format, cancellation, timeout, or durable DTO changes.
 **Alternatives rejected:** timing the whole POST as inference hides storage;
@@ -1911,7 +1898,7 @@ introduced. These are diagnostic facts, never task/Turn settlement authority.
 | `storage_commit`, `storage_attempt`, `storage_backoff` | translated Turn overlay CAS lifecycle, storage attempts and actual retry sleeps |
 | `turn_persist`, `executor_start`, `acknowledgement_read` | accepted send command persistence, executor start and final receipt reads |
 
-**Chat dispatch pick latency (decision 2026-11-02).** Problem: outside an admitted translation scope `timed_call('route_selection', …)` records nothing, so agent and swarm rounds had no log-visible pick latency, while the per-logger `LogBudgetFilter` (300 INFO/DEBUG lines per minute) dropped `lib.llm.diagnostic_timing` lines in 33 one-minute windows of the 2026-11-02 live profile. Decision: no per-pick log line is added. Every pick on every thread records `tofu_llm_route_selection_seconds{scope,outcome}`, which no log budget can drop. Each chat dispatch (sync stream, async stream, non-stream) also sums the wall time of its picks, empty picks and retried picks included, into the internal dispatch evidence `usage['_dispatch']['route_selection_ms']` beside `queue_wait_ms`, so the round's provider evidence carries it, and the existing per-round INFO line `stream_llm_response complete: … route_selection_ms=<ms>` prints it (`-` when a transport reports no dispatch evidence) without adding a line. Translation keeps its `[Translation:timing]` phases; when the budget drops them, the metric still holds every pick. Alternatives considered: binding a `DiagnosticTiming` scope to every chat dispatch emits start and complete records for every phase of every round into the same budgeted logger; a per-pick INFO line from the dispatcher adds load to a budgeted logger and is dropped first under the contention it should explain; WARNING records bypass the budget but misfile routine timing as incidents. Specs: `test_chat_dispatch_pick_emits_the_latency_record` and `test_round_completion_line_reports_the_dispatch_pick_time` in `tests/llm_dispatch/test_slot_pool_scopes.py`.
+**Chat dispatch pick latency (decision 2026-11-02).** Problem: outside an admitted translation scope `timed_call('route_selection', …)` records nothing, so agent and swarm rounds had no log-visible pick latency, while the per-logger `LogBudgetFilter` (300 INFO/DEBUG lines per minute) dropped `lib.llm.diagnostic_timing` lines in 33 one-minute windows of the 2026-11-02 live profile. Decision: no per-pick log line is added. Every pick on every thread records `tofu_llm_route_selection_seconds{scope,outcome}`, which no log budget can drop. Each chat dispatch (sync stream, async stream, non-stream) also sums the wall time of its picks, empty picks and retried picks included, into the internal dispatch evidence `usage['_dispatch']['route_selection_ms']` beside `queue_wait_ms`, so the round's provider evidence carries it, and the existing per-round INFO line `stream_llm_response complete: … route_selection_ms=<ms>` prints it (`-` when a transport reports no dispatch evidence) without adding a line. Translation keeps its `[Translation:timing]` phases; when the budget drops them, the metric still holds every pick. Alternatives considered: binding a `DiagnosticTiming` scope to every chat dispatch emits start and complete records for every phase of every round into the same budgeted logger; a per-pick INFO line from the dispatcher adds load to a budgeted logger and is dropped first under the contention it should explain; WARNING records bypass the budget but misfile routine timing as incidents. Specs: `test_chat_dispatch_pick_emits_the_latency_record` and `test_round_completion_line_reports_the_dispatch_pick_time` in the owning crate's test suite.
 
 Spans are **inclusive**, not additive: `parent_span_id` names nesting, and worker
 execution overlaps the synchronous caller wait. Sum neither `provider_call` and

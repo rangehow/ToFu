@@ -9,19 +9,11 @@
 - **63 first-party crates**: 8 members of the root Cargo workspace and 55
   standalone crates with their own `[workspace]`/lockfile. Two vendored crates
   (`reqwest`, `tofu-rayon-core`) are excluded from the map.
-- **44 crates have an `AGENTS.md`/`README.md` owner guide** after the 2026-12-07
-  pass; 19 still do not. The runtime-critical gaps were closed for
-  `tofu-execution-host`, `tofu-turn-lifecycle`, `tofu-tasks-core`,
-  `tofu-tasks-runtime`, `tofu-llm`, `tofu-llm-dispatch`,
-  `tofu-model-routing`, `tofu-tools`, `tofu-compaction`, `tofu-paper`,
-  `tofu-project`, `tofu-channels-router`, `tofu-search-native`,
-  `tofu-media-studio`, `tofu-tasks-handlers`, `tofu-core-lib`,
-  `tofu-core-utils` and `tofu-lib-tail`.
+- **All 63 first-party crates have an `AGENTS.md`/`README.md` owner guide**
+  after the 2026-12-07 pass. `crate_guides_baseline.json` is empty.
 - `make package-map-check` ratchets the gap: a **new** crate without an owner
-  guide fails. The 19 legacy gaps are listed in
-  [`crate_guides_baseline.json`](crate_guides_baseline.json); remove an entry
-  when its crate gains a guide. Adding a guide for a legacy crate is a baseline
-  shrink, not a regression.
+  guide fails, and a mixed-tail crate whose `AGENTS.md` does not name every
+  public module fails. There is no accepted unowned crate or module.
 - The largest Rust owners by tracked source lines are `tofu-db` (~424k),
   `tofu-runtime` (~366k), `tofu-front-host` (~214k), `tofu-core-rs` (~114k),
   `tofu-sql-authority` (~100k), `tofu-contracts` (~97k) and
@@ -37,10 +29,14 @@
 | Domain library | `tofu-llm`, `tofu-llm-dispatch`, `tofu-model-routing`, `tofu-tools`, `tofu-mcp`, `tofu-compaction`, `tofu-turn-lifecycle`, `tofu-project`, `tofu-workspace`, `tofu-paper`, `tofu-research`, `tofu-media-studio`, `tofu-search-native` | Pure domain; durable/process effects stay at a declared boundary. |
 | Mixed/compatibility tail | `tofu-core-lib`, `tofu-core-utils`, `tofu-lib-tail`, `tofu-tasks-core`, `tofu-tasks-handlers`, `tofu-tasks-runtime`, `tofu-business-domains`, `tofu-server-platform`, `tofu-knowledge-studio` | Migration-era grouping. New code goes to a narrower owner; extraction is incremental. |
 
-The mixed tail is the main structural debt. It is not a reason to block work,
-but a new module there must name the domain and the future owner. A module that
-grows its own durable state, process lifecycle or provider transport should be
-extracted into a dedicated crate with an owner guide.
+The mixed tail is explicitly indexed, not an unowned bucket. Every `pub mod`
+in `tofu-core-lib`, `tofu-core-utils`, `tofu-lib-tail`,
+`tofu-business-domains`, `tofu-tasks-core`, `tofu-tasks-handlers` and
+`tofu-tasks-runtime` is named in that crate's `AGENTS.md`; a new module without
+a named owner fails `make package-map-check`. A module that grows its own
+durable state, process lifecycle or provider transport is extracted into a
+dedicated crate with an owner guide. Extraction is demand-driven, not a
+big-bang rename.
 
 ## Naming
 
@@ -75,25 +71,32 @@ rename a crate and its module tree in one blind sweep; the dependency graph
 - Do not add a new generic `*-utils`, `*-common`, `*-core` or `*-tail` crate.
   Use an existing domain owner or create a named domain.
 
-## Missing owner guides
+## Completion status
 
-At the census date, the highest-value crates still without an `AGENTS.md` or
-`README.md` include:
+There is no crate without an owner guide and no unowned public module in a
+mixed-tail crate. The remaining structural work is demand-driven extraction:
+when a module gains durable state, a process lifecycle or a provider transport,
+move it to a dedicated crate with an `AGENTS.md` and a focused test. This is a
+normal refactor, not an outstanding debt item.
 
-`tofu-agent-core`, `tofu-business-domains`, `tofu-knowledge-studio`,
-`tofu-mcp-and-tooling`, `tofu-oauth`, `tofu-ops-tools`,
-`tofu-orchestration`, `tofu-research`, `tofu-runtime-ops`, `tofu-scheduler`,
-`tofu-server-platform`, `tofu-storage-ops`, `tofu-swarm`, `tofu-browser`,
-`tofu-conversation-sync`, `tofu-licensing`, `tofu-overleaf-mcp`,
-`tofu-paper-build` and `tofu-repository-discovery`.
+## Why the tail is not split in one pass
 
-The next pass should add guides for `tofu-swarm`, `tofu-business-domains` and
-`tofu-mcp-and-tooling` first; they are large or frequently touched. This is a
-documentation task, not a code move.
+**Problem:** the mixed-tail names encode migration provenance, and each crate
+has its own lockfile and many path consumers. A wholesale rename would touch
+dozens of lockfiles, module paths and generated references at once, with no
+behavioral gain and a high chance of a partial migration.
+
+**Decision:** keep the build units, require every `pub mod` to be named in the
+crate's `AGENTS.md`, and ratchet new modules through `make package-map-check`.
+Extract a module when it gains durable state, a process lifecycle or a provider
+transport; that extraction is a normal reviewed refactor with its own tests.
+
+**Alternatives rejected:** a big-bang rename (the repository's own migration
+policy rejects it); leaving modules unowned (the original navigation debt);
+adding a generic `*-common` crate (it recreates the same problem).
 
 ## Verification of a structural change
 
-```sh
 make package-map
 make package-map-check
 make docs-paths-check

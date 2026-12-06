@@ -17,7 +17,7 @@ its Turn source on every read.
 The native `tofu ctl inspect-conversation` reads the SQLite authority through
 `tofu-sql-authority inspect`, or the running application through its authenticated
 API, and scans bounded log tails for the same ID. The retired Python
-`debug/inspect_conversation.py` was the historical reader of the bounded
+`tofu inspect-conversation` was the historical reader of the bounded
 diagnostic protocol below.
 
 Alternatives rejected: raising every response limit still permits unbounded
@@ -67,8 +67,8 @@ backends changes authority rather than fixing the read path.
 
 ## Physical reads and public projection
 
-Owners are `lib/conversations/diagnostic.py`,
-`lib/storage_authority_sql/operations_pkg/_conversation_diagnostic.py`, and
+Owners are `packages/tofu-turn-lifecycle/`,
+`packages/tofu-sql-authority/`, and
 `packages/tofu-db/src/conversation_diagnostic.rs`. The operation catalogue and
 native `ConversationDiagnostic` IR step are generated from machine contracts.
 
@@ -399,7 +399,7 @@ context and log-match flags shown above belong to the retired Python reader.
 
 ## Executable specifications
 
-- `tests/storage_authority_sql/test_inspect_conversation.py`: synthetic nested
+- the owning crate's test suite: synthetic nested
   result failures under `done`, child status/provenance and occurrence-safe
   deduplication, JSON size/node/depth bounds, malformed carriers, typed background
   completion, foreground producer decimal exit codes and typed terminal flags,
@@ -410,7 +410,7 @@ context and log-match flags shown above belong to the retired Python reader.
   transcript run records, `--log-match` before the cap,
   new-flag usage errors, the `--json` document/absence/exit-1 contract, and
   context-injection sources and repeats.
-- `tests/diagnostics/test_inspect_conversation_api.py`: native failed Turn
+- the owning crate's test suite: native failed Turn
   settlement without attempt rows; >8 MiB single fields,
   exact reconstruction, codec/patches, identity/source fences, restored state,
   actual archive budget consumption, partial evidence, explicit allowance,
@@ -419,7 +419,7 @@ context and log-match flags shown above belong to the retired Python reader.
   revision), and 5xx wording; `--json` and `--context` full reads, the
   head/tail transcript view they keep, partial-evidence JSON, and `--log-match`
   through an explicit logs directory.
-- `tests/diagnostics/test_inspect_conversation_live_snapshot.py`: writes
+- the owning crate's test suite: writes
   committed between the inspector's reads, deterministically (the live failure's
   reproduction): one verified revision without re-downloading settled Turns,
   rewritten and appended Turns, never-pausing writes labelled best-effort with
@@ -428,16 +428,16 @@ context and log-match flags shown above belong to the retired Python reader.
   during and after the stream and while the conversation keeps moving), engines
   serving `liveText` (the structural state at any lane position, a download that
   continues through appends), and the real SQL authority with real writes.
-- `tests/storage/test_storage_application_contract.py`: the inspector over the
+- the owning crate's test suite: the inspector over the
   real HTTP handlers of each authority (SQLite, native daemon and embedded):
   owner-scoped projection and archives, one revision while real writes land, and
   a running Turn with streamed text followed by an appended settled report, the
   Coordinator shape (native shows its structural state live in place; SQL reads
   its text), and a native running Turn downloaded once while text streams
   before every chunk read.
-- `tests/conversation/test_conversation_diagnostic_http.py`: authorization,
+- the owning crate's test suite: authorization,
   strict query variants, typed errors and no unsupported-service fallback.
-- `tests/storage/test_conversation_diagnostic_sql.py`: SQLite and disposable
+- the owning crate's test suite: SQLite and disposable
   PostgreSQL physical reads, canonical/physical patch bounds, read-only fences
   and source tokens that survive unrelated revisions.
 - `packages/tofu-db/src/conversation_diagnostic_tests.rs`: inline/blob and
@@ -449,7 +449,7 @@ context and log-match flags shown above belong to the retired Python reader.
   fence structural writes and settlement.
 - `packages/tofu-db/src/blob.rs`: random range reads touch only intersecting
   immutable chunks, with byte bounds and unchanged sequential hash state.
-- `tests/tofudb/test_tofudb_differential.py`: exact logical header/absence parity;
+- the owning crate's test suite: exact logical header/absence parity;
   bounded multichunk reconstruction to identical expected public projections,
   source/revision fences and owner isolation. Physical source format and byte
   lengths are validated per authority, rather than assumed to match.

@@ -1,9 +1,8 @@
 # Orchestration and DAG runtime
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 This map describes the orchestration system that runs now. The domain owns
 Studio authoring, stored definitions, graph execution, durable runs, replay,
@@ -14,26 +13,26 @@ removed response aliases live only in Git history.
 
 | Concern | Owner |
 |---|---|
-| Definition schema, defaults, validation, layout | `lib/orchestration/_definition_contract.py`, `_defaults.py`, `_validate.py`, `_layout.py` |
-| Authoring catalogue, Composer, built-ins, dry-run plans | `lib/orchestration/authoring_*.py` |
-| Stored-definition use cases | `lib/orchestration/definition_service.py` |
-| Stored-definition repository | `lib/orchestration/store.py` → Sidecar `orchestration.definition.*` operations |
-| Graph execution | `lib/orchestration/engine.py`, `execution_runtime.py`, optional `native_flow.py` → Rust `flow_graph.rs` ([contract](../NATIVE_FLOW_CONTROL.md)) |
-| Role invocation execution | `lib/orchestration/agent_runner.py` → shared `lib/tasks_pkg/invocation.py` |
-| Ephemeral and durable start, boot continuity auto-resume | `lib/orchestration/runtime_start_service.py`, `continuity.py` |
-| Durable run application API | `lib/orchestration/run_service.py` |
-| Durable run repository | `lib/orchestration/sidecar_run_store.py` → Sidecar orchestration operations |
-| Chat GoalRun contract and lifecycle | `lib/goal_runs/contract.py`, `service.py` |
-| Chat GoalRun repository | `lib/goal_runs/repository.py` → Sidecar `goal.run.*` operations |
-| Runtime event durability, reduction, and timeline policy | `lib/orchestration/events.py` |
-| Mutations, human gates and continuations | `lib/orchestration/runtime_mutation_service.py`, `human_gate_service.py`, `continuation.py`; Goal checkpoints: `lib/goal_runs/context_recovery.py` |
-| HTTP composition | `routes/api_v1/orchestrations.py` |
+| Definition schema, defaults, validation, layout | `packages/tofu-orchestration/`, `_defaults.py`, `_validate.py`, `_layout.py` |
+| Authoring catalogue, Composer, built-ins, dry-run plans | `packages/tofu-orchestration/` |
+| Stored-definition use cases | `packages/tofu-orchestration/` |
+| Stored-definition repository | `packages/tofu-orchestration/` → Sidecar `orchestration.definition.*` operations |
+| Graph execution | `packages/tofu-orchestration/`, `execution_runtime.py`, optional `native_flow.py` → Rust `flow_graph.rs` ([contract](../NATIVE_FLOW_CONTROL.md)) |
+| Role invocation execution | `packages/tofu-orchestration/` → shared `packages/tofu-tasks-core/` |
+| Ephemeral and durable start, boot continuity auto-resume | `packages/tofu-orchestration/`, `continuity.py` |
+| Durable run application API | `packages/tofu-orchestration/` |
+| Durable run repository | `packages/tofu-orchestration/` → Sidecar orchestration operations |
+| Chat GoalRun contract and lifecycle | `packages/tofu-business-domains/`, `service.py` |
+| Chat GoalRun repository | `packages/tofu-business-domains/` → Sidecar `goal.run.*` operations |
+| Runtime event durability, reduction, and timeline policy | `packages/tofu-orchestration/` |
+| Mutations, human gates and continuations | `packages/tofu-orchestration/`, `human_gate_service.py`, `continuation.py`; Goal checkpoints: `packages/tofu-business-domains/` |
+| HTTP composition | `packages/tofu-front-rs/host/src/routes/` |
 | Generated browser request contract and endpoint client | `frontend/src/features/orchestration/request-contracts.generated.ts`, `api-client.ts` |
 | Bounded startup saved-Flow catalogue | `frontend/src/features/orchestration/flow-catalog.ts` |
 | Studio typed modules | `frontend/src/features/orchestration/` |
-| Demand-loaded retained Studio presentation | manifest bundle `orchestration-presenters` from `frontend/src/runtime/sections/orchestration*.js` |
+| Demand-loaded retained Studio presentation | manifest bundle `orchestration-presenters` from `frontend/src/runtime/sections/*.js` |
 
-`lib/orchestration/__init__.py` exports nothing. Import the focused owner; do
+`packages/tofu-orchestration/` exports nothing. Import the focused owner; do
 not create another convenience facade.
 
 ## Product exposure contract
@@ -225,7 +224,7 @@ classifier branches still require their own admission and recovery support.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,
 mutation}_routes.py`; sibling `*_http.py` modules own shared parsing and
-projection. OpenAPI comes from `lib/orchestration/` registries. Registration
+projection. OpenAPI comes from `packages/tofu-orchestration/` registries. Registration
 may read lightweight role metadata but must not initialize agents, schedulers,
 integrations, task handlers, or project tools; those APIs remain lazy.
 
@@ -252,7 +251,7 @@ issuing an unconditional write.
 ## Wire contracts
 
 Wire formats and field registries are defined once under
-`lib/orchestration/`. Important owners are:
+`packages/tofu-orchestration/`. Important owners are:
 
 - `definition_contract_registry.py` and `definition_wire_projection.py`;
 - `runtime_wire_contracts.py`;
@@ -273,10 +272,8 @@ snapshot, cursor and summary pagination intact.
 
 Generated browser artifacts are rebuilt with:
 
-```bash
-python3 scripts/gen_orchestration_http_contract.py
-python3 scripts/gen_orchestration_authoring_metadata.py
-python3 scripts/gen_orchestration_compatibility_defaults.py
+These generated browser artifacts are retained; update the orchestration
+contract and its generator, then regenerate. Do not hand-edit them.
 ```
 
 The HTTP contract generator writes only `frontend/src/features/orchestration/request-contracts.generated.ts`. It joins canonical paths, verbs, path/query/body mappings, response metadata, and browser method names into one immutable typed registry. Response adaptation is not another generated runtime: `frontend/src/core/http-result.ts` owns the status-preserving HTTP boundary and `api-client.ts` consumes it directly.
@@ -314,7 +311,7 @@ around that flow:
 5. map the shared `TerminalOutcome` once to `completed`, `blocked`, `failed`,
    or `cancelled`, then persist the transition before chat emits `done`.
 
-The machine-readable policy in `lib/goal_runs/contract.py` requires a long-term solution horizon, root-cause work, verification evidence, and forbids shrinking the original objective scope; the canonical worker and virtual-user prompts consume the same directive. A compatibility summary or marker-cleanup failure may not rewrite GoalRun truth; a failed required GoalRun transition fails the chat terminal boundary closed. Goal budget is a checkpoint **window** (default 40 iterations), never a stop reason: a closing window that still advances is extended; only a full window with zero state changes and zero verified progress ends the loop as `stalled` (`blocked/no_verified_progress`), and a gated VU `[VERDICT: BLOCKED]` ends it as `vu_blocked` (`blocked/verifier_declared_blocked`).
+The machine-readable policy in `packages/tofu-business-domains/` requires a long-term solution horizon, root-cause work, verification evidence, and forbids shrinking the original objective scope; the canonical worker and virtual-user prompts consume the same directive. A compatibility summary or marker-cleanup failure may not rewrite GoalRun truth; a failed required GoalRun transition fails the chat terminal boundary closed. Goal budget is a checkpoint **window** (default 40 iterations), never a stop reason: a closing window that still advances is extended; only a full window with zero state changes and zero verified progress ends the loop as `stalled` (`blocked/no_verified_progress`), and a gated VU `[VERDICT: BLOCKED]` ends it as `vu_blocked` (`blocked/verifier_declared_blocked`).
 
 Arming behind a live ordinary turn creates one deduplicated,
 `goal_continuation` queue command. It is lower priority than an ordinary human
@@ -405,11 +402,11 @@ Requests without an owned checkpoint containing metadata return 404.
 | Node/control/role field | `_definition_contract.py`, `_defaults.py`, field-spec owners | authoring schema and metadata generators |
 | Validation rule | `_node_validation.py`, `_edge_validation.py`, `_validate.py` | inspection, save, plan, and run tests |
 | Definition persistence | `definition_service.py`, `store.py`, Sidecar operation | owner isolation and CAS integration |
-| Execution semantics | `lib/orchestration/engine.py` and focused runtime module | engine, outcome, durable replay |
+| Execution semantics | `packages/tofu-orchestration/` and focused runtime module | engine, outcome, durable replay |
 | HTTP path/body/query | `http_endpoint_registry.py` then route adapter | HTTP contract generator and parity tests |
 | Mutation semantics | `mutation_result.py`, `mutation_contract.py` | mutation HTTP/OpenAPI/frontend reads |
 | Studio behavior | `frontend/src/features/orchestration/` | focused TypeScript/Node workspace tests |
-| Debug exposure or chat workflow selection | application-shell Agent Mode fragments, `main_toolbar_ui.js`, `settings/mcp.js` | `tests/orchestration/test_orchestration_product_design.py`, Agent Mode tests |
+| Debug exposure or chat workflow selection | application-shell Agent Mode fragments, `main_toolbar_ui.js`, `settings/mcp.js` | the owning crate's test suite, Agent Mode tests |
 
 ## Test map
 
@@ -437,7 +434,7 @@ Bounds: one fixed-vocabulary row per recorded paid call; no request prompts, wir
 **Alternatives rejected.** Copying children into root `task.usage` / `apiRounds` would overwrite phase zero with the run total and double count root plus child phases. Repricing merged usage under the terminal model misbills mixed-model and mixed-cache conventions. Hiding unknown receipts under orchestration metadata violates the closed durable contract. Dropping older paid calls to achieve a constant-size bill conceals usage rather than bounding raw diagnostic payloads.
 
 Executable boundary specification:
-`tests/orchestration/test_flow_child_accounting.py` (real child finalizer → runner
+the owning crate's test suite (real child finalizer → runner
 → adapter → public projection, snapshot aggregation, coverage, and replay).
 
 Problem: the parallel interpreter retained a fixed worker count after the authoring concurrency quota was retired, leaving independent branches queued. Decision: `parallel_runtime.py` uses the shared demand owner; the legacy `max_parallel` argument sizes idle reuse only. Failed unstarted submissions become the existing branch failure outcome, while already published branches drain. Graph-order merging, common barriers, typed aborts and event-durability failures retain their authority. Alternatives: raising the count still queues; detached branch threads lose joined ownership. Real rendezvous and startup-fault tests verify delivery and settlement. Measurement: 32 branches rendezvous with idle hint 1 in 10.12 ms, with zero workers after joined shutdown.

@@ -27,7 +27,7 @@ acknowledging historical text consumes another execution's input. Owners:
 `test_dispatch_context_recovery`.
 
 This contract owns durable identities for Swarm children. The task engine
-remains the only model/tool execution path; `lib/swarm/retained.py` owns
+remains the only model/tool execution path; `packages/tofu-swarm/` owns
 assignment transitions and `retained_repository.py` owns persistent records.
 
 ## Same-run team communication
@@ -135,7 +135,7 @@ the proxy as the launch task breaks budget/native-parent identity; moving the
 run to the Continue task orphans submitted messages and published handles;
 relying only on the global duplicate coalescer still counts every occurrence as
 an incident and the opaque line never named the cause. Guard:
-`tests/swarm/test_continue_run_mailbox.py`.
+the owning crate's test suite.
 
 **Later-wave and restored worker identity:** Problem: a follow-up wave spawned
 by a later turn binds its assignment to that caller
@@ -159,7 +159,7 @@ other child of that caller carrying a copied binding; re-parenting assignments
 to the session root removes the caller's budget and cancellation authority;
 routing coordinator messages to the latest root crosses the root replacement
 fence of same-run team communication. Guard:
-`tests/swarm/test_resumed_worker_team_identity.py`.
+the owning crate's test suite.
 
 Child `senderTaskId` is the random invocation task ID created by the shared child
 factory, not the assignment ID. Join only through an exact owned
@@ -174,14 +174,14 @@ mailbox (tested), with no new storage authority, worker, poller or runtime.
 **Alternatives rejected:** inferring task-ID prefixes misattributes messages;
 inferring root termination from completed children loses valid pending input;
 a separate history store duplicates mailbox authority. Specs:
-`tests/swarm/test_run_messages.py` and neighboring snapshot/team tests.
+the owning crate's test suite and neighboring snapshot/team tests.
 
 The SA dock mounts `conversation/ui/swarm-messages.ts` per exact run above agent activity.
 `swarm-messages-projection.ts` derives snapshots/live overlays; parent receipts need no child row.
 Identity updates in place with sender/recipient, filters, full plain text and timestamp/ID evidence.
 History expands from three rows by twenty, retaining focused/open rows; task completion is not input confirmation.
 A view appears only once it holds a message. The snapshot's `messageReceiptsAvailable` keeps missing history distinct from verified empty, but the dock narrates neither (2026-11-02 owner decision: such notices explained evidence instead of showing it).
-Tool records remain execution evidence. Guards: `tests/visual/test_visual_agent_sidebar_dock.py` and receipt/projection/component tests.
+Tool records remain execution evidence. Guards: the owning crate's test suite and receipt/projection/component tests.
 
 ## Decision
 
@@ -242,7 +242,7 @@ for diagnostic/reconciliation reads. Failures, uncertain consumption and
 recovery guidance are never promoted to successful delivery or completion.
 The machine-readable authority is `contracts/swarm_messages_v1.json`; service,
 portable record-CAS repository, and input carrier live in
-`lib/swarm/{retained_messages,message_service,run_messages}.py`. Stable routing
+`lib/{retained_messages,message_service,run_messages}.py`. Stable routing
 and a single-use activation claim commit in the retained identity before the
 ordinary spawn authority is called. Retrying a lost launch reply consults an
 exact owned child checkpoint or saved terminal assignment; absent evidence stays
@@ -267,7 +267,7 @@ Consumption revalidates owned conversation/project and retained assignment
 run, uses the registered nonhuman inbox carrier only after complete tool
 pairs, and stays inside the existing prompt/budget admission boundary.
 
-`lib/tasks_pkg/message_input_receipts.py` checks logical input admission and
+`packages/tofu-tasks-core/` checks logical input admission and
 composes a physical-attempt observer with the existing budget lease. Sealed
 translated input and current scope are rechecked before provider ingress after
 waits and on floor resends. This is not universal downstream serialized-wire
@@ -296,7 +296,7 @@ record nothing. Injection resets it and the root dispatch drops it on exit, so
 the next round and post-loop model calls start complete. A child outcome that
 ends mid-round is observed by the next complete check. Alternatives rejected:
 a cross-round or time-based cache would let input be consumed after the child
-outcome ended. Guard: `tests/swarm/test_round_target_validation.py`.
+outcome ended. Guard: the owning crate's test suite.
 
 **Compact target read problem/decision.** Even once per round, the complete
 check paged every agent's full checkpoint (`messages`/`result`) and each check
@@ -308,7 +308,7 @@ is now one `swarm.agent.state.get` query (`load_session(agent_id=...)`): the
 session header without specs/config plus the bound agent's compact state,
 read in one transaction from both authorities without touching an agent core.
 The outcome rule, the mailbox close and the per-round memo are unchanged.
-`benchmarks/round_prep_inputs.py` measures injection at p50 31.2 ms before and
+`benchmarks/` measures injection at p50 31.2 ms before and
 0.31 ms after (8 agents x 512 KiB checkpoints, local native authority) and at
 p50 192.8 ms before and 0.35 ms after with the authority on the DolphinFS
 volume (9 agents x 2 MiB); admitted checks drop from 0.5 ms to 0.17 ms. Alternatives rejected: an optional
@@ -319,8 +319,8 @@ is no revision); answering from the in-process master (not the durable
 authority after restart or across processes). The operation needs an engine
 built from the same source; application restart already prepares that engine.
 Guards: `swarm::tests::agent_state_get_reads_no_checkpoint_body`, the swarm
-cases of `tests/storage/test_storage_authority_sql_contract.py` and
-`tests/tofudb/test_tofudb_differential.py`.
+cases of the owning crate's test suite and
+the owning crate's test suite.
 
 Restored checkpoint witnesses are captured before optional acquisition, so its
 failure cannot silently bypass matched-carrier authority checks. Child bootstrap
@@ -365,7 +365,7 @@ snapshot refresh, not 64 refreshes; duplicate close has none.
 Alternatives rejected: acquisition is not consumption; another poller/cache
 would duplicate lifecycle owners. Receipt body text reuses the same bounded
 projection, not a second fetch loop. Guards: `test_run_messages.py` and
-`test_swarm_snapshot.py` under `tests/swarm/`.
+`test_swarm_snapshot.py` under the owning crate's test suite.
 
 At terminal settlement, a successful durable mailbox close changes remaining
 submitted records to `unconfirmed`. If close fails, read-only lookup projects
@@ -379,7 +379,7 @@ backend support, not execution authority. Passive project conversation messages
 and explicit consideration use the separate scoped mailbox owner documented in
 `modules/conversations_project_brain.md`; automatic assignment remains unavailable.
 
-Executable specifications: `tests/swarm/test_run_messages.py`,
+Executable specifications: the owning crate's test suite,
 `test_run_messages_pipeline.py` (ordinary execution pipeline, hermetic model),
 and `test_run_messages_storage.py` (disposable real Sidecar authority).
 Stable routing/activation, Stop, scope, retry and contention specifications live
@@ -445,7 +445,7 @@ A real 1,101-identity roster crosses the physical page boundary without loss;
 foreign-owner prefixes return no identities. Storage grows with accepted identity,
 transcript and dispatch evidence and remains tied to explicit identity deletion.
 These are admitted byte/count measurements, not RSS or throughput claims. Guards:
-`tests/swarm/test_retained_agents.py`, `test_retained_message_capacity.py`,
+the owning crate's test suite, `test_retained_message_capacity.py`,
 `test_retained_messages_storage.py` and reconciliation/identity tests.
 
 **Alternatives considered.** Keeping a live thread per colleague would tax idle
@@ -471,7 +471,7 @@ cold-start permission. Already-cancelled retained assignments keep their termina
 CAS and require the existing retained `intent=resume` path. Ambiguous in-flight
 tools retain the existing no-replay failure. **Alternative:**
 allowing every running session to restart would resurrect cancelled work.
-Verification: `tests/swarm/test_swarm_detached_restart.py` and the restart,
+Verification: the owning crate's test suite and the restart,
 activation-fence, cancellation and dependency suites.
 
 **Problem:** recovery's `list_turns(limit=1, light=True)` still fetched the full
@@ -516,7 +516,7 @@ remain compatibility implementations, not instructions for new calls.
 success and can expose unrelated runs. Discarding non-success output loses
 useful evidence. Scoped checkpoint authority plus separate partial evidence
 preserves both truthfulness and recovery value. Regression coverage lives in
-`tests/swarm/test_swarm_result_recovery.py`.
+the owning crate's test suite.
 
 
 ## Delivery dependencies
@@ -546,7 +546,7 @@ failure; waiting for every optional child delays useful delivery. No worker,
 polling loop, parallel task authority or new durable result store is added.
 Dependency metadata is bounded by existing session admission; `waitingOn` carries
 at most eight identities plus the total count. Verification lives in
-`tests/swarm/test_swarm_turn_handoff.py`, failure-continuation, identity, and
+the owning crate's test suite, failure-continuation, identity, and
 restart neighbors.
 
 Recovery count removal — Problem: 2,000 ordinary later Turns disabled an

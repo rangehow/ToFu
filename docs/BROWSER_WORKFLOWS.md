@@ -13,7 +13,6 @@ items/step, 120 seconds, 65,536 input characters and 4,096–80,000 output chara
 `foreach` selects one named field from a preceding array result into one declared
 operation parameter; it is not an expression evaluator. For example:
 
-```json
 {"site":"modelplaza","workflow":{"steps":[
   {"id":"hits","operation":"search","params":{"query":"Claude","limit":3}},
   {"id":"details","operation":"detail","foreach":{"step":"hits","field":"url","parameter":"url","limit":3}}
@@ -74,7 +73,7 @@ evidence, not an assumed
 eight-second delay per command.
 
 
-Verification: `pytest -q tests/browser/test_browser_workflows.py tests/browser/test_browser_authenticated_read.py tests/browser/test_browser_site_tool.py tests/browser/test_browser_native_runtime.py`.
+Verification: `the test suite -q tests/ tests/ tests/ tests/`.
 The workflow suite fakes `BrowserPage` to observe planning; the native runtime
 suite runs workflows on real pages, `invoke_adapter` and leases against a fake
 extension bridge, because a fake page once hid a constructor mismatch that

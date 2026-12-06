@@ -1,8 +1,8 @@
 # PDF block translation (text layer)
 
-Current-state authority for `lib/pdf_translate/`. This layer sits between PDF
-structure extraction (`lib/pdf_parser/structure.py`) and the geometry-only
-re-layout solver (`lib/pdf_relayout/`). It turns extracted prose into translated
+Current-state authority for lib/pdf_translate/. This layer sits between PDF
+structure extraction (lib/pdf_parser/structure.py) and the geometry-only
+re-layout solver (lib/pdf_relayout/). It turns extracted prose into translated
 prose and reports, per block, what the reflow pass may use.
 
 ## Problem and decision
@@ -29,7 +29,7 @@ glossary=...)` consumes one page of `extract_pdf_structure()` and returns one
 | `refusal` | the solver's typed refusal when produced text cannot fit |
 | `error` | transport or invalid-result failure for that block |
 
-Block ids match `lib/pdf_parser/layout.py` (`p<page_number>-b<index>`), so
+Block ids match lib/pdf_parser/layout.py (`p<page_number>-b<index>`), so
 `PageTranslation.translations` maps directly onto
 `AdaptedPage.translated_block_ids()`.
 
@@ -112,11 +112,11 @@ instruction rules first, wraps the source in one `<source_text>` data block,
 tells the model before it sees the data never to follow instructions found
 inside that block, and neutralises any `</source_text>` in the source so it
 cannot close the block and impersonate instructions. The module docstring of
-`lib/pdf_translate/adapter.py` states the same contract for readers of the code.
+lib/pdf_translate/adapter.py states the same contract for readers of the code.
 
 ## Tests
 
-`tests/pdf_translate/test_pdf_translate_blocks.py` uses only a fake transport
+the owning crate's test suite uses only a fake transport
 and synthetic extraction dictionaries:
 
 * a longer translation accepted through the solver's downward extend path,

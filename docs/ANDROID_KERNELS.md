@@ -17,7 +17,7 @@ build packages the runtime (the app's side of both is in
 decided design that the app and server follow.
 
 DSH Go's architecture is the reference. It is cited only through
-[`DSH_GO_ANDROID_ANALYSIS.md`](DSH_GO_ANDROID_ANALYSIS.md); DSH Go is
+`DSH_GO_ANDROID_ANALYSIS.md`; DSH Go is
 AGPL-3.0, and none of its code is used.
 
 ## On-device runtime
@@ -36,7 +36,7 @@ data directory ([behavior changes, Android 10](https://developer.android.com/abo
 - An Ubuntu 24.04 arm64 rootfs, persistent and extensible with apt.
 - A replaceable Tofu payload: python-build-standalone, a venv built from
   `uv.lock` with manylinux aarch64 wheels, the Tofu source, git, uv, and the
-  tofu-db aarch64 prebuilt (`scripts/build_tofudb_prebuilt.py`).
+  tofu-db aarch64 prebuilt (`scripts/`).
 - The unmodified Linux server runs inside it in local-kernel mode
   (`local_kernel.py`, [`ANDROID_LOCAL_KERNEL.md`](ANDROID_LOCAL_KERNEL.md)).
 - One server code path for desktop and phone (principle #4). DSH Go makes
@@ -64,7 +64,7 @@ data directory ([behavior changes, Android 10](https://developer.android.com/abo
 - Termux's Google Play build packages proot this way. Its recipe says "Use a
   loader bundled with the Termux app so that it can be executed", on proot
   5.1.107.98
-  ([`packages/proot/build.sh`](https://raw.githubusercontent.com/termux-play-store/termux-packages/main/packages/proot/build.sh)).
+  ([packages/proot/build.sh](https://raw.githubusercontent.com/termux-play-store/termux-packages/main/packages/proot/build.sh)).
 - Known limits: every executable mapping is audit-logged (volume unmeasured);
   text relocations are denied; proot isolates nothing. If Android ever
   withdraws `execute` on `app_data_file`, proot and every app that loads
@@ -271,7 +271,7 @@ the cap.
 ## Capability snapshot (direction)
 
 - **Problem.** `ToolSpec.gate` and `exposure_gate` exist
-  (`lib/tools/registry/_spec.py`), but each tool builder decides environment
+  (`packages/tofu-tools/`), but each tool builder decides environment
   availability itself. On a phone or a minimal remote, tools fail only when
   called.
 - **Decision: one choke point on the server**, an environment-capability
@@ -300,7 +300,7 @@ the cap.
 
 ## Capability snapshot
 
-The server half is built: `lib/tools/environment_capabilities.py`, decision
+The server half is built: `packages/tofu-tools/`, decision
 record in [modules/tools_execution.md](modules/tools_execution.md#environment-capabilities).
 - **What the app reads.** `GET /api/v4/capabilities` (public) carries
   `environment: {revision, local_kernel, capabilities}`. Each of `shell`,
@@ -383,7 +383,7 @@ record in [modules/tools_execution.md](modules/tools_execution.md#environment-ca
   the database, config, logs and uploads, and the reconstructible caches,
   such as the storage-boundary scan cache and the uv, npm and pip caches and
   uv tools in `data/mcp-cache`. Specs:
-  `tests/runtime_paths/test_runtime_write_surface.py`.
+  the owning crate's test suite.
 - **Shipping.** The payload and the base rootfs ship in APK assets,
   SHA-256-pinned and verified on extraction.
 - **Updates.** An app update extracts the new payload beside the old one and

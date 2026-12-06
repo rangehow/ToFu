@@ -8,8 +8,8 @@
 //!
 //! Folder metadata updates run under the existing atomic owner and revision
 //! guard, including when the browser echoes the retained project links.
-//! Creating a preset with a non-empty root or assigning a different non-empty
-//! root still requires the Project Router provisioning path.
+//! A new preset can reference one registered project with an available Router.
+//! Project Router provisioning owns new project roots and root changes.
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
@@ -415,10 +415,32 @@ async fn handle_create_folder(
             request_id,
         ));
     }
-    // Non-empty project root requires ProjectLifecycle._ensure_project_router in Python.
-    if !project_paths.is_empty() {
-        return None;
-    }
+    let primary_project = match project_paths.as_slice() {
+        [] => String::new(),
+        [project] => {
+            if principal
+                .and_then(|auth| auth.tenant_id.as_deref())
+                .is_some_and(|tenant| {
+                    routes
+                        .store
+                        .bound_tofudb_tenant()
+                        .is_none_or(|bound| tenant != bound.to_string())
+                })
+            {
+                return None;
+            }
+            match super::projects::registered_folder_project(routes, owner_id, project).await {
+                Ok(true) => project.clone(),
+                Ok(false) => return None,
+                Err(error) => {
+                    return Some(super::projects::project_error_response(
+                        method, path, request_id, error,
+                    ));
+                }
+            }
+        }
+        _ => return None,
+    };
 
     let id_hex = match random_hex(12) {
         Ok(hex) => hex,
@@ -454,9 +476,15 @@ async fn handle_create_folder(
                 created.insert("color".to_owned(), Value::String(color));
                 created.insert("collapsed".to_owned(), Value::Bool(false));
                 created.insert("order".to_owned(), Value::from(order));
-                created.insert("projectPaths".to_owned(), Value::Array(Vec::new()));
-                created.insert("projectPath".to_owned(), Value::String(String::new()));
-                created.insert("readOnlyPaths".to_owned(), Value::Array(Vec::new()));
+                created.insert(
+                    "projectPaths".to_owned(),
+                    Value::Array(project_paths.into_iter().map(Value::String).collect()),
+                );
+                created.insert("projectPath".to_owned(), Value::String(primary_project));
+                created.insert(
+                    "readOnlyPaths".to_owned(),
+                    Value::Array(read_only_paths.into_iter().map(Value::String).collect()),
+                );
                 created.insert("revision".to_owned(), Value::from(1));
                 created.insert("ownerUserId".to_owned(), Value::from(owner_id));
                 created.insert("createdAt".to_owned(), Value::from(created_at));

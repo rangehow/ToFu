@@ -285,6 +285,8 @@ mod timer_model_payer;
 mod ui_language;
 #[path = "support/folder_metadata.rs"]
 mod folder_metadata;
+#[path = "support/project_router_replacement.rs"]
+mod project_router_replacement;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
 #[path = "support/timer_due.rs"]

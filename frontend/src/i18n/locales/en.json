@@ -7475,6 +7475,12 @@
   "devicesPage.resources.homeCommandTcp": "TCP from Home commands",
   "devicesPage.resources.pairedTcp": "TCP from approved peers",
   "devicesPage.resources.onlineProviders": "Online providers · {n}",
+  "devicesPage.resources.checkRoute": "Check access",
+  "devicesPage.resources.routeFrom": "Check from",
+  "devicesPage.resources.checkingRoute": "Checking access…",
+  "devicesPage.resources.routeUsing": "Available via {node}",
+  "devicesPage.resources.routeApproval": "Shared access requires approval",
+  "devicesPage.resources.routeUnavailable": "Shared route unavailable",
   "devicesPage.resources.chatAboutAddress": "Help me use the shared network resource {address}.",
   "trading.portfolio": "Holdings",
   "trading.availableCash": "Available cash",
@@ -7550,5 +7556,12 @@
   "trading.marketShenzhen": "Shenzhen Exchange",
   "trading.marketFund": "Open-end fund",
   "trading.marketPublishedNav": "Eastmoney · published NAV",
-  "trading.marketRawClose": "Eastmoney · unadjusted exchange prices"
+  "trading.marketRawClose": "Eastmoney · unadjusted exchange prices",
+  "trading.annualizedReturn": "Annualized return",
+  "trading.annualizedVolatility": "Annualized volatility",
+  "trading.sharpeRatio": "Sharpe ratio",
+  "trading.sortinoRatio": "Sortino ratio",
+  "trading.calmarRatio": "Calmar ratio",
+  "trading.profitFactor": "Profit factor",
+  "trading.winRate": "Win rate"
 }

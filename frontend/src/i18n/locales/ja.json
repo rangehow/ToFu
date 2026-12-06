@@ -7475,6 +7475,12 @@
   "devicesPage.resources.homeCommandTcp": "Home コマンドからの TCP 接続",
   "devicesPage.resources.pairedTcp": "許可済みペアノードからの TCP 接続",
   "devicesPage.resources.onlineProviders": "オンライン提供ノード · {n}",
+  "devicesPage.resources.checkRoute": "アクセスを確認",
+  "devicesPage.resources.routeFrom": "アクセス元",
+  "devicesPage.resources.checkingRoute": "アクセスを確認中…",
+  "devicesPage.resources.routeUsing": "{node} 経由でアクセス可能",
+  "devicesPage.resources.routeApproval": "共有アクセスには承認が必要です",
+  "devicesPage.resources.routeUnavailable": "共有ルートを利用できません",
   "devicesPage.resources.chatAboutAddress": "共有ネットワークリソース {address} の利用を手伝ってください。",
   "trading.portfolio": "保有銘柄",
   "trading.availableCash": "利用可能な現金",
@@ -7550,5 +7556,12 @@
   "trading.marketShenzhen": "深圳証券取引所",
   "trading.marketFund": "オープンエンド型ファンド",
   "trading.marketPublishedNav": "東方財富 · 公表基準価額",
-  "trading.marketRawClose": "東方財富 · 調整前の取引所価格"
+  "trading.marketRawClose": "東方財富 · 調整前の取引所価格",
+  "trading.annualizedReturn": "年率リターン",
+  "trading.annualizedVolatility": "年率ボラティリティ",
+  "trading.sharpeRatio": "シャープレシオ",
+  "trading.sortinoRatio": "ソルティノレシオ",
+  "trading.calmarRatio": "カルマーレシオ",
+  "trading.profitFactor": "プロフィットファクター",
+  "trading.winRate": "勝率"
 }

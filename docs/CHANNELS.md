@@ -275,6 +275,10 @@ in metadata (breaks verbatim forwarding).
 
 ### C5. Outbox: durable, ordered, exactly once or reconciled
 
+The SQLite HTTP session reads the owner's active outbox and channel audit
+indexes, hydrates their retained items and thread titles, and keeps each
+storage cursor in its original owner and index range.
+
 **Decision:** `channel_send(thread, text, reply_to?, idempotency_key, attachments?)` records an
 outbox item (ID derived from owner, thread and key) before any network effect;
 attachments follow C10.

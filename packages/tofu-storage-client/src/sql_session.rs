@@ -446,6 +446,7 @@ fn supported_kind(
         | "conversation.get"
         | "conversation.list"
         | "conversation.search"
+        | "conversation.turn_usage"
         | "compaction_archive.get"
         | "compaction_archive.list"
         | "model_routing.get"
@@ -758,16 +759,77 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn owned_channel_outbox_read(owner: u64, payload: &Map<String, Value>) -> bool {
-    let prefix = format!("u{owner}/outbox/ob");
-    payload.len() == 3
-        && payload.get("namespace").and_then(Value::as_str) == Some("channels.v1")
-        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
-        && exact_lower_hex(
-            payload.get("key").and_then(Value::as_str)
-                .and_then(|key| key.strip_prefix(&prefix)),
-            32,
-        )
+fn channel_outbox_read_scope(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<bool> {
+    if !matches!(operation, "record.get" | "record.list")
+        || payload.get("namespace").and_then(Value::as_str) != Some("channels.v1")
+    {
+        return None;
+    }
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner) {
+        return Some(false);
+    }
+    let owner_prefix = format!("u{owner}/");
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let channel = |name| matches!(name, "dx" | "github" | "wecom" | "qq" | "wechat");
+    if operation == "record.get" {
+        let Some(key) = text("key").and_then(|key| key.strip_prefix(&owner_prefix)) else {
+            return Some(false);
+        };
+        let thread = key
+            .strip_prefix("thread/")
+            .and_then(|thread| thread.split_once(':'))
+            .is_some_and(|(name, subject)| channel(name) && !subject.is_empty());
+        return Some(
+            payload.len() == 3 && (thread || exact_lower_hex(key.strip_prefix("outbox/ob"), 32)),
+        );
+    }
+    let Some((prefix, range)) = text("prefix").and_then(|prefix| {
+        prefix
+            .strip_prefix(&owner_prefix)
+            .map(|range| (prefix, range))
+    }) else {
+        return Some(false);
+    };
+    let cursor_scope = |allowed: &str, disallowed: &str| {
+        !payload.contains_key(disallowed)
+            && payload.get(allowed).is_none_or(|cursor| {
+                cursor
+                    .as_str()
+                    .is_some_and(|cursor| cursor.is_empty() || cursor.starts_with(prefix))
+            })
+    };
+    let is_index = range
+        .strip_prefix("outbox-active/")
+        .is_some_and(|suffix| suffix.is_empty() || suffix.strip_suffix(':').is_some_and(channel))
+        && cursor_scope("after_key", "before_key");
+    let is_audit = range
+        .strip_prefix("audit/")
+        .is_some_and(|suffix| suffix.strip_suffix('/').is_some_and(channel))
+        && cursor_scope("before_key", "after_key");
+    Some(
+        (is_index || is_audit)
+            && payload.get("include_value").and_then(Value::as_bool) == Some(true)
+            && payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .is_some_and(|limit| (1..=1000).contains(&limit))
+            && payload.keys().all(|field| {
+                matches!(
+                    field.as_str(),
+                    "namespace"
+                        | "user_id"
+                        | "prefix"
+                        | "limit"
+                        | "include_value"
+                        | "after_key"
+                        | "before_key"
+                )
+            }),
+    )
 }
 
 fn coordination_binding_list(owner: u64, payload: &Map<String, Value>) -> bool {
@@ -1480,6 +1542,14 @@ impl SessionTransport for SqlSession {
         if project_coordination_read == Some(false) {
             return Ok(refusal("database_forbidden", "Project coordination read escaped the configured owner"));
         }
+        let channel_outbox_read = if self.backend == "sqlite" {
+            channel_outbox_read_scope(self.owner, operation, payload)
+        } else {
+            None
+        };
+        if channel_outbox_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Channel outbox read escaped the configured owner"));
+        }
         let board_write = payload.contains_key(coordinator_board::WRITE);
         let deadline_delivery = payload.contains_key(coordinator_deadline::DELIVERY);
         let deadline_recovery = payload.contains_key(coordinator_deadline::RECOVERY);
@@ -2035,6 +2105,7 @@ impl SessionTransport for SqlSession {
         } else if scheduler_kind.is_some() {
             scheduler_kind
         } else if research_index || coordination_bindings || desktop_read == Some(true)
+            || channel_outbox_read == Some(true)
             || router_read == Some(true) || project_coordination_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
@@ -2214,6 +2285,9 @@ impl SessionTransport for SqlSession {
                 || payload.contains_key("continue_plan"));
         if unscoped_owner
             || continuation_read_escaped
+            || (operation == "conversation.turn_usage"
+                && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                    || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
             || (operation.starts_with("project_brain.")
                 && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet
@@ -2249,7 +2323,7 @@ impl SessionTransport for SqlSession {
                 && router_read != Some(true)
                 && project_coordination_read != Some(true)
                 && !swarm_archive_read
-                && (self.backend != "sqlite" || !owned_channel_outbox_read(self.owner, payload))
+                && channel_outbox_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload)
                 && !research_action_resume_record(self.owner, payload))
@@ -2524,6 +2598,67 @@ impl SessionTransport for SqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_outbox_reads_stay_in_the_configured_owner_and_index() {
+        let scope = |operation, payload: Value| {
+            channel_outbox_read_scope(7, operation, payload.as_object().unwrap())
+        };
+        let list = |prefix, field: &str, cursor| {
+            json!({
+                "namespace": "channels.v1", "user_id": 7, "prefix": prefix,
+                "include_value": true, "limit": 32, (field): cursor,
+            })
+        };
+        assert_eq!(
+            scope(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1", "user_id": 7, "key": "u7/thread/github:fixture/repo#12",
+                })
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scope(
+                "record.list",
+                list("u7/audit/github/", "before_key", "u7/audit/github/~")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scope(
+                "record.list",
+                list("u7/audit/github/", "before_key", "u7/audit/wecom/~")
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            scope(
+                "record.list",
+                list("u8/audit/github/", "before_key", "u8/audit/github/~")
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            scope(
+                "record.list",
+                list(
+                    "u7/outbox-active/",
+                    "after_key",
+                    "u7/outbox-active/github:fixture/repo#12/draft"
+                )
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scope(
+                "record.list",
+                list("u7/outbox-active/", "before_key", "u7/outbox-active/~")
+            ),
+            Some(false)
+        );
+    }
 
     #[test]
     fn project_coordination_reads_require_a_single_owned_record_partition() {

@@ -7475,6 +7475,12 @@
   "devicesPage.resources.homeCommandTcp": "TCP depuis les commandes Home",
   "devicesPage.resources.pairedTcp": "TCP depuis les nœuds autorisés",
   "devicesPage.resources.onlineProviders": "Nœuds fournisseurs en ligne · {n}",
+  "devicesPage.resources.checkRoute": "Vérifier l’accès",
+  "devicesPage.resources.routeFrom": "Vérifier depuis",
+  "devicesPage.resources.checkingRoute": "Vérification de l’accès…",
+  "devicesPage.resources.routeUsing": "Accessible via {node}",
+  "devicesPage.resources.routeApproval": "L’accès partagé nécessite une approbation",
+  "devicesPage.resources.routeUnavailable": "Route partagée indisponible",
   "devicesPage.resources.chatAboutAddress": "Aide-moi à utiliser la ressource réseau partagée {address}.",
   "trading.portfolio": "Positions",
   "trading.availableCash": "Liquidités disponibles",
@@ -7550,5 +7556,12 @@
   "trading.marketShenzhen": "Bourse de Shenzhen",
   "trading.marketFund": "Fonds ouvert",
   "trading.marketPublishedNav": "Eastmoney · valeur liquidative publiée",
-  "trading.marketRawClose": "Eastmoney · cours de bourse non ajustés"
+  "trading.marketRawClose": "Eastmoney · cours de bourse non ajustés",
+  "trading.annualizedReturn": "Rendement annualisé",
+  "trading.annualizedVolatility": "Volatilité annualisée",
+  "trading.sharpeRatio": "Ratio de Sharpe",
+  "trading.sortinoRatio": "Ratio de Sortino",
+  "trading.calmarRatio": "Ratio de Calmar",
+  "trading.profitFactor": "Facteur de profit",
+  "trading.winRate": "Taux de réussite"
 }

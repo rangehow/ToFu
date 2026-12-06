@@ -603,6 +603,16 @@ export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeInten
   | ServiceAccessReviewRequest
   | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: true };
 
+export interface WorkspaceMoveReviewRequest {
+  operation: 'move_workspace';
+  selection: {
+    workspace: string;
+    destination_node: string;
+    destination_directory: string;
+    placement_digest: string;
+  };
+}
+
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';
   changes: CommandAccessPrerequisiteRequest[];
@@ -633,7 +643,8 @@ export type ResourceChangeIntent = SingleResourceChangeIntent | {
   follow_delegated_providers: boolean;
 };
 
-export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview | CommandAccessReviewRequest;
+export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview
+  | CommandAccessReviewRequest | WorkspaceMoveReviewRequest;
 
 export interface ResourceReviewOrigin {
   conversation_id: string;

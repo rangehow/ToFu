@@ -34,19 +34,20 @@ so engine failure health survives between cases. Each row is one case;
 
 | Case | Question area | Wall ms | Sources | Coverage | Named facts present |
 |---|---|---:|---:|---|---|
-| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 28,405 | 15 | 10/10 | 2/2 |
-| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 15,828 | 7 | 9/9 | 2/2 |
-| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 17,287 | 6 | 2/9 | 2/2 |
-| `hko-typhoon` | Hong Kong Observatory signal names/directions | 16,321 | 6 | 14/19 | 2/2 |
-| `eu-data-act` | EU Data Act Article 50 dates | 10,397 | 40 | 8/8 | 2/2 |
-| `databricks-university` | Databricks university recruiting audiences | 12,476 | 5 | 6/6 | 2/2 |
+| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 9,053 | 5 | 10/10 | 2/2 |
+| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 6,336 | 4 | 7/9 | 2/2 |
+| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 7,676 | 5 | 1/9 | 2/2 |
+| `hko-typhoon` | Hong Kong Observatory signal names/directions | 5,417 | 0 | 0/19 | 1/2 |
+| `eu-data-act` | EU Data Act Article 50 dates | 4,762 | 39 | 8/8 | 2/2 |
+| `databricks-university` | Databricks university recruiting audiences | 7,416 | 6 | 6/6 | 2/2 |
 
-The first case is cold and pays the full engine wave; later cases stop waiting
-for recently failed engines after another engine returns a nonempty result. The
-previous six-case run with a fresh host per case took 230 s in total; this run
-took 101 s. The Data Act case quoted 34 official ELI passages and 6 additional
-pages. The cases were not identical in engine state, so this is a delivery
-measurement, not a controlled latency benchmark.
+This run uses the product deadlines: discovery 4 s and evidence reading 4.5 s.
+Every case finished under 10 s. The Data Act case still quoted 34 official ELI
+passages because the official page was already in the search content path; the
+HKO case is the visible tradeoff: its snippets contained one of the two target
+facts but no page read completed inside the evidence budget, so its coverage is
+zero. The previous unconstrained run took 101 s and read more pages. This is a
+delivery measurement, not a controlled latency benchmark.
 
 The facts were checked as literal text in the delivered dossier. For example,
 the WCAG receipt contains both `24 by 24 CSS pixels` and the spacing exception;
@@ -80,10 +81,10 @@ entailment, and this run does not grade a model's final answer.
 - **A fresh host paid the whole engine wave every run.** Native search now
   remembers per-engine failure health for 120 s. An engine that failed recently
   still runs as a probe, but the wave stops waiting for it once another engine
-  has returned a nonempty result. Later cases in the shared-host run took roughly
-  10-17 s instead of 22-49 s. The first cold case still pays the full wave.
-  Wikipedia also joins the default keyless engines; Hacker News and Stack
-  Overflow remain explicit choices.
+  has returned a nonempty result. Discovery is capped at 4 s and evidence
+  reading at 4.5 s, which put every case under 10 s. The first cold case no
+  longer waits for the full wave. Wikipedia also joins the default keyless
+  engines; Hacker News and Stack Overflow remain explicit choices.
 
 ## Limits
 

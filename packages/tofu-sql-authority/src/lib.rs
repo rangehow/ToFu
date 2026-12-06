@@ -1,6 +1,5 @@
-//! `tofu-sql-authority`: the SQL storage authority (storage.v1) ported from
-//! `lib/storage_authority_sql`. See `docs/RUST_REWRITE_EVIDENCE.md` (P3b) for
-//! the port status and `src/ops/mod.rs` for the per-domain registry.
+//! Native SQL storage authority (storage.v1): semantic operations, schema,
+//! SQLite/PostgreSQL adaptation, migration and recovery.
 
 pub mod attempt_event_metrics;
 pub mod backend;

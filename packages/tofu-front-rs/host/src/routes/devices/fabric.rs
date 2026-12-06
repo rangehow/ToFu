@@ -450,7 +450,7 @@ async fn build_inventory(
                 let binding = CommandBinding::new(owner, "", id, credential);
                 if routes.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
                     for (grant, share) in &delegated_public_web {
-                        if routes.desktop_commands.public_web_scope_available(&binding, share.scope()) {
+                        if routes.desktop_commands.public_web_scope_available(&binding, grant.provider_scope(share)) {
                             grant.project_provider(share, &home, node_id.clone(), &mut delegated_exports);
                         }
                     }

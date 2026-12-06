@@ -54,28 +54,7 @@ fn verify(sqlite: bool) {
             );
         }
     });
-    let state = root.join("data/execution-service.json");
-    let log = root.join("resident.stderr");
-    let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "checkpoint_continue::resident_child",
-                "--nocapture",
-            ])
-            .env("TOFU_CHECKPOINT_FIXTURE", &root)
-            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
-            .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root,
-        stderr: Arc::new(Mutex::new(String::new())),
-    };
-    wait_for_resident_ready(&mut resident, &state, &log);
+    let (mut resident, log) = start_plan_resident(&root, address);
 
     let store = |operation: &str, command: &str, body: Value| {
         client
@@ -190,4 +169,40 @@ fn verify(sqlite: bool) {
         );
     }
     provider.join().unwrap();
+}
+
+pub(super) fn start_plan_resident(root: &Path, address: SocketAddr) -> (RunningServer, PathBuf) {
+    start_plan_resident_with(&std::env::current_exe().unwrap(), root, address, "resident")
+}
+
+pub(super) fn start_plan_resident_with(
+    executable: &Path,
+    root: &Path,
+    address: SocketAddr,
+    name: &str,
+) -> (RunningServer, PathBuf) {
+    let state = root.join("data/execution-service.json");
+    let log = root.join(format!("{name}.stderr"));
+    let mut resident = RunningServer {
+        child: Command::new(executable)
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log);
+
+    (resident, log)
 }

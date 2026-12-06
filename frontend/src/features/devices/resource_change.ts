@@ -307,6 +307,16 @@ export function openResourceChange(
         : 'devicesPage.change.revokePublicPageReview');
       return sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary;
     }
+    if (intent.operation === 'share_public_page_from_site') {
+      body.append(el('h3', '', t('devicesPage.change.sharePublicPage')));
+      const rows: [string, string][] = [[t('devicesPage.change.publicPageUrl'), intent.endpoint]];
+      if (change.preview.site) rows.push([t('devicesPage.change.publicSiteUrl'), change.preview.site]);
+      renderFacts(rows);
+      const summary = t(intent.follow_delegated_providers
+        ? 'devicesPage.change.followDelegatedPageFromSiteReview'
+        : 'devicesPage.change.sharePublicPageFromSiteReview');
+      return `${summary} ${t('devicesPage.change.shareWithPairedNodes')}`;
+    }
     if (intent.operation === 'set_public_web_audience') {
       body.append(el('h3', '', t(intent.paired_nodes ? 'devicesPage.change.allowPairedWeb' : 'devicesPage.change.limitWebToHome')));
       renderFacts([[t(intent.scope === 'site' ? 'devicesPage.change.publicSiteUrl' : 'devicesPage.change.publicPageUrl'), intent.endpoint]]);
@@ -481,6 +491,7 @@ export function openResourceChange(
     try {
       const intent = current?.preview.intent;
       const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site'
+        || intent?.operation === 'share_public_page_from_site'
         || intent?.operation === 'approve_command_access') && intent.follow_delegated_providers;
       current = await (followsDelegation
         ? store.client.confirmResourceChange(reviewedId, true)

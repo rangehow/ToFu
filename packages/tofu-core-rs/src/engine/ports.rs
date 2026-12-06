@@ -139,6 +139,11 @@ pub struct WorkingFactInput {
 }
 
 pub trait ToolPort: Send + Sync {
+    /// Plan Mode rejects provider tool output before tool announcement or entry.
+    fn planner_text_only(&self) -> bool {
+        false
+    }
+
     fn attended_tool_limit(&self) -> Option<u64> {
         None
     }

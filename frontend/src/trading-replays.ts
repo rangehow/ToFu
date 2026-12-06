@@ -5,9 +5,10 @@ import { readBrowserStorage } from './core/browser-storage';
 import { _applyI18n, ready, t } from './i18n';
 import { createPluginHost, type PluginHostV1 } from './plugins/ports';
 import { mountTradingHoldings } from './trading-holdings';
+import { mountTradingReplayJob } from './trading-replay-jobs';
 import { mountTradingTransactions } from './trading-transactions';
-import { mountTradingMarketHistory } from './trading-market-history';
 import { mountTradingSimArchive } from './trading-sim-archive';
+import { mountTradingMarketHistory } from './trading-market-history';
 
 const STATUS_LABEL = {
   running: 'projectCoordination.status.running',
@@ -18,8 +19,9 @@ const STATUS_LABEL = {
 export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void {
   const refreshJournal = mountTradingTransactions(root, host);
   mountTradingHoldings(root, host, refreshJournal);
-  mountTradingMarketHistory(root, host);
   mountTradingSimArchive(root, host);
+  mountTradingMarketHistory(root, host);
+  mountTradingReplayJob(root, host);
   const form = root.querySelector<HTMLFormElement>('#tradingReplayQuery');
   const run = form?.querySelector<HTMLInputElement>('[name="run"]');
   const date = form?.querySelector<HTMLInputElement>('[name="date"]');

@@ -88,8 +88,7 @@ pub const FAILURE_BACKOFF_MS: u64 = 1_000;
 pub const ACTION_WAIT_MS: u64 = 1_000;
 pub const HORIZON_REANCHOR_MS: u64 = 60_000;
 
-const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
-const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+use tofu_contracts::conversation_dispatch::{CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT, PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT};
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
@@ -111,6 +110,7 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+mod trading_replay;
 mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
@@ -805,6 +805,7 @@ mod signals {
 /// composed host can bind the same projection to `StorageV2DurableStore`
 /// instead of growing a second projection implementation.
 pub struct LiveProjection {
+    planner: bool,
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
     state: Mutex<ProjectionAccumulator>,
@@ -827,6 +828,7 @@ impl LiveProjection {
         initial_tool_rounds: Vec<Value>,
     ) -> Self {
         Self {
+            planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
             state: Mutex::new(ProjectionAccumulator {
@@ -841,6 +843,11 @@ impl LiveProjection {
 }
 
 impl LiveProjection {
+    fn with_planner(mut self, planner: bool) -> Self {
+        self.planner = planner;
+        self
+    }
+
     fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -973,6 +980,13 @@ impl StorageProjection for LiveProjection {
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
+            if self.planner && status == "completed" && finish_reason == "stop" {
+                if let Some(plan) = tofu_core_lib::turn_contracts::proposed_plan_document(
+                    None, true, projection.get("content"),
+                ) {
+                    projection.insert("proposedPlan".into(), plan);
+                }
+            }
             settlement_map.insert("finishReason".into(), finish_reason);
             if summary["usageComplete"] == false {
                 projection.insert("usageComplete".into(), Value::Bool(false));
@@ -1509,6 +1523,7 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    trading_replay: Option<trading_replay::Runner>,
     coordinator_board_available: bool,
     coordinator_deadline_available: bool,
     coordinator_report_files_available: bool,
@@ -2436,6 +2451,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == tofu_storage_client::trading_replay_job::kind() {
+        trading_replay::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
         swarm_native::execute(ctx, &job, task_id, &claim);
         return;
@@ -2538,7 +2557,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if payload.get("contract").and_then(Value::as_str) != Some(CONVERSATION_JOB_CONTRACT) {
+    let planner_job = job["taskKind"] == PLANNER_JOB_KIND;
+    let job_contract = if planner_job { PLANNER_JOB_CONTRACT } else { CONVERSATION_JOB_CONTRACT };
+    if payload.get("contract").and_then(Value::as_str) != Some(job_contract) {
         finish_worker_job(
             &ctx.client,
             task_id,
@@ -2973,6 +2994,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    let planner = planner_job || attempt_config.get("planMode") == Some(&Value::Bool(true));
     let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
@@ -3013,7 +3035,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !restricted_project && !deadline_notice
+    let conversation_input_allowed = !planner && !restricted_project && !deadline_notice
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
         && ctx.client.backend() == StorageBackend::Sqlite
@@ -3229,7 +3251,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = (!restricted_project)
+    let browser = (!planner && !restricted_project)
         .then(|| {
             super::tools::browser::BrowserTools::for_turn(
                 &ctx.browser,
@@ -3289,6 +3311,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             specs.retain(|spec| limit > 0 && spec["function"]["name"].as_str()
                 .is_some_and(super::session::attended_tool_budget::advertises));
         }
+    }
+    if planner {
+        attempt_config.remove("tools");
     }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
@@ -3468,8 +3493,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if deadline_notice {
         attempt_config.insert("tools".into(), json!([]));
     }
-    let no_tools = project_consultation::NoTools;
+    let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
+        _ if planner => &no_tools,
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
         (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
@@ -3685,17 +3711,31 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(mut messages) => {
+                        if planner {
+                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            messages.insert(end, Message::text(Role::System, concat!(
+                                "Draft a plan using the supplied conversation context. ",
+                                "Only text is available. Do not call tools or perform the work. ",
+                                "When the plan is ready, finish with one complete <proposed_plan> block ",
+                                "containing the summary, key changes, test plan, and open questions. ",
+                                "The user accepts and starts execution in a separate action."
+                            )));
+                        }
                         if let Some(material) = automation_skill_material {
                             let end = messages.iter().take_while(|message| message.role == Role::System).count();
                             messages.insert(end, material);
                         }
-                        let projection = Arc::new(LiveProjection::new(
-                            base_revision,
-                            1,
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                        ));
+                        let planner_turn = planner && turn["actor"] == "planner" && turn["kind"] == "plan";
+                        let projection = Arc::new(
+                            LiveProjection::new(
+                                base_revision,
+                                1,
+                                String::new(),
+                                String::new(),
+                                Vec::new(),
+                            )
+                            .with_planner(planner_turn),
+                        );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
                             identity.clone(),
@@ -4200,7 +4240,15 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
+    let trading_replay = if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+        trading_replay::Runner::discover(&config.storage_config)
+    } else {
+        None
+    };
+    if trading_replay.is_some() {
+        kinds.push(tofu_storage_client::trading_replay_job::kind());
+    }
     let native_swarm = authority.backend == StorageBackend::TofuDb
         || (authority.backend == StorageBackend::Sqlite
             && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);
@@ -4479,6 +4527,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         research_harvest_available,
         native_swarm,
         automation_execution,
+        trading_replay,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
         coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
         coordinator_deadline_available: storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1,

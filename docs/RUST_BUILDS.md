@@ -28,6 +28,10 @@ missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
 The composed server fixture closes its in-process storage listener at the end
 of each case. Subsequent cases do not inherit those blocked accept threads.
+The SQLite fault relay forwards idle upstream socket closure to the client.
+The Worker can discard the closed connection before its next storage read,
+including when it takes over an expired claim. Pausing requests and dropping
+a committed reply still happen at the frame boundary.
 The paid Research client-tool fixture uses the process fixture deadline
 for durable terminal events. Individual HTTP polls keep their request
 deadline. The workspace cancellation fixture waits for the inherited lock
@@ -46,6 +50,9 @@ The Python wrappers and parity oracles described below were retired on
 The native DAG HTTP fixture keeps its loopback provider available while it
 observes each Worker completion and the Coordinator wake. It checks two Worker
 requests, one Coordinator request and both durable Worker outcomes.
+The Coordinator Board fixture observes each model round's tool receipt before
+waiting for the next one. If progress stops, the failure names the last
+receipt so a stalled round can be distinguished from several slow rounds.
 When replaying a pinned `storage_backed_route` executable, set
 `TOFU_SERVER_CERTIFICATION_BIN` to the frozen `tofu-server` path alongside the
 existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.

@@ -597,7 +597,8 @@
             "required": ["target", "paired_nodes"],
             "properties": {
               "target": {"type": "string", "minLength": 1, "maxLength": 512},
-              "paired_nodes": {"type": "boolean"}
+              "paired_nodes": {"type": "boolean"},
+              "from_site": {"type": "boolean", "description": "The exact page is served through the provider's site scope."}
             }
           }
         }

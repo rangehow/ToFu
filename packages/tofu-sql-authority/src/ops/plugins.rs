@@ -444,6 +444,8 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
         return fail("database_protocol_error", "Plugin operation kind mismatch");
     }
     let action = python_str(&spec["action"]);
+    let status_only = tofu_contracts::trading_replay_read::requested(&namespace, &action, payload)
+        .map_err(|message| crate::error::StorageError::protocol(message))?;
     let table_name = python_str(&table["name"]);
     let primary_key = python_str(&table["primary_key"][0]);
     let mut key = String::new();
@@ -458,7 +460,16 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                 &params![&namespace, &table_name, &key],
             )?;
             match row {
-                Some(row) => row_document(&row),
+                Some(row) => {
+                    let mut receipt = row_document(&row)?;
+                    if status_only {
+                        let document = receipt["document"].as_object_mut()
+                            .ok_or_else(|| crate::error::StorageError::protocol("Invalid retained trading replay document"))?;
+                        tofu_contracts::trading_replay_read::project(document)
+                            .map_err(|message| crate::error::StorageError::protocol(message))?;
+                    }
+                    Ok(receipt)
+                }
                 None => Ok(Value::Null),
             }
         }

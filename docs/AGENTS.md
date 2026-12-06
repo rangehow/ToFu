@@ -16,7 +16,9 @@ describes the system that runs now; Git history is the archive.
 ## Editing rules
 
 - Keep `README.md` and `catalog.json` useful as navigation. There is no
-  documentation catalog, length, link, prose, or generated-index gate.
+  automatic catalog, length or prose gate; `make docs-paths-check` validates
+  generated path/catalog references and `make package-map-check` validates crate
+  guides.
 - Update an authority document in the same change as the behavior or contract
   it describes. Reference guides may explain an authority but may not redefine
   it.

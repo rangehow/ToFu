@@ -77718,6 +77718,83 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
         handler: handle
+  /api/v4/trading/sim/strategies:
+    get:
+      operationId: getTradingSimStrategies
+      tags: [trading]
+      summary: Read retained trading strategies and performance
+      description: Returns owner-scoped strategy definitions and historical performance observations. Requires the trading capability.
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingStrategyArchive'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/strategies
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read retained trading strategies and performance
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs
+        handler: handle
   /api/v4/trading/sim/coverage:
     get:
       operationId: getTradingSimCoverage
@@ -96978,6 +97055,68 @@ components:
         buy_date: { type: string }
         note: { type: string }
         expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingStrategyArchive:
+      type: object
+      additionalProperties: false
+      required: [strategies, performance, aggregate, type_labels]
+      properties:
+        strategies:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingStrategyRecord'
+        performance:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingStrategyPerformance'
+        aggregate:
+          $ref: '#/components/schemas/TradingStrategyAggregate'
+        type_labels:
+          type: object
+          additionalProperties: { type: string }
+    TradingStrategyRecord:
+      type: object
+      additionalProperties: false
+      required: [id, name, type, logic, scenario, status, source, created_at]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        name: { type: string }
+        type: { type: string }
+        logic: { type: string }
+        scenario: { type: string }
+        status: { type: string }
+        source: { type: string }
+        created_at: { type: string }
+    TradingStrategyObservation:
+      type: object
+      additionalProperties: false
+      required: [return_pct, source, date]
+      properties:
+        return_pct: { type: [number, 'null'] }
+        source: { type: string }
+        date: { type: string }
+    TradingStrategyPerformance:
+      type: object
+      additionalProperties: false
+      required: [win_rate, avg_return, best_return, worst_return, total_uses, recent]
+      properties:
+        win_rate: { type: [number, 'null'] }
+        avg_return: { type: [number, 'null'] }
+        best_return: { type: [number, 'null'] }
+        worst_return: { type: [number, 'null'] }
+        total_uses: { type: integer, format: int64, minimum: 0 }
+        recent:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingStrategyObservation'
+    TradingStrategyAggregate:
+      type: object
+      additionalProperties: false
+      required: [total_strategies, active_count, with_performance_data, avg_win_rate]
+      properties:
+        total_strategies: { type: integer, format: int64, minimum: 0 }
+        active_count: { type: integer, format: int64, minimum: 0 }
+        with_performance_data: { type: integer, format: int64, minimum: 0 }
+        avg_win_rate: { type: [number, 'null'] }
     TradingCoverageReport:
       type: object
       additionalProperties: false

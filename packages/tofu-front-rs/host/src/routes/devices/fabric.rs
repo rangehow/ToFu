@@ -399,6 +399,15 @@ async fn build_inventory(
     owner: i64,
     config: &Map<String, Value>,
 ) -> Result<Result<Inventory, String>, RouteStorageError> {
+    build_inventory_with_egress(routes, owner, config, None).await
+}
+
+async fn build_inventory_with_egress(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+    mut egress: Option<&mut public_page::EgressEvidence>,
+) -> Result<Result<Inventory, String>, RouteStorageError> {
     let (records, policy, ssh_observations) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
@@ -440,9 +449,17 @@ async fn build_inventory(
                 .last_seen(owner, id, credential)
                 .is_some_and(|seen| now_ms - seen < LIVENESS_WINDOW_S * 1000)
         });
+        let tiers = ceiling_tiers(&policy, id);
+        let personal = node.get("tenantId").and_then(Value::as_str).unwrap_or_default().is_empty();
+        if let Some(egress) = egress.as_deref_mut().filter(|_| personal) {
+            if let Some(credential) = node["credentialId"].as_str() {
+                egress.record(node_id.clone(), credential, tiers["egress"] == true,
+                    observation.as_ref().map(|value| &value.manifest));
+            }
+        }
         if online && observation.is_some() && !delegated_public_web.is_empty()
-            && node.get("tenantId").and_then(Value::as_str).unwrap_or_default().is_empty()
-            && ceiling_tiers(&policy, id)["egress"] == true
+            && personal
+            && tiers["egress"] == true
         {
             use super::dispatch::CommandBinding;
             use tofu_resource_fabric::network::public_page::DELEGATION_FEATURE;
@@ -463,7 +480,6 @@ async fn build_inventory(
             }
             native_manifests.push(obs.manifest);
         }
-        let tiers = ceiling_tiers(&policy, id);
         let tiers = tiers
             .as_object()
             .into_iter()

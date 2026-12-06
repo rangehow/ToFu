@@ -41,6 +41,11 @@ bounds for each requested symbol. Missing dates stay null. Counts for
 the shared archive are derived from date and group fields. Intelligence
 content and provenance URLs stay out of the coverage response.
 
+GET `/api/v4/trading/sim/strategies` lists saved definitions and summarizes
+recorded returns for the same owner. Unknown observations stay null and
+do not enter the measured sample count. A strategy retains its five most
+recent observations in descending timestamp and row ID order.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore

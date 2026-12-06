@@ -154,6 +154,7 @@ fn execute(native_storage: bool) {
         "bad_request"
     );
     assert_projection(&store, sessions_table);
+    assert_strategy_archive(&store, api.address);
 }
 
 fn mutation(owner: u64, table: &str, row: Value) -> Value {
@@ -202,4 +203,105 @@ fn assert_projection(store: &StorageV2Client, table: &str) {
         .as_object()
         .unwrap()
         .contains_key("result_json"));
+}
+
+fn assert_strategy_archive(store: &StorageV2Client, address: SocketAddr) {
+    let owner = store.owner_id();
+    let strategies = Archive::Strategies.table();
+    let performance = Archive::Performance.table();
+    let mut rows = vec![
+        mutation(
+            owner,
+            strategies,
+            json!({"id":31,"name":"Allocation","type":"allocation","status":"active"}),
+        ),
+        mutation(
+            owner,
+            strategies,
+            json!({"id":32,"name":"Exit","type":"sell_signal","status":"inactive"}),
+        ),
+        mutation(
+            owner,
+            strategies,
+            json!({"id":33,"name":"Entry","type":"buy_signal","status":"active"}),
+        ),
+    ];
+    for (id, strategy, value) in [
+        (1, 31, Some(-10.0)),
+        (2, 31, Some(5.0)),
+        (3, 31, Some(0.0)),
+        (4, 31, Some(10.0)),
+        (5, 31, None),
+        (6, 31, Some(15.0)),
+        (7, 32, None),
+        (8, 99, Some(1000.0)),
+    ] {
+        rows.push(mutation(
+            owner,
+            performance,
+            json!({
+                "id": id, "strategy_id": strategy, "return_pct": value,
+                "source":"simulation","created_at":format!("2024-01-{id:02} 01:00:00"),
+                "detail_json":"retained research data ".repeat(256),
+            }),
+        ));
+    }
+    store
+        .command(
+            TRADING_BATCH,
+            json!({"mutations":rows}).as_object(),
+            Some("trading-archive-strategy-seed"),
+            None,
+        )
+        .unwrap();
+
+    let response = json_response(&get(address, "/api/v4/trading/sim/strategies"), 200);
+    let data = &response["data"];
+    assert_eq!(
+        data["aggregate"],
+        json!({
+            "total_strategies":3,"active_count":2,"with_performance_data":1,"avg_win_rate":60.0
+        })
+    );
+    assert_eq!(
+        data["strategies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["31", "33", "32"],
+    );
+    let results = data["performance"].as_object().unwrap();
+    assert_eq!(
+        results.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["31", "32"]
+    );
+    let allocation = &results["31"];
+    assert_eq!(allocation["win_rate"], 60.0);
+    assert_eq!(allocation["avg_return"], 4.0);
+    assert_eq!(allocation["best_return"], 15.0);
+    assert_eq!(allocation["worst_return"], -10.0);
+    assert_eq!(allocation["total_uses"], 5);
+    let recent = allocation["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 5);
+    assert_eq!(recent[0]["date"], "2024-01-06 01:00:00");
+    assert_eq!(recent[1]["return_pct"], Value::Null);
+    assert_eq!(recent[4]["date"], "2024-01-02 01:00:00");
+    assert_eq!(results["32"]["total_uses"], 0);
+    assert_eq!(results["32"]["win_rate"], Value::Null);
+    assert_eq!(results["32"]["avg_return"], Value::Null);
+
+    let filter = json!({
+        (INDEX_ONLY):true,
+        "filters":{"logical_table":performance,"owner_user_id":owner},
+        "key_prefix":trading_owner_prefix(owner, performance).unwrap(),
+    });
+    let listed = store
+        .query(TRADING_LIST, filter.as_object(), None, None)
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 8);
+    for header in listed.as_array().unwrap() {
+        assert!(header["document"]["row"].get("detail_json").is_none());
+    }
 }

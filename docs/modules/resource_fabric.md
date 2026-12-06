@@ -1548,6 +1548,34 @@ before user code, and a new Turn can start a fresh run after the input is fixed.
 and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.
 
+### Remembering workspace dependencies
+
+**Problem.** Repeating toolchains and shared service addresses on every
+placement can lose a dependency or evaluate a different workload after a move.
+
+**Decision.** From chat, ask ToFu to save a workspace’s requirements.
+`set_workspace_requirements` takes the workspace name, ID or binding root
+address and the explicit `workspace_requirements` to save. Review shows
+the exact toolchains and environment bindings. Confirmation replaces the
+saved defaults at the existing configuration revision. An empty object
+clears them. This metadata belongs to the logical workspace and follows
+its binding through moves and rollbacks. A read-only placement for the
+workspace returns the saved requirements.
+
+Execution and migration placement fill omitted runtimes and services
+from the saved requirements. Passing a list or map overrides that category
+for that query, including an empty list or map. Placement checks current
+toolchain evidence and permission for the destination. A runnable plan
+returns exact command arguments with the dependencies it evaluated.
+Commands still use the dependencies in their own request. Saving an
+address creates no grant. A change to the saved requirements invalidates
+a handoff from an older migration preflight.
+
+**Alternatives considered.** Remembering the last command could adopt
+incidental or untrusted values. Overwriting explicit request fields
+would change the scope of a one-off task. Saving the owner-reviewed
+defaults with the workspace keeps them independent of storage location.
+
 ### Moving a registered workspace
 
 **Problem.** A workspace keeps its logical address after a move. Checking that

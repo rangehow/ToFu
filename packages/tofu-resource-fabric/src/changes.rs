@@ -16,6 +16,7 @@ use crate::{
     oci_service::{OciService, OciServiceSpec},
     path::RootPath,
     service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
+    workspace::{workspace_by_reference, DistributedWorkspace, WorkspaceRequirements},
     NodeId, ResourceId, ServiceId, WorkspaceId,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
@@ -78,6 +79,10 @@ pub enum ChangeIntent {
         workspace_exec: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native: Option<NativeShare>,
+    },
+    SetWorkspaceRequirements {
+        workspace: String,
+        workspace_requirements: WorkspaceRequirements,
     },
     EnableWorkspaceExecution {
         workspace: String,
@@ -445,6 +450,7 @@ impl ChangeIntent {
             }
             Self::RegisterWorkspace { .. }
             | Self::EnableWorkspaceExecution { .. }
+            | Self::SetWorkspaceRequirements { .. }
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. } => {
                 Err("Workspace migration uses the workspace authority.".into())
@@ -663,6 +669,10 @@ impl ChangeIntent {
             Self::RollbackService { .. } => {
                 return Err("Use the ID of an applied service cutover.".into())
             }
+            Self::SetWorkspaceRequirements { workspace_requirements, .. } => {
+                workspace_requirements.validate().map_err(|error| error.to_string())?;
+                return Ok(json!({"intent": self}));
+            }
             Self::MoveWorkspace {
                 workspace_id,
                 alias,
@@ -746,6 +756,7 @@ impl ChangeIntent {
             Self::PrepareColab { .. }
             | Self::RegisterWorkspace { .. }
             | Self::EnableWorkspaceExecution { .. }
+            | Self::SetWorkspaceRequirements { .. }
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. }
             | Self::MoveService { .. }
@@ -774,6 +785,15 @@ impl ChangeIntent {
         Ok(json!({"resource_id": registration.id, "intent": intent}))
     }
 
+    pub fn validate_workspace_requirements_change(&self, config: &Map<String, Value>) -> Result<(), String> {
+        if let Self::SetWorkspaceRequirements { workspace, workspace_requirements } = self {
+            workspace_requirements.validate().map_err(|error| error.to_string())?;
+            let workspaces = crate::registered::config_list(config, "workspaces")?;
+            workspace_by_reference(workspace, &workspaces).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn next_config(
         &self,
         mut config: Map<String, Value>,
@@ -794,6 +814,21 @@ impl ChangeIntent {
                 *workspace_exec,
                 true,
             );
+        }
+        if let Self::SetWorkspaceRequirements { workspace, workspace_requirements } = self {
+            workspace_requirements.validate().map_err(|error| error.to_string())?;
+            let workspaces: Vec<DistributedWorkspace> = crate::registered::config_list(&config, "workspaces")?;
+            let id = &workspace_by_reference(workspace, &workspaces).map_err(|error| error.to_string())?.id;
+            let registered = config.get_mut("workspaces").and_then(Value::as_array_mut)
+                .and_then(|rows| rows.iter_mut().find(|row| row["id"] == id.as_str()))
+                .and_then(Value::as_object_mut)
+                .ok_or("Choose a registered workspace.")?;
+            if workspace_requirements.is_empty() {
+                registered.remove("requirements");
+            } else {
+                registered.insert("requirements".into(), json!(workspace_requirements));
+            }
+            return Ok(config);
         }
         if let Self::RevokeTcpService { service_id } = self {
             validate_named_service_id(service_id)?;

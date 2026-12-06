@@ -10,7 +10,7 @@ use crate::{
     error::{codes, FabricError, Result},
     path::RootPath,
     registered::{config_list, declared_workspace_roots},
-    workspace::{binding_uri, parse_workspace_uri, DistributedWorkspace, WorkspaceBinding, WORKSPACE_URI_PREFIX},
+    workspace::{binding_uri, parse_workspace_uri, DistributedWorkspace, WorkspaceBinding, WorkspaceRequirements, WORKSPACE_URI_PREFIX},
     Inventory, NodeId, ResourceId,
 };
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,8 @@ pub struct WorkspaceMoveReview {
     address: String,
     source: ReviewedRoot,
     destination: ReviewedRoot,
+    #[serde(default, skip_serializing_if = "WorkspaceRequirements::is_empty")]
+    pub requirements: WorkspaceRequirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination_share: Option<NativeShare>,
 }
@@ -123,6 +125,10 @@ impl WorkspaceMoveReview {
         digest.update(identity.to_string());
         if self.selection.workspace_exec {
             digest.update(b"\0workspace.exec");
+        }
+        if !self.requirements.is_empty() {
+            digest.update(b"\0workspace.requirements");
+            digest.update(serde_json::json!(self.requirements).to_string());
         }
         format!("{:x}", digest.finalize())
     }
@@ -369,12 +375,13 @@ impl WorkspaceMoveSelection {
             address: binding_uri(&workspace.id, binding),
             source: source.clone(),
             destination,
+            requirements: workspace.requirements.clone(),
             destination_share,
         };
         if self.placement_digest.as_ref().is_some_and(|checked| checked != &review.placement_digest()) {
             return Err(FabricError::new(
                 codes::NO_CANDIDATE,
-                "The workspace roots changed since preflight. Check the move again before opening a review.",
+                "The workspace roots or saved requirements changed since preflight. Check the move again before opening a review.",
             ));
         }
         Ok((intent, review))

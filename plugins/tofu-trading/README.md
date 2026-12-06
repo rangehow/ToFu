@@ -99,6 +99,13 @@ Open **交易记录** to view recent book transactions. The
 `GET /api/v4/trading/transactions` route reads verified rows in the current
 owner’s partition and preserves the retained journal’s 200-entry window.
 
+Open **归档模拟** to read an imported simulator session, its report and its
+decision journal. The page lists recent session IDs and accepts a bookmarked
+`sim` query parameter or a manually entered ID. Both native storage authorities
+scan compact indexes over the existing migrated rows and preserve their
+original identifiers and order. The journal query parameter `type` selects
+entries such as `step_summary` in ascending date order.
+
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day
 must still pass the checkpoint version fence before publication. A completed

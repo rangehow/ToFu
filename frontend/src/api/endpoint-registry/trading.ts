@@ -67,6 +67,48 @@ export interface TradingReplayJob {
   cancel_requested: boolean;
 }
 
+interface TradingSimIdentity {
+  session_id: string;
+  status: string;
+  start_date: string;
+  end_date: string;
+  initial_capital: number;
+}
+
+interface TradingSimSummary {
+  session: TradingSimIdentity;
+  created_at: string;
+  strategy: string;
+  config: JsonObject;
+  metrics: JsonObject;
+  benchmark: JsonObject;
+}
+
+interface TradingSimStats {
+  session: TradingSimIdentity;
+  total_pnl: number;
+  total_fees: number;
+  total_trades: number;
+  trade_count: number;
+  winning_trades: number;
+  metrics: JsonObject;
+  benchmark: JsonObject;
+}
+
+interface TradingSimJournalEntry {
+  id: string;
+  session_id: string;
+  sim_date: string;
+  entry_type: string;
+  action: string;
+  symbol: string;
+  amount: number;
+  reasoning: string;
+  signals: JsonObject;
+  confidence: number;
+  created_at: string;
+}
+
 export interface TradingReplayStatus {
   run_id: string;
   status: 'running' | 'complete' | 'cancelled';
@@ -126,6 +168,15 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     ),
     cancelReplay: (runId: string, signal?: AbortSignal) => request<TradingReplayJob>(
       `${_TRADING_BASE}/replay-jobs/${encodeURIComponent(runId)}/cancel`, {method: 'POST', parse: 'json', signal},
+    ),
+    simulationSessions: (signal?: AbortSignal) => request<{sessions: TradingSimSummary[]}>(
+      `${_TRADING_BASE}/sim/sessions`, {method: 'GET', parse: 'json', signal},
+    ),
+    simulationSession: (sessionId: string, signal?: AbortSignal) => request<TradingSimStats>(
+      `${_TRADING_BASE}/sim/session/${encodeURIComponent(sessionId)}`, {method: 'GET', parse: 'json', signal},
+    ),
+    simulationJournal: (sessionId: string, signal?: AbortSignal) => request<{journal: TradingSimJournalEntry[]}>(
+      `${_TRADING_BASE}/sim/journal/${encodeURIComponent(sessionId)}`, {method: 'GET', parse: 'json', signal},
     ),
     replayStatus: (runId: string, signal?: AbortSignal) => request<TradingReplayStatus>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},

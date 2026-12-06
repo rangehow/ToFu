@@ -2274,7 +2274,7 @@ async fn handle_turn_read(
             request_id,
         ));
     }
-    if !stored.is_object() {
+    let Some(obj) = stored.as_object_mut() else {
         return Some(native_storage_error_response(
             method,
             &RouteStorageError::new(
@@ -2288,7 +2288,20 @@ async fn handle_turn_read(
             request_id,
         ));
     };
-    if !prepare_public_point_turn(&mut stored) {
+    if !obj
+        .get("presentationId")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+    {
+        let fallback_id = obj
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        obj.insert("presentationId".to_owned(), Value::String(fallback_id));
+    }
+    adapt_turn_read(&mut stored);
+    if !normalize_public_turn(&mut stored) && !snapshot_projection::normalize_legacy(&mut stored) {
         return None;
     }
 
@@ -3975,8 +3988,11 @@ fn delete_receipt_command_id(kind: &str, identities: &[&str]) -> String {
     format!("{kind}:{}", sha256_hex_bytes(joined.as_bytes()))
 }
 
+/// Apply the public Turn adapters to a stored file-history command replay.
 pub(super) fn prepare_public_point_turn(stored: &mut Value) -> bool {
-    let Some(obj) = stored.as_object_mut() else { return false };
+    let Some(obj) = stored.as_object_mut() else {
+        return false;
+    };
     if !obj
         .get("presentationId")
         .and_then(Value::as_str)

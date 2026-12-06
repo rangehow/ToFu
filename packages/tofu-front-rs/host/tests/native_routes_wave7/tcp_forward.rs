@@ -651,6 +651,38 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}}}});
     check_workspace_tcp(&directory.0, &named, "tcp-consumer", None).await;
     stop_workspace_tcp(&directory.0, &cwd, &consumer_root).await;
+    let before = draft_count();
+    let before_config = store.records.lock().unwrap()[&config].clone();
+    let move_selection = json!({"workspace":cwd,"destination_node":"tcp-provider"});
+    let move_advice = workspace_placement(&directory.0, json!({
+        "workspace_move":move_selection,
+        "runtimes":["git"],
+        "services":{"SERVICE_ADDR":"tofu://service/fixture"},
+    })).await.unwrap();
+    assert_eq!(move_advice["evidence"], "proposed_workspace_move");
+    let proposed = &move_advice["workspace_move"];
+    assert_eq!(proposed["address"], cwd);
+    assert_eq!(proposed["source"]["node"], "tcp-consumer");
+    assert_eq!(proposed["destination"]["node"], "tcp-provider");
+    assert_eq!(proposed["execution"], json!({"state":"authorized"}));
+    assert_eq!(proposed["runtimes"]["state"], "available");
+    assert_eq!(proposed["network"]["state"], "authorized");
+
+    let blocked = workspace_placement(&directory.0, json!({
+        "workspace_move":move_selection,
+        "runtimes":["missing-toolchain-fixture"],
+        "services":home_only,
+    })).await.unwrap();
+    let proposed = &blocked["workspace_move"];
+    assert_eq!(proposed["runtimes"]["state"], "unavailable");
+    assert_eq!(proposed["network"]["state"], "approval_required");
+    let review = &proposed["network"]["service_reviews"][0];
+    assert_eq!(review["consumer"], "tcp-provider");
+    assert_eq!(review["review_request"]["operation"], "extend_named_service_access");
+    assert_eq!(draft_count(), before);
+    assert_eq!(store.records.lock().unwrap()[&config], before_config);
+    assert!(!provider_root.join("origin.txt").exists());
+
     fixture_change(
         address,
         &owner,

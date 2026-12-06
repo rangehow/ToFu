@@ -12,13 +12,13 @@ use tofu_resource_fabric::changes::{
     NamedServiceMoveRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 use tofu_resource_fabric::{
-    inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
+    inventory::NativeNodeProjection, migration::selection::WorkspaceMoveSelection, placement_advice, registered, workspace::binding_uri,
     workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest}, NodeId,
 };
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. Set placement.workspace_move to check the destination's command access, required runtimes and shared services before opening a move review. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -970,17 +970,7 @@ fn change_schema() -> Value {
                 },
                 "required":["node"],"additionalProperties":false
             },
-            "selection":{
-                "type":"object","description":"Resolve a move_workspace by name or address. A writable directory advertised by a paired node can be registered in the same review. Supply this or the workspace and target IDs.",
-                "properties":{
-                    "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
-                    "destination_node":{"type":"string","description":"Registered destination node name or ID."},
-                    "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
-                    "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
-                    "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
-                },
-                "required":["workspace","destination_node"],"additionalProperties":false
-            },
+            "selection":WorkspaceMoveSelection::schema("Resolve a move_workspace by name or address. A writable directory advertised by a paired node can be registered in the same review. Supply this or the workspace and target IDs."),
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move or enable for execution when a workspace has several and the target is not already specified."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},

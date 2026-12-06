@@ -5,7 +5,7 @@
 //! + `lib/log_clean/` + `lib/tool_results/tool_changes.py` + `lib/text_lang/`):
 //! - `GET` / `HEAD` `/api/v4/logs/aggregates` (`log_aggregate.query`, fail-open)
 //! - `GET` / `HEAD` `/api/v4/logs/digest` (`log_aggregate.query` + `data/config/log_digest_baseline.json`;
-//!   storage outage falls through cleanly to Python's incident-journal fallback)
+//!   storage outages use the native incident-journal reader)
 //! - `POST` `/api/v4/logs/clean` (pure 7-pass log-noise cleaning pipeline)
 //! - `GET` / `HEAD` `/api/v4/logs/diagnostics` (admin, storage-independent
 //!   `incident.jsonl` + bounded legacy `error.log` fallback + inventory + maintenance)
@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use tofu_server_platform::logging_pkg::{fingerprint_text, replay_log_lines_slice};
+use tofu_server_platform::logging_pkg::{fingerprint_text, incident_fingerprint, replay_log_lines_slice};
 
 const VALID_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 const VALID_SORTS: [&str; 3] = ["count", "last_seen", "level"];
@@ -626,9 +626,9 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     let route = match_route(method, path)?;
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
 
     match route {
         LogsRoute::Aggregates => {
@@ -776,8 +776,17 @@ pub(crate) async fn handle(
             payload.insert("q".to_owned(), Value::String(String::new()));
             let raw = match routes.query("log_aggregate.query", payload).await {
                 Ok(v) => v,
-                // Fall through to Python's incident-journal fallback on storage outage.
-                Err(_) => return None,
+                Err(_) => {
+                    let data = incident_digest(
+                        routes,
+                        owner_id,
+                        principal.is_some_and(|context| context.has_scope("admin")),
+                        window_hours,
+                        max_items as usize,
+                    )
+                    .await;
+                    return Some(v4_conditional_read_response(method, headers, &data, request_id));
+                }
             };
             let rows = raw
                 .get("items")
@@ -2788,6 +2797,56 @@ fn detect_log_noise(text: &str) -> Option<Value> {
     }))
 }
 
+async fn incident_digest(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    is_admin: bool,
+    window_hours: f64,
+    max_items: usize,
+) -> Value {
+    let log_dir = routes.logs_dir();
+    let data_dir = routes.data_dir();
+    let report = tokio::task::spawn_blocking(move || {
+        diagnose_logs_native(
+            &log_dir,
+            &data_dir,
+            window_hours,
+            max_items,
+            32 * 1024,
+            &Map::new(),
+            &owner_id.to_string(),
+            is_admin,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(Value::Object(mut report)) = report else {
+        return json!({
+            "new": [], "escalating": [], "recurring_top": [], "resolved": [],
+            "summary": {}, "unavailable": true, "fallback": "unavailable",
+        });
+    };
+    if !is_admin {
+        for key in ["inventory", "maintenance", "policy", "evidence_paths", "output_bytes"] {
+            report.remove(key);
+        }
+        if let Some(summary) = report.get_mut("summary").and_then(Value::as_object_mut) {
+            for key in ["bytes_scanned", "invalid_lines", "scan_read_errors"] {
+                summary.remove(key);
+            }
+        }
+    }
+    json!({
+        "new": [], "escalating": [], "resolved": [],
+        "recurring_top": report.get("incidents").cloned().unwrap_or_else(|| json!([])),
+        "summary": report.get("summary").cloned().unwrap_or_else(|| json!({})),
+        "unavailable": true,
+        "fallback": "incident_journal",
+        "diagnostics": report,
+    })
+}
+
 // ── Storage-independent log diagnostics (`lib/logging_pkg/log_diagnostics.py`) ──
 
 const DIAG_POLICY_STREAMS: [(&str, &str); 23] = [
@@ -3179,7 +3238,7 @@ fn diagnose_logs_native(
             break;
         };
         for line in lines {
-            let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&line) else {
+            let Ok(Value::Object(mut entry)) = serde_json::from_str::<Value>(&line) else {
                 invalid += 1;
                 continue;
             };
@@ -3202,10 +3261,14 @@ fn diagnose_logs_native(
                     continue;
                 }
             }
-            let fp = val_str(entry.get("fingerprint"));
-            if fp.is_empty() {
-                // Needs Python's `fingerprint_text` template normalizer.
-                return None;
+            let (fp, recovered_template) = incident_fingerprint(&entry);
+            if let Some(template) = recovered_template {
+                if val_str(entry.get("sample")).is_empty()
+                    && val_str(entry.get("template")).is_empty()
+                {
+                    return None;
+                }
+                entry.insert("template".to_owned(), Value::String(template));
             }
             let delta = val_i64(entry.get("occurrence_delta")).clamp(1, 1_000_000_000);
             add_entry(&mut buckets, &fp, &entry, ts, delta);

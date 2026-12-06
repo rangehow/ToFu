@@ -799,7 +799,9 @@ declaring command and its local clients.
 Giving the runner a filesystem path would let a path replacement redirect
 execution after admission. Executing in the API process would separate the
 command from its existing supervisor and stop controls. Transferring the
-opened descriptors keeps admission at Home and execution in the resident.
+opened descriptors keeps admission at Home and execution in the resident. The Linux
+workspace lease integration test runs in its own test process, so a sibling
+test cannot inherit the descriptor through fork while release is checked.
 
 On a paired workspace, the node opens the registered directory without
 following symlinks and uses its project command guard and process supervisor.

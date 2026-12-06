@@ -1187,6 +1187,8 @@ storage is unavailable, `/api/v4/logs/digest` falls back to the incident index.
 The native fallback preserves the last successful aggregate baseline and marks
 the differential digest unavailable. A non-administrator receives only their
 own structured incidents, with host inventory and maintenance fields omitted.
+The reader groups legacy rows with retained sample or template text using
+the same incident fingerprint as the log diagnostics engine.
 
 Routine request rows and explicitly handled client failures stay in the access
 or DEBUG plane. In particular, an incompatible browser extension emits one

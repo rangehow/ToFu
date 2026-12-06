@@ -34828,6 +34828,114 @@ paths:
         documented: true
         owner: routes/api_v1/optimizer.py
         handler: revert_proposal
+  /api/v4/optimizer/evidence:
+    get:
+      operationId: getOptimizerEvidence
+      tags: [optimizer]
+      summary: Read the retained evidence available to the Daily Optimizer
+      description: Read the owner's current scheduler signals, latest dated daily cost snapshot and recent action receipts. Source coverage identifies which evidence can be used in the requested window.
+      parameters:
+      - name: window_hours
+        in: query
+        schema: { type: integer, minimum: 1, maximum: 336, default: 24 }
+      responses:
+        '200':
+          description: Retained evidence and explicit source coverage.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                additionalProperties: false
+                properties:
+                  data:
+                    type: object
+                    required: [window_hours, generated_at, source_coverage, unavailable_signals, failing_scheduled_tasks, idle_proactive_tasks, top_cost_conversations, prior_actions]
+                    properties:
+                      window_hours: { type: integer, minimum: 1, maximum: 336 }
+                      generated_at: { type: string }
+                      source_coverage:
+                        type: object
+                        required: [scheduler, latest_cost_date, prior_actions]
+                        properties:
+                          scheduler: { type: string, enum: [lifetime] }
+                          latest_cost_date: { type: [string, 'null'], format: date }
+                          prior_actions: { type: string, enum: [latest_receipts] }
+                      unavailable_signals:
+                        type: array
+                        items: { type: string }
+                      failing_scheduled_tasks:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                      idle_proactive_tasks:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                      top_cost_conversations:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                      prior_actions:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                    additionalProperties: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [admin]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/optimizer/evidence
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the retained evidence available to the Daily Optimizer
+        tags: [optimizer]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_evidence
   /api/v4/optimizer/run-now:
     post:
       operationId: api_v1_optimizer_v4_run_now_5_post
@@ -78791,6 +78899,105 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
         handler: handle
+  /api/v4/trading/replays/{run_id}/benchmark:
+    get:
+      operationId: getTradingReplayBenchmark
+      tags: [trading]
+      summary: Compare terminal historical replay with a retained index
+      description: Compare one retained index with terminal replay equity only on dates observed by both. An absent index observation is never forward-filled.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: index
+        in: query
+        required: false
+        description: Archived index identifier. Defaults to the CSI 300.
+        schema: { type: string, default: '1.000300' }
+      responses:
+        '200':
+          description: Terminal replay benchmark.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayBenchmark'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Replay is still running.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays/<run_id>/benchmark
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Compare terminal historical replay with a retained index
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}/performance:
     get:
       operationId: getTradingReplayPerformance
@@ -97839,6 +98046,31 @@ components:
         active_count: { type: integer, format: int64, minimum: 0 }
         with_performance_data: { type: integer, format: int64, minimum: 0 }
         avg_win_rate: { type: [number, 'null'] }
+    TradingReplayBenchmark:
+      type: object
+      additionalProperties: false
+      required: [run_id, index_id, index_name, source, benchmark_return_pct, replay_return_pct, alpha_pct, curve]
+      properties:
+        run_id: { type: string, format: uuid }
+        index_id: { type: string }
+        index_name: { type: string }
+        source: { type: string, enum: [retained_archive] }
+        benchmark_return_pct: { type: [number, 'null'] }
+        replay_return_pct: { type: [number, 'null'] }
+        alpha_pct: { type: [number, 'null'] }
+        curve:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingReplayBenchmarkDay'
+    TradingReplayBenchmarkDay:
+      type: object
+      additionalProperties: false
+      required: [date, equity, index_close, index_equity]
+      properties:
+        date: { type: string, format: date }
+        equity: { type: number }
+        index_close: { type: number, exclusiveMinimum: 0 }
+        index_equity: { type: [number, 'null'] }
     TradingCoverageReport:
       type: object
       additionalProperties: false

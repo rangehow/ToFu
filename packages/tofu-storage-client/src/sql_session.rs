@@ -1758,12 +1758,14 @@ impl SessionTransport for SqlSession {
             && matches!(
                 operation,
                 "optimizer.proposal.list" | "optimizer.proposal.get" | "optimizer.action.for_proposal"
+                    | "optimizer.action.list" | "daily_cost.latest"
             );
         if optimizer_read {
-            let expected_fields = if operation == "optimizer.proposal.list" {
-                &["user_id", "status", "limit"][..]
-            } else {
-                &["user_id", "proposal_id"][..]
+            let expected_fields: &[&str] = match operation {
+                "optimizer.proposal.list" => &["user_id", "status", "limit"],
+                "optimizer.action.list" => &["user_id", "limit", "include_reverted"],
+                "daily_cost.latest" => &["user_id"],
+                _ => &["user_id", "proposal_id"],
             };
             if payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.len() != expected_fields.len()

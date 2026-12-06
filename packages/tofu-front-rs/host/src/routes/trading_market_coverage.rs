@@ -123,14 +123,22 @@ async fn report(
     let intel = coverage::dataset("intel").expect("intel coverage dataset");
     let mut dated_items = 0;
     let mut distinct = BTreeSet::new();
-    visit_coverage(routes, owner, intel, start, end, |date, _| {
-        if !valid_trading_date(date) {
-            return Err(ReadError::InvalidReceipt);
-        }
-        dated_items += 1;
-        distinct.insert(date.to_owned());
-        Ok(())
-    })
+    visit_shared_archive(
+        routes,
+        owner,
+        intel,
+        start,
+        end,
+        json!(true),
+        |date, _, _| {
+            if !valid_trading_date(date) {
+                return Err(ReadError::InvalidReceipt);
+            }
+            dated_items += 1;
+            distinct.insert(date.to_owned());
+            Ok(())
+        },
+    )
     .await?;
     let total_days = (date_seconds(end)? - date_seconds(start)?) / SECONDS_PER_DAY + 1;
     let dates_covered = distinct.len() as i64;
@@ -166,31 +174,40 @@ async fn grouped_counts(
         .values()
         .map(|label| (label.clone(), TradingCoverageCount { count: 0 }))
         .collect();
-    visit_coverage(routes, owner, dataset, start, end, |_, group| {
-        if let Some(count) = group
-            .and_then(|id| dataset.groups.get(id))
-            .and_then(|label| counts.get_mut(label))
-        {
-            count.count += 1;
-        }
-        Ok(())
-    })
+    visit_shared_archive(
+        routes,
+        owner,
+        dataset,
+        start,
+        end,
+        json!(true),
+        |_, group, _| {
+            if let Some(count) = group
+                .and_then(|id| dataset.groups.get(id))
+                .and_then(|label| counts.get_mut(label))
+            {
+                count.count += 1;
+            }
+            Ok(())
+        },
+    )
     .await?;
     Ok(counts)
 }
 
-async fn visit_coverage(
+pub(super) async fn visit_shared_archive(
     routes: &NativeRoutes,
     actor: u64,
     dataset: &Dataset,
     start: &str,
     end: &str,
-    mut observe: impl FnMut(&str, Option<&str>) -> Result<(), ReadError>,
+    projection: serde_json::Value,
+    mut observe: impl FnMut(&str, Option<&str>, &serde_json::Value) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let limit = trading_list_limit();
     let prefix = dataset.prefix();
     let mut payload = Map::from_iter([
-        (coverage::projection().into(), json!(true)),
+        (coverage::projection().into(), projection),
         ("user_id".into(), json!(actor)),
         ("limit".into(), json!(limit)),
         ("key_prefix".into(), json!(prefix)),
@@ -238,7 +255,7 @@ async fn visit_coverage(
             if dataset.group_field.is_some() && group.is_none() {
                 return Err(ReadError::InvalidReceipt);
             }
-            observe(date, group)?;
+            observe(date, group, row)?;
         }
         if page.len() < limit {
             return Ok(());

@@ -7131,6 +7131,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/optimizer/evidence"),
+        rule: "/api/v4/optimizer/evidence",
+        operation_id: Some("getOptimizerEvidence"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_evidence",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/optimizer/proposals"),
         rule: "/api/v4/optimizer/proposals",
         operation_id: Some("api_v1_optimizer_v4_list_proposals_0_get"),
@@ -12651,6 +12667,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/replays/{run_id}/benchmark"),
+        rule: "/api/v4/trading/replays/<run_id>/benchmark",
+        operation_id: Some("getTradingReplayBenchmark"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}/days/{date}"),
         rule: "/api/v4/trading/replays/<run_id>/days/<date>",
         operation_id: Some("getTradingReplayDay"),
@@ -13862,6 +13894,46 @@ pub struct TradingStrategyAggregate {
     pub with_performance_data: i64,
     #[serde(rename = "avg_win_rate")]
     pub avg_win_rate: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBenchmark {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "index_id")]
+    pub index_id: String,
+    #[serde(rename = "index_name")]
+    pub index_name: String,
+    #[serde(rename = "source")]
+    pub source: TradingReplayBenchmarkSource,
+    #[serde(rename = "benchmark_return_pct")]
+    pub benchmark_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "replay_return_pct")]
+    pub replay_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "alpha_pct")]
+    pub alpha_pct: Option<serde_json::Number>,
+    #[serde(rename = "curve")]
+    pub curve: Vec<TradingReplayBenchmarkDay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayBenchmarkSource {
+    #[serde(rename = "retained_archive")]
+    RetainedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBenchmarkDay {
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "equity")]
+    pub equity: serde_json::Number,
+    #[serde(rename = "index_close")]
+    pub index_close: serde_json::Number,
+    #[serde(rename = "index_equity")]
+    pub index_equity: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41138,6 +41210,95 @@ pub type ApiV1OptimizerV4RevertProposal4PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN500 = Problem;
 
+/// Path and query parameters of `GET /api/v4/optimizer/evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceParams {
+    #[serde(
+        rename = "window_hours",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_hours: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/optimizer/evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetOptimizerEvidenceResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceResponseN200Data {
+    #[serde(rename = "window_hours")]
+    pub window_hours: i64,
+    #[serde(rename = "generated_at")]
+    pub generated_at: String,
+    #[serde(rename = "source_coverage")]
+    pub source_coverage: GetOptimizerEvidenceResponseN200DataSourceCoverage,
+    #[serde(rename = "unavailable_signals")]
+    pub unavailable_signals: Vec<String>,
+    #[serde(rename = "failing_scheduled_tasks")]
+    pub failing_scheduled_tasks: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "idle_proactive_tasks")]
+    pub idle_proactive_tasks: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "top_cost_conversations")]
+    pub top_cost_conversations: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "prior_actions")]
+    pub prior_actions: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetOptimizerEvidenceResponseN200DataSourceCoverage {
+    #[serde(rename = "scheduler")]
+    pub scheduler: GetOptimizerEvidenceResponseN200DataSourceCoverageScheduler,
+    #[serde(rename = "latest_cost_date")]
+    pub latest_cost_date: Option<String>,
+    #[serde(rename = "prior_actions")]
+    pub prior_actions: GetOptimizerEvidenceResponseN200DataSourceCoveragePriorActions,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetOptimizerEvidenceResponseN200DataSourceCoverageScheduler {
+    #[serde(rename = "lifetime")]
+    Lifetime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetOptimizerEvidenceResponseN200DataSourceCoveragePriorActions {
+    #[serde(rename = "latest_receipts")]
+    LatestReceipts,
+}
+
+/// `400` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN503 = Problem;
+
 /// JSON request body of `POST /api/v4/optimizer/run-now`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiV1OptimizerV4RunNow5PostRequest {
@@ -60253,6 +60414,53 @@ pub type GetTradingReplayResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/replays/{run_id}`.
 pub type GetTradingReplayResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayBenchmarkParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "index", default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayBenchmarkResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayBenchmark,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN409 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/performance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

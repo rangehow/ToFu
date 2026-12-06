@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust model-routing domain, candidate compiler, migration, and CLI engine (Phase 5)"
+description = "First-party model-routing engine: candidate compiler, migration and provider admission."
 publish = false
 
 [workspace]

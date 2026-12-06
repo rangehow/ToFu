@@ -1,4 +1,9 @@
 # Ingest, papers, translation, and media
+
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
 This domain turns uploaded or remote source material into validated text, durable paper/library state, derived reports, translations, audio, images, and video artifacts. It owns content-specific pipelines; generic task execution, storage, and model transport remain separate domains. The enabled `generate_image` schema preserves incremental source editing, exact saved-reference reuse, project/server and multi-root routing, aspect/resolution choices, and optional sibling SVG tracing.
 ## Ownership
 | Concern | Owner |

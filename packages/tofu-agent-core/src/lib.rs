@@ -1,8 +1,6 @@
-//! Pure-Rust agent-core domain engine for ToFu (Phase 5).
-//!
-//! Zero CPython / `libpython` linkage, `#![forbid(unsafe_code)]`, and strict
-//! Design Principle 3 compliance (zero CPU/RAM-sized worker caps or concurrency
-//! semaphores).
+//! First-party agent-core domain engine: event registry, execution budget and
+//! frontier accounting, execution-session FSM, run contract, progress ledger,
+//! task runtime policies, push routing and native stdio protocol validation.
 
 #![forbid(unsafe_code)]
 

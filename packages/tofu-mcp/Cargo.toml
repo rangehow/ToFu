@@ -3,7 +3,7 @@ name = "tofu-mcp"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Rust port of Tofu's MCP client (lib/mcp)"
+description = "Native MCP client and `tofu-mcp-host` over rmcp."
 publish = false
 
 # Standalone like packages/tofu-core-rs: its own lock and build.

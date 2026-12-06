@@ -3,7 +3,7 @@ name = "tofu-sql-authority"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "SQL storage authority (storage.v1) ported from lib/storage_authority_sql"
+description = "Native SQL storage authority (storage.v1) for SQLite and PostgreSQL deployments."
 publish = false
 
 # Standalone like packages/tofu-db: own lock and build. tofu-db may not link

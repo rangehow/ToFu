@@ -263,6 +263,14 @@ fn verify(sqlite: bool) {
         Some(FOREIGN_TENANT_BEARER),
         &json!({"conv_id":"overleaf-current","document_id":document_id}).to_string(),
     );
+    if sqlite {
+        assert!(foreign_open.starts_with("HTTP/1.1 403 "), "{foreign_open}");
+    } else {
+        assert_eq!(
+            json_response(&foreign_open, 404)["code"],
+            "document_not_found"
+        );
+    }
     assert!(!foreign_open.contains(document_id), "{foreign_open}");
     let forged_open = request_with_body(
         server.address,

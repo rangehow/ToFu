@@ -25,6 +25,7 @@ impl CommandAccessItem {
         match &self.intent {
             ChangeIntent::EnableWorkspaceExecution { .. } => Ok(("workspace", String::new())),
             ChangeIntent::SharePublicPage { endpoint, .. }
+            | ChangeIntent::SharePublicPageFromSite { endpoint, .. }
             | ChangeIntent::SetPublicWebAudience { endpoint, scope: PublicWebScope::Page, paired_nodes: true } => PublicPage::parse(endpoint)
                 .map(|page| ("page", page.target().to_owned()))
                 .ok_or_else(|| "Choose an exact public webpage.".into()),
@@ -141,9 +142,15 @@ mod tests {
             scope: PublicWebScope::Page,
             paired_nodes: true,
         };
-        assert!(CommandAccessReview::new(vec![item(first), item(edit.clone())]).is_err());
+        let from_site = |endpoint: &str| ChangeIntent::SharePublicPageFromSite {
+            endpoint: endpoint.into(), follow_delegated_providers: true,
+        };
+        assert!(CommandAccessReview::new(vec![item(first.clone()), item(edit.clone())]).is_err());
+        assert!(CommandAccessReview::new(vec![
+            item(first), item(from_site("https://EXAMPLE.test:443/first")),
+        ]).is_err());
         let group = json!({"operation":"approve_command_access", "changes":[
-            edit, page("https://example.test/second"),
+            edit, from_site("https://example.test/second"),
         ]});
         assert!(matches!(DraftRequest::parse(&group, "invalid"), Ok(DraftRequest::ApproveCommandAccess(_))));
         let mut widened = group.clone();

@@ -148,6 +148,15 @@ pub(super) async fn stage(
         ChangeIntent::SharePublicPage { .. } | ChangeIntent::SharePublicSite { .. } => {
             public_page::approve_web_share(routes, owner, tenant, config, intent).await
         }
+        ChangeIntent::SharePublicPageFromSite { endpoint, follow_delegated_providers } => {
+            if !cfg!(target_os = "linux") || !tenant.is_empty() {
+                return Ok(Err("Shared page reading requires a personal Home on Linux.".into()));
+            }
+            let home = tofu_resource_fabric::NodeId::parse("home").expect("stable Home identity");
+            Ok(tofu_resource_fabric::changes::share_public_page_from_site(
+                config, endpoint, &home, *follow_delegated_providers, now_millis() as f64 / 1000.0,
+            ))
+        }
         ChangeIntent::SetPublicWebAudience { endpoint, scope, paired_nodes } => {
             if !cfg!(target_os = "linux") || !tenant.is_empty() {
                 return Ok(Err("Shared page reading requires a personal Home on Linux.".into()));

@@ -1201,6 +1201,7 @@ export function createToolResultPresentation(
         case 'share_named_service':
         case 'extend_named_service_access': address = request.service_id; break;
         case 'share_public_page':
+        case 'share_public_page_from_site':
         case 'set_public_web_audience': address = request.endpoint; break;
       }
       const reason = translate(label);

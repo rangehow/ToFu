@@ -231,13 +231,11 @@ fn read_row(
     else {
         return Ok(None);
     };
-    let envelope: Value = serde_json::from_slice(&raw)
+    let mut envelope: Value = serde_json::from_slice(&raw)
         .map_err(|_| invalid_data("plugin row envelope is malformed"))?;
-    let document = envelope
-        .get("value")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| invalid_data("plugin row document is malformed"))?;
+    let Some(Value::Object(document)) = envelope.get_mut("value").map(Value::take) else {
+        return Err(invalid_data("plugin row document is malformed"));
+    };
     let version = envelope
         .get("version")
         .and_then(Value::as_u64)
@@ -254,13 +252,14 @@ fn read_row(
     }))
 }
 
-fn row_response(stored: &StoredRow) -> io::Result<Vec<u8>> {
-    serde_json::to_vec(&Value::Object(json_map(&[
-        ("document", Value::Object(stored.document.clone())),
-        ("version", Value::from(stored.version)),
-        ("updated_at_ms", Value::from(stored.updated_at_ms)),
-    ])))
-    .map_err(|_| invalid_data("plugin row response cannot be encoded"))
+fn row_response(stored: StoredRow) -> io::Result<Vec<u8>> {
+    let fields = Map::from_iter([
+        ("document".into(), Value::Object(stored.document)),
+        ("version".into(), Value::from(stored.version)),
+        ("updated_at_ms".into(), Value::from(stored.updated_at_ms)),
+    ]);
+    serde_json::to_vec(&Value::Object(fields))
+        .map_err(|_| invalid_data("plugin row response cannot be encoded"))
 }
 
 fn json_map(fields: &[(&str, Value)]) -> Map<String, Value> {
@@ -605,13 +604,22 @@ pub(crate) fn execute(
         .ok_or_else(|| invalid_data("stored plugin manifest table is missing"))?;
     let table = &normalize_table_spec(table)?;
     let namespace = request.namespace.as_str();
-    match text_field(spec, "action")? {
+    let action = text_field(spec, "action")?;
+    let status_only = tofu_contracts::trading_replay_read::requested(namespace, action, &request.payload)
+        .map_err(invalid_input)?;
+    match action {
         "get" => {
             let primary_key = text_field(table, "primary_key_name")?;
             let key = required_payload_text(&request.payload, primary_key, 512)?;
             match read_row(database, transaction, namespace, table_name, key)? {
                 None => Ok(None),
-                Some(stored) => row_response(&stored).map(Some),
+                Some(mut stored) => {
+                    if status_only {
+                        tofu_contracts::trading_replay_read::project(&mut stored.document)
+                            .map_err(invalid_data)?;
+                    }
+                    row_response(stored).map(Some)
+                }
             }
         }
         "list" => {

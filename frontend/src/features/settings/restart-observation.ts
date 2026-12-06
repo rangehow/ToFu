@@ -220,3 +220,29 @@ export function restartBindProgress(
   const fraction = 1 - Math.exp(-Math.max(0, elapsedS) / tau);
   return PHASE_FLOOR + (cap - PHASE_FLOOR) * fraction;
 }
+
+const PREPARE_FLOOR = 3;
+const PREPARE_CAP = 12;
+const PREPARE_SOFT_S = 20;
+const DRAIN_BLEND_S = 6;
+
+/** Preparation has no measured phase profile; creep through its reserved
+ *  band instead of parking at the floor for the whole frontend/build wait. */
+export function restartPreparationProgress(elapsedS: number): number {
+  const elapsed = Math.max(0, Number(elapsedS) || 0);
+  return PREPARE_FLOOR
+    + (PREPARE_CAP - PREPARE_FLOOR) * (1 - Math.exp(-elapsed / PREPARE_SOFT_S));
+}
+
+/** The old process is still answering. Move through the first boot phase's
+ *  reserved band (never into a later phase) so a long graceful drain is
+ *  visibly alive instead of frozen at the drain cap. */
+export function restartDrainProgress(
+  profile: RestartBootProfile | null | undefined,
+  elapsedS: number,
+): number {
+  const elapsed = Math.max(0, Number(elapsedS) || 0);
+  const target = restartBindProgress(profile, elapsed);
+  const blend = 1 - Math.exp(-elapsed / DRAIN_BLEND_S);
+  return PREPARE_CAP + (target - PREPARE_CAP) * blend;
+}

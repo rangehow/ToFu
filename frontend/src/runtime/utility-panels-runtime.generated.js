@@ -5,7 +5,7 @@ import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
 import { watchRestartPreparation } from '../features/settings/restart-preparation';
 import { dockRestartProgress, recordRestartDiagnostic, offerRestartReload } from '../features/settings/restart-progress-dock';
-import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartWaitNotice } from '../features/settings/restart-observation';
+import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartPreparationProgress, restartDrainProgress, restartWaitNotice } from '../features/settings/restart-observation';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('utility-panels runtime dependency is unavailable: Api');
@@ -1142,14 +1142,14 @@ function _renderDepsFailed(b) {
 // only animates preparation/drain and never predicts a completed boot phase.
 var _RESTART_PREPARE_FLOOR = 3;
 var _RESTART_PREPARE_CAP = 12;
-// Drain band [_RESTART_PREPARE_CAP, _RESTART_DRAIN_CAP]: after the backend
-// accepts, the OLD process is still draining (Hypercorn graceful window +
-// Quart shutdown stack + sidecar stop + lifecycle-owner respawn). The bar
-// eases through this bounded band and says so ('shutdown') instead of
-// claiming boot phases that have not started yet. Once health exposes a new
-// boot, its completed predecessor phases determine progress up to 96%.
+// Drain band [_RESTART_PREPARE_CAP, first boot phase]: after the backend
+// accepts, the OLD process is still draining. The typed restart observation
+// owner eases through the first boot phase's measured band and stays labelled
+// 'shutdown'; it never claims a later boot phase that has not started. Once
+// health exposes a new boot, its completed predecessor phases determine
+// progress up to 96%. The fallback cap covers a booting snapshot with no
+// phase projection.
 var _RESTART_DRAIN_CAP = 20;
-var _RESTART_DRAIN_SOFT_S = 6;
 // Verification cadence. The old 2.5s blind wait + 1.5s poll + 0.75s success
 // pause added ~4s of pure dead time to every restart; the bootId check makes
 // an early/frequent probe safe (the OLD process answering is never mistaken
@@ -1363,14 +1363,15 @@ function _paintRestartProgress(progress, totalElapsed) {
  *  _RESTART_DRAIN_CAP asymptotically so a slow drain looks alive yet never
  *  borrows boot phases that have not started. */
 function _restartDrainProgress(elapsed) {
-  return _RESTART_PREPARE_CAP +
-    (_RESTART_DRAIN_CAP - _RESTART_PREPARE_CAP) *
-    (1 - Math.exp(-Math.max(0, elapsed) / _RESTART_DRAIN_SOFT_S));
+  return restartDrainProgress(_restartPreBootProfile, elapsed);
 }
 
 function _restartCurrentProgress(now) {
   if (_restartAcceptedAt === 0) {
-    return { pct: _RESTART_PREPARE_FLOOR, key: 'prepare' };
+    return {
+      pct: restartPreparationProgress(Math.max(0, now - _restartT0) / 1000),
+      key: 'prepare',
+    };
   }
   if (_restartObservedBoot) {
     const current = _restartObservedBoot.currentPhase;
@@ -1971,8 +1972,6 @@ async function _restartCheckHealth() {
     if (verdict.boot.bootProfile) _restartPreBootProfile = verdict.boot.bootProfile;
     recordRestartDiagnostic(document.getElementById('updRestartCard'), verdict.boot);
     if (!_restartBootingAt) _restartBootingAt = Date.now();
-  } else if (verdict.kind === 'unavailable' && !_restartBootingAt) {
-    _restartBootingAt = Date.now();
   }
   const now = Date.now();
   if (verdict.kind !== 'unavailable') _restartUnreachableSince = 0;

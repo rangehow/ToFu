@@ -713,3 +713,27 @@ fn only_the_local_oci_client_spawns_a_process_in_server_composition() {
         "tofu-server contains process launches outside the local Docker adapter: {offenders:?}"
     );
 }
+
+#[test]
+fn sigterm_exits_within_the_runtime_join_deadline() {
+    let mut server = start_server("sigterm-exit");
+    let pid = server.child.id().to_string();
+    let signal = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(signal.success(), "kill -TERM {pid} failed: {signal:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some(status) = server.child.try_wait().expect("poll server exit") {
+            assert!(status.success(), "server exited after SIGTERM with {status:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server did not exit within the runtime join deadline after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

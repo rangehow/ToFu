@@ -53,12 +53,24 @@ fn tofudb_managed_single_file_undo_restores_exact_image() {
     verify(false, Confirmation::Undo);
 }
 
+#[test]
+fn sqlite_managed_single_file_undo_reconciles_after_api_restart() {
+    verify(true, Confirmation::UndoRestart);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_undo_reconciles_after_api_restart() {
+    verify(false, Confirmation::UndoRestart);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
     Cancelled,
     Lost,
     Undo,
+    UndoRestart,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -113,12 +125,15 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             )
             .unwrap();
     }
-    let server = start_server_at_connection(root.clone(), connection, |_, command| {
-        command
-            .env("TOFU_PROCESS_ROLE", "api")
-            .env("TOFU_AUTH_MODE", "private")
-            .env_remove("TOFU_PROJECT_PATH");
-    });
+    let start_api = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "private")
+                .env_remove("TOFU_PROJECT_PATH");
+        })
+    };
+    let mut server = start_api();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (proceed, started) = mpsc::channel();
@@ -333,28 +348,97 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
-    if confirmation == Confirmation::Undo {
+    if matches!(confirmation, Confirmation::Undo | Confirmation::UndoRestart) {
         let endpoint =
             format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
         let request = json!({
             "commandId":"undo-synthetic-file-write", "expectedProjectionRevision":turn["projectionRevision"],
         });
-        let post = |request: &Value| {
-            request_with_body(
-                server.address,
-                "POST",
-                &endpoint,
-                Some(token),
-                &request.to_string(),
-            )
+        let post = move |address, endpoint: &str, request: &Value| {
+            request_with_body(address, "POST", endpoint, Some(token), &request.to_string())
         };
-        let restored = json_response(&post(&request), 200);
+        let local_file = workspace.join("synthetic-notes.txt");
+        let mut stale = request.clone();
+        stale["expectedProjectionRevision"] =
+            json!(turn["projectionRevision"].as_u64().unwrap() - 1);
+        let stale = post(server.address, &endpoint, &stale);
+        assert!(
+            stale.starts_with("HTTP/1.1 409") && stale.contains("stale_projection"),
+            "{stale}"
+        );
+        let foreign = format!(
+            "/api/v4/conversations/another-owner-context/turns/{turn_id}/file-changes/undo"
+        );
+        let foreign = post(server.address, &foreign, &request);
+        assert!(foreign.starts_with("HTTP/1.1 404"), "{foreign}");
+        let outside = root.join("foreign-file.txt");
+        std::fs::write(&outside, b"updated fixture line\n").unwrap();
+        let saved_original = workspace.join("saved-synthetic-notes.txt");
+        std::fs::rename(&local_file, &saved_original).unwrap();
+        std::os::unix::fs::symlink(&outside, &local_file).unwrap();
+        let confined = post(server.address, &endpoint, &request);
+        assert!(
+            confined.starts_with("HTTP/1.1 409") && confined.contains("file_history_image_changed"),
+            "{confined}"
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"updated fixture line\n");
+        std::fs::remove_file(&local_file).unwrap();
+        std::fs::rename(saved_original, &local_file).unwrap();
+        std::fs::write(&local_file, b"an unrelated local edit\n").unwrap();
+        let changed = post(server.address, &endpoint, &request);
+        assert!(
+            changed.starts_with("HTTP/1.1 409") && changed.contains("file_history_image_changed"),
+            "{changed}"
+        );
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"an unrelated local edit\n"
+        );
+        std::fs::write(&local_file, b"updated fixture line\n").unwrap();
+
+        if confirmation == Confirmation::UndoRestart {
+            let (arrived, waiting) = mpsc::channel();
+            let (release, permit) = mpsc::channel();
+            *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+                operation: "turn.projection.update",
+                kind: Some("undone"),
+                disconnect: true,
+                arrived,
+                release: permit,
+            });
+            let address = server.address;
+            let undo_endpoint = endpoint.clone();
+            let undo_request = request.clone();
+            let stopped_http = thread::spawn(move || {
+                let _ = post(address, &undo_endpoint, &undo_request);
+            });
+            let command = waiting
+                .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+                .unwrap()
+                .unwrap();
+            assert!(command.ends_with(":settle"), "{command}");
+            assert_eq!(
+                std::fs::read(&local_file).unwrap(),
+                b"original fixture line\n"
+            );
+            assert_eq!(
+                read_turn_record(&client, 1, conversation, turn_id).unwrap()["projection"]
+                    ["fileChanges"]["state"],
+                "undoing"
+            );
+            server.child.kill().unwrap();
+            server.child.wait().unwrap();
+            release.send(()).unwrap();
+            stopped_http.join().unwrap();
+            server = start_api();
+        }
+        let restored = json_response(&post(server.address, &endpoint, &request), 200);
+        assert_eq!(block["undoAvailable"], true, "{block}");
         assert_eq!(restored["effect"]["undone"], 1, "{restored}");
         assert_eq!(
             restored["turn"]["projection"]["fileChanges"]["state"], "undone",
             "{restored}"
         );
-        let local_file = workspace.join("synthetic-notes.txt");
         assert_eq!(
             std::fs::read(&local_file).unwrap(),
             b"original fixture line\n"
@@ -362,13 +446,19 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
 
         // A retry should return the historical outcome without touching a later edit.
         std::fs::write(&local_file, b"later synthetic user edit\n").unwrap();
-        let replay = json_response(&post(&request), 200);
+        let replay = json_response(&post(server.address, &endpoint, &request), 200);
         assert_eq!(replay["idempotentReplay"], true, "{replay}");
         assert_eq!(replay["effect"], restored["effect"], "{replay}");
         assert_eq!(
             std::fs::read(&local_file).unwrap(),
             b"later synthetic user edit\n"
         );
+        let committed = std::fs::read_dir(journal.join("undo-commands-v1"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|row| row.file_name().to_string_lossy().ends_with(".applied.json"))
+            .count();
+        assert_eq!(committed, 1);
     }
     if confirmation == Confirmation::Lost {
         let seen = authority.seen.lock().unwrap();

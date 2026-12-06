@@ -1,6 +1,8 @@
 //! Browser-style edits retain the existing project links on either server authority.
 
 use super::knowledge_batch_upload::json_response;
+#[cfg(target_os = "linux")]
+use super::swarm_dispatch::connect_authority;
 use super::*;
 
 const FOLDERS: &str = "/api/v4/folders";
@@ -32,6 +34,105 @@ fn tofudb_renames_linked_folder_with_unchanged_links() {
             "ownerId":1,"tenantId":1,
         }),
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn sqlite_creates_folder_for_registered_project() {
+    let root = scratch("folder-create-project-sqlite");
+    let authority = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":authority.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    verify_registered_creation(&root, connection, |op, payload, id| {
+        authority.seed(op, payload, id);
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_creates_folder_for_registered_project() {
+    let root = scratch("folder-create-project-tofudb");
+    let authority = start_native_authority(&root, false);
+    let connection = json!({
+        "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+        "ownerId":1,"tenantId":1,
+    });
+    let client = connect_authority(&root, &connection);
+    verify_registered_creation(&root, connection, |op, payload, id| {
+        client
+            .command(op, payload.as_object(), Some(id), None)
+            .unwrap();
+    });
+}
+
+#[cfg(unix)]
+fn verify_registered_creation(root: &Path, connection: Value, seed: impl Fn(&str, Value, &str)) {
+    let project = root.join("registered");
+    let unregistered = root.join("unregistered");
+    let unavailable = root.join("unavailable");
+    for directory in [&project, &unregistered, &unavailable] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    let project_path = project.to_str().unwrap();
+    let router = "existing-project-router";
+    seed(
+        "conversation.create",
+        json!({"conv_id":router,"user_id":1,"settings":{"projectPath":project}}),
+        "fixture-registered-project-router",
+    );
+    for (path, id) in [
+        (&project, "fixture-registered-project-binding"),
+        (&unavailable, "fixture-unavailable-project-binding"),
+    ] {
+        let key = tofu_project::dispatch_repo_ext::seg_key(path.to_str().unwrap());
+        seed(
+            "record.put",
+            json!({
+                "namespace":"project.coordination.binding.v1","user_id":1,
+                "key":format!("1:{key}"),"expected_version":0,
+                "value":{"user_id":1,"projectPath":path,"conversationId":router},
+            }),
+            id,
+        );
+    }
+    let server = start_server_at_connection(root.to_owned(), connection.clone(), |_, _| {});
+    let binding_path = format!("/api/v4/project/coordination?path={project_path}");
+    let binding = |server: &RunningServer| {
+        json_response(&get(server.address, &binding_path), 200)["data"].clone()
+    };
+    let before = binding(&server);
+    assert_eq!(before["availability"], "available");
+    assert_eq!(before["conversationId"], router);
+    let create = |paths: &[&Path], read_only: &[&Path], status| {
+        let payload = json!({
+            "name":"Pinned project","color":"#357","projectPaths":paths,"readOnlyPaths":read_only,
+        });
+        json_response(
+            &request_with_body(server.address, "POST", FOLDERS, None, &payload.to_string()),
+            status,
+        )
+    };
+    let created = create(&[&project], &[&project], 201)["data"].clone();
+    assert!(created["id"].as_str().unwrap().starts_with("f_"));
+    assert_eq!(created["name"], "Pinned project");
+    assert_eq!(created["color"], "#357");
+    assert_eq!(created["projectPaths"], json!([project]));
+    assert_eq!(created["projectPath"], json!(project));
+    assert_eq!(created["readOnlyPaths"], json!([project]));
+    assert_eq!(created["revision"], 1);
+    assert_eq!(binding(&server), before);
+    create(&[&unregistered], &[], 404);
+    create(&[&unavailable], &[], 404);
+    create(&[&project, &unregistered], &[], 404);
+    drop(server);
+
+    let restarted = start_server_at_connection(root.to_owned(), connection, |_, _| {});
+    let folders = json_response(&get(restarted.address, FOLDERS), 200);
+    assert_eq!(folders["data"]["items"], json!([created]));
+    assert_eq!(binding(&restarted), before);
 }
 
 fn verify_update(root: &Path, connection: Value) {

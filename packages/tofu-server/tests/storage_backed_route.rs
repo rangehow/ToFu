@@ -277,6 +277,9 @@ fn pause_before_command(
                     && payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
                     && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
             ) || (
+                operation == "turn.projection.update"
+                    && payload["projection"]["fileChanges"]["state"] == kind
+            ) || (
                 operation == "turn.event.record_batch"
                     && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
                         let event = &entry["task_event"]["event"];

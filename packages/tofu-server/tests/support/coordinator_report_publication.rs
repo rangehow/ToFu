@@ -131,6 +131,11 @@ enum ReportExercise {
     RetainedDeadline,
 }
 
+enum BoardFixtureEvent {
+    ToolReceipt(&'static str),
+    ReadyToReplaceBinding(Value),
+}
+
 fn start_resident(root: &Path, address: SocketAddr, state: &Path, log: &Path) -> RunningServer {
     RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
@@ -495,7 +500,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     ));
     let (offer, observed) = mpsc::channel();
     let (notice_seen, observe_notice) = mpsc::channel();
-    let (ready_to_replace_binding, replace_binding) = mpsc::channel();
+    let (board_progress, board_events) = mpsc::channel();
     let (binding_replaced, wait_for_binding) = mpsc::channel();
     let responder = thread::spawn(move || {
         let receive = || {
@@ -575,7 +580,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             let tools = request["tools"].as_array().unwrap();
             let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
             let report = tools.iter().any(|tool| tool["function"]["name"] == "report_to_user");
-            let update = |mut wire: BufReader<_>, id: &str, arguments: Value| {
+            let update = |mut wire: BufReader<_>, id: &'static str, arguments: Value| {
                 send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,"type":"function",
                     "function":{"name":"update_task_progress","arguments":arguments.to_string()}}]}), "tool_calls");
                 let (wire, followup) = receive();
@@ -583,6 +588,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                     .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
                     .and_then(|row| row["content"].as_str()).expect("board tool receipt");
                 let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+                board_progress.send(BoardFixtureEvent::ToolReceipt(id)).unwrap();
                 (wire, receipt)
             };
             let arguments = json!({"summary":"Prototype verified",
@@ -595,10 +601,10 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             let (wire, read) = update(wire, "read-board-fixture", json!({"read":{}}));
             let (wire, replacement) = update(wire, "remove-task-fixture",
                 json!({"summary":"Prototype delivered","tasks":[],"remove_titles":["Deliver prototype"]}));
-            ready_to_replace_binding.send(json!({
+            board_progress.send(BoardFixtureEvent::ReadyToReplaceBinding(json!({
                 "offered":offered,"reportOffered":report,"first":first,"noop":noop,
                 "patch":patch,"read":read,"replacement":replacement,
-            })).unwrap();
+            }))).unwrap();
             wait_for_binding.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
             let (mut wire, stale) = update(wire, "stale-coordinator-fixture",
                 json!({"summary":"Stale Coordinator board","changes":[]}));
@@ -679,8 +685,18 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         );
     });
     if board_writer {
-        let receipts = replace_binding.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
-            .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
+        let mut last_receipt = "none";
+        let receipts = loop {
+            let event = board_events.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+                .unwrap_or_else(|error| panic!(
+                    "board fixture stopped after {last_receipt}: {error}\n{}",
+                    std::fs::read_to_string(&log).unwrap()
+                ));
+            match event {
+                BoardFixtureEvent::ToolReceipt(id) => last_receipt = id,
+                BoardFixtureEvent::ReadyToReplaceBinding(receipts) => break receipts,
+            }
+        };
         let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
         let progress = json_response(&get(api.address, &format!(
             "/api/v4/project/coordination/progress?path={encoded}")), 200);

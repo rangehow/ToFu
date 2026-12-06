@@ -1353,9 +1353,12 @@ the notification robot keeps posting the text.
   through the end-of-image marker before returning the original bytes.
   A queued local original with explicit project provenance can also be read
   from a root still registered in one of that owner's folders, including a
-  non-primary root. The reader pins the root and file descriptors without
-  following links, checks registration again before returning the bytes, and
-  compares the complete snapshot to the queued size and SHA-256.
+  non-primary root, or through an available coordination binding for that
+  exact project. The reader pins the root and file descriptors without
+  following links and checks registration again before returning the bytes.
+  For coordination-only roots, the binding revision and coordinator identity
+  must agree across both reads. The complete snapshot must match the queued
+  size and SHA-256.
   Published GIF response assets still return `attachment_not_found` from the
   Rust route. The server's dependency lock has no `gif` decoder or `weezl`
   LZW dependency for the complete frame verification the retired Pillow

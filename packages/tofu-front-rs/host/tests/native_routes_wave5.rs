@@ -1040,6 +1040,13 @@ impl MockValidator {
                 tenant_id: None,
             },
         );
+        let mut other_admin = tokens["tofu_admin_root"].clone();
+        other_admin.owner_user_id = Some(2);
+        other_admin.account_user_id = "usr_2".to_owned();
+        tokens.insert("tofu_admin_other".to_owned(), other_admin);
+        let mut tenant_admin = tokens["tofu_admin_root"].clone();
+        tenant_admin.tenant_id = Some("tenant_fixture".to_owned());
+        tokens.insert("tofu_admin_tenant".to_owned(), tenant_admin);
         Arc::new(Self { tokens })
     }
 }
@@ -1067,6 +1074,13 @@ impl Drop for TestServer {
 }
 
 async fn start_wave5_server(store: Arc<Wave5MockStore>) -> (TestServer, PathBuf, PathBuf) {
+    start_wave5_server_in_mode(store, AuthMode::Private).await
+}
+
+async fn start_wave5_server_in_mode(
+    store: Arc<Wave5MockStore>,
+    mode: AuthMode,
+) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&upstream_hits);
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1093,15 +1107,15 @@ async fn start_wave5_server(store: Arc<Wave5MockStore>) -> (TestServer, PathBuf,
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&uploads_dir).unwrap();
 
-    let mode_provider = Arc::new(|| AuthModeState {
-        mode: AuthMode::Private,
+    let mode_provider = Arc::new(move || AuthModeState {
+        mode,
         since: 0.0,
         set_by: "env".to_owned(),
         source: "env",
     });
     let auth_gate = Arc::new(AuthGate::with_policy(
         MockValidator::standard(),
-        AuthMode::Private,
+        mode,
         false,
     ));
     let routes = NativeRoutes::with_store(store)
@@ -1218,6 +1232,60 @@ async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
 const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
 const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
 const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
+
+#[tokio::test]
+async fn oauth_host_configuration_does_not_change_other_admins_directory_reads() {
+    for (mode, auth) in [
+        (AuthMode::Private, ("Authorization", "Bearer tofu_admin_other")),
+        (AuthMode::Private, ("Authorization", "Bearer tofu_admin_tenant")),
+        (AuthMode::MultiUser, ADMIN),
+    ] {
+        let (server, data_dir, _) = start_wave5_server_in_mode(Wave5MockStore::new(), mode).await;
+        let oauth_dir = data_dir.join("config").join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        let fixture = br#"{"access_token":"fixture-token","email":"personal@example.invalid"}"#;
+        std::fs::write(oauth_dir.join("codex.json"), fixture).unwrap();
+        std::fs::write(data_dir.join("oauth_tokens.json"), fixture).unwrap();
+        for (path, field) in [
+            ("/api/v4/oauth/subscriptions", "subscriptions"),
+            ("/api/v4/oauth/accounts?provider=codex", "accounts"),
+            ("/api/v4/oauth/usage", "providers"),
+        ] {
+            let reply = send(server.addr, "GET", path, &[auth]).await;
+            assert_eq!(reply.status, 200, "{mode:?} {path}: {}", reply.text());
+            assert!(
+                reply.json()["data"].get(field).is_some(),
+                "{mode:?} {path}: {}",
+                reply.text()
+            );
+            if field == "subscriptions" {
+                let directory = reply.json();
+                let codex = directory["data"][field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["provider"] == "codex")
+                    .unwrap();
+                assert_eq!(codex["connected"], false);
+            }
+        }
+        let status = send(server.addr, "GET", "/api/v4/oauth/status?provider=codex", &[auth]).await;
+        assert_eq!(status.status, 200, "{mode:?}: {}", status.text());
+        assert_eq!(status.json()["data"]["authenticated"], false);
+        assert!(status.json()["data"]["email"].is_null());
+        let reset = send_body(
+            server.addr,
+            "POST",
+            "/api/v4/oauth/reset-offer/consume",
+            &[auth, JSON_CT],
+            br#"{}"#,
+        )
+        .await;
+        assert_eq!(reset.status, 401, "{mode:?}: {}", reset.text());
+        assert_eq!(reset.json()["error"], "not_authenticated");
+        assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    }
+}
 const LIMITED: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
 const JSON_CT: (&str, &str) = ("Content-Type", "application/json");
 

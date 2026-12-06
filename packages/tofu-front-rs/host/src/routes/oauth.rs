@@ -50,14 +50,17 @@ pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
         .join(format!("antigravity_u{PERSONAL_USER_ID}.json"))
 }
 
-pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+pub(super) fn can_use_host_oauth_files(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
     ctx.owner_user_id == Some(PERSONAL_USER_ID)
         && ctx.tenant_id.is_none()
-        && cfg!(unix)
         && matches!(
             routes.auth_mode_state().mode,
             AuthMode::Open | AuthMode::Private
         )
+}
+
+pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+    cfg!(unix) && can_use_host_oauth_files(routes, ctx)
 }
 
 /// Probe the resident capability off the HTTP event loop for catalog reads and Turn admission.

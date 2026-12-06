@@ -4563,7 +4563,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         record.insert("implementation".into(), json!("rust"));
         if cfg!(unix) {
             record.insert("nativeCapabilities".into(),
-                json!([tofu_core_utils::antigravity::RESIDENT_CAPABILITY]));
+                json!([tofu_oauth::antigravity::RESIDENT_CAPABILITY]));
         }
         record.insert("state".into(), json!("ready"));
         record.insert("error".into(), json!(""));

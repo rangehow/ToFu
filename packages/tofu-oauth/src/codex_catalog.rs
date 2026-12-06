@@ -629,7 +629,10 @@ pub fn shape_codex_provider_models(rows: &[Value]) -> Vec<Value> {
         model.insert("display_name".to_owned(), Value::String(display_name));
         model.insert("description".to_owned(), Value::String(description));
         model.insert("capabilities".to_owned(), Value::Array(capabilities));
-        model.insert("thinking_default".to_owned(), Value::Bool(!levels.is_empty()));
+        model.insert(
+            "thinking_default".to_owned(),
+            Value::Bool(!levels.is_empty()),
+        );
         model.insert("catalog_visibility".to_owned(), Value::String(visibility));
         model.insert("catalog_priority".to_owned(), priority);
         model.insert("supported_in_api".to_owned(), Value::Bool(supported_in_api));
@@ -685,7 +688,8 @@ pub fn prepare_codex_catalog_request(
     out_headers.insert("Accept".to_owned(), json!("application/json"));
 
     let cached_etag = py_str_or_empty(cache.get("etag"));
-    let version_matches = cache.get("client_version").and_then(Value::as_str) == Some(client_version);
+    let version_matches =
+        cache.get("client_version").and_then(Value::as_str) == Some(client_version);
     let revalidate = !cached_etag.is_empty()
         && version_matches
         && !fp16.is_empty()
@@ -765,7 +769,10 @@ pub fn parse_codex_catalog_response(
 }
 
 /// Validate npm `@openai/codex/latest` HTTP response and return validated semver.
-pub fn parse_npm_codex_version(status_code: i64, payload: Option<&Value>) -> Result<String, OAuthError> {
+pub fn parse_npm_codex_version(
+    status_code: i64,
+    payload: Option<&Value>,
+) -> Result<String, OAuthError> {
     if status_code != 200 {
         return Err(OAuthError::runtime_error(format!(
             "npm latest-version request failed with HTTP {status_code}"

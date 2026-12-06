@@ -406,8 +406,41 @@ async fn build_inventory_with_egress(
     routes: &NativeRoutes,
     owner: i64,
     config: &Map<String, Value>,
-    mut egress: Option<&mut public_page::EgressEvidence>,
+    egress: Option<&mut public_page::EgressEvidence>,
 ) -> Result<Result<Inventory, String>, RouteStorageError> {
+    Ok(capture_inventory(routes, owner, config, egress).await?
+        .and_then(|observed| observed.project(config)))
+}
+
+/// Credential-bound evidence reused when a move provisionally registers a root.
+#[derive(Clone)]
+struct InventoryEvidence {
+    now: f64,
+    native_nodes: Vec<inventory::NativeNodeProjection>,
+    native_manifests: Vec<NodeManifest>,
+    ssh_observations: Vec<SshObservation>,
+    delegated_exports: Vec<tofu_resource_fabric::network::NetworkServiceExport>,
+}
+
+impl InventoryEvidence {
+    fn project(self, config: &Map<String, Value>) -> Result<Inventory, String> {
+        let mut inventory = registered::project_with_ssh_observations(
+            config, self.native_nodes, self.native_manifests, self.ssh_observations, self.now,
+        )?;
+        if !self.delegated_exports.is_empty() {
+            inventory.network_exports.extend(self.delegated_exports);
+            inventory.validate().map_err(|error| error.message)?;
+        }
+        Ok(inventory)
+    }
+}
+
+async fn capture_inventory(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+    mut egress: Option<&mut public_page::EgressEvidence>,
+) -> Result<Result<InventoryEvidence, String>, RouteStorageError> {
     let (records, policy, ssh_observations) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
@@ -501,19 +534,7 @@ async fn build_inventory_with_egress(
             read_write: false,
         });
     }
-    Ok(registered::project_with_ssh_observations(
-        config,
-        native_nodes,
-        native_manifests,
-        ssh_observations,
-        now,
-    ).and_then(|mut inventory| {
-        if !delegated_exports.is_empty() {
-            inventory.network_exports.extend(delegated_exports);
-            inventory.validate().map_err(|error| error.message)?;
-        }
-        Ok(inventory)
-    }))
+    Ok(Ok(InventoryEvidence { now, native_nodes, native_manifests, ssh_observations, delegated_exports }))
 }
 
 impl NativeRoutes {

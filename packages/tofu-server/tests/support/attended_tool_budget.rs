@@ -8,24 +8,43 @@ use tofu_core_rs::engine::storage_v2::{
 
 #[test]
 fn sqlite_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
+    verify_sqlite(None);
+}
+
+#[test]
+fn sqlite_attended_combined_tool_budget_counts_reads_and_preserves_recovery() {
+    verify_sqlite(Some(now_ms() / 1000 + 3600));
+}
+
+fn verify_sqlite(deadline: Option<u64>) {
     let root = scratch("sqlite-attended-tool-budget");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     let connection = json!({
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    verify(root, connection, None, Some(&sidecar));
+    verify(root, connection, None, Some(&sidecar), deadline);
 }
 
 #[test]
 #[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
+    verify_tofudb(None);
+}
+
+#[test]
+#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_attended_combined_tool_budget_counts_reads_and_preserves_recovery() {
+    verify_tofudb(Some(now_ms() / 1000 + 3600));
+}
+
+fn verify_tofudb(deadline: Option<u64>) {
     let root = scratch("tofudb-attended-tool-budget");
     let authority = start_native_authority(&root, false);
     let connection = json!({
         "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
-    verify(root, connection, Some("1"), None);
+    verify(root, connection, Some("1"), None, deadline);
 }
 
 const FIRST_FILE: &str = "first owned budget fixture contents";
@@ -44,6 +63,7 @@ fn verify(
     connection: Value,
     tenant: Option<&str>,
     sqlite: Option<&manual_compaction_sql::Sidecar>,
+    deadline: Option<u64>,
 ) {
     let client = connect_authority(&root, &connection);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -91,7 +111,7 @@ fn verify(
         });
         if let Some(cap) = cap {
             config["executionLimits"] =
-                json!({"max_tokens":null, "max_tool_calls":cap, "deadline":null});
+                json!({"max_tokens":null, "max_tool_calls":cap, "deadline":deadline});
         }
         let body = json!({
             "conversation_id":name,"user_id":1,"command_id":command,
@@ -175,6 +195,11 @@ fn verify(
             thread::sleep(Duration::from_millis(25));
         }
     }
+    let read = &outcome_rows["capped-read"];
+    assert_eq!(
+        read["settlement"]["error"]["detail"], "execution_tool_budget_exhausted",
+        "{read}"
+    );
     let abandoned = &outcome_rows["capped-abandoned"];
     let (abandoned_attempt, original_fence) = expired_claim.unwrap();
     let task = json!({"user_id":1,"task_id":format!("conversation-attempt:{abandoned_attempt}")});

@@ -168,6 +168,48 @@ Paper discovery fixture.
     assert_eq!(settings["mcpEnabled"], true);
     assert!(settings.get("paperDocument").is_none());
     std::fs::write(project.join("second.tex"), tex_body).unwrap();
+    if sqlite {
+        let ordinary = json!({
+            "source":"local","project_root":project,"path":"second.tex",
+            "main_file":"second.tex","label":"second.tex"
+        });
+        for (key, payload, expected) in [
+            (
+                "foreign",
+                json!({"user_id":2,"source":ordinary}),
+                "database_forbidden",
+            ),
+            (
+                "tenant",
+                json!({"user_id":1,"tenant_id":"2","source":ordinary}),
+                "database_forbidden",
+            ),
+            (
+                "remote",
+                json!({"user_id":1,"source":{"source":"overleaf"}}),
+                "database_unsupported",
+            ),
+        ] {
+            let denied = client
+                .command(
+                    "paper.document.register",
+                    payload.as_object(),
+                    Some(key),
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(denied.code, expected, "{key}");
+        }
+        let unregistered = client
+            .query(
+                "paper.document.resolve",
+                json!({"sources":[ordinary]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(unregistered, json!([null]));
+    }
     let select = |project_root: &Path, file: &str| {
         request_with_body(
             server.address,

@@ -1238,7 +1238,7 @@ export function createToolResultPresentation(
          ${header.badgeHtml}
          ${awaitScopeBadgeHtml}
          ${reviewHtml}
-         ${move ? reviewButton(move.request, undefined, translate('devicesPage.change.moveWorkspace')) : ''}
+         ${move?.request ? reviewButton(move.request, undefined, translate('devicesPage.change.moveWorkspace')) : ''}
          ${header.rightControlsHtml || ''}
        </summary>${requestHtml}`;
     // The mounted renderer requests a summary-only first paint. Avoid JSON

@@ -461,6 +461,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         );
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
+        assert!(public_file_changes(&server, token, conversation, turn_id).is_null());
         assert!(std::fs::read_dir(journal.join("records"))
             .unwrap()
             .next()
@@ -583,6 +584,30 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             request_with_body(address, "POST", endpoint, Some(token), &request.to_string())
         };
         let local_file = workspace.join("synthetic-notes.txt");
+        let next_write = |previous| tofu_project::file_write_journal::Replacement {
+            change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            root: workspace.to_str().unwrap(),
+            root_identity: [identity.dev(), identity.ino()],
+            path: "synthetic-notes.txt",
+            conversation,
+            task: "conversation-attempt:competing-file-write",
+            previous: Some(previous),
+            content: b"next planned synthetic write",
+        };
+        let busy_write = next_write(b"updated fixture line\n")
+            .lock(&root.join("data"))
+            .unwrap();
+        assert_eq!(
+            public_file_changes(&server, token, conversation, turn_id)["undoAvailable"],
+            true
+        );
+        let busy = json_response(&post(server.address, &endpoint, &request), 409);
+        assert_eq!(busy["code"], "file_history_busy", "{busy}");
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"updated fixture line\n"
+        );
+        drop(busy_write);
         let mut stale = request.clone();
         stale["expectedProjectionRevision"] =
             json!(turn["projectionRevision"].as_u64().unwrap() - 1);
@@ -736,7 +761,15 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             );
 
             std::fs::write(&local_file, b"the next synthetic edit\n").unwrap();
+            let busy_write = next_write(b"the next synthetic edit\n")
+                .lock(&root.join("data"))
+                .unwrap();
+            assert_eq!(
+                public_file_changes(&server, token, conversation, turn_id)["state"],
+                "applied"
+            );
             let replay = json_response(&post(server.address, &endpoint, &request), 200);
+            drop(busy_write);
             assert_eq!(replay["idempotentReplay"], true, "{replay}");
             assert_eq!(replay["effect"], redone["effect"]);
             let inverse_commands = std::fs::read_dir(journal.join("undo-commands-v1"))
@@ -754,7 +787,27 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
 
         // A retry should return the historical outcome without touching a later edit.
         std::fs::write(&local_file, b"later synthetic user edit\n").unwrap();
+        let busy_write = next_write(b"later synthetic user edit\n")
+            .lock(&root.join("data"))
+            .unwrap();
+        assert_eq!(
+            public_file_changes(&server, token, conversation, turn_id)["state"],
+            "undone"
+        );
+        let stale_quote = json_response(
+            &post(
+                server.address,
+                &endpoint,
+                &json!({
+                    "commandId": request["commandId"],
+                    "expectedProjectionRevision": restored["turn"]["projectionRevision"],
+                }),
+            ),
+            409,
+        );
+        assert_eq!(stale_quote["code"], "file_history_busy", "{stale_quote}");
         let replay = json_response(&post(server.address, &endpoint, &request), 200);
+        drop(busy_write);
         assert_eq!(replay["idempotentReplay"], true, "{replay}");
         assert_eq!(replay["effect"], restored["effect"], "{replay}");
         assert_eq!(
@@ -891,4 +944,22 @@ fn relay_native_authority(address: SocketAddr, drop_commit_ack: bool) -> FakeAut
         pause,
         listener: Some((stopping, accept)),
     }
+}
+
+fn public_file_changes(
+    server: &RunningServer,
+    token: &str,
+    conversation: &str,
+    turn_id: &str,
+) -> Value {
+    let path = format!("/api/v4/conversations/{conversation}/sync");
+    let response = request_with_body(server.address, "GET", &path, Some(token), "");
+    let snapshot = json_response(&response, 200);
+    let turn = snapshot["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|turn| turn["turnId"] == turn_id)
+        .unwrap_or_else(|| panic!("Missing Turn {turn_id} in snapshot: {snapshot}"));
+    turn["projection"]["fileChanges"].clone()
 }

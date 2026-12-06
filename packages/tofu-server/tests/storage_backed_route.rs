@@ -270,6 +270,9 @@ mod research_protocol_draft;
 mod research_direction_reads;
 #[path = "support/research_mcp_capabilities.rs"]
 mod research_mcp_capabilities;
+#[cfg(target_os = "linux")]
+#[path = "support/paper_cached_overleaf.rs"]
+mod paper_cached_overleaf;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

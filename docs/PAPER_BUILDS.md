@@ -277,6 +277,14 @@ TofuDB tenant. Opening a document from a bound TofuDB tenant applies the
 same check before reading the retained record.
 SQLite and default-scope credentials retain their existing owner binding.
 
+Native Overleaf discovery can recover the conversation's existing selection
+when its registered document and all three retained capability fingerprints
+match the cached MCP catalog of the same owner and tenant. The catalog read
+does not start or relist a server. If a role or its schemas change, the saved
+selection is reported stale and the grant remains stored. The browser can
+open a recovered document through its owned identity. Creating or switching
+Overleaf selections and running Overleaf builds remain separate capabilities.
+
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,
 vendor and output trees are excluded. Symlinks are refused; special inputs

@@ -27,7 +27,7 @@
 //! - `POST` `/api/v4/paper/documents/source`
 //! - `POST` `/api/v4/paper/documents/select` (local; Overleaf falls through)
 //! - `POST` `/api/v4/paper/documents/open` (local non-remote; Overleaf/remote falls through)
-//! - `POST` `/api/v4/paper/documents/discover` (`mcpEnabled == false` native; otherwise falls through)
+//! - `POST` `/api/v4/paper/documents/discover` (owned local roots and a verified retained Overleaf selection)
 //! - `POST` `/api/v4/paper/builds/{document_id}/{build_id}/viewers`
 //! - `GET` / `HEAD` `/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` (RAW conditional/Range)
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (owned speech model availability)
@@ -4927,6 +4927,7 @@ async fn handle_document_open(
     let record_opt: Option<Map<String, Value>> = if let Some(ref doc_id) = req_doc_id {
         let mut q = Map::new();
         q.insert("user_id".to_owned(), Value::from(owner_id));
+        q.insert("tenant_id".to_owned(), Value::String(super::tenant_id_str(principal)));
         q.insert("document_id".to_owned(), Value::String(doc_id.clone()));
         let rec = match routes.query("paper.document.get", q).await {
             Ok(Value::Object(obj)) => obj,
@@ -4966,6 +4967,7 @@ async fn handle_document_open(
         }
         let mut q = Map::new();
         q.insert("user_id".to_owned(), Value::from(owner_id));
+        q.insert("tenant_id".to_owned(), Value::String(super::tenant_id_str(principal)));
         q.insert("sources".to_owned(), Value::Array(vec![src.clone()]));
         let identity = match routes.query("paper.document.resolve", q).await {
             Ok(Value::Array(arr)) => arr.first().and_then(Value::as_str).map(str::to_owned),
@@ -4999,6 +5001,7 @@ async fn handle_document_open(
         }
         let mut gq = Map::new();
         gq.insert("user_id".to_owned(), Value::from(owner_id));
+        gq.insert("tenant_id".to_owned(), Value::String(super::tenant_id_str(principal)));
         gq.insert("document_id".to_owned(), Value::String(identity));
         match routes.query("paper.document.get", gq).await {
             Ok(Value::Object(obj)) => Some(obj),
@@ -5052,9 +5055,31 @@ async fn handle_document_open(
             request_id,
         ));
     }
-    if src_kind == "overleaf" {
-        // Overleaf `can_compile` checks live MCP bridge capabilities in Python.
-        return None;
+    let overleaf_source = src_kind == "overleaf";
+    if overleaf_source {
+        let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+        let within_tenant = principal.is_some_and(|principal| {
+            (principal.via_open_mode && principal.tenant_id.is_none())
+                || principal.tenant_id == authority_tenant
+        });
+        let saved = settings.get("paperDocument");
+        let retained_binding = saved.and_then(paper_source_binding_key);
+        let saved_id = saved.and_then(|source| source.get("document_id"));
+        if !within_tenant
+            || retained_binding.is_none()
+            || retained_binding != record.get("source").and_then(paper_source_binding_key)
+            || saved_id.is_some_and(|id| record.get("document_id") != Some(id))
+        {
+            return Some(build_failure_response(
+                method,
+                &PaperBuildErr::new(
+                    "document_not_found",
+                    "Paper document does not match the saved source",
+                ),
+                path,
+                request_id,
+            ));
+        }
     }
     let proj_root = rec_source
         .get("project_root")
@@ -5065,7 +5090,7 @@ async fn handle_document_open(
         return None;
     }
 
-    let can_compile = if !paper_references(&settings).iter().any(|r| r == proj_root) {
+    let can_compile = if overleaf_source || !paper_references(&settings).iter().any(|r| r == proj_root) {
         false
     } else {
         let main_file = rec_source
@@ -5105,6 +5130,45 @@ async fn handle_document_open(
         &json!({"document": Value::Object(record)}),
         request_id,
     ))
+}
+
+async fn cached_selected_overleaf_document(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    settings: &Map<String, Value>,
+) -> Option<Value> {
+    if !matches!(settings.get("mcpEnabled"), None | Some(Value::Bool(true))) {
+        return None;
+    }
+    let saved = settings.get("paperDocument")?;
+    if saved["source"] != "overleaf" || validate_paper_document_v1(saved).is_err() {
+        return None;
+    }
+    let binding = paper_source_binding_key(saved)?;
+    let principal = principal?.clone();
+    let port = routes.task_execution()?.clone();
+    let catalog = tokio::task::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
+        .await
+        .ok()??;
+    let discovery = tofu_paper::overleaf_ops::discover_cached_overleaf_sources(
+        &Value::Object(settings.clone()),
+        &catalog,
+    )
+    .ok()?;
+    discovery
+        .documents
+        .into_iter()
+        .find(|document| paper_source_binding_key(document).as_ref() == Some(&binding))
+}
+
+fn stale_paper_selection_diagnostic() -> Value {
+    json!({
+        "severity": "warning",
+        "code": "selection_stale",
+        "message": "Saved paper selection is unavailable; explicitly select a document",
+        "file": "",
+        "line": Value::Null,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5189,28 +5253,31 @@ async fn handle_document_discover(
         }
     };
 
-    let settings_for_scan = settings.clone();
-    let req_root_clone = req_root.clone();
-    let req_path_clone = req_path.clone();
-    let scan_result = tokio::task::spawn_blocking(move || {
-        scan_local_paper_documents(
-            &settings_for_scan,
-            req_root_clone.as_deref(),
-            &req_path_clone,
-        )
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(PaperBuildErr::new(
-            "discovery_scan",
-            "Paper source scan failed; results are incomplete",
-        ))
-    });
+    let overleaf = cached_selected_overleaf_document(routes, principal, &settings).await;
+    let scan_result = if overleaf.is_some()
+        && req_root.is_none()
+        && paper_references(&settings).is_empty()
+    {
+        Ok((Vec::new(), Vec::new()))
+    } else {
+        let scan_settings = settings.clone();
+        tokio::task::spawn_blocking(move || {
+            scan_local_paper_documents(&scan_settings, req_root.as_deref(), &req_path)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(PaperBuildErr::new(
+                "discovery_scan",
+                "Paper source scan failed; results are incomplete",
+            ))
+        })
+    };
 
     let (mut documents, mut diagnostics) = match scan_result {
         Ok(pair) => pair,
         Err(berr) => return Some(build_failure_response(method, &berr, path, request_id)),
     };
+    documents.extend(overleaf.iter().cloned());
 
     let mut selected: Option<Value> = None;
     if let Some(saved) = settings.get("paperDocument") {
@@ -5220,10 +5287,9 @@ async fn handle_document_discover(
                 PaperBuildErr::new("selection_stale", "Saved paper selection is unavailable")
             })?;
             if saved_obj.get("source").and_then(Value::as_str) == Some("overleaf") {
-                return Err(PaperBuildErr::new(
-                    "selection_stale",
-                    "Saved Overleaf project is unavailable",
-                ));
+                return overleaf.ok_or_else(|| {
+                    PaperBuildErr::new("selection_stale", "Saved Overleaf project is unavailable")
+                });
             }
             let pr = saved_obj
                 .get("project_root")
@@ -5235,15 +5301,7 @@ async fn handle_document_discover(
         })();
         match sel_res {
             Ok(doc) => selected = Some(doc),
-            Err(_) => {
-                diagnostics.push(json!({
-                    "severity": "warning",
-                    "code": "selection_stale",
-                    "message": "Saved paper selection is unavailable; explicitly select a document",
-                    "file": "",
-                    "line": Value::Null,
-                }));
-            }
+            Err(_) => diagnostics.push(stale_paper_selection_diagnostic()),
         }
     } else if documents.len() == 1 && diagnostics.is_empty() {
         selected = Some(documents[0].clone());
@@ -5271,6 +5329,26 @@ async fn handle_document_discover(
                 ));
             }
         }
+    }
+
+    // Open needs a registered identity. Keep the retained selection hidden
+    // when its source no longer resolves to that same owned document.
+    let saved_document_id = settings
+        .get("paperDocument")
+        .and_then(|saved| saved.get("document_id"));
+    let valid_overleaf_identity = |document: &Value| {
+        document.get("document_id").is_some_and(|resolved| {
+            saved_document_id.is_none_or(|saved| saved == resolved)
+        })
+    };
+    documents
+        .retain(|document| document["source"] != "overleaf" || valid_overleaf_identity(document));
+    if selected.as_ref().is_some_and(|document| {
+        document["source"] == "overleaf"
+            && !documents.iter().any(|cached| cached["source"] == "overleaf")
+    }) {
+        selected = None;
+        diagnostics.push(stale_paper_selection_diagnostic());
     }
 
     if let Some(ref sel) = selected {

@@ -364,3 +364,40 @@ fn provider_failure(data: &Value) -> Failure {
         REJECTED
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_generation_cannot_publish_device_details_or_replace_terminal_status() {
+        let flights = Flights::default();
+        let retired = Arc::new(());
+        let current = Arc::new(());
+        let (cancel, mut cancelled) = oneshot::channel();
+        *flights.0.lock().unwrap() = Some(Flight {
+            generation: current.clone(),
+            cancel: Some(cancel),
+            projection: public_projection("started", true, Value::Null, None),
+        });
+        assert!(!flights.update(
+            &retired,
+            public_projection("waiting_callback", true, json!({"user_code":"old"}), None),
+        ));
+        assert!(flights.update(
+            &current,
+            public_projection("success", false, Value::Null, None)
+        ));
+        assert!(!flights.update(
+            &current,
+            public_projection("error", false, Value::Null, Some("late timeout")),
+        ));
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(flights.projection().unwrap()["status"], "success");
+        flights.cancel();
+        assert!(flights.projection().is_none());
+    }
+}

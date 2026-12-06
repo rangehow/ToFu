@@ -50,7 +50,7 @@ catalog to the response and refreshes the owner-scoped runtime cache.
 | Subscription OAuth | `lib/oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code device sign-in and refresh | `lib/oauth/kimi.py` |
-| Device-code login loop (Codex, Kimi) | `lib/oauth/manager/_device.py` |
+| Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
 | Codex account usage / earned resets | `lib/oauth/codex_usage.py` |
 | Provider-specific outbound identity | `lib/oauth/outbound.py` |
@@ -292,6 +292,16 @@ card owns no model-routing supply, so it has no roster to refresh. Ordinary
 status repolls and all-provider status reads remain read-only, and the existing
 Codex refresher owns later supply changes; no polling interval, tuning knob or
 new setting is added.
+
+The personal Settings browser can start Codex device authorization through
+`POST /api/v4/oauth/device-login`. The server uses the fixed OpenAI device and
+token endpoints through the shared subscription egress authority. The device ID,
+exchange code and credentials stay on the server. The same-origin status poll
+shows only the verification URL, user code and current outcome. Replacement,
+expiry and sign-out retire the old attempt. A successful exchange replaces the
+private Codex record only if the previously observed credential still matches,
+under the same locks as refresh. GET requests are read-only. Native Kimi device
+authorization remains unavailable pending a credential-consuming native route.
 Alternatives rejected: shortening the background poll, refreshing on every
 status repoll, adding a browser-owned discovery timer, writing tracked source
 templates at runtime, widening unscoped Codex grants, and treating a cached

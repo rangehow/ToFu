@@ -1,0 +1,303 @@
+//! Submit, inspect and cancel owner-bound scripted historical replay jobs.
+
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use tofu_storage_client::contract::canonical_trading_run_id;
+use tofu_storage_client::trading_replay_job as replay_job;
+
+use super::execution::DurableJobAvailability;
+use super::trading::require_trading_owner;
+use super::{
+    now_millis, parse_json_body, percent_decode_segment, random_hex, tenant_id_str, v4_bad_request,
+    v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
+    NativeRoutes, RouteStorageError,
+};
+use crate::{auth::AuthContext, BoxBody};
+
+const SUBMIT: &str = "/api/v4/trading/replays";
+const JOB_PREFIX: &str = "/api/v4/trading/replay-jobs/";
+const SCENARIO_FIELDS: &[&str] = &[
+    "run_id",
+    "config",
+    "bars",
+    "archive_symbols",
+    "decisions",
+    "zero_cost",
+    "fee_schedules",
+];
+
+enum Route<'a> {
+    Submit,
+    Inspect(&'a str),
+    Cancel(&'a str),
+}
+
+fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
+    if *method == Method::POST && path == SUBMIT {
+        return Some(Route::Submit);
+    }
+    let mut segments = path.strip_prefix(JOB_PREFIX)?.split('/');
+    let run_id = segments.next().filter(|id| !id.is_empty())?;
+    match (method, segments.next(), segments.next()) {
+        (&Method::GET | &Method::HEAD, None, None) => Some(Route::Inspect(run_id)),
+        (&Method::POST, Some("cancel"), None) => Some(Route::Cancel(run_id)),
+        _ => None,
+    }
+}
+
+pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
+    matches!(route(method, path), Some(Route::Submit | Route::Cancel(_)))
+}
+
+enum JobError {
+    Integrity,
+    NotFound,
+    Conflict,
+    Unavailable,
+    Storage(RouteStorageError),
+}
+
+impl From<RouteStorageError> for JobError {
+    fn from(error: RouteStorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+pub(super) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let route = route(method, path)?;
+    let owner = match require_trading_owner(routes, principal, method, path, request_id) {
+        Ok(owner) => owner,
+        Err(response) => return Some(response),
+    };
+    let tenant = routes
+        .store
+        .bound_tenant_id()
+        .map(|tenant| tenant.to_string())
+        .unwrap_or_default();
+    let actor_tenant = tenant_id_str(principal);
+    if !actor_tenant.is_empty() && actor_tenant != tenant {
+        return Some(v4_forbidden(
+            method,
+            "Trading job is outside the configured tenant",
+            path,
+            request_id,
+        ));
+    }
+    let (status, result) = match route {
+        Route::Submit => {
+            let Some((run, task_payload)) = read_submission(headers, body) else {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid historical scenario",
+                    path,
+                    request_id,
+                ));
+            };
+            (
+                StatusCode::ACCEPTED,
+                submit(routes, owner, &tenant, &run, task_payload).await,
+            )
+        }
+        Route::Inspect(raw) | Route::Cancel(raw) => {
+            let Some(run) =
+                percent_decode_segment(raw).and_then(|run| canonical_trading_run_id(&run))
+            else {
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid historical replay ID",
+                    path,
+                    request_id,
+                ));
+            };
+            let owner_job = OwnedJob::new(owner, &tenant, &run);
+            let result = if *method == Method::POST {
+                request_cancellation(routes, &owner_job).await
+            } else {
+                get_job(routes, &owner_job)
+                    .await
+                    .and_then(|job| owner_job.project(&job))
+            };
+            (StatusCode::OK, result)
+        }
+    };
+    Some(match result {
+        Ok(data) => v4_json_response(method, status, &data, request_id),
+        Err(JobError::NotFound) => {
+            v4_not_found(method, "Historical replay job not found", path, request_id)
+        }
+        Err(JobError::Storage(error)) => v4_storage_problem(method, &error, path, request_id, true),
+        Err(JobError::Integrity) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_GATEWAY,
+            "trading_replay_job_integrity",
+            "The storage authority returned an invalid replay job",
+            path,
+            request_id,
+        ),
+        Err(JobError::Conflict) => v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "trading_replay_inputs_changed",
+            "This replay ID already has different scenario inputs",
+            path,
+            request_id,
+        ),
+        Err(JobError::Unavailable) => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "trading_replay_worker_unavailable",
+            "The configured resident cannot run historical replay jobs",
+            path,
+            request_id,
+        ),
+    })
+}
+
+fn read_submission(headers: &HeaderMap, body: &[u8]) -> Option<(String, Value)> {
+    let fields = parse_json_body(body, headers, false, true, Some(SCENARIO_FIELDS)).ok()?;
+    let bars = fields.get("bars");
+    let archive = fields.get("archive_symbols");
+    if !fields.get("config").is_some_and(Value::is_object)
+        || !matches!(
+            (bars, archive),
+            (Some(Value::Array(_)), None) | (None, Some(Value::Array(_)))
+        )
+    {
+        return None;
+    }
+    replay_job::payload(fields)
+}
+
+struct OwnedJob<'a> {
+    owner: u64,
+    tenant: &'a str,
+    run: &'a str,
+    task: String,
+}
+
+impl<'a> OwnedJob<'a> {
+    fn new(owner: u64, tenant: &'a str, run: &'a str) -> Self {
+        let task = replay_job::task_id(owner, run).expect("authenticated owner and parsed run ID");
+        Self {
+            owner,
+            tenant,
+            run,
+            task,
+        }
+    }
+
+    fn selector(&self) -> Map<String, Value> {
+        Map::from_iter([
+            ("user_id".into(), json!(self.owner)),
+            ("task_id".into(), json!(self.task)),
+        ])
+    }
+
+    fn project(&self, job: &Value) -> Result<Value, JobError> {
+        if job.is_null() {
+            return Err(JobError::NotFound);
+        }
+        replay_job::owned_payload(job, self.owner, self.tenant, &self.task)
+            .ok_or(JobError::Integrity)?;
+        let status = match job["status"].as_str() {
+            Some("queued" | "suspended") => "queued",
+            Some("running") => "running",
+            Some("succeeded") => "complete",
+            Some("failed") => "failed",
+            Some("cancelled") => "cancelled",
+            _ => return Err(JobError::Integrity),
+        };
+        let cancel_requested = job["cancelRequestedAtMs"]
+            .as_u64()
+            .ok_or(JobError::Integrity)?
+            > 0;
+        Ok(json!({"run_id":self.run, "status":status, "cancel_requested":cancel_requested}))
+    }
+}
+
+async fn get_job(routes: &NativeRoutes, job: &OwnedJob<'_>) -> Result<Value, JobError> {
+    routes
+        .query("worker_job.get", job.selector())
+        .await
+        .map_err(Into::into)
+}
+
+async fn submit(
+    routes: &NativeRoutes,
+    owner: u64,
+    tenant: &str,
+    run: &str,
+    task_payload: Value,
+) -> Result<Value, JobError> {
+    let job = OwnedJob::new(owner, tenant, run);
+    let existing = get_job(routes, &job).await?;
+    if !existing.is_null() {
+        let accepted = job.project(&existing)?;
+        return if existing["payload"] == task_payload {
+            Ok(accepted)
+        } else {
+            Err(JobError::Conflict)
+        };
+    }
+    let port = routes
+        .task_execution()
+        .cloned()
+        .ok_or(JobError::Unavailable)?;
+    let owner_id = i64::try_from(owner).map_err(|_| JobError::Integrity)?;
+    let available =
+        tokio::task::spawn_blocking(move || port.trading_replay_worker_availability(owner_id))
+            .await
+            .map_err(|_| JobError::Unavailable)?;
+    if available != DurableJobAvailability::Available {
+        return Err(JobError::Unavailable);
+    }
+    let mut payload = job.selector();
+    payload.extend([
+        ("tenant_id".into(), json!(job.tenant)),
+        ("task_kind".into(), json!(replay_job::kind())),
+        ("idempotency_key".into(), json!(job.task)),
+        ("now_ms".into(), json!(now_millis())),
+        ("payload".into(), task_payload.clone()),
+    ]);
+    let nonce = random_hex(16).map_err(|_| JobError::Unavailable)?;
+    let receipt = routes
+        .command(
+            "worker_job.enqueue",
+            payload,
+            Some(format!("trading-submit:{nonce}")),
+        )
+        .await?;
+    if receipt["job"]["payload"] != task_payload {
+        return Err(JobError::Integrity);
+    }
+    job.project(&receipt["job"])
+}
+
+async fn request_cancellation(
+    routes: &NativeRoutes,
+    job: &OwnedJob<'_>,
+) -> Result<Value, JobError> {
+    job.project(&get_job(routes, job).await?)?;
+    let mut payload = job.selector();
+    payload.extend([
+        ("now_ms".into(), json!(now_millis())),
+        ("reason".into(), json!("user_abort")),
+    ]);
+    let nonce = random_hex(16).map_err(|_| JobError::Unavailable)?;
+    let receipt = routes
+        .command(
+            "worker_job.request_cancel",
+            payload,
+            Some(format!("trading-cancel:{nonce}")),
+        )
+        .await?;
+    job.project(&receipt["job"])
+}

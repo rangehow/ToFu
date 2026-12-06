@@ -12858,6 +12858,60 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/replay-jobs/<run_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the status of an owned replay job",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/replay-jobs/<run_id>/cancel",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Request cancellation of an owned replay job",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/replays",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Submit a scripted historical replay",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/replays/<run_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",

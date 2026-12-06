@@ -7495,5 +7495,11 @@
   "trading.endDate": "종료일",
   "trading.navOrClose": "종가 또는 순자산가치",
   "trading.openPrice": "시가",
-  "trading.historyEmpty": "이 기간에 기록된 시세가 없습니다"
+  "trading.historyEmpty": "이 기간에 기록된 시세가 없습니다",
+  "trading.startReplay": "과거 재현 실행",
+  "trading.scenarioFile": "시나리오 파일(JSON)",
+  "trading.refreshReplay": "상태 새로 고침",
+  "trading.replayQueued": "대기 중",
+  "trading.replayCancelRequested": "취소 요청됨",
+  "trading.invalidScenarioFile": "잘못된 JSON 시나리오 파일"
 }

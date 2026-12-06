@@ -77460,6 +77460,168 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_transactions.rs
         handler: handle
+  /api/v4/trading/search:
+    get:
+      operationId: searchTradingAssets
+      tags: [trading]
+      summary: Search listed securities and open-end funds
+      description: Search public market catalogues by name or code using the authenticated trading user's network settings.
+      parameters:
+      - name: q
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Market catalogue matches. The reported unavailable sources may have additional matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingAssetSearch'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or repeated query keyword
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: All market catalogues are unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/search
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Search listed securities and open-end funds
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
+        handler: handle
+  /api/v4/trading/sim/search:
+    get:
+      operationId: searchTradingSimulationAssets
+      tags: [trading]
+      summary: Search listed securities and open-end funds
+      description: Search public market catalogues by name or code using the authenticated trading user's network settings.
+      parameters:
+      - name: q
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Market catalogue matches. The reported unavailable sources may have additional matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingAssetSearch'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or repeated query keyword
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: All market catalogues are unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/search
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Search listed securities and open-end funds
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
+        handler: handle
   /api/v4/trading/nav_history:
     get:
       operationId: getTradingNavHistory
@@ -97461,6 +97623,27 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TradingSimJournalEntry'
+    TradingAssetMatch:
+      type: object
+      additionalProperties: false
+      required: [code, name, type, market]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        type: { type: string }
+        market: { type: string, enum: [SH, SZ, fund] }
+    TradingAssetSearch:
+      type: object
+      additionalProperties: false
+      required: [results, unavailable_sources]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingAssetMatch'
+        unavailable_sources:
+          type: array
+          items: { type: string, enum: [listed, funds] }
     TradingMarketHistory:
       type: object
       additionalProperties: false

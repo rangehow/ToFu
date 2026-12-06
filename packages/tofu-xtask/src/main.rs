@@ -67,59 +67,89 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     Ok(outputs)
 }
 
-fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
-    let mut check = false;
-    let mut git = false;
-    let mut root: Option<PathBuf> = None;
-    let mut command: Option<&str> = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "contracts" | "retired-tests" => command = Some(&args[index]),
-            "--check" => check = true,
-            "--git" => git = true,
-            "--root" => {
-                index += 1;
-                root = Some(PathBuf::from(
-                    args.get(index).ok_or("--root requires a directory")?,
-                ));
+fn split_root(
+    args: impl IntoIterator<Item = String>,
+) -> Result<(Vec<String>, Option<PathBuf>), String> {
+    let mut args = args.into_iter();
+    let mut root = None;
+    let mut command = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--root" {
+            if root.is_some() {
+                return Err("Supply --root once".into());
             }
-            other => return Err(format!("unknown argument {other:?}")),
+            root = Some(PathBuf::from(
+                args.next().ok_or("--root requires a directory")?,
+            ));
+        } else {
+            command.push(arg);
         }
-        index += 1;
     }
-    let command = match command {
-        Some("contracts") => Command::Contracts { check },
-        Some("retired-tests") => {
-            if check {
-                return Err("retired-tests always verifies; drop --check".into());
-            }
-            Command::RetiredTests { git }
-        }
-        _ => {
-            return Err(
-                "usage: tofu-xtask contracts [--check] | retired-tests [--git] [--root DIR] | native-proof <engine-wire|sql-wire>".into(),
-            )
-        }
-    };
-    let root = root.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     Ok((command, root))
 }
 
+fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    let is_checkout = |path: &Path| {
+        path.join(api_v1::CONTRACT).is_file()
+            && path.join("packages/tofu-xtask/Cargo.toml").is_file()
+    };
+    if let Some(root) = explicit {
+        let canonical = root
+            .canonicalize()
+            .map_err(|error| format!("Cannot resolve ToFu checkout {}: {error}", root.display()))?;
+        if is_checkout(&canonical) {
+            return Ok(canonical);
+        }
+        return Err(format!(
+            "{} is not a ToFu checkout root",
+            canonical.display()
+        ));
+    }
+    let current = std::env::current_dir().map_err(|error| error.to_string())?;
+    current
+        .ancestors()
+        .find(|path| is_checkout(path))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            format!(
+                "No ToFu checkout contains {}. Use --root DIR",
+                current.display()
+            )
+        })
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    let mut check = false;
+    let mut git = false;
+    let mut command = None;
+    for arg in args {
+        match arg.as_str() {
+            "contracts" | "retired-tests" => command = Some(arg.as_str()),
+            "--check" => check = true,
+            "--git" => git = true,
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    match command {
+        Some("contracts") => Ok(Command::Contracts { check }),
+        Some("retired-tests") if check => Err("retired-tests always verifies; drop --check".into()),
+        Some("retired-tests") => Ok(Command::RetiredTests { git }),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|native-proof|server-test-authority>".into()),
+    }
+}
+
 fn run() -> Result<ExitCode, String> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let (args, explicit) = split_root(std::env::args().skip(1))?;
     if args.as_slice() == ["server-test-authority"] {
-        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        println!("{}", native_proof::server_test_authority(&repository)?.display());
+        let root = resolve_root(explicit)?;
+        println!("{}", native_proof::server_test_authority(&root)?.display());
         return Ok(ExitCode::SUCCESS);
     }
     if args.first().is_some_and(|arg| arg == "native-proof") {
-        return native_proof::run(
-            &args[1..],
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-        );
+        return native_proof::run(&args[1..], &resolve_root(explicit)?);
     }
-    let (command, root) = parse_args(&args)?;
+    let command = parse_args(&args)?;
+    let root = resolve_root(explicit)?;
     let check = match command {
         Command::RetiredTests { git } => {
             return match retired_tests::verify(&root, git) {

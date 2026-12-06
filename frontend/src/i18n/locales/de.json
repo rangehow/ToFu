@@ -7532,5 +7532,8 @@
   "trading.clearHoldings": "Angezeigte Positionen entfernen",
   "trading.resumeClearHoldings": "Entfernung fortsetzen",
   "trading.confirmClearHoldings": "Diese {count} Buchpositionen entfernen und die Verkäufe erfassen?",
-  "trading.clearHoldingsResult": "Entfernt: {deleted}. Zu prüfen: {conflicts}."
+  "trading.clearHoldingsResult": "Entfernt: {deleted}. Zu prüfen: {conflicts}.",
+  "trading.assetSearch": "Wertpapiere suchen",
+  "trading.assetSearchPartial": "Ein Marktkatalog ist derzeit nicht verfügbar.",
+  "trading.assetSearchEmpty": "Keine passenden Wertpapiere gefunden."
 }

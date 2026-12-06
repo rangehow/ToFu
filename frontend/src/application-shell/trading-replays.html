@@ -40,6 +40,15 @@
         </div>
         <details class="trading-holding-editor" id="tradingHoldingEditor">
           <summary class="ui-disclosure" data-i18n="trading.addHolding">新增持仓</summary>
+          <details id="tradingAssetSearch">
+            <summary class="ui-disclosure" data-i18n="trading.assetSearch">搜索标的</summary>
+            <form class="trading-replay-query">
+              <label><span data-i18n="trading.asset">标的</span><input type="search" name="q" required></label>
+              <button type="submit" data-i18n="trading.assetSearch">搜索标的</button>
+            </form>
+            <p role="status"></p>
+            <ul></ul>
+          </details>
           <form id="tradingAddHolding" class="trading-holding-form">
             <label><span data-i18n="trading.asset">标的</span><input name="symbol" type="text" required></label>
             <label><span data-i18n="trading.assetName">标的名称</span><input name="asset_name" type="text"></label>

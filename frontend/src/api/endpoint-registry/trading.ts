@@ -130,6 +130,18 @@ interface TradingCoverage {
   };
 }
 
+export interface TradingAssetMatch {
+  code: string;
+  name: string;
+  type: string;
+  market: 'SH' | 'SZ' | 'fund';
+}
+
+interface TradingAssetSearch {
+  results: TradingAssetMatch[];
+  unavailable_sources: ('listed' | 'funds')[];
+}
+
 interface TradingSimIdentity {
   session_id: string;
   status: string;
@@ -219,6 +231,10 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     ),
     transactions: (signal?: AbortSignal) => request<{transactions: TradingTransaction[]}>(
       `${_TRADING_BASE}/transactions`, {method: 'GET', parse: 'json', signal},
+    ),
+    searchAssets: (term: string, signal?: AbortSignal) => request<TradingAssetSearch>(
+      `${_TRADING_BASE}/search?${new URLSearchParams({q: term})}`,
+      {method: 'GET', parse: 'json', signal},
     ),
     marketHistory: (code: string, start: string, end: string, signal?: AbortSignal) => {
       const query = new URLSearchParams({code});

@@ -808,6 +808,8 @@
       "restartPhaseLabel",
       "restartPhaseProgress",
       "restartBindProgress",
+      "restartPreparationProgress",
+      "restartDrainProgress",
       "restartWaitNotice"
      ]
     }

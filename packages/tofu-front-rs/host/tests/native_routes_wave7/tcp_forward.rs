@@ -759,7 +759,29 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(inherited["destination"]["node"], "tcp-provider");
     assert_eq!(inherited["runtimes"]["required"], json!(["git"]));
     assert_eq!(inherited["network"]["state"], "authorized");
-    fixture_change(address, &owner, inherited["review_request"].clone()).await;
+    let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &owner, b"").await;
+    assert_eq!(status, 200, "{catalog}");
+    let workspace = catalog["data"]["resource_center"]["workspaces"].as_array().unwrap().iter()
+        .find(|workspace| workspace["name"] == "Consumer project").unwrap();
+    assert_eq!(workspace["requirements"], requirements);
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("workspace", &cwd).finish();
+    let route = format!("/api/v4/resources/workspace-move?{query}");
+    let before = draft_count();
+    let before_config = store.records.lock().unwrap()[&config].clone();
+    let (status, headers, catalog_preview) = send_raw(address, "GET", &route, &owner, b"").await;
+    assert_eq!(status, 200, "{catalog_preview}");
+    assert_eq!(headers.get("cache-control").map(String::as_str), Some("no-store"));
+    assert_eq!(catalog_preview["data"]["workspace_move"], *inherited);
+    let (status, _, viewer) = send_raw(address, "GET", &route,
+        &[("Authorization", "Bearer route-viewer-token")], b"").await;
+    assert_eq!(status, 200, "{viewer}");
+    assert_eq!(viewer["data"]["workspace_move"]["network"]["state"], "authorized");
+    assert!(viewer["data"]["workspace_move"].get("review_request").is_none());
+    assert_eq!(send_raw(address, "GET", &format!("{route}&workspace_exec=1"), &owner, b"").await.0, 400);
+    assert_eq!(draft_count(), before);
+    assert_eq!(store.records.lock().unwrap()[&config], before_config);
+    assert!(!provider_root.join("origin.txt").exists());
+    fixture_change(address, &owner, catalog_preview["data"]["workspace_move"]["review_request"].clone()).await;
     let remembered = workspace_placement(&directory.0, json!({"workspace":cwd,"execute":true})).await.unwrap();
     assert_eq!(remembered["execution"]["run_command"], json!({
         "cwd":cwd, "runtimes":["git"],"services":home_only,

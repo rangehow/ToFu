@@ -506,3 +506,29 @@ it('opens observations only for the exact selected workspace binding or node', (
   topology.querySelector<HTMLButtonElement>('button[data-focus-key^="observe:node:"]')?.click();
   expect(observe).toHaveBeenLastCalledWith({ node: center.nodes[0]!.id }, expect.any(String));
 });
+
+it('makes saved dependencies searchable and preflights the selected writable workspace binding', () => {
+  const center = sampleFabric().resource_center!;
+  const uri = 'tofu://workspace/reports/files/';
+  const archive = 'tofu://workspace/reports/archive/';
+  const workspace = {
+    id: 'reports', name: 'Reports',
+    requirements: { runtimes: ['git'], services: { REPORTS_DB: 'tofu://service/reporting' } },
+    bindings: [
+      { alias: 'files', node_id: 'gpu-01', resource_id: 'root', mode: 'read_write' as const, primary: true, uri },
+      { alias: 'archive', node_id: 'home', resource_id: 'archive', mode: 'read_only' as const, uri: archive },
+    ],
+  };
+  center.workspaces = [workspace];
+  const check = vi.fn();
+  const catalog = renderResourceCatalog(center, { query: 'REPORTS_DB', expanded: new Set() },
+    vi.fn(), undefined, undefined, undefined, check);
+  expect(catalog.querySelectorAll('details')).toHaveLength(1);
+  expect(catalog.textContent).toContain('git');
+  expect(catalog.textContent).toContain('REPORTS_DB → tofu://service/reporting');
+  expect(check).not.toHaveBeenCalled();
+  catalog.querySelector<HTMLButtonElement>('[data-focus-key^="check-workspace-move:"]')!.click();
+  expect(check).toHaveBeenCalledExactlyOnceWith(workspace, uri, expect.any(String));
+  expect(renderResourceCatalog(center, { query: archive, expanded: new Set() }, vi.fn(), undefined,
+    undefined, undefined, check).querySelector('[data-focus-key^="check-workspace-move:"]')).toBeNull();
+});

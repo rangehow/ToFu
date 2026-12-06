@@ -47,6 +47,11 @@ enum Command {
     Check,
 }
 
+/// Bounded join after a completed serve/check. The manager's SIGTERM grace is
+/// the outer deadline; a blocking task that outlives the logical shutdown must
+/// not consume it. The OS reclaims abandoned threads when the process exits.
+const RUNTIME_SHUTDOWN_JOIN_SECONDS: u64 = 2;
+
 struct Cli {
     command: Command,
     listen: Option<std::net::SocketAddr>,
@@ -128,6 +133,10 @@ fn main() -> ExitCode {
             result.map(|_| ())
         }
     };
+
+    // `run_serve` logs `server.stopped` before returning. Do not let a stuck
+    // blocking task hold the process open until the manager's SIGKILL deadline.
+    runtime.shutdown_timeout(Duration::from_secs(RUNTIME_SHUTDOWN_JOIN_SECONDS));
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -250,6 +250,30 @@ it('hands a settled Colab allocation to the ordinary chat composer', async () =>
   }
 });
 
+it('shows the exact saved workspace dependencies before approval', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'set_workspace_requirements', workspace: 'Reports',
+      workspace_requirements: { runtimes: ['git', 'cargo'], services: { DATABASE_ADDR: 'tofu://service/reports' } } } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const store = { client: { confirmResourceChange: confirm }, refresh: vi.fn() } as unknown as DevicesStore;
+  const close = openResourceChange(store, draft.id, vi.fn(), undefined, draft);
+  try {
+    expect(document.body.textContent).toContain('Reports');
+    expect(document.body.textContent).toContain('git, cargo');
+    expect(document.body.textContent).toContain('DATABASE_ADDR');
+    expect(document.body.textContent).toContain('tofu://service/reports');
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(draft.id));
+  } finally {
+    close();
+  }
+});
+
 it('reviews the workspace destination and displays the verified move receipt', async () => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',

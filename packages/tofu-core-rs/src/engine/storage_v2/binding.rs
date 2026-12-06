@@ -987,7 +987,11 @@ impl StorageV2DurableStore {
         let Some(stored) = rows.as_array().and_then(|rows| rows.first()) else {
             return Ok(false);
         };
-        if stored["sequence"] != row["sequence"] || stored["event"] != *event {
+        // The native event owner stamps its reserved format field after
+        // admission. Compare the complete format-stamped producer event.
+        let mut expected = event.clone();
+        expected["v"] = json!(tofu_db::generated_tofudb_ir::EVENT_FORMAT_VERSION);
+        if stored["sequence"] != row["sequence"] || stored["event"] != expected {
             return Ok(false);
         }
         let turn = read_turn_record(

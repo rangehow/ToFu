@@ -4,11 +4,13 @@ This document is the system map. It names dependency direction and ownership;
 domain contracts hold field-level behavior. Start at [the documentation map](README.md)
 and follow one domain owner before editing.
 
-> **Status (2026-12-04): Rust-only.** Every Python module named below is
+> **Status (2026-12-06): Rust-only.** Every Python module named below is
 > retired. The runtime is the Rust crates under `packages/`: `tofu-server`,
 > `tofu-front-host`, `tofu-execution-host`, `tofu-core-rs`, `tofu-db`,
 > `tofu-sql-authority`, `tofu-manager` and `tofu-cli`. The invariants below
-> remain in force; their Python enforcement points are historical.
+> remain in force. Python-named owners in the historical sections are design
+> provenance, not callable code; use [`PACKAGE_MAP.md`](PACKAGE_MAP.md) and the
+> crate `AGENTS.md` for current ownership.
 
 ## Non-negotiable invariants
 
@@ -26,9 +28,9 @@ and follow one domain owner before editing.
 6. Every resource has an explicit lifecycle: creation, ownership, cancellation,
    disposal, retry, and failure behavior.
 
-`lib/agent_core/execution_session.py` is the operational lifecycle owner shared
-by task-backed and bounded non-task execution. It does not replace durable task
-or Turn state. It records the monotonic
+`packages/tofu-agent-core/src/session.rs` is the operational lifecycle owner
+shared by task-backed and bounded non-task execution. It does not replace
+durable task or Turn state. It records the monotonic
 `created → routed → reserved → admitted → dispatching → settling → terminal`
 path, owns exact resource releases, and produces a content-free terminal
 invariant receipt. Acquired resources use exception-safe bind helpers, so a
@@ -36,7 +38,8 @@ failure between acquisition and registration rolls back immediately; resource
 names are a closed metric-label set and active execution IDs cannot collide.
 HTTP routes may inspect/reset dispatcher state, but model
 execution and provider-slot reservation must enter through a task or declared
-application execution service; `scripts/check_architecture.py` enforces this.
+application execution service; the owning crate's execution-session boundary
+tests enforce this.
 
 ## Runtime topology
 

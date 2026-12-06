@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust runtime operations engine for rootless_vm, serverctl_pkg, lib/desktop, and lib/desktop_dist with CLI and persistent JSONL daemon (Phase 5)"
+description = "First-party runtime operations engine for rootless VMs, desktop/remote execution and runtime distribution."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

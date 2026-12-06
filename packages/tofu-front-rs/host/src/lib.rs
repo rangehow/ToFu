@@ -1,19 +1,13 @@
-//! tofu-front-host: Phase 1 front-door host foundation.
+//! Native HTTP/SSE/WS front door.
 //!
-//! Responsibility: bind one listener, answer a local health probe, serve files
-//! from the checkout's `static/` tree, and stream every other request to the
-//! retained Python application. The proxy preserves method, path, query,
-//! headers and streaming request/response bodies, so SSE and large uploads do
-//! not need buffering. When `TOFU_PUSH_SECRET` is configured, an HTML5
-//! WebSocket upgrade on `/api/push` is served by `tofu-front-push` and its
-//! Python bridge; otherwise that path is proxied with every other route.
-//!
-//! This crate is a foundation, not a selected production front door. Auth,
-//! identity, conversation SSE ownership and the WS `/api/push` multiplex stay
-//! with their current Python owners until their parity gates pass. Entry
-//! points: [`Config`], [`FrontHost`], [`serve`], and the optional composition
-//! seam [`RequestGate`]. No tokio worker count is sized here; the runtime is
-//! created by the caller.
+//! Responsibility: bind the listener, answer health and static requests,
+//! enforce the auth gate, serve the native `/api/v4` routes and conversation
+//! SSE, and own the optional `/api/push` upgrade through `tofu-front-push`.
+//! `packages/tofu-server` composes this host as the production entrypoint;
+//! without a storage connection the storage routes fail closed rather than
+//! inventing an upstream. Entry points: [`Config`], [`FrontHost`], [`serve`],
+//! and the optional composition seam [`RequestGate`]. No tokio worker count is
+//! sized here; the runtime is created by the caller.
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};

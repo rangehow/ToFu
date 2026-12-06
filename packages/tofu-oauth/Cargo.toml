@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust OAuth protocol, PKCE, JWT, provider cloaking, subscription, account, usage, catalog, and CLI daemon engine for Tofu (Phase 5)"
+description = "First-party OAuth engine: PKCE, JWT, provider cloaking, subscriptions, accounts, usage and catalog."
 publish = false
 
 [workspace]

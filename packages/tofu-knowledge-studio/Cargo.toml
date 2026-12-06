@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust translation, skills, knowledge, daily-report, and optimizer studio engine with CLI & persistent JSONL daemon for Tofu (Phase 5)"
+description = "First-party translation, skills, knowledge, daily-report and optimizer studio engine."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

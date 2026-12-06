@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Rust/TypeScript contract generators for Tofu machine-readable contracts"
+description = "Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation."
 publish = false
 
 # Standalone like tofu-contracts: joining the root workspace would change the

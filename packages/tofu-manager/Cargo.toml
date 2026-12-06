@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Rust lifecycle manager (Phase 2 of docs/RUST_REWRITE_EVIDENCE.md): the supervisor HTTP door, restart commit point, resident-service ownership and engine certification gate"
+description = "Lifecycle supervisor: manager HTTP protocol, restart commit point, resident-service ownership and engine certification gate."
 
 [[bin]]
 name = "tofu-manager"

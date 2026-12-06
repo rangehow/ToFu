@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust shell structure/command analysis, delete & dangerous command guards, Git scope/classification, glob/grep translation, network/download intent, insertion conflict resolution, ANSI normalization, and CLI daemon engine for Tofu (Phase 5)"
+description = "First-party project engine: shell structure/command analysis, delete and dangerous-command guards, Git scope/classification, glob/grep translation, network/download intent and insertion conflict resolution."
 publish = false
 
 [workspace]

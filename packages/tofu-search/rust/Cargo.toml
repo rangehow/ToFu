@@ -27,6 +27,11 @@ name = "tofu-search-mcp"
 path = "src/bin/tofu_search_mcp.rs"
 required-features = ["http-runtime"]
 
+[[bin]]
+name = "tofu-search-gateway"
+path = "src/bin/tofu_search_gateway.rs"
+required-features = ["http-runtime"]
+
 [features]
 default = ["http-runtime"]
 http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]

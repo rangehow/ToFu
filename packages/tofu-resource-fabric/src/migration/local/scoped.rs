@@ -151,7 +151,7 @@ impl<'a> ScopedFilesystem<'a> {
         })
     }
 
-    fn root_identity(&self) -> io::Result<[u64; 2]> {
+    pub fn root_identity(&self) -> io::Result<[u64; 2]> {
         let root = fstat(&self.directory)?;
         Ok([root.st_dev as u64, root.st_ino as u64])
     }
@@ -212,6 +212,22 @@ impl<'a> ScopedFilesystem<'a> {
         content: &[u8],
     ) -> io::Result<String> {
         super::mutation::replace_scoped_edit(self, relative, previous, content)
+    }
+
+    /// The project journal persists the exact staged inode before replacement.
+    pub fn replace_journaled_file(
+        &self,
+        relative: &str,
+        previous: &[u8],
+        content: &[u8],
+        root_identity: [u64; 2],
+        stage_name: &str,
+        before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
+    ) -> io::Result<String> {
+        self.require_root(root_identity)?;
+        super::mutation::replace_journaled_file(
+            self, relative, previous, content, stage_name, before_publish,
+        )
     }
 
     pub(super) fn require(&self, access: FileAccess<'_>) -> io::Result<()> {

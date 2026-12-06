@@ -18,6 +18,8 @@
 
 pub mod browser;
 pub mod command;
+#[cfg(unix)]
+pub(in crate::engine) mod managed_file_write;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_records;
@@ -122,6 +124,8 @@ pub struct ProductionToolPort {
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     managed_owner_guidance: bool,
+    #[cfg(unix)]
+    pub(super) managed_file_write: Option<managed_file_write::Binding>,
     pub(super) attended_tool_limit: Option<u64>,
     coordinator_report: Option<coordinator_report::Binding>,
     device_wait: Option<device_wait::Binding>,
@@ -183,6 +187,8 @@ impl ProductionToolPort {
             swarm_sessions: None,
             guidance_turn_id: None,
             managed_owner_guidance: false,
+            #[cfg(unix)]
+            managed_file_write: None,
             attended_tool_limit: None,
             coordinator_report: None,
             device_wait: None,
@@ -627,6 +633,12 @@ impl ToolPort for ProductionToolPort {
             };
             return tool.invoke(registry, self.owner_user_id, &self.task_id, call, publish);
         }
+        #[cfg(unix)]
+        if let Some(run) = self.managed_file_write.as_ref().and_then(|binding| {
+            binding.run(self, call, operation_id, &publish, cancel)
+        }) {
+            return run;
+        }
         let _events = self.registry.as_ref().and_then(|registry| {
             (self.command_stdin && call.name == "run_command").then(|| {
                 registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
@@ -662,6 +674,10 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn requires_live_events(&self, name: &str) -> bool {
+        #[cfg(unix)]
+        if name == "write_file" && self.managed_file_write.is_some() {
+            return true;
+        }
         self.client_tools.contains_key(name)
     }
 

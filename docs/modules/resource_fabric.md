@@ -263,7 +263,10 @@ providers under that address. Route evidence is reported separately.
 The Home config stores one `delegated_public_web` row per reviewed scope.
 The loopback fixture's site row occupies 67 compact JSON bytes. Refresh,
 provider joins and reads add no durable rows. Renewal replaces the row
-and revocation removes it.
+and revocation removes it. A page approved using a site's providers adds
+one exact-page export for each fixed provider and one delegated scope row
+if the site followed delegation. It reuses the site probe and creates no
+per-provider records when delegating nodes join.
 
 A share can also authorize this Home's paired nodes. In chat, ask to share
 the site or page with the paired network. The confirmation shows that current
@@ -330,7 +333,8 @@ The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or
 `tofu node config unshare-page <URL>`. Page and site grants settle
 independently. Site commands use the paired protocol's `fabric_public_site`
-capability. Page commands retain `fabric_public_page`. The current
+capability, including exact pages approved through a site's providers.
+An independent page declaration uses `fabric_public_page`. The current
 process-local relay accepts the owner and execution process of a personal
 Linux Home. Tenant-bound execution requires a tenant identity at that
 boundary. The buffered Desktop response limit applies to chat previews,
@@ -1059,9 +1063,14 @@ whether to request an approval or wait for an approved provider.
 with `network.review_request` if the page has no share or its approved
 audience excludes the selected paired node. A site share covers its page
 URLs on the same origin. A Home-only approval for the exact page gets an
-audience-change review using its saved providers and delegation scope. A
-missing page approval or a covering Home-only site gets a review scoped to
-the requested page. The review shows whether current and future paired nodes
+audience-change review using its saved providers and delegation scope.
+When only a covering Home-only site is approved, the exact-page review
+reuses its fixed providers and their expiry. It follows delegation only
+when the site already follows it. The page becomes an independent grant
+with its own audience and revocation. Fixed providers still need their
+site declaration and site reachability evidence. Any denial recorded for
+the exact page still applies. A missing share gets a new exact-page review.
+The review shows whether current and future paired nodes
 are included. The button in ordinary
 chat opens the existing owner review. It makes no draft until clicked and
 sends no request to the destination. The model can pass the same intent to

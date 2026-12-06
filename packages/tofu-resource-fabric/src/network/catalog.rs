@@ -185,7 +185,15 @@ pub fn network_resources(
             .access
             .extend(resource_access.iter().copied());
         if let Some(topology) = topology {
-            let state = topology.state(&export.provider_node_id, &export.target, now);
+            let site = PublicWebShare::from_target(&export.target)
+                .filter(|share| share.uses_site_provider(export))
+                .and_then(|share| PublicWebShare::for_request(share.page().clone(), PublicWebScope::Site));
+            let state = topology.provider_state(
+                &export.provider_node_id,
+                site.as_ref().map_or(export.target.as_str(), PublicWebShare::target),
+                &export.target,
+                now,
+            );
             let key = (export.provider_node_id.clone(), export.protocol.clone());
             if let Some(provider) = entry.providers.get_mut(&key) {
                 provider.access.extend(resource_access);

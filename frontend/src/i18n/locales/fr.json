@@ -7189,6 +7189,8 @@
   "devicesPage.change.publicPageUrl": "URL de la page",
   "devicesPage.change.sharePublicPageReview": "Home peut lire cette URL publique précise via les nœuds associés qui la partagent. Après confirmation, les nœuds qui ont délégué à ce Home l’accès au Web public peuvent aussi la vérifier et la servir.",
   "devicesPage.change.followDelegatedPageReview": "Home peut lire cette URL publique précise via les nœuds associés qui la partagent déjà ou lui délèguent maintenant ou plus tard l’accès au Web. Les nœuds peuvent rejoindre après confirmation.",
+  "devicesPage.change.sharePublicPageFromSiteReview": "Les fournisseurs existants du site desservent cette page précise.",
+  "devicesPage.change.followDelegatedPageFromSiteReview": "Les fournisseurs existants du site desservent cette page précise, y compris les nœuds qui délèguent maintenant ou plus tard leur accès au Web public à ce Home.",
   "devicesPage.change.revokePublicPageReview": "Révoquer le partage de cette URL publique précise.",
   "devicesPage.change.serviceUrl": "Point d’accès du service",
   "devicesPage.change.awaiting": "En attente de confirmation",

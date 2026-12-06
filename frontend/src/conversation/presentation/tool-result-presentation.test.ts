@@ -148,6 +148,29 @@ it('offers an audience change for an existing exact page without accepting a wid
   }
 });
 
+it('uses the existing site providers for the exact paired page review', () => {
+  const endpoint = 'https://example.com/docs';
+  const request = { operation: 'share_public_page_from_site', endpoint, follow_delegated_providers: true };
+  const network = { state: 'approval_required', reason: 'paired_audience_missing', target: endpoint,
+    consumer: 'gpu-01', review_request: request };
+  const render = (network: unknown) => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence: 'authorized_resource_placement', network }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(render(network), document => {
+    const payload = document.querySelector(selector)?.getAttribute('data-tool-resource-review');
+    expect(parseToolResourceReviewRequest(payload || undefined)).toEqual(request);
+  });
+  for (const invalid of [
+    { ...network, consumer: 'home' },
+    { ...network, target: 'https://example.com/other' },
+    { ...network, review_request: { ...request, scope: 'site' } },
+  ]) {
+    inspect(render(invalid), document => expect(document.querySelector(selector)).toBeNull());
+  }
+});
+
 it('only opens a service-access review for its inspected recipient', () => {
   const request = { operation: 'extend_named_service_access', service_id: 'tofu://service/reports',
     consumer: 'gpu-01', grant: 'a'.repeat(64) };

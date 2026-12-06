@@ -7525,5 +7525,10 @@
   "trading.coverageFirst": "首条日期",
   "trading.coverageLast": "末条日期",
   "trading.coverageIntel": "有日期的资讯",
-  "trading.coverageIntelDays": "{days} 天中有 {covered} 天留存了资讯（{percentage}%）。"
+  "trading.coverageIntelDays": "{days} 天中有 {covered} 天留存了资讯（{percentage}%）。",
+  "trading.replayPerformance": "回放表现",
+  "trading.replayEquity": "期末净值",
+  "trading.replayReturn": "总收益率",
+  "trading.replayDrawdown": "最大回撤",
+  "trading.replayDailyEquity": "净值"
 }

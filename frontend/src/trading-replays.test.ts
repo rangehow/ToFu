@@ -274,3 +274,39 @@ it('uses the same removal key after a lost response and refreshes the owner book
   expect(keys[0]).toBe(keys[1]);
   await vi.waitFor(() => expect(document.getElementById('tradingTransactionRows')?.textContent).toContain('settled sale'));
 });
+
+it('reads and renders terminal performance on disclosure for the selected proxied replay', async () => {
+  const run = '00000000-0000-0000-0000-000000000701';
+  window.history.replaceState(null, '', `/proxy/15000/trading.html?run=${run}`);
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const data = String(input).endsWith('/performance')
+      ? {
+        run_id: run, status: 'complete', first_equity: 100, final_equity: 85,
+        total_return_pct: -15, drawdown: {percent: 20}, total_fees: 2,
+        equity_curve: [
+          {date: '2024-01-05', equity: 100, cash: 100},
+          {date: '2024-01-08', equity: 85, cash: 85},
+        ],
+      }
+      : {run_id: run, status: 'complete'};
+    return new Response(JSON.stringify({data, meta: {requestId: 'performance-test'}}), {
+      headers: {'Content-Type': 'application/json'},
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+
+  const panel = document.querySelector<HTMLDetailsElement>('#tradingReplayPerformance')!;
+  await vi.waitFor(() => expect(panel.hidden).toBe(false));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  panel.open = true;
+  await vi.waitFor(() => expect(panel.querySelector('section')?.hidden).toBe(false));
+  expect(panel.querySelector('[data-field="equity"]')?.textContent).toBe('85');
+  expect(panel.querySelector('tbody tr:last-child')?.textContent).toBe('2024-01-088585');
+  expect(fetch.mock.calls.map(([path]) => String(path))).toEqual([
+    `/proxy/15000/api/v4/trading/replays/${run}`,
+    `/proxy/15000/api/v4/trading/replays/${run}/performance`,
+  ]);
+});

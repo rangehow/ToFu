@@ -7525,5 +7525,10 @@
   "trading.coverageFirst": "First date",
   "trading.coverageLast": "Last date",
   "trading.coverageIntel": "Dated intelligence",
-  "trading.coverageIntelDays": "Intelligence is available on {covered} of {days} days ({percentage}%)."
+  "trading.coverageIntelDays": "Intelligence is available on {covered} of {days} days ({percentage}%).",
+  "trading.replayPerformance": "Replay performance",
+  "trading.replayEquity": "Final equity",
+  "trading.replayReturn": "Total return",
+  "trading.replayDrawdown": "Maximum drawdown",
+  "trading.replayDailyEquity": "Equity"
 }

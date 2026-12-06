@@ -23,6 +23,16 @@ The generated route policy requires `tasks`. The handler checks the
 selected storage authority. It returns the retained status or the accepted
 day receipt through the standard v4 envelope.
 
+GET `/api/v4/trading/replays/{run_id}/performance` reads the accepted days
+of one completed or cancelled owner-scoped replay. It returns a date-ordered
+equity and cash curve, cumulative fees and trade counts, return from the first
+accepted equity when positive, and maximum observed drawdown. A running run
+returns `409 trading_replay_report_pending`. An empty cancelled run has an
+empty curve, null equity and drawdown, and zero cumulative totals. Storage
+projects each owned run day to its equity and settlement totals. The route
+checks the terminal frontier and expected receipt count before reporting.
+
+
 The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
 `/api/v4/trading/sim/session/{session_id}` and
 `/api/v4/trading/sim/journal/{session_id}`. These reads use the same

@@ -80,6 +80,7 @@ pub use tofu_contracts::scheduled_compaction;
 pub use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
 pub use tofu_contracts::research_protocol_draft;
 pub use tofu_contracts::trading_market_coverage as trading_market_coverage_contract;
+pub use tofu_contracts::trading_replay_read;
 pub use tofu_contracts::ui_language;
 pub use tofu_contracts::{tool_archive_records, working_facts_records};
 pub use tofu_contracts::swarm_native_dispatch;

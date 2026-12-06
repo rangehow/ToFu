@@ -161,6 +161,24 @@ export interface TradingReplayStatus {
   status: 'running' | 'complete' | 'cancelled';
 }
 
+export interface TradingReplayPerformance {
+  run_id: string;
+  status: 'complete' | 'cancelled';
+  first_equity: number | null;
+  final_equity: number | null;
+  total_return_pct: number | null;
+  drawdown: {
+    percent: number;
+    peak_date: string;
+    trough_date: string;
+    periods_to_trough: number;
+  } | null;
+  total_fees: number;
+  closed_trades: number;
+  winning_trades: number;
+  equity_curve: {date: string; equity: number; cash: number}[];
+}
+
 export interface TradingReplayDay {
   run_id: string;
   date: string;
@@ -234,6 +252,9 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     ),
     replayStatus: (runId: string, signal?: AbortSignal) => request<TradingReplayStatus>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},
+    ),
+    replayPerformance: (runId: string, signal?: AbortSignal) => request<TradingReplayPerformance>(
+      `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/performance`, {method: 'GET', parse: 'json', signal},
     ),
     replayDay: (runId: string, date: string, signal?: AbortSignal) => request<TradingReplayDay>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/days/${encodeURIComponent(date)}`,

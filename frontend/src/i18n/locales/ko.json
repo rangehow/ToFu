@@ -7525,5 +7525,10 @@
   "trading.coverageFirst": "첫 날짜",
   "trading.coverageLast": "마지막 날짜",
   "trading.coverageIntel": "날짜가 있는 뉴스",
-  "trading.coverageIntelDays": "{days}일 중 {covered}일의 뉴스가 있습니다({percentage}%)."
+  "trading.coverageIntelDays": "{days}일 중 {covered}일의 뉴스가 있습니다({percentage}%).",
+  "trading.replayPerformance": "리플레이 성과",
+  "trading.replayEquity": "최종 순자산",
+  "trading.replayReturn": "총수익률",
+  "trading.replayDrawdown": "최대 낙폭",
+  "trading.replayDailyEquity": "순자산"
 }

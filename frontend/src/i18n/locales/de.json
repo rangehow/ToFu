@@ -7525,5 +7525,10 @@
   "trading.coverageFirst": "Erstes Datum",
   "trading.coverageLast": "Letztes Datum",
   "trading.coverageIntel": "Datierte Nachrichten",
-  "trading.coverageIntelDays": "Für {covered} von {days} Tagen liegen Nachrichten vor ({percentage} %)."
+  "trading.coverageIntelDays": "Für {covered} von {days} Tagen liegen Nachrichten vor ({percentage} %).",
+  "trading.replayPerformance": "Wiedergabeergebnis",
+  "trading.replayEquity": "Endwert",
+  "trading.replayReturn": "Gesamtrendite",
+  "trading.replayDrawdown": "Maximaler Rückgang",
+  "trading.replayDailyEquity": "Portfoliowert"
 }

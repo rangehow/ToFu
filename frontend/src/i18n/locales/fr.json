@@ -7525,5 +7525,10 @@
   "trading.coverageFirst": "Première date",
   "trading.coverageLast": "Dernière date",
   "trading.coverageIntel": "Informations datées",
-  "trading.coverageIntelDays": "Des informations sont disponibles pour {covered} jours sur {days} ({percentage} %)."
+  "trading.coverageIntelDays": "Des informations sont disponibles pour {covered} jours sur {days} ({percentage} %).",
+  "trading.replayPerformance": "Performance de la simulation",
+  "trading.replayEquity": "Capital final",
+  "trading.replayReturn": "Rendement total",
+  "trading.replayDrawdown": "Baisse maximale",
+  "trading.replayDailyEquity": "Capital"
 }

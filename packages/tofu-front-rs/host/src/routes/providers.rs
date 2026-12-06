@@ -456,20 +456,6 @@ pub async fn handle(
     ))
 }
 
-fn has_local_credentials_bundles(routes: &NativeRoutes) -> bool {
-    let bundles_dir = routes.project_root().join("bundles");
-    let Ok(entries) = std::fs::read_dir(&bundles_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let lc_dir = entry.path().join("local_credentials");
-        if lc_dir.is_dir() {
-            return true;
-        }
-    }
-    false
-}
-
 async fn handle_catpaw_local_import_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -486,9 +472,6 @@ async fn handle_catpaw_local_import_status(
             request_id,
         ));
     };
-    if has_local_credentials_bundles(routes) {
-        return None;
-    }
     let tenant_id = tenant_id_str(principal);
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));

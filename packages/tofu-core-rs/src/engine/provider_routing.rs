@@ -250,10 +250,10 @@ impl fmt::Debug for ResolvedProviderRoute {
 }
 
 impl ResolvedProviderRoute {
-    /// Prove that this Chat Completions route can make an additional summary
-    /// exchange without a wallet hold. Capacity and rates come from the same
+    /// Prove that this local Chat Completions route can run without a wallet
+    /// hold. Capacity and rates come from the same
     /// authorized Offering used to materialize the wire endpoint.
-    pub(crate) fn scheduled_summary_context(&self, output_tokens: u64) -> Option<u64> {
+    pub fn local_zero_price_context(&self, output_tokens: u64) -> Option<u64> {
         let window = self.context_window?;
         let max_output = self.max_output_tokens?;
         let endpoint = ParsedHttpUrl::parse(&self.base_url).ok()?;
@@ -2168,28 +2168,28 @@ mod tests {
         };
         let local = "http://127.0.0.1:1234/v1";
         let resolved = resolve(local, price.clone(), json!(16384));
-        assert_eq!(resolved.scheduled_summary_context(2048), Some(16_384));
-        assert_eq!(resolved.scheduled_summary_context(2049), None);
+        assert_eq!(resolved.local_zero_price_context(2048), Some(16_384));
+        assert_eq!(resolved.local_zero_price_context(2049), None);
         assert_eq!(
             resolve("http://[::1]:1234/v1", price.clone(), json!(16384))
-                .scheduled_summary_context(2048),
+                .local_zero_price_context(2048),
             Some(16_384),
         );
         assert_eq!(
             resolve("http://localhost:1234/v1", price.clone(), json!(16384))
-                .scheduled_summary_context(2048),
+                .local_zero_price_context(2048),
             None,
         );
         assert_eq!(
-            resolve(local, price.clone(), Value::Null).scheduled_summary_context(2048),
+            resolve(local, price.clone(), Value::Null).local_zero_price_context(2048),
             None,
         );
         let mut paid = price.clone();
         paid["cache_write"] = json!(0.01);
-        assert_eq!(resolve(local, paid, json!(16384)).scheduled_summary_context(2048), None);
+        assert_eq!(resolve(local, paid, json!(16384)).local_zero_price_context(2048), None);
         let mut incomplete = price;
         incomplete.as_object_mut().unwrap().remove("cache_write");
-        assert_eq!(resolve(local, incomplete, json!(16384)).scheduled_summary_context(2048), None);
+        assert_eq!(resolve(local, incomplete, json!(16384)).local_zero_price_context(2048), None);
     }
 
     #[test]

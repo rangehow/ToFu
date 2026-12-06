@@ -48,6 +48,8 @@ pub mod server;
 pub mod storage;
 mod timer_schedule;
 
+#[cfg(unix)]
+mod antigravity_install;
 mod browser_bridge;
 mod motion_subtitles;
 mod presentation_preview;

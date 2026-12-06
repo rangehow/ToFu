@@ -10,6 +10,7 @@ const OWNER_TOKEN: &str = "tofu_live_diagnostic_fixture_owner";
 const TENANT_TOKEN: &str = "tofu_live_diagnostic_fixture_tenant";
 const CONVERSATION: &str = "bounded-diagnostic-conversation";
 const FOREIGN: &str = "bounded-diagnostic-other-conversation";
+const EMPTY: &str = "bounded-diagnostic-empty-conversation";
 const TURN: &str = "bounded-diagnostic-turn";
 const CONTENT: &str = "The stored diagnostics show this revision’s text.";
 
@@ -70,6 +71,20 @@ fn sqlite_owned_bounded_conversation_diagnostic() {
             .unwrap_err();
         assert_eq!(denied.code, "database_forbidden");
     }
+    for scope in [json!({"user_id": 2}), json!({"tenant_id":"fixture-tenant"})] {
+        let mut payload =
+            json!({"conv_id": CONVERSATION, "user_id":1, "updates":{"title":"forged"}});
+        payload.as_object_mut().unwrap().extend(scope.as_object().unwrap().clone());
+        let denied = client
+            .command(
+                "conversation.metadata.update",
+                payload.as_object(),
+                Some("diagnostic-refuse-title"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -127,6 +142,11 @@ fn seed_owner(mut seed: impl FnMut(&str, Value, &str) -> Value) {
         "conversation.create",
         json!({"conv_id":CONVERSATION,"user_id":1,"title":"Bounded diagnostic fixture"}),
         CONVERSATION,
+    );
+    seed(
+        "conversation.create",
+        json!({"conv_id":EMPTY,"user_id":1,"title":"Empty title fixture"}),
+        EMPTY,
     );
     let appended = seed(
         "turn.append_settled",
@@ -222,4 +242,66 @@ fn verify(server: &RunningServer) {
         "diagnostic_conversation_not_found"
     );
     assert!(!foreign.contains("Foreign private title"));
+
+    let generate = |conversation, body, status| {
+        json_response(
+            &request_with_body(
+                server.address,
+                "POST",
+                &format!("/api/v4/conversations/{conversation}/generate-title"),
+                Some(OWNER_TOKEN),
+                body,
+            ),
+            status,
+        )
+    };
+    let title = generate(CONVERSATION, r#"{"lang":"en"}"#, 200);
+    assert_eq!(title["data"]["title"], CONTENT);
+    let header = json_response(&get(&path), 200);
+    assert_eq!(header["data"]["document"]["metadata"]["title"], CONTENT);
+    generate(CONVERSATION, r#"{"title":"injected title"}"#, 400);
+    generate(EMPTY, "{}", 400);
+    generate(FOREIGN, "{}", 404);
+
+    let patch_settings = |conversation, body, status| {
+        json_response(
+            &request_with_body(
+                server.address,
+                "PATCH",
+                &format!("/api/v4/conversations/{conversation}/settings"),
+                Some(OWNER_TOKEN),
+                body,
+            ),
+            status,
+        )
+    };
+    let read_conversation = || {
+        json_response(&get(&format!("/api/v4/conversations/{CONVERSATION}")), 200)
+    };
+    let previous_update = read_conversation()["data"]["updatedAt"].clone();
+    assert!(previous_update.is_number());
+    patch_settings(CONVERSATION, r#"{"temperature":0.7}"#, 200);
+    patch_settings(CONVERSATION, r#"{"schedulerEnabled":false}"#, 200);
+    patch_settings(CONVERSATION, r#"{"touchUpdatedAt":true}"#, 400);
+    patch_settings(FOREIGN, r#"{"temperature":0.1}"#, 404);
+    let document = read_conversation();
+    let conversation = &document["data"];
+    assert_eq!(conversation["settings"]["temperature"], 0.7);
+    assert_eq!(conversation["settings"]["schedulerEnabled"], false);
+    assert_eq!(conversation["updatedAt"], previous_update);
+
+    json_response(
+        &request_with_body(
+            server.address,
+            "PATCH",
+            &format!("/api/v4/conversations/{CONVERSATION}/settings/resolve"),
+            Some(OWNER_TOKEN),
+            r#"{"conv_settings":{"model":"fixture-model"},"overrides":{"model":"other-model"}}"#,
+        ),
+        200,
+    );
+    assert_eq!(
+        read_conversation()["data"]["settings"]["model"],
+        "fixture-model"
+    );
 }

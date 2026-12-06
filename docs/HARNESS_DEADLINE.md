@@ -16,9 +16,19 @@ request, and cancels the current stream using the same cancellation path as
 ordinary Stop. A settled deadline is a budget failure with
 `execution_deadline_exceeded`. If a stopped request lacks authoritative usage,
 the terminal projection sets `usageComplete: false` and retains any previously
-confirmed totals. The finite token and tool dimensions require their own
-cumulative admission and recovery proof. The Usage Recovery confirmation
-remains unavailable until those dimensions are enforced.
+confirmed totals.
+
+A fresh attended main Attempt with only a tool-call limit has a native
+single-file `read_file` path. The resident counts admitted reads across model
+rounds and checks the entire offered batch before entering any effects. This
+mode disables speculative tool execution, rejects batched reads and nested
+execution, and durably records completed reads and pre-entry refusals.
+An expired Worker claim retires the bounded source without admitting an
+automatic successor. An accepted continuation from that exact source also
+requires a renewed authority before execution because its previous budget
+is unconfirmed. Finite token limits and combined limits still require their
+own cumulative and recovery proof. Usage Recovery confirmation remains
+unavailable until those dimensions are enforced.
 
 **Located evidence:** at source base `643bac01bb01021e7f27ac04a8129bbbc19c48d1`,
 the previous proposal's `run_phase.py`, `run_phase_control.py`, test suite and

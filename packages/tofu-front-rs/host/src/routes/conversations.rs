@@ -3318,6 +3318,20 @@ async fn handle_rename_conversation(
         .collect::<String>()
         .trim_end()
         .to_owned();
+    persist_title(routes, owner_id, conv_id, method, path, headers, title, request_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn persist_title(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    title: String,
+    request_id: &str,
+) -> Response<BoxBody> {
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));

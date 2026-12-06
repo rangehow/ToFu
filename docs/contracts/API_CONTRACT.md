@@ -138,6 +138,13 @@ route helpers for request validation and v4 envelopes.
 
 ### Conversation sidebar search
 
+`POST /api/v4/conversations/{id}/generate-title` reads the caller's stored
+transcript and saves its result through the same metadata transaction as a
+manual rename. The native route uses the existing local title fallback, which
+selects the first user text or returns `Untitled` for messages without user
+text. A conversation with no messages returns HTTP 400. The public request
+retains the optional `lang` field for model-based generation.
+
 [`contracts/conversation_search_v2.json`](../../contracts/conversation_search_v2.json) owns `GET /api/v4/conversations/search?q=...&cursor=...`: bounded `items`, `nextCursor`, `coverage` (`ready`, `indexing`, `partial`) and non-sensitive `coverageReasons`. Hits contain match field/role/snippet, the matching live main-lane Turn (`matchTurnId`/`matchTurnOrdinal`, null for title/id hits and retained archive text) and standalone metadata, never transcripts. The Rust route uses the configured TofuDB or SQLite search projection. Owner filtering precedes matching and metadata loading, and foreign or deleted hits are withheld.
 Queries are bounded to 512 characters/32 terms and ordinary pages to 50 hits. Opaque cursors bind query/owner; empty pages with cursors are not exhausted searches. Storage failures remain errors, not empty successes. Timing logs contain length/count/elapsed time, never search text.
 `GET /api/v4/conversations/<conv_id>/diagnostic` is owner-scoped; [conversation diagnostics](CONVERSATION_DIAGNOSTICS.md) owns bounded reads, source fences, typed absence, upgrade errors and guards.
@@ -1050,6 +1057,11 @@ roll back or fail the valid selection; omitting `recentPaths` retains the
 side-effect-free reconciliation behavior used by background/status callers.
 
 ### 2.15 Conversation resolver fusion and settings commit
+
+`PATCH /api/v4/conversations/{id}/settings` merges the caller's public
+settings through an owner-scoped transaction on the selected authority. The
+write preserves the conversation's activity timestamp. Both SQLite and
+TofuDB use the same native request.
 
 `lib/conv_config/` remains the only merge-policy authority. A send that needs
 both runtime config and the settings snapshot persisted with its accepted Turn

@@ -39788,6 +39788,16 @@ paths:
                     type: boolean
                     description: Review current and future providers that delegate public web access to this Home.
               - type: object
+                required: [operation, endpoint, scope, paired_nodes]
+                additionalProperties: false
+                properties:
+                  operation: {const: set_public_web_audience}
+                  endpoint: {type: string, format: uri}
+                  scope: {enum: [page, site]}
+                  paired_nodes:
+                    type: boolean
+                    description: Include paired nodes alongside Home. Retains the existing provider and delegation scope of this exact share.
+              - type: object
                 required: [operation, service_id, endpoint]
                 additionalProperties: false
                 properties:
@@ -77337,6 +77347,97 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_transactions.rs
         handler: handle
+  /api/v4/trading/nav_history:
+    get:
+      operationId: getTradingNavHistory
+      tags: [trading]
+      summary: Read archived trading market history
+      description: Returns archived observations ordered by date for a stock, fund or ETF. Use a pair of inclusive calendar dates or the legacy days range ending today.
+      parameters:
+      - name: code
+        in: query
+        required: true
+        schema: { type: string, minLength: 1 }
+      - name: start_date
+        in: query
+        schema: { type: string, format: date }
+      - name: end_date
+        in: query
+        schema: { type: string, format: date }
+      - name: days
+        in: query
+        schema: { type: integer, minimum: 0, default: 365 }
+      responses:
+        '200':
+          description: Validated market observations ordered by calendar date.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingMarketHistory'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid symbol or date range
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/nav_history
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read archived trading market history
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_nav_history.rs
+        handler: handle
   /api/v4/trading/replays:
     post:
       operationId: submitTradingReplay
@@ -96518,6 +96619,27 @@ components:
         buy_date: { type: string }
         note: { type: string }
         expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingMarketHistory:
+      type: object
+      additionalProperties: false
+      required: [code, source, history]
+      properties:
+        code: { type: string, minLength: 1 }
+        source: { type: string, enum: [retained_archive] }
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingMarketObservation'
+    TradingMarketObservation:
+      type: object
+      additionalProperties: false
+      required: [date, nav, open, acc_nav, change_pct]
+      properties:
+        date: { type: string, format: date }
+        nav: { type: number, nullable: true }
+        open: { type: number, nullable: true }
+        acc_nav: { type: number, nullable: true }
+        change_pct: { type: number, nullable: true }
     TradingReplayJob:
       type: object
       additionalProperties: false

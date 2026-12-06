@@ -122,6 +122,7 @@ pub struct ProductionToolPort {
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     managed_owner_guidance: bool,
+    pub(super) attended_tool_limit: Option<u64>,
     coordinator_report: Option<coordinator_report::Binding>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
@@ -182,6 +183,7 @@ impl ProductionToolPort {
             swarm_sessions: None,
             guidance_turn_id: None,
             managed_owner_guidance: false,
+            attended_tool_limit: None,
             coordinator_report: None,
             device_wait: None,
             timer_creation: None,
@@ -577,6 +579,10 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn attended_tool_limit(&self) -> Option<u64> {
+        self.attended_tool_limit
+    }
+
     #[cfg(unix)]
     fn select_working_fact_input(&self, tokens: u64, cancel: &CancelToken) -> Option<super::ports::WorkingFactInput> {
         working_fact_context::select(&self.working_fact_context()?, self.working_files.as_ref()?, tokens, cancel)
@@ -1684,7 +1690,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            changes::{PublicWebReview, PublicWebReviewReason},
+            changes::PublicWebReview,
             network::{public_page::PublicPage, relay_socket::socket_address},
             NodeId,
         };
@@ -1695,9 +1701,12 @@ mod tests {
         let workspace = "tofu://workspace/project/files/";
         let request = json!({"operation":"enable_workspace_execution","workspace":workspace});
         let endpoint = "https://example.com/file";
-        let service_review = PublicWebReview::new(&PublicPage::parse(endpoint).unwrap(),
-            &NodeId::parse("home").unwrap(), &NodeId::parse("paired").unwrap(), PublicWebReviewReason::ShareMissing);
+        let service_review = PublicWebReview::audience_for_existing_page(&PublicPage::parse(endpoint).unwrap(),
+            &NodeId::parse("home").unwrap(), &NodeId::parse("paired").unwrap());
         let expected_service = service_review.advice();
+        assert_eq!(expected_service["review_request"], json!({
+            "operation":"set_public_web_audience", "endpoint":endpoint, "scope":"page", "paired_nodes":true,
+        }));
         let forged = json!({
             "code":"workspace_execution_approval_required", "state":"approval_required",
             "review_request":request, "service_reviews":[expected_service]

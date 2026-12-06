@@ -31,6 +31,7 @@ const PENDING_RESUME_MAX_ITEMS: usize = 50;
 mod debug_messages;
 mod stop;
 mod live_guidance;
+mod plan_execute;
 mod turn_attempt;
 mod turn_submit;
 #[cfg(unix)]
@@ -423,14 +424,32 @@ pub(crate) async fn handle(
                     Ok(o) => o,
                     Err(r) => return Some(r),
                 };
-            match load_conversation_meta(routes, owner, &conv_id, false).await {
+            if let Err(detail) = parse_json_body(body, headers, false, false, Some(&["lang"])) {
+                return Some(v4_bad_request(method, &detail, path, request_id));
+            }
+            match super::conversations::get_document(routes, &conv_id, owner, 0, None).await {
                 Ok(None) => Some(v4_not_found(
                     method,
                     "Conversation not found",
                     path,
                     request_id,
                 )),
-                Ok(Some(_)) => None,
+                Ok(Some(mut document)) => {
+                    let Some(Value::Array(messages)) = document.remove("messages") else {
+                        return Some(v4_internal_error(
+                            method, "Conversation messages are malformed", path, request_id,
+                        ));
+                    };
+                    if messages.is_empty() {
+                        return Some(v4_bad_request(
+                            method, "Conversation has no messages", path, request_id,
+                        ));
+                    }
+                    let title = tofu_turn_lifecycle::search_title::fallback_title(&Value::Array(messages));
+                    Some(super::conversations::persist_title(
+                        routes, owner, &conv_id, method, path, headers, title, request_id,
+                    ).await)
+                }
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
@@ -519,9 +538,11 @@ pub(crate) async fn handle(
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
+        ConvExtRoute::PlanExecute { conv_id, turn_id } => Some(plan_execute::execute(
+            routes, method, path, headers, body, principal, request_id, request_started_at_ms, &conv_id, &turn_id,
+        ).await),
         ConvExtRoute::FileChangesUndo { conv_id, turn_id }
-        | ConvExtRoute::FileChangesRedo { conv_id, turn_id }
-        | ConvExtRoute::PlanExecute { conv_id, turn_id } => {
+        | ConvExtRoute::FileChangesRedo { conv_id, turn_id } => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
                 Ok(o) => o,
                 Err(r) => return Some(r),

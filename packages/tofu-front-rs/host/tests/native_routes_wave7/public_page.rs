@@ -1174,8 +1174,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "network":home_only, "workspace":"Resource downloads", "execute":true,
         })).await.unwrap();
         assert_eq!(preview["network"]["reason"], "paired_audience_missing");
-        assert_eq!(preview["network"]["review_request"], json!({"operation":"share_public_page",
-            "endpoint":home_only, "paired_nodes":true, "follow_delegated_providers":true}));
+        let audience_request = json!({"operation":"set_public_web_audience",
+            "endpoint":home_only, "scope":"page", "paired_nodes":true});
+        assert_eq!(preview["network"]["review_request"], audience_request);
         assert!(preview["execution"].get("run_command").is_none());
         let other_page = "https://home-only.example/assets";
         let another_shared_page = format!("{site}another.bin");
@@ -1196,6 +1197,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(routes[0]["reason"], "share_missing");
         assert_eq!(routes[1]["target"], home_only);
         assert_eq!(routes[1]["reason"], "paired_audience_missing");
+        assert_eq!(routes[1]["review_request"], audience_request);
         assert!(routes.iter().all(|route| route["review_request"]["paired_nodes"] == true));
         let refused = workspace_command(&directory.0, &dependencies, "touch unexpected-execution").await;
         let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused else {
@@ -1204,7 +1206,22 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *routes);
         assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
         assert!(!provider_root.join("unexpected-execution").exists());
+        let combined = json!({"operation":"approve_command_access",
+            "review_origin":{"conversation_id":"downloads","turn_id":"requirements","round":0},
+            "changes":[routes[0]["review_request"], routes[1]["review_request"]]});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, combined.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["changes"][1]["preview"]["intent"], audience_request);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, br#"{"follow_delegated_providers":true}"#).await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+        assert_eq!(receipt["data"]["revision"].as_i64(), draft["data"]["base_revision"].as_i64().map(|rev| rev + 1));
+        let plan = workspace_placement(&directory.0, dependencies).await.unwrap();
+        assert!(plan["execution"]["run_command"].is_object());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":home_only})).await;
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":other_page})).await;
         let mut plan_input = inputs.clone();
         plan_input["services"]["ANOTHER_URL"] = json!(another_shared_page);
         plan_input["execute"] = true.into();
@@ -1324,6 +1341,60 @@ async fn read_forwarded_web(loopback: std::net::SocketAddr, path: &str) -> (u16,
     let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
     connection.await.unwrap().unwrap();
     (status, bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn web_audience_review_reuses_an_offline_provider_and_fences_old_reviews() {
+    use super::resource_change_request;
+    use tofu_resource_fabric::{changes, registered::CONFIG_NAMESPACE, NodeId};
+
+    const REVIEWS: &str = "/api/v4/resources/changes";
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let mut admin = make_principal(1, "owner", &["admin"], false);
+    admin.tenant_id = None;
+    let home = NodeId::parse("home").unwrap();
+    let provider = NodeId::parse("offline").unwrap();
+    let url = "https://pages.example/";
+    let site = PublicWebShare::parse(url, PublicWebScope::Site).unwrap();
+    let page = PublicWebShare::parse(url, PublicWebScope::Page).unwrap();
+    let config = changes::share_public_web(Map::new(), &site, &home, [provider.clone()], false).unwrap();
+    let config = changes::share_public_web(config, &page, &home, [provider], false).unwrap();
+    let key = (CONFIG_NAMESPACE.into(), "1".into());
+    store.records.lock().unwrap().extend([
+        (key.clone(), (Value::Object(config.clone()), 1)),
+        (("desktop.node.v1".into(), "1:offline".into()), (json!({
+            "version":1, "owner":1, "nodeId":"offline", "name":"Offline", "credentialId":"offline-key", "state":"active",
+        }), 1)),
+    ]);
+    let request = |paired_nodes| json!({"operation":"set_public_web_audience", "scope":"site",
+        "endpoint":"https://pages.example/an/article", "paired_nodes":paired_nodes});
+    let (status, draft) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request(true)).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], url);
+    assert_eq!(draft["data"]["preview"]["intent"]["paired_nodes"], true);
+    assert_eq!(store.records.lock().unwrap()[&key].1, 1);
+    let (_, stale) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request(false)).await;
+    let confirm = |draft: &Value| format!("{REVIEWS}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm(&draft), &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+    let mut expected = Value::Object(config.clone());
+    expected["network_exports"][0].as_object_mut().unwrap().remove("allowed_consumers");
+    {
+        let records = store.records.lock().unwrap();
+        assert_eq!(records[&key].1, 2);
+        assert_eq!(records[&key].0["network_exports"], expected["network_exports"]);
+    }
+    let (_, receipt) = resource_change_request(&routes, Method::POST, &confirm(&stale), &admin, json!({})).await;
+    assert_eq!(receipt["data"]["state"], "revision_changed");
+    let (_, current) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request(false)).await;
+    let (_, receipt) = resource_change_request(&routes, Method::POST, &confirm(&current), &admin, json!({})).await;
+    assert_eq!(receipt["data"]["state"], "applied");
+    let records = store.records.lock().unwrap();
+    assert_eq!(records[&key].1, 3);
+    assert_eq!(records[&key].0["network_exports"], config["network_exports"]);
 }
 
 #[tokio::test]

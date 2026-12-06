@@ -232,6 +232,9 @@ pub(in crate::routes::devices) async fn create(
             DraftRequest::ApproveCommandAccess(_) | DraftRequest::ShareNamedService(_)
                 | DraftRequest::ExtendNamedServiceAccess(_)
                 | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. })
+                | DraftRequest::Exact(ChangeIntent::SetPublicWebAudience {
+                    scope: tofu_resource_fabric::network::public_page::PublicWebScope::Page, paired_nodes: true, ..
+                })
         ) {
             return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites.", path, request_id);
         }
@@ -607,6 +610,7 @@ pub(in crate::routes::devices) async fn confirm(
                 | ChangeIntent::ShareHttpService { .. }
                 | ChangeIntent::SharePublicPage { .. }
                 | ChangeIntent::SharePublicSite { .. }
+                | ChangeIntent::SetPublicWebAudience { .. }
                 | ChangeIntent::EnableWorkspaceExecution { .. } => match command_access::stage(
                     routes, owner, &tenant, existing, &record.intent, record.workspace_execution_review.as_ref(),
                 ).await {

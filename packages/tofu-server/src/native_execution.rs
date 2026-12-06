@@ -757,11 +757,24 @@ impl NativeExecution {
 
 impl TaskExecutionPort for NativeExecution {
     fn antigravity_turn_ready(&self) -> bool {
-        self.resident_control.as_ref().is_some_and(|path| {
-            ControlEndpoint::current_service_has_capability(
-                path, tofu_core_utils::antigravity::RESIDENT_CAPABILITY,
-            )
-        })
+        let (Some(path), Some((storage, _))) = (&self.resident_control, &self.compaction_storage) else {
+            return false;
+        };
+        let Some(endpoint) = ControlEndpoint::current_service_with_capability(
+            path,
+            tofu_core_utils::antigravity::RESIDENT_CAPABILITY,
+        ) else {
+            return false;
+        };
+        let Ok(health) = CommandControlClient::call(
+            &endpoint, "health", "", storage.owner_id(), json!({}), None,
+        ) else {
+            return false;
+        };
+        let (host, port) = storage.endpoint();
+        health["state"] == "ready"
+            && health["durableJobs"]["storageEndpoint"] == json!([host, port])
+            && health["durableJobs"]["storageTenantId"] == json!(storage.tenant_id())
     }
 
     fn run_local_paper_build(

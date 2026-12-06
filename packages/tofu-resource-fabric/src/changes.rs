@@ -138,6 +138,11 @@ pub enum ChangeIntent {
     RevokePublicSite {
         endpoint: String,
     },
+    SetPublicWebAudience {
+        endpoint: String,
+        scope: PublicWebScope,
+        paired_nodes: bool,
+    },
     ShareHttpService {
         service_id: ServiceId,
         endpoint: String,
@@ -509,6 +514,7 @@ impl ChangeIntent {
             | Self::RevokePublicPage { .. }
             | Self::SharePublicSite { .. }
             | Self::RevokePublicSite { .. }
+            | Self::SetPublicWebAudience { .. }
             | Self::ShareHttpService { .. }
             | Self::RevokeHttpService { .. }
             | Self::ShareTcpService { .. }
@@ -582,7 +588,11 @@ impl ChangeIntent {
             validate_named_service_id(service_id)?;
             return Ok(json!({"intent": self, "address": http_service::address(service_id)}));
         }
-        if let Some((scope, endpoint, _)) = self.public_web_request() {
+        let public_web = match self {
+            Self::SetPublicWebAudience { scope, endpoint, .. } => Some((*scope, endpoint.as_str())),
+            _ => self.public_web_request().map(|(scope, endpoint, _)| (scope, endpoint)),
+        };
+        if let Some((scope, endpoint)) = public_web {
             let share = parse_public_web_share(endpoint, scope)?;
             let mut intent = json!(self);
             intent["endpoint"] = json!(share.page().target());
@@ -736,6 +746,7 @@ impl ChangeIntent {
             | Self::RevokePublicPage { .. }
             | Self::SharePublicSite { .. }
             | Self::RevokePublicSite { .. }
+            | Self::SetPublicWebAudience { .. }
             | Self::ShareHttpService { .. }
             | Self::RevokeHttpService { .. }
             | Self::ShareTcpService { .. }
@@ -1100,11 +1111,55 @@ pub fn delegated_public_web(
     Ok(grants)
 }
 
+/// Edit the audience of an existing exact share while retaining its provider
+/// declarations and placement policy. Confirmation fences the config revision.
+pub fn set_public_web_audience(
+    mut config: Map<String, Value>,
+    share: &PublicWebShare,
+    home: &NodeId,
+    paired_nodes: bool,
+    now: f64,
+) -> Result<Map<String, Value>, String> {
+    let mut exports: Vec<NetworkServiceExport> = crate::registered::config_list(&config, "network_exports")?;
+    let mut delegated = delegated_public_web(&config)?;
+    let mut found = false;
+    let mut changed = false;
+    let home_only = [home.clone()].into();
+    for export in exports.iter_mut().filter(|export| {
+        share.matches_export(export)
+            && export.is_standing_export(home, now)
+            && export.data_policy.permits(DataClassification::Public, false)
+    }) {
+        if !export.allowed_consumers.is_empty() && export.allowed_consumers != home_only {
+            return Err("This web share has node-specific access. Review those grants individually.".into());
+        }
+        found = true;
+        if export.allowed_consumers.is_empty() != paired_nodes {
+            export.allowed_consumers = if paired_nodes { Default::default() } else { home_only.clone() };
+            changed = true;
+        }
+    }
+    if changed {
+        config.insert("network_exports".into(), json!(exports));
+    }
+    if let Some(grant) = delegated.iter_mut().find(|grant| grant.target == share.target()) {
+        found = true;
+        if grant.paired_nodes != paired_nodes {
+            grant.paired_nodes = paired_nodes;
+            config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(delegated));
+        }
+    }
+    if !found {
+        return Err("Approve this exact public page or site before changing its audience.".into());
+    }
+    Ok(config)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicWebApproval {
     Approved,
     Missing,
-    HomeOnly,
+    HomeOnly { exact_page: bool },
     Restricted,
 }
 
@@ -1124,6 +1179,8 @@ pub struct PublicWebReview {
     consumer: NodeId,
     reason: PublicWebReviewReason,
     paired_nodes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reuse_existing_page: bool,
 }
 
 impl PublicWebReview {
@@ -1134,7 +1191,12 @@ impl PublicWebReview {
             consumer: consumer.clone(),
             reason,
             paired_nodes: consumer != home,
+            reuse_existing_page: false,
         }
+    }
+
+    pub fn audience_for_existing_page(page: &PublicPage, home: &NodeId, consumer: &NodeId) -> Self {
+        Self { reuse_existing_page: true, ..Self::new(page, home, consumer, PublicWebReviewReason::PairedAudienceMissing) }
     }
 
     pub fn target(&self) -> &str { &self.target }
@@ -1144,15 +1206,22 @@ impl PublicWebReview {
     }
 
     pub fn advice(&self) -> Value {
+        let request = if self.reuse_existing_page {
+            ChangeIntent::SetPublicWebAudience {
+                endpoint: self.target.clone(), scope: PublicWebScope::Page, paired_nodes: true,
+            }
+        } else {
+            ChangeIntent::SharePublicPage {
+                endpoint: self.target.clone(), paired_nodes: self.paired_nodes, follow_delegated_providers: true,
+            }
+        };
         json!({
             "state": "approval_required",
             "reason": self.reason,
             "consumer": self.consumer,
             "target": self.target,
             "protocol": self.protocol,
-            "review_request": ChangeIntent::SharePublicPage {
-                endpoint: self.target.clone(), paired_nodes: self.paired_nodes, follow_delegated_providers: true,
-            },
+            "review_request": request,
             "next_action": "Use resource_change with review_request to open the owner review for this public webpage.",
         })
     }
@@ -1165,20 +1234,22 @@ pub fn public_web_approval(
 ) -> Result<PublicWebApproval, String> {
     let scopes: Vec<_> = public_web_shares(page).collect();
     let mut home_only = false;
+    let mut exact_page = false;
     for grant in delegated_public_web(config)? {
-        if scopes.iter().any(|scope| scope.target() == grant.target) {
+        if let Some(scope) = scopes.iter().find(|scope| scope.target() == grant.target) {
             if consumer == home || grant.paired_nodes {
                 return Ok(PublicWebApproval::Approved);
             }
             home_only = true;
+            exact_page |= scope.scope() == PublicWebScope::Page;
         }
     }
 
     let mut restricted = false;
     for export in crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")? {
-        if !scopes.iter().any(|scope| scope.matches_export(&export)) {
+        let Some(scope) = scopes.iter().find(|scope| scope.matches_export(&export)) else {
             continue;
-        }
+        };
         let permits = |node| {
             export.data_policy.allowed_environments.is_empty()
                 && export.data_policy.permits(DataClassification::Public, false)
@@ -1187,15 +1258,16 @@ pub fn public_web_approval(
         if permits(consumer) {
             return Ok(PublicWebApproval::Approved);
         }
-        if !export.allows_consumer(consumer) && permits(home) {
+        if export.allowed_consumers.len() == 1 && permits(home) {
             home_only = true;
+            exact_page |= scope.scope() == PublicWebScope::Page;
         } else {
             restricted = true;
         }
     }
 
     Ok(if restricted { PublicWebApproval::Restricted }
-        else if home_only { PublicWebApproval::HomeOnly }
+        else if home_only { PublicWebApproval::HomeOnly { exact_page } }
         else { PublicWebApproval::Missing })
 }
 
@@ -1595,6 +1667,31 @@ mod public_web_review_tests {
     use super::*;
 
     #[test]
+    fn editing_web_audience_keeps_the_exact_scope_and_original_provider_grants() {
+        let home = NodeId::parse("home").unwrap();
+        let fixed = NodeId::parse("offline-fixed").unwrap();
+        let peer = NodeId::parse("reader").unwrap();
+        let site = parse_public_web_share("https://pages.example/", PublicWebScope::Site).unwrap();
+        let root = parse_public_web_share("https://pages.example/", PublicWebScope::Page).unwrap();
+        let deep = PublicPage::parse("https://pages.example/docs").unwrap();
+        let config = share_public_web_following_delegation(Map::new(), &site, &home, [fixed.clone()], false).unwrap();
+        let config = share_public_web(config, &root, &home, [fixed], false).unwrap();
+        let expanded = set_public_web_audience(config.clone(), &site, &home, true, 1.0).unwrap();
+        assert_eq!(public_web_approval(&expanded, &home, &peer, &deep, 1.0).unwrap(), PublicWebApproval::Approved);
+        assert!(delegated_public_web(&expanded).unwrap()[0].paired_nodes);
+        let mut expected = config.clone();
+        expected.get_mut("network_exports").unwrap()[0].as_object_mut().unwrap().remove("allowed_consumers");
+        expected.get_mut(DELEGATED_PUBLIC_WEB_FIELD).unwrap()[0]["paired_nodes"] = true.into();
+        assert_eq!(expanded, expected);
+        assert_eq!(set_public_web_audience(expanded, &site, &home, false, 1.0).unwrap(), config);
+
+        let mut custom = config;
+        custom.get_mut("network_exports").unwrap()[0]["allowed_consumers"] = json!([home, peer]);
+        assert!(set_public_web_audience(custom, &site, &home, true, 1.0).unwrap_err().contains("node-specific"));
+        assert!(set_public_web_audience(Map::new(), &site, &home, true, 1.0).is_err());
+    }
+
+    #[test]
     fn changing_the_audience_removes_prior_provider_grants_at_that_scope() {
         let home = NodeId::parse("home").unwrap();
         let first = NodeId::parse("first-node").unwrap();
@@ -1637,8 +1734,17 @@ mod public_web_review_tests {
         let other = PublicPage::parse("https://pages.example:8080/docs").unwrap();
         let config = share_public_web_following_delegation(Map::new(), &site, &home, [], false).unwrap();
         assert_eq!(public_web_approval(&config, &home, &home, &page, 1.0).unwrap(), PublicWebApproval::Approved);
-        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::HomeOnly);
+        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::HomeOnly { exact_page: false });
         assert_eq!(public_web_approval(&config, &home, &home, &other, 1.0).unwrap(), PublicWebApproval::Missing);
+
+        let exact = PublicWebShare::for_request(page.clone(), PublicWebScope::Page).unwrap();
+        let mut exact_config = share_public_web(config, &exact, &home, [peer.clone()], false).unwrap();
+        assert_eq!(public_web_approval(&exact_config, &home, &peer, &page, 1.0).unwrap(),
+            PublicWebApproval::HomeOnly { exact_page: true });
+        assert_eq!(PublicWebReview::audience_for_existing_page(&page, &home, &peer).advice()["review_request"],
+            json!({"operation":"set_public_web_audience","endpoint":page.target(), "scope":"page", "paired_nodes":true}));
+        exact_config.get_mut("network_exports").unwrap()[0]["allowed_consumers"] = json!([home, "other-peer"]);
+        assert_eq!(public_web_approval(&exact_config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::Restricted);
 
         let mut config = share_public_web(Map::new(), &site, &home, [peer.clone()], true).unwrap();
         assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::Approved);

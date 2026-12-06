@@ -6,10 +6,11 @@
 //! domain circuit breaking, and pure-Rust readability extraction.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::future::{join_all, BoxFuture};
+use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::header::{
@@ -72,6 +73,45 @@ const MAX_REDIRECTS: usize = 10;
 const DEFAULT_CACHE_TTL_SECS: u64 = 600;
 const DEFAULT_CACHE_MAX_ENTRIES: usize = 200;
 const YAHOO_JAPAN_SEARCH_URL: &str = "https://search.yahoo.co.jp/search";
+/// An engine that failed within this window runs as a probe: it is still
+/// tried, but other engines do not wait for it once something has answered.
+const ENGINE_PROBE_COOLDOWN: Duration = Duration::from_secs(120);
+static ENGINE_HEALTH: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn engine_is_probe(name: &str) -> bool {
+    let health = ENGINE_HEALTH.get_or_init(|| Mutex::new(HashMap::new()));
+    health
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(name)
+        .is_some_and(|failed_at| failed_at.elapsed() < ENGINE_PROBE_COOLDOWN)
+}
+
+fn record_engine_success(name: &str) {
+    let health = ENGINE_HEALTH.get_or_init(|| Mutex::new(HashMap::new()));
+    health
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(name);
+}
+
+fn record_engine_failure(name: &str) {
+    let health = ENGINE_HEALTH.get_or_init(|| Mutex::new(HashMap::new()));
+    health
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(name.to_string(), Instant::now());
+}
+
+#[cfg(test)]
+fn reset_engine_health() {
+    if let Some(health) = ENGINE_HEALTH.get() {
+        health
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct EndpointOverrides {
@@ -2499,11 +2539,11 @@ impl SearchRuntime {
             })
             .flatten()
             .map(|index| engine_names.remove(index));
-        let general = join_all(engine_names.into_iter().map(run_engine));
-        let engine_outputs = if let Some(journal) = journal {
+        let (engine_outputs, deferred_probes) = if let Some(journal) = journal {
+            let general = join_all(engine_names.into_iter().map(run_engine));
             let exact = run_engine(journal);
             tokio::pin!(exact, general);
-            tokio::select! {
+            let outputs = tokio::select! {
                 biased;
                 result = &mut exact => {
                     if matches!(&result.1, Ok(Ok((rows, _))) if rows.iter().any(|row| {
@@ -2521,12 +2561,52 @@ impl SearchRuntime {
                     outputs.push(exact.await);
                     outputs
                 }
-            }
+            };
+            (outputs, Vec::new())
         } else {
-            general.await
+            let mut pending = FuturesUnordered::new();
+            let mut pending_probe: HashMap<usize, bool> = HashMap::new();
+            let mut names_by_id: HashMap<usize, String> = HashMap::new();
+            for (index, name) in engine_names.into_iter().enumerate() {
+                pending_probe.insert(index, engine_is_probe(&name));
+                names_by_id.insert(index, name.clone());
+                let future = run_engine(name);
+                pending.push(async move { (index, future.await) });
+            }
+            let mut outputs = Vec::new();
+            let mut deferred_probes = Vec::new();
+            let mut got_usable = false;
+            while let Some((index, (name, outcome))) = pending.next().await {
+                pending_probe.remove(&index);
+                names_by_id.remove(&index);
+                match &outcome {
+                    Ok(Ok((rows, _))) => {
+                        record_engine_success(&name);
+                        got_usable |= !rows.is_empty();
+                    }
+                    _ => record_engine_failure(&name),
+                }
+                outputs.push((name, outcome));
+                if got_usable && pending_probe.values().all(|probe| *probe) {
+                    for (index, probe) in &pending_probe {
+                        if *probe {
+                            if let Some(name) = names_by_id.get(index) {
+                                deferred_probes.push(name.clone());
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            (outputs, deferred_probes)
         };
 
         let mut diag = SearchDiagnostics::default();
+        for name in deferred_probes {
+            diag.engine_unavailable
+                .entry(name)
+                .or_insert_with(|| "recovery_pending".into());
+        }
         let mut acc = CandidateAccumulator::new(
             &req.query,
             plan.site_scopes.clone(),
@@ -3035,6 +3115,87 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    async fn spawn_delayed_http(
+        delay: Duration,
+        handler: impl Fn(String) -> String + Send + Sync + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        tokio::time::sleep(delay).await;
+                        let resp = h(req);
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    async fn failed_engine_becomes_a_probe_and_does_not_hold_the_wave() {
+        reset_engine_health();
+        let brave = spawn_delayed_http(Duration::from_millis(800), |_| {
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".into()
+        })
+        .await;
+        let searx = spawn_mock_http(|_| {
+            let body = r#"{"results":[{"title":"Rust async","url":"https://docs.rs/tokio","content":"Rust async runtime guide"}]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        })
+        .await;
+
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        config.searxng_url = Some(searx);
+        config.endpoints.brave_url = Some(brave);
+        config.search_deadline_secs = 5;
+        let runtime = SearchRuntime::new(config).unwrap();
+        let request = SearchRequest {
+            query: "rust async runtime".into(),
+            engines: vec!["Brave".into(), "SearXNG".into()],
+            fetch_pages: false,
+            ..SearchRequest::default()
+        };
+
+        let first_started = Instant::now();
+        let first = runtime.web_search(&request).await;
+        let first_elapsed = first_started.elapsed();
+        assert!(
+            first_elapsed >= Duration::from_millis(500),
+            "{first_elapsed:?}"
+        );
+        assert!(!first.results.is_empty());
+
+        let second_started = Instant::now();
+        let second = runtime.web_search(&request).await;
+        let second_elapsed = second_started.elapsed();
+        assert!(
+            second_elapsed < Duration::from_millis(600),
+            "probe wave waited {second_elapsed:?}"
+        );
+        assert!(!second.results.is_empty());
+        assert_eq!(
+            second.diagnostics.engine_unavailable.get("Brave"),
+            Some(&"recovery_pending".to_string())
+        );
+        reset_engine_health();
     }
 
     #[tokio::test]

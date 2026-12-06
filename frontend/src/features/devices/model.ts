@@ -547,6 +547,7 @@ type SingleResourceChangeIntent =
   | { operation: 'revoke_public_page'; endpoint: string }
   | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: boolean }
   | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_http_service'; service_id: string }
   | { operation: 'share_tcp_service'; service_id: string; endpoint: string; audience?: 'paired_nodes' | 'home_commands' | 'home_and_paired_nodes' }
@@ -580,7 +581,9 @@ export type DiscoveredResourceReview =
 export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
 
 export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
-  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }> | ServiceAccessReviewRequest;
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }>
+  | ServiceAccessReviewRequest
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page'; paired_nodes: true };
 
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';
@@ -599,7 +602,7 @@ interface CommandAccessPreviewItem {
     node_name?: string;
     intent: Extract<SingleResourceChangeIntent, {
       operation: 'enable_workspace_execution' | 'share_public_page' | 'share_http_service'
-        | 'share_tcp_service' | 'extend_named_service_access';
+        | 'share_tcp_service' | 'extend_named_service_access' | 'set_public_web_audience';
     }>;
   };
   workspace_execution_review?: WorkspaceExecutionReview;

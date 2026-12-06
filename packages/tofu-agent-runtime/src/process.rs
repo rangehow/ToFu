@@ -175,6 +175,7 @@ pub struct JsonLineProcess {
     closed: Arc<AtomicBool>,
     approvals: Arc<ApprovalBroker>,
     reader: Option<JoinHandle<()>>,
+    streaming_writer: Mutex<Option<JoinHandle<()>>>,
     jsonrpc: Option<String>,
 }
 
@@ -255,6 +256,7 @@ impl JsonLineProcess {
             closed,
             approvals,
             reader: Some(reader),
+            streaming_writer: Mutex::new(None),
             jsonrpc: version,
         })
     }
@@ -355,9 +357,14 @@ impl JsonLineProcess {
             if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                 return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
             }
-            self.write_message(serde_json::json!({
+            let frame = serde_json::json!({
                 "id": id, "method": method, "params": params
-            }))?;
+            });
+            if let Some(deadline) = deadline {
+                self.start_bounded_stream_write(id, frame, deadline)?;
+            } else {
+                self.write_message(frame)?;
+            }
             loop {
                 match self.next_message_with_deadline(deadline)? {
                     Incoming::Response {
@@ -379,6 +386,50 @@ impl JsonLineProcess {
             *streaming = None;
         }
         result
+    }
+
+    fn start_bounded_stream_write(
+        &self,
+        id: u64,
+        frame: Value,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        let mut slot = self
+            .streaming_writer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.as_ref().is_some_and(|writer| !writer.is_finished()) {
+            return Err(RuntimeError::unavailable("agent_cli_input_busy"));
+        }
+        if let Some(previous) = slot.take() {
+            let _ = previous.join();
+        }
+        // A CLI can stop reading without closing stdin. Keep the caller in
+        // the deadline/cancellation-aware receive loop even while stdin is full.
+        let stdin = Arc::clone(&self.stdin);
+        let closed = Arc::clone(&self.closed);
+        let cancelled = Arc::clone(&self.lifetime_cancelled);
+        let version = self.jsonrpc.clone();
+        let events = self.cancel_tx.clone();
+        let writer = std::thread::Builder::new()
+            .name("tofu-agent-runtime-writer".into())
+            .spawn(move || {
+                if closed.load(Ordering::SeqCst)
+                    || cancelled.load(Ordering::SeqCst)
+                    || Instant::now() >= deadline
+                {
+                    return;
+                }
+                if let Err(error) = write_message(&stdin, version.as_deref(), frame) {
+                    let _ = events.try_send(Incoming::Response {
+                        id,
+                        result: Err(error),
+                    });
+                }
+            })
+            .map_err(|_| RuntimeError::unavailable("agent_cli_writer_failed"))?;
+        *slot = Some(writer);
+        Ok(())
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
@@ -439,6 +490,14 @@ impl JsonLineProcess {
         self.approvals.cancel_all();
         if let Some(mut child) = self.child.take() {
             terminate_group(&mut child);
+        }
+        if let Some(writer) = self
+            .streaming_writer
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = writer.join();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -679,7 +738,49 @@ fn read_bounded_line(
     Ok(Some(line))
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminate_group(child: &mut Child) {
+    let pid = child.id();
+    // Keep the leader unreaped until the last group signal so the OS cannot
+    // recycle the process group identity while descendants still own the pipes.
+    if child_exited_without_reaping(pid)
+        .is_err_and(|error| error.raw_os_error() == Some(libc::ECHILD))
+    {
+        return;
+    }
+    // SAFETY: the caller exclusively owns the child and its unreaped PID.
+    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
+        match child_exited_without_reaping(pid) {
+            Ok(true) => break,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
+            _ => std::thread::sleep(TERMINATE_POLL),
+        }
+    }
+    // SAFETY: the leader's PID is still reserved by the owned Child.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: waitid writes into initialized storage and WNOWAIT retains the exit record.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.si_signo != 0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn terminate_group(child: &mut Child) {
     let pid = child.id() as i32;
     unsafe {

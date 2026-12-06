@@ -28,7 +28,7 @@ impl DraftRequest {
                     Some("enable_workspace_execution" | "share_public_page" | "share_public_page_from_site" | "share_named_service" | "extend_named_service_access") => {
                         Self::parse(change, invalid_exact)
                     }
-                    Some("set_public_web_audience") if change["scope"] == "page" && change["paired_nodes"] == true => {
+                    Some("set_public_web_audience") if change["paired_nodes"] == true => {
                         Self::parse(change, invalid_exact)
                     }
                     _ => Err("Only command access prerequisites can be grouped.".into()),

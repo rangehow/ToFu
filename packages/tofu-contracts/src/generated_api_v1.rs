@@ -11115,6 +11115,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/resources/network-route"),
+        rule: "/api/v4/resources/network-route",
+        operation_id: Some("resource_network_route_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get_network_route",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/resources/observations"),
         rule: "/api/v4/resources/observations",
         operation_id: Some("resource_observations_get"),
@@ -43307,6 +43323,111 @@ pub type ResourceObservationsGetResponseN404 = Problem;
 
 /// `503` JSON response of `GET /api/v4/resources/observations`.
 pub type ResourceObservationsGetResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/network-route`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceNetworkRouteGetParams {
+    #[serde(rename = "network")]
+    pub network: String,
+    #[serde(rename = "workspace", default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/resources/network-route`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceNetworkRouteGetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourceNetworkRouteGetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceNetworkRouteGetResponseN200Data {
+    #[serde(rename = "evidence")]
+    pub evidence: ResourceNetworkRouteGetResponseN200DataEvidence,
+    #[serde(rename = "network")]
+    pub network: ResourceNetworkRouteGetResponseN200DataNetwork,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceNetworkRouteGetResponseN200DataEvidence {
+    #[serde(rename = "authorized_resource_placement")]
+    AuthorizedResourcePlacement,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceNetworkRouteGetResponseN200DataNetwork {
+    #[serde(rename = "consumer")]
+    pub consumer: String,
+    #[serde(rename = "target")]
+    pub target: String,
+    #[serde(rename = "provider", default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(rename = "mode", default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ResourceNetworkRouteGetResponseN200DataNetworkMode>,
+    #[serde(rename = "protocol", default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(rename = "state", default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ResourceNetworkRouteGetResponseN200DataNetworkState>,
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(
+        rename = "review_request",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_request: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(
+        rename = "offer_choices",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub offer_choices: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceNetworkRouteGetResponseN200DataNetworkMode {
+    #[serde(rename = "service_relay")]
+    ServiceRelay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceNetworkRouteGetResponseN200DataNetworkState {
+    #[serde(rename = "approval_required")]
+    ApprovalRequired,
+}
+
+/// `400` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN409 = Problem;
+
+/// `501` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN501 = Problem;
+
+/// `503` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/resources/colab`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

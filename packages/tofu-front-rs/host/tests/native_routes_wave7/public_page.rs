@@ -763,6 +763,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }).unwrap().with_auth(Arc::new(AuthGate::with_policy(
         Arc::new(TestValidator { tokens: HashMap::from([
             ("owner-token".into(), principal("owner", &["admin"])),
+            ("route-viewer-token".into(), principal("route-viewer", &["capabilities"])),
             ("file-provider-token".into(), principal("provider-key", &["agents:bridge"])),
             ("file-consumer-token".into(), principal("consumer-key", &["agents:bridge"])),
             ("file-replacement-token".into(), principal("replacement-key", &["agents:bridge"])),
@@ -866,6 +867,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let unavailable = workspace_placement(&directory.0, query).await.unwrap_err();
         assert_eq!(unavailable.code, "network_unavailable");
         assert!(unavailable.message.contains("approved"));
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", public_file).finish();
+        let route = format!("/api/v4/resources/network-route?{query}");
+        let (status, _, failure) = send_raw(address, "GET", &route, &admin, b"").await;
+        assert_eq!(status, 409, "{failure}");
+        assert!(failure["detail"].as_str().unwrap_or_default().contains("approved"));
+
         assert_eq!(heads.load(Ordering::SeqCst), 0);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":public_file})).await;
@@ -900,6 +908,19 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "operation":"share_named_service","service_id":url,"offer_digest":offer_digest
         }));
         assert!(!network.to_string().contains(service.endpoint()));
+        let route_query = format!("/api/v4/resources/network-route?{}", url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", &url).finish());
+        let (status, _, response) = send_raw(address, "GET", &route_query, &admin, b"").await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["data"]["network"], *network);
+        assert_eq!(response["data"]["evidence"], "authorized_resource_placement");
+        let (status, _, viewer) = send_raw(address, "GET", &route_query,
+            &[("Authorization", "Bearer route-viewer-token")], b"").await;
+        assert_eq!(status, 200, "{viewer}");
+        assert_eq!(viewer["data"]["network"]["state"], "approval_required");
+        assert!(viewer["data"]["network"].get("review_request").is_none());
+        assert_eq!(send_raw(address, "GET", &route_query, &[], b"").await.0, 401);
+        assert_eq!(send_raw(address, "GET", &format!("{route_query}&network=extra"), &admin, b"").await.0, 400);
         let home_data = directory.0.clone();
         let service_address = url.clone();
         let admission = tokio::task::spawn_blocking(move || {
@@ -1098,6 +1119,16 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"file-replacement",
             "provider":"file-replacement", "target":url, "protocol":"http"}));
         assert!(!advice.to_string().contains(&proxy_url));
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", &url)
+            .append_pair("workspace", "Replacement downloads")
+            .finish();
+        let request = format!("/api/v4/resources/network-route?{query}");
+        let (status, headers, checked) = send_raw(address, "GET", &request, &admin, b"").await;
+        assert_eq!(status, 200, "{checked}");
+        assert_eq!(checked["data"]["network"], advice["network"]);
+        assert_eq!(headers.get("cache-control").map(String::as_str), Some("no-store"));
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
         fixture_change(address, &admin, json!({
             "operation":"share_named_service", "service_id":scoped_address

@@ -23,6 +23,7 @@ import { renderTopology } from './topology';
 import {
   renderResourceCatalog, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
 } from './resource_catalog';
+import { openResourceRouteCheck, type OpenResourceRouteCheck } from './resource_network_route';
 import { openResourceObservations, type OpenResourceObservations } from './resource_observations';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
@@ -160,6 +161,9 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     (target ?? search ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
   };
 
+  let closeRouteCheck: (() => void) | undefined;
+  const loadNetworkRoute = store.client.resourceNetworkRoute;
+
   let closeObservations: (() => void) | undefined;
   const loadObservations = store.client.resourceObservations;
   const observe: OpenResourceObservations | undefined = loadObservations && ((scope, focusKey) => {
@@ -221,8 +225,23 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview
         ? (request: ResourceCatalogReview, key: string) => void prepareReview(request, key)
         : undefined;
+      const checkRoute: OpenResourceRouteCheck | undefined = loadNetworkRoute && ((resource, focusKey) => {
+        if (!resource.address) return;
+        closeRouteCheck?.();
+        const close = openResourceRouteCheck(
+          loadNetworkRoute, center, { ...resource, address: resource.address },
+          () => {
+            if (closeRouteCheck !== close) return;
+            closeRouteCheck = undefined;
+            if (!disposed) focus(focusKey);
+          },
+          review ? request => { if (!disposed) review(request, focusKey); } : undefined,
+          resource => { if (!disposed) ask(resource); },
+        );
+        closeRouteCheck = close;
+      });
       page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
-        renderResourceCatalog(center, catalogState, ask, review, observe), connections, advanced);
+        renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute), connections, advanced);
       if (focusKey) {
         focus(focusKey);
         const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
@@ -564,6 +583,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     focus,
     dispose() {
       disposed = true;
+      closeRouteCheck?.();
       closeObservations?.();
       closeFilter?.();
       unsubscribe();

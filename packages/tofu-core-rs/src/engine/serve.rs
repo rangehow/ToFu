@@ -114,6 +114,8 @@ mod trading_replay;
 mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
+#[cfg(unix)]
+pub use attachment_input::load_claimed_knowledge_image;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -2190,7 +2192,7 @@ fn build_provider_with_context_window(
         if let [route] = resolved_list.as_slice() {
             if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
                 let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
-                context.scheduled_quote = route.scheduled_summary_context(output).and_then(|window| {
+                context.scheduled_quote = route.local_zero_price_context(output).and_then(|window| {
                     let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
                     budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
                     let ceiling = super::compaction::AdmissionBudget::resolve(window, output).hard_ceiling;

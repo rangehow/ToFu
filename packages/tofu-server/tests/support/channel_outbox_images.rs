@@ -34,6 +34,7 @@ const ANIMATED: [(&str, &str, &str); 3] = [
     ),
 ];
 const JPEG: &[u8] = include_bytes!("../fixtures/channel-baseline.jpg");
+const ANIMATED_GIF: &[u8] = include_bytes!("../fixtures/channel-animated.gif");
 
 fn jpeg_images() -> [(&'static str, &'static [u8]); 4] {
     [
@@ -48,6 +49,33 @@ fn jpeg_images() -> [(&'static str, &'static [u8]); 4] {
         ),
         ("channel-jpeg-without-end", &JPEG[..JPEG.len() - 2]),
     ]
+}
+
+fn gif_images() -> [(&'static str, &'static [u8]); 4] {
+    [
+        (
+            "channel-still-gif",
+            include_bytes!("../fixtures/channel-still.gif"),
+        ),
+        ("channel-animated-gif", ANIMATED_GIF),
+        // The first frame and file trailer remain valid, but the second LZW stream has no end code.
+        (
+            "channel-gif-with-invalid-second-frame",
+            include_bytes!("../fixtures/channel-bad-late-frame.gif"),
+        ),
+        (
+            "channel-gif-without-trailer",
+            &ANIMATED_GIF[..ANIMATED_GIF.len() - 1],
+        ),
+    ]
+}
+
+fn encoded_attachment(artifact: &str, bytes: &[u8], name: &str, mime: &str) -> Value {
+    json!({
+        "name":name,"type":mime,"size":bytes.len(),"kind":"image",
+        "sha256":format!("{:x}", Sha256::digest(bytes)),
+        "source":{"artifact":artifact,"store":"asset","conversationId":CONVERSATION}
+    })
 }
 
 #[test]
@@ -112,15 +140,24 @@ fn outbox(owner: u64, id: &str) -> Value {
         attachments.push(record);
     }
     for (artifact, bytes) in jpeg_images() {
-        attachments.push(json!({
-            "name":"response.jpg","type":"image/jpeg","size":bytes.len(),"kind":"image",
-            "sha256":format!("{:x}", Sha256::digest(bytes)),
-            "source":{"artifact":artifact,"store":"asset","conversationId":CONVERSATION}
-        }));
+        attachments.push(encoded_attachment(
+            artifact,
+            bytes,
+            "response.jpg",
+            "image/jpeg",
+        ));
     }
     let mut mismatched_type = original;
     mismatched_type["type"] = json!("image/jpeg");
     attachments.push(mismatched_type);
+    for (artifact, bytes) in gif_images() {
+        attachments.push(encoded_attachment(
+            artifact,
+            bytes,
+            "response.gif",
+            "image/gif",
+        ));
+    }
     json!({"namespace":"channels.v1","user_id":owner,"key":format!("u{owner}/outbox/{id}"),
         "expected_version":0,"value":{"id":id,"attachments":attachments}})
 }
@@ -156,7 +193,16 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
             2,
         )
     });
-    for (artifact, data, sha256, mime, dimension) in png.chain(jpeg) {
+    let gif = gif_images().into_iter().map(|(artifact, bytes)| {
+        (
+            artifact,
+            bytes.to_vec(),
+            format!("{:x}", Sha256::digest(bytes)),
+            "image/gif",
+            2,
+        )
+    });
+    for (artifact, data, sha256, mime, dimension) in png.chain(jpeg).chain(gif) {
         let result = seed(
             "artifact.create",
             json!({
@@ -226,6 +272,28 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         .contains(&format!("content-length: {}", JPEG.len())));
     assert_eq!(jpeg_head.split_once("\r\n\r\n").unwrap().1, "");
     for index in [10, 11] {
+        let invalid = json_response(&get(server.address, &attachment(OUTBOX, index)), 409);
+        assert_eq!(invalid["code"], "attachment_not_found");
+    }
+
+    for (offset, (_, bytes)) in gif_images()[..2].iter().enumerate() {
+        verify_image_bytes(
+            server.address,
+            &attachment(OUTBOX, 12 + offset),
+            "image/gif",
+            bytes,
+        );
+    }
+    let gif_head = request(server.address, "HEAD", &attachment(OUTBOX, 13));
+    assert!(gif_head.starts_with("HTTP/1.1 200 "), "{gif_head}");
+    assert!(gif_head
+        .to_ascii_lowercase()
+        .contains("content-type: image/gif"));
+    assert!(gif_head
+        .to_ascii_lowercase()
+        .contains(&format!("content-length: {}", ANIMATED_GIF.len())));
+    assert_eq!(gif_head.split_once("\r\n\r\n").unwrap().1, "");
+    for index in [14, 15] {
         let invalid = json_response(&get(server.address, &attachment(OUTBOX, index)), 409);
         assert_eq!(invalid["code"], "attachment_not_found");
     }

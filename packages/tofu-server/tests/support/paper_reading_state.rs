@@ -198,4 +198,14 @@ fn verify(sqlite: bool) {
     let after = json_response(&open(BEARER), 200);
     assert_eq!(after["data"]["document"]["reading_revision"], 2);
     assert_eq!(after["data"]["document"]["reading"], newer["state"]);
+    let persisted = client
+        .query(
+            "paper.document.get",
+            json!({"user_id":1,"document_id":document_id}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(persisted["reading_revision"], 2);
+    assert_eq!(persisted["reading"], newer["state"]);
 }

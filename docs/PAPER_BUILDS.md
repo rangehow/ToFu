@@ -261,6 +261,11 @@ DTOs. Local paths are relative to an exact owned `project_root`; Overleaf
 descriptors carry project/server identity and an optional configured main file.
 The current descriptor is always `paperDocument`, regardless of execution target.
 
+The native local scan admits the conversation's authorized roots when its
+MCP setting is enabled, disabled, or unset. It returns the same explicit
+selection or singleton candidate in all three cases. Discovery reads no MCP
+credentials and starts no remote calls for local results.
+
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,
 vendor and output trees are excluded. Symlinks are refused; special inputs

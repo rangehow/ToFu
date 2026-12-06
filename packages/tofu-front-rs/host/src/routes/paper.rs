@@ -5151,12 +5151,6 @@ async fn handle_document_discover(
         }
     };
 
-    // Only serve natively when MCP is explicitly disabled for this conversation,
-    // guaranteeing zero discrepancy with live MCP bridge Overleaf discovery.
-    if settings.get("mcpEnabled") != Some(&Value::Bool(false)) {
-        return None;
-    }
-
     let settings_for_scan = settings.clone();
     let req_root_clone = req_root.clone();
     let req_path_clone = req_path.clone();

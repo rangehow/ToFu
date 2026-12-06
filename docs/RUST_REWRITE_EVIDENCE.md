@@ -130,6 +130,18 @@ Chromium and loopback SSH tests provided six additional passing opt-ins.
 The remaining two ignored entries are the small- and large-stack subprocess
 fixtures exercised by the passing stack-overflow test.
 
+The workspace test run on `553782470` passed 989 cases with zero failures and
+eight ignored entries. All 58 Rust lockfiles passed offline validation. Three
+installed vendor CLI probes, the Chromium glyph probe, and two pinned loopback
+SSH tests passed when run separately from the same build. The stack-overflow
+parent passed and exercised the remaining two subprocess fixtures.
+
+The Kimi plan-key Settings release was tested from `3199ee501`, which was
+published as `553782470`. The frontend passed 3,451 unit tests, the generated
+runtime, locale and API parity checks, type checking, and the production
+bundle canary. The application entry compressed to 607.7 KiB within its
+628 KiB budget.
+
 The frontend gate on `4babc4c2` passed the runtime and contract checks, type
 checking, the Vite build and the browser bundle canary. The build generated
 248 assets and the main entry compressed to 604.5 KiB within the 628 KiB budget.

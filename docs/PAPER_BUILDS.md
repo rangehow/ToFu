@@ -287,8 +287,13 @@ when its registered document and all three retained capability fingerprints
 match the cached MCP catalog of the same owner and tenant. The catalog read
 does not start or relist a server. If a role or its schemas change, the saved
 selection is reported stale and the grant remains stored. The browser can
-open a recovered document through its owned identity. Creating or switching
-Overleaf selections and running Overleaf builds remain separate capabilities.
+open a recovered document through its owned identity. The document chooser
+also lists other registered Overleaf sources with matching cached capability
+fingerprints. An explicit choice revalidates the retained grant during the
+conversation settings compare-and-set and confirms the persisted selection.
+Overleaf discovery and selection make no tool calls and register no documents.
+Adding a new Overleaf grant and running Overleaf builds remain separate
+capabilities.
 
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,

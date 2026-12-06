@@ -575,6 +575,8 @@ type SingleResourceChangeIntent =
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
       native?: { node_id: string; root_id: string; filesystem_id: string } }
+  | { operation: 'set_workspace_requirements'; workspace: string;
+      workspace_requirements: { runtimes?: string[]; services?: Record<string, string> } }
   | { operation: 'enable_workspace_execution'; workspace: string; alias?: string }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }

@@ -146,6 +146,7 @@ fn acceptance_01_ssh_node_without_model_credentials() {
                 primary: true,
             }],
             default_policy: PlacementMode::WorkspaceAffinity,
+            requirements: Default::default(),
         }],
         services: Vec::new(),
         manifests: Vec::new(),

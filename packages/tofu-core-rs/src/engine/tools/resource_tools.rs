@@ -429,7 +429,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use extend_named_service_access with the review_request from placement or command admission to add one paired node to an existing service. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. When a command or placement result already shows several approvals, use its combined owner review. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use set_workspace_requirements with workspace and workspace_requirements only when the owner asks to remember toolchains or service bindings for future placement. An empty workspace_requirements object clears them. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use extend_named_service_access with the review_request from placement or command admission to add one paired node to an existing service. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. When a command or placement result already shows several approvals, use its combined owner review. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -929,6 +929,7 @@ fn change_schema() -> Value {
     let operations = [
         "register_ssh",
         "register_workspace",
+        "set_workspace_requirements",
         "enable_workspace_execution",
         "register_service",
         "share_public_page",
@@ -956,7 +957,7 @@ fn change_schema() -> Value {
         "type": "object",
         "properties": {
             "operation": {"type": "string", "enum": operations},
-            "workspace":{"type":"string","description":"For enable_workspace_execution, supply the registered writable workspace name, ID, or tofu://workspace binding URI. This follows the current binding without requiring a host or path."},
+            "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address for set_workspace_requirements or enable_workspace_execution."},
             "paired_workspace":{
                 "type":"object",
                 "description":"Register a directory advertised by a paired node. Use this or the explicit registration fields.",
@@ -1033,6 +1034,7 @@ fn change_schema() -> Value {
         "additionalProperties": false
     });
     let properties = &mut schema["properties"];
+    properties["workspace_requirements"] = tofu_resource_fabric::workspace::WorkspaceRequirements::schema();
     properties["follow_delegated_providers"] = json!({
         "type": "boolean",
         "description": "For share_public_page_from_site, copy this field from the placement review request when present. The page inherits the existing site provider policy."
@@ -1264,6 +1266,9 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     };
     let empty_config = serde_json::Map::new();
     let config = config["value"].as_object().unwrap_or(&empty_config);
+    if let Err(message) = intent.validate_workspace_requirements_change(config) {
+        return draft_error(&message);
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
     let execution_review = match &workspace_move_review {
         Some(review) => review.destination_execution_review(config, now),

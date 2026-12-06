@@ -553,6 +553,12 @@ Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_at
 
 ## Daily Optimizer proposal history
 
+Settings saves the Daily Optimizer switch in `config/features.json`. Feature
+discovery and optimizer write routes resolve the same setting on each request.
+`TOFU_OPTIMIZER_ENABLED` and the historical `OPTIMIZER_ENABLED` are deployment
+overrides. A saved value in `config/features.json` takes precedence over the
+legacy Rust setting in `config/config.json`.
+
 Settings reads saved proposals through `GET /api/v4/optimizer/proposals` and
 `GET /api/v4/optimizer/proposals/{id}` on SQLite and TofuDB. The list keeps the
 status filter and limit. Details include the latest saved action receipt, when

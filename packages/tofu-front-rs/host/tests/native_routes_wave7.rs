@@ -2920,7 +2920,7 @@ async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_an
         >> {
             Box::pin(async move {
                 assert_eq!(request.owner, 1);
-                assert_eq!(request.wire_model, "local-model-wire");
+                assert_eq!(request.wire_models, &["local-model-wire"]);
                 assert!(request.bearer.is_none());
                 self.urls.lock().unwrap().push(request.url.into());
                 Ok(self.ready.load(Ordering::SeqCst))

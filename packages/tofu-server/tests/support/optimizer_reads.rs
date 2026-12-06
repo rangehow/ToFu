@@ -43,7 +43,8 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFU_PROCESS_ROLE", "api")
-            .env_remove("TOFU_OPTIMIZER_ENABLED");
+            .env_remove("TOFU_OPTIMIZER_ENABLED")
+            .env_remove("OPTIMIZER_ENABLED");
     });
     assert_statuses(&server);
     seed_unconfirmed_actions(seed);
@@ -164,7 +165,8 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFU_PROCESS_ROLE", "api")
-            .env_remove("TOFU_OPTIMIZER_ENABLED");
+            .env_remove("TOFU_OPTIMIZER_ENABLED")
+            .env_remove("OPTIMIZER_ENABLED");
     });
     assert_statuses(&server);
     seed_unconfirmed_actions(|op, data, receipt| {
@@ -419,13 +421,42 @@ fn assert_run_now_admission(server: &RunningServer) {
         assert_eq!(result["code"], "optimizer_model_unavailable");
         assert!(result["data"].is_null(), "{result}");
     }
+    let set_enabled = |enabled| {
+        let saved = json_response(
+            &request_with_body(
+                server.address,
+                "POST",
+                "/api/v4/features",
+                Some(OWNER_TOKEN),
+                &json!({"optimizer_enabled":enabled}).to_string(),
+            ),
+            200,
+        );
+        assert_eq!(saved["data"]["saved"]["optimizer_enabled"], enabled);
+        let flags = json_response(
+            &request_with_token(server.address, "GET", "/api/v4/features", Some(OWNER_TOKEN)),
+            200,
+        );
+        assert_eq!(flags["data"]["optimizer_enabled"], enabled);
+    };
+    set_enabled(false);
+    let disabled = json_response(&post(Some(OWNER_TOKEN), json!({})), 403);
+    assert!(disabled["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Daily Optimizer is disabled"));
+
     let config_dir = server.data_dir.join("config");
-    std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.json"),
         r#"{"optimizer_enabled":false}"#,
     )
     .unwrap();
+    set_enabled(true);
+    let enabled = json_response(&post(Some(OWNER_TOKEN), json!({})), 503);
+    assert_eq!(enabled["code"], "optimizer_model_unavailable");
+
+    std::fs::remove_file(config_dir.join("features.json")).unwrap();
     let disabled = json_response(&post(Some(OWNER_TOKEN), json!({})), 403);
     assert!(disabled["detail"]
         .as_str()

@@ -50,6 +50,37 @@ impl<'a> ScopedFilesystem<'a> {
         })
     }
 
+    /// Read one complete binary snapshot under the caller's file-format limit.
+    pub fn capture_binary_file(
+        &self,
+        relative: &str,
+        max_bytes: usize,
+    ) -> io::Result<(Vec<u8>, String)> {
+        self.with_read_file(relative, |file| {
+            let length = usize::try_from(file.metadata()?.len())
+                .map_err(|_| invalid("The scoped file is too large"))?;
+            if !(1..=max_bytes).contains(&length) {
+                return Err(invalid("The scoped file is empty or too large"));
+            }
+            let mut content = Vec::with_capacity(length);
+            let (sha256, bytes) = stream_digest(
+                file,
+                || Ok(()),
+                |chunk| {
+                    if chunk.len() > length.saturating_sub(content.len()) {
+                        return Err(invalid("The scoped file changed during its read"));
+                    }
+                    content.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )?;
+            if bytes != length as u64 {
+                return Err(invalid("The scoped file changed during its read"));
+            }
+            Ok((content, sha256))
+        })
+    }
+
     /// Verify a sealed file version against the original physical workspace.
     pub fn digest_file(
         &self,
@@ -368,6 +399,26 @@ mod tests {
         assert!(replacement
             .digest_file("result.txt", identity, || Ok(()))
             .is_err());
+    }
+
+    #[test]
+    fn binary_snapshot_captures_all_bytes_within_the_callers_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let name = "result.bin";
+        let content = b"\x00\xff\x01";
+        fs::write(root.join(name), content).unwrap();
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Read("result.bin") => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        };
+        let scope = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let (bytes, digest) = scope.capture_binary_file(name, content.len()).unwrap();
+        assert_eq!(&bytes, content);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(content)));
+        assert!(scope.capture_binary_file(name, content.len() - 1).is_err());
+        fs::write(root.join(name), []).unwrap();
+        assert!(scope.capture_binary_file(name, content.len()).is_err());
     }
 
     #[test]

@@ -947,7 +947,7 @@ fn tofudb_runs_the_real_managed_replay_under_its_live_claim() {
 fn managed_cancellation_retains_the_accepted_day_and_closes_the_next_step() {
     use std::cell::Cell;
     use tofu_trading::scenario::{run_controlled, ScenarioEvent};
-    use tofu_trading::session::{read_replay_day, read_replay_status};
+    use tofu_trading::session::{cancel_replay, read_replay_day, read_replay_status};
 
     let root = tempfile::tempdir().unwrap();
     sqlite(root.path(), |port| {
@@ -966,20 +966,28 @@ fn managed_cancellation_retains_the_accepted_day_and_closes_the_next_step() {
         }))
         .unwrap();
         let first = Cell::new(false);
+        let terminal = Cell::new(0);
         let status = run_controlled(
             &scenario,
             open,
             || Ok(!first.get()),
             |event| {
-                if let ScenarioEvent::Day { receipt, .. } = event {
-                    assert_eq!(receipt.date, date(5));
-                    first.set(true);
+                match event {
+                    ScenarioEvent::Day { receipt, .. } => {
+                        assert_eq!(receipt.date, date(5));
+                        first.set(true);
+                    }
+                    ScenarioEvent::Run { status, .. } => {
+                        assert_eq!(status, Status::Cancelled);
+                        terminal.set(terminal.get() + 1);
+                    }
                 }
                 Ok(())
             },
         )
         .unwrap();
         assert_eq!(status, Status::Cancelled);
+        assert_eq!(terminal.get(), 1);
         let repository = open().unwrap();
         assert_eq!(
             read_replay_status(&repository, run_id).unwrap(),
@@ -1010,5 +1018,37 @@ fn managed_cancellation_retains_the_accepted_day_and_closes_the_next_step() {
             .unwrap(),
             Status::Cancelled
         );
+
+        let other_id = Uuid::from_u128(312);
+        let mut other_scenario: Value = serde_json::from_slice(&scenario).unwrap();
+        other_scenario["run_id"] = json!(other_id.to_string());
+        let mut events = Vec::new();
+        let status = run_controlled(
+            &serde_json::to_vec(&other_scenario).unwrap(),
+            open,
+            || Ok(true),
+            |event| {
+                match event {
+                    ScenarioEvent::Day { receipt, .. } => {
+                        events.push(format!("accepted {}", receipt.date));
+                        assert_eq!(
+                            cancel_replay(&repository, other_id).unwrap(),
+                            Some(Status::Cancelled)
+                        );
+                    }
+                    ScenarioEvent::Run { status, .. } => {
+                        assert_eq!(status, Status::Cancelled);
+                        events.push("cancelled".into());
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(status, Status::Cancelled);
+        assert_eq!(events, ["accepted 2024-01-05", "cancelled"]);
+        assert!(read_replay_day(&repository, other_id, date(8))
+            .unwrap()
+            .is_none());
     });
 }

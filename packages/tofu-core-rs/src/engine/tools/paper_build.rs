@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tofu_contracts::paper_build_viewer;
+use tofu_paper::error::PaperError;
 use tofu_paper::overleaf_build::OverleafMcp;
 use tofu_paper::paper_build::{
     read_paper_build_diagnostics, run_overleaf_paper_build, OverleafPaperBuildRequest,
@@ -50,10 +52,17 @@ impl OverleafMcp for HostMcp<'_> {
 
 struct StorageStore<'a> {
     client: &'a StorageV2Client,
+    viewer_task_id: Option<&'a str>,
 }
 
 impl PaperBuildStore for StorageStore<'_> {
     fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
+        let mut payload = payload.clone();
+        if operation == "paper.document.finish" {
+            if let Some(task_id) = self.viewer_task_id {
+                payload[paper_build_viewer::TASK_ID_FIELD] = Value::from(task_id);
+            }
+        }
         self.client
             .command(operation, payload.as_object(), None, None)
             .map_err(|error| format!("{error:?}"))
@@ -165,7 +174,21 @@ pub(crate) fn run_for_owner(
     mcp_server: &str,
     main_file: &str,
     cancel: &CancelToken,
-) -> Result<Value, String> {
+    viewer_task_id: Option<&str>,
+) -> Result<Value, PaperError> {
+    if let Some(task_id) = viewer_task_id {
+        let selector = serde_json::json!({
+            "namespace":paper_build_viewer::TASK_NAMESPACE,
+            "key":paper_build_viewer::task_key(owner, task_id),
+        });
+        let lease = storage.query("record.get", selector.as_object(), None, None)
+            .map_err(|_| PaperError::build_error("paper_runtime_unavailable", "The paper viewer store is unavailable"))?;
+        if lease["value"]["conversation_id"] != conversation
+            || !paper_build_viewer::is_attached(&lease["value"], owner, task_id, now_ms() as u64)
+        {
+            return Err(PaperError::build_error(paper_build_viewer::CANCELLED_CODE, "The paper viewer subscription ended"));
+        }
+    }
     let request = OverleafPaperBuildRequest {
         owner_user_id: owner,
         conversation_id: conversation.to_owned(),
@@ -181,8 +204,8 @@ pub(crate) fn run_for_owner(
         owner,
         cancel,
     };
-    let store = StorageStore { client: storage };
-    run_overleaf_paper_build(&mcp, &store, &request).map_err(|error| error.message.clone())
+    let store = StorageStore { client: storage, viewer_task_id };
+    run_overleaf_paper_build(&mcp, &store, &request)
 }
 
 impl ProductionToolPort {
@@ -202,7 +225,7 @@ impl ProductionToolPort {
             .and_then(Value::as_str)
             .unwrap_or("compile");
         if action == "diagnostics" {
-            let store = StorageStore { client: storage };
+            let store = StorageStore { client: storage, viewer_task_id: None };
             return match read_paper_build_diagnostics(
                 &store,
                 self.owner_user_id,
@@ -272,6 +295,7 @@ impl ProductionToolPort {
             mcp_server,
             requested_main,
             cancel,
+            None,
         ) {
             Ok(outcome) => {
                 let (output, is_error) = verdict(&outcome);

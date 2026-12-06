@@ -61,34 +61,19 @@ verification.
   never reach the current branch by themselves: the
   executing agent (the model — never the human user) must land them itself,
   immediately once the worktree work is finished and verified, not later and
-  never as a hand-off: run `python3 scripts/git_land.py <branch>` from the
-  shared checkout. Unlike `git merge`, it does not refuse when other writers
-  have uncommitted edits in the same files; it carries those edits forward
-  with a three-way merge, recycles a lane's clean checkout for the next lane
-  and deletes the branch. It also sweeps every other lane whose branch is
-  already on trunk (see the lane lifecycle above). Known generated outputs are rebuilt from merged
-  sources; uncommitted sources and their outputs stay uncommitted. Do not
-  reset generated files to unblock it. If it refuses, nothing was changed;
-  follow its printed instruction (merge the current branch into the worktree
-  branch to resolve a real conflict, or rerun after another writer's
-  overlapping lines are committed). Landing uses fast in-memory ORT merge +
-  sub-second structural checks + atomic delta publication (`protected_step` is
-  held only during ~50ms publication, never during test runs; owner decision
-  2026-11-30). Merged-result verification runs asynchronously in the
-  Rust-backed Green Spine (`packages/tofu-workspace` `tofu-land`,
-  `refs/tofu/verified`, inspectable via `python3 scripts/lane.py green`): it
-  batches landed commits, CAS-advances `refs/tofu/verified` when green, and on
-  a reproduced regression bisects in O(log N) over failing nodeids,
-  auto-reverts only the culprit merge (`mainline=1`) while keeping siblings and
-  live uncommitted edits intact, creates `repair/<branch>-<sha>`, and
-  dispatches one repair Turn to the culprit's owner. Pass `--verify` only when
-  explicitly requesting synchronous pre-publication verification. A retriable
-  refusal — branch or generated-output conflict, overlapping uncommitted
-  checkout bytes, index lock, or operation in progress — is recorded by the
-  durable merge queue: the command prints `Queued ...` and exits 0. The queue
-  retries when the branch or shared branch moves and sends the lane's
-  conversation one automatic repair Turn with the printed steps. A permanent
-  refusal changes nothing and exits 1.
+  never as a hand-off. From the target checkout run
+  `tofu-project-cli land <branch> --into <checkout>`
+  (Rust binary: `packages/tofu-project/target/release/tofu-project-cli`;
+  build it with `cargo build --release --manifest-path
+  packages/tofu-project/Cargo.toml` when absent). Preview blockers with
+  `tofu-land --repo <checkout> preview-landing --branch <branch>`
+  (`packages/tofu-workspace/target/release/tofu-land`), and resume an
+  interrupted publication with `tofu-project-cli recover-landing`.
+  The publisher carries concurrent uncommitted edits forward, retains the
+  source branch, and rebuilds generated outputs from merged sources; do not
+  reset generated files to unblock it. The authoritative workflow, refusal
+  codes, durable queue, and Green Spine verification are in
+  `docs/modules/project_integration.md`, "Landing worktree branches".
   A `[Concurrent change]` notice means another conversation's unlanded work
   or a landing touches your files: read their change (the notice prints the
   command) and merge the current branch before verifying. A task is not

@@ -81,6 +81,10 @@ async function readViteAuthoringDigest() {
   }
   for (const relativePath of await listFiles(join(root, 'frontend', 'src'))) {
     const basename = relativePath.slice(relativePath.lastIndexOf('/') + 1);
+    const lower = basename.toLowerCase();
+    // Test/spec files are not Vite module-graph inputs; exclude them so a
+    // test-only commit does not force a full bundle rebuild.
+    if (lower.includes('.test.') || lower.includes('.spec.')) continue;
     const dot = basename.lastIndexOf('.');
     const suffix = dot >= 0 ? basename.slice(dot).toLowerCase() : '';
     if (authoringSuffixes.has(suffix)) {

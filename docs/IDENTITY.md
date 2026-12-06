@@ -421,13 +421,12 @@ credentials and isolate the real Codex home: `tests/oauth/test_codex_shared_logi
 
 ## Kimi Code sign-in
 
-Problem: Kimi Code issues membership tokens only through its own CLI's public
-device grant, and its documentation treats a tampered client identifier as a
-violation that may suspend the account. The chosen design has Tofu own the
-device grant, the resulting login and its refresh in the common token store.
-Starting Kimi device authorization currently returns `device_login_unavailable`
-from the native OAuth API. The grant design requires the device, token,
-refresh and model requests to name Tofu
+Kimi's [membership guide](https://www.kimi.com/en/help/kimi-code/membership-guide#api-access)
+directs third-party development tools to use a Kimi Code API key. A future
+Tofu-owned device grant needs a provider-authorized client identity and a
+protected enrollment in the common token store. Starting Kimi device
+authorization currently returns `device_login_unavailable` from the native
+OAuth API. Requests using a retained OAuth grant identify the client as Tofu
 (`User-Agent: Tofu/<version>`, `X-Msh-Platform: tofu`), with device headers that
 describe this host and a per-login device id stored with the token.
 The Rust engine uses the shared OAuth identity builder for both refresh and

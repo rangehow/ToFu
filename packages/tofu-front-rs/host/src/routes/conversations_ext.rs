@@ -32,6 +32,8 @@ mod debug_messages;
 mod file_changes;
 #[cfg(unix)]
 mod managed_undo;
+#[cfg(unix)]
+pub(super) use managed_undo::attach_legacy_file_history_resume;
 mod stop;
 mod live_guidance;
 mod plan_execute;

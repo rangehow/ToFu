@@ -198,8 +198,22 @@ export function createBootSplashController(
   let renderedPhases = '';
 
   // Reassigning identical text destroys native selection during boot polling.
+  // An active selection inside the live text is also left alone: replacing it
+  // collapses the selection and makes the card impossible to copy from.
+  const selectionWithin = (element: HTMLElement): boolean => {
+    const selection = element.ownerDocument?.getSelection?.();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      const range = selection.getRangeAt(index);
+      if (element.contains(range.startContainer) || element.contains(range.endContainer)) return true;
+    }
+    return false;
+  };
+
   const setText = (element: HTMLElement, text: string): void => {
-    if (element.textContent !== text) element.textContent = text;
+    if (element.textContent === text) return;
+    if (selectionWithin(element)) return;
+    element.textContent = text;
   };
 
   const buildOverlay = (): void => {
@@ -301,6 +315,9 @@ export function createBootSplashController(
     }));
     const signature = JSON.stringify(phases);
     if (signature === renderedPhases) return;
+    // Do not rebuild rows while the operator is selecting them; the next poll
+    // after the selection clears applies the latest snapshot.
+    if (selectionWithin(phaseListEl)) return;
     renderedPhases = signature;
     phaseListEl.textContent = '';
     for (const phase of phases) {

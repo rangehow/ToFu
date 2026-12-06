@@ -7503,7 +7503,7 @@
   "trading.assetName": "Название актива",
   "trading.holdingActions": "Действия",
   "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?",
-  "trading.marketHistory": "Архив котировок",
+  "trading.marketHistory": "История котировок",
   "trading.startDate": "Дата начала",
   "trading.endDate": "Дата окончания",
   "trading.navOrClose": "Цена закрытия или СЧА",
@@ -7550,5 +7550,12 @@
   "trading.replayEquity": "Итоговая стоимость портфеля",
   "trading.replayReturn": "Общая доходность",
   "trading.replayDrawdown": "Максимальная просадка",
-  "trading.replayDailyEquity": "Стоимость портфеля"
+  "trading.replayDailyEquity": "Стоимость портфеля",
+  "trading.marketSource": "Источник котировок",
+  "trading.marketArchive": "Локальный архив",
+  "trading.marketShanghai": "Шанхайская биржа",
+  "trading.marketShenzhen": "Шэньчжэньская биржа",
+  "trading.marketFund": "Открытый фонд",
+  "trading.marketPublishedNav": "Eastmoney · опубликованная стоимость чистых активов",
+  "trading.marketRawClose": "Eastmoney · нескорректированные биржевые цены"
 }

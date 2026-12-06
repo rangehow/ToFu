@@ -77725,6 +77725,100 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
         handler: handle
+  /api/v4/trading/market/history:
+    get:
+      operationId: getTradingProviderMarketHistory
+      tags: [trading]
+      summary: Read historical daily prices from the market provider
+      description: Read inclusive dates for one listed security or open-end fund. The price basis distinguishes unadjusted exchange prices from published fund NAV.
+      parameters:
+      - name: code
+        in: query
+        required: true
+        schema: { type: string, pattern: '^[0-9]{6}$' }
+      - name: market
+        in: query
+        required: true
+        schema: { $ref: '#/components/schemas/TradingAssetMarket' }
+      - name: start_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      - name: end_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Daily provider observations in chronological order.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingProviderMarketHistory'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid market, symbol or date range
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/market/history
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read historical daily prices from the market provider
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_provider_history.rs
+        handler: handle
   /api/v4/trading/nav_history:
     get:
       operationId: getTradingNavHistory
@@ -97850,6 +97944,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TradingSimJournalEntry'
+    TradingAssetMarket:
+      type: string
+      enum: [SH, SZ, fund]
     TradingAssetMatch:
       type: object
       additionalProperties: false
@@ -97858,7 +97955,7 @@ components:
         code: { type: string }
         name: { type: string }
         type: { type: string }
-        market: { type: string, enum: [SH, SZ, fund] }
+        market: { $ref: '#/components/schemas/TradingAssetMarket' }
     TradingAssetSearch:
       type: object
       additionalProperties: false
@@ -97882,16 +97979,29 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TradingMarketObservation'
+    TradingProviderMarketHistory:
+      type: object
+      additionalProperties: false
+      required: [code, market, source, price_basis, history]
+      properties:
+        code: { type: string, pattern: '^[0-9]{6}$' }
+        market: { $ref: '#/components/schemas/TradingAssetMarket' }
+        source: { type: string, enum: [eastmoney] }
+        price_basis: { type: string, enum: [unadjusted_close, published_nav] }
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingMarketObservation'
     TradingMarketObservation:
       type: object
       additionalProperties: false
       required: [date, nav, open, acc_nav, change_pct]
       properties:
         date: { type: string, format: date }
-        nav: { type: number, nullable: true }
-        open: { type: number, nullable: true }
-        acc_nav: { type: number, nullable: true }
-        change_pct: { type: number, nullable: true }
+        nav: { type: [number, 'null'] }
+        open: { type: [number, 'null'] }
+        acc_nav: { type: [number, 'null'] }
+        change_pct: { type: [number, 'null'] }
     TradingActiveReplayJob:
       type: object
       additionalProperties: false

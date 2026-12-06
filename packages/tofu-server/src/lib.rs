@@ -59,6 +59,7 @@ mod slide_page_inventory;
 mod slide_page_patch;
 mod resource_network;
 mod trading_asset_search;
+mod trading_provider_history;
 mod research_protocol_draft;
 mod oci_runtime;
 

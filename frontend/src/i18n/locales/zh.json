@@ -7503,7 +7503,7 @@
   "trading.assetName": "标的名称",
   "trading.holdingActions": "操作",
   "trading.confirmRemoveHolding": "移除此持仓，并在交易记录中记一笔卖出？",
-  "trading.marketHistory": "归档行情",
+  "trading.marketHistory": "历史行情",
   "trading.startDate": "开始日期",
   "trading.endDate": "结束日期",
   "trading.navOrClose": "收盘价或净值",
@@ -7550,5 +7550,12 @@
   "trading.replayEquity": "期末净值",
   "trading.replayReturn": "总收益率",
   "trading.replayDrawdown": "最大回撤",
-  "trading.replayDailyEquity": "净值"
+  "trading.replayDailyEquity": "净值",
+  "trading.marketSource": "行情来源",
+  "trading.marketArchive": "本地归档",
+  "trading.marketShanghai": "上交所",
+  "trading.marketShenzhen": "深交所",
+  "trading.marketFund": "开放式基金",
+  "trading.marketPublishedNav": "东方财富 · 发布净值",
+  "trading.marketRawClose": "东方财富 · 不复权交易所价格"
 }

@@ -7556,5 +7556,12 @@
   "trading.marketShenzhen": "선전 증권거래소",
   "trading.marketFund": "개방형 펀드",
   "trading.marketPublishedNav": "둥팡차이푸 · 공시 기준가",
-  "trading.marketRawClose": "둥팡차이푸 · 무수정 거래소 가격"
+  "trading.marketRawClose": "둥팡차이푸 · 무수정 거래소 가격",
+  "trading.annualizedReturn": "연환산 수익률",
+  "trading.annualizedVolatility": "연환산 변동성",
+  "trading.sharpeRatio": "샤프 비율",
+  "trading.sortinoRatio": "소르티노 비율",
+  "trading.calmarRatio": "칼마 비율",
+  "trading.profitFactor": "수익 팩터",
+  "trading.winRate": "승률"
 }

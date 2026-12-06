@@ -16,6 +16,15 @@ and checks chronological frontiers against the terminal header version.
 This makes a missing accepted day an integrity error. Financial totals come
 from the last accepted day’s cumulative accounting.
 
+The backtest projection publishes 252-observation annualized return and
+sample volatility with the 2.5% annual CNY reference used by Sharpe and
+Sortino. Downside deviation divides by the number of below-reference
+observations minus one, with a denominator of at least one. Calmar reuses
+the observed drawdown. The profit factor is null without negative observed
+returns. Win rate uses the replay ledger’s closed positions that sold above
+their entry price. Fees remain a separate settlement total.
+
+
 
 | Policy | Historical simulation | Backtest report | Advanced risk report |
 | --- | --- | --- | --- |

@@ -60273,6 +60273,8 @@ pub struct GetTradingReplayPerformanceResponseN200Data {
     pub closed_trades: i64,
     #[serde(rename = "winning_trades")]
     pub winning_trades: i64,
+    #[serde(rename = "risk")]
+    pub risk: Option<GetTradingReplayPerformanceResponseN200DataRisk>,
     #[serde(rename = "equity_curve")]
     pub equity_curve: Vec<GetTradingReplayPerformanceResponseN200DataEquityCurveItem>,
 }
@@ -60296,6 +60298,25 @@ pub struct GetTradingReplayPerformanceResponseN200DataDrawdown {
     pub trough_date: String,
     #[serde(rename = "periods_to_trough")]
     pub periods_to_trough: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceResponseN200DataRisk {
+    #[serde(rename = "annualized_return_pct")]
+    pub annualized_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "annualized_volatility_pct")]
+    pub annualized_volatility_pct: serde_json::Number,
+    #[serde(rename = "sharpe_ratio")]
+    pub sharpe_ratio: serde_json::Number,
+    #[serde(rename = "sortino_ratio")]
+    pub sortino_ratio: serde_json::Number,
+    #[serde(rename = "calmar_ratio")]
+    pub calmar_ratio: Option<serde_json::Number>,
+    #[serde(rename = "profit_factor")]
+    pub profit_factor: Option<serde_json::Number>,
+    #[serde(rename = "win_rate_pct")]
+    pub win_rate_pct: serde_json::Number,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

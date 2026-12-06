@@ -7511,5 +7511,13 @@
   "trading.simJournalEmpty": "Aucune entrée dans le journal de simulation",
   "trading.simProfit": "Gain ou perte",
   "trading.simTrades": "Transactions",
-  "trading.simFees": "Frais"
+  "trading.simFees": "Frais",
+  "trading.coverage": "Couverture des archives",
+  "trading.coverageSymbols": "Symboles (séparés par des virgules)",
+  "trading.coverageDataset": "Données",
+  "trading.coverageRecords": "Entrées",
+  "trading.coverageFirst": "Première date",
+  "trading.coverageLast": "Dernière date",
+  "trading.coverageIntel": "Informations datées",
+  "trading.coverageIntelDays": "Des informations sont disponibles pour {covered} jours sur {days} ({percentage} %)."
 }

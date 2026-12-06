@@ -7511,5 +7511,13 @@
   "trading.simJournalEmpty": "Keine Einträge im Simulationsjournal",
   "trading.simProfit": "Gewinn oder Verlust",
   "trading.simTrades": "Transaktionen",
-  "trading.simFees": "Gebühren"
+  "trading.simFees": "Gebühren",
+  "trading.coverage": "Archivabdeckung",
+  "trading.coverageSymbols": "Symbole (durch Kommas getrennt)",
+  "trading.coverageDataset": "Daten",
+  "trading.coverageRecords": "Einträge",
+  "trading.coverageFirst": "Erstes Datum",
+  "trading.coverageLast": "Letztes Datum",
+  "trading.coverageIntel": "Datierte Nachrichten",
+  "trading.coverageIntelDays": "Für {covered} von {days} Tagen liegen Nachrichten vor ({percentage} %)."
 }

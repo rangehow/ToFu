@@ -529,6 +529,14 @@ impl TradingMarketArchive {
     }
 }
 
+/// The legacy coverage datasets use signed SQLite row IDs.
+pub fn trading_coverage_key(
+    dataset: &tofu_db::trading_market_coverage_contract::Dataset,
+    id: i64,
+) -> Option<String> {
+    pack_trading_row_key(&dataset.prefix(), &serde_json::to_vec(&[id]).ok()?)
+}
+
 pub fn trading_list_limit() -> usize {
     trading_storage_manifest()["operations"].as_array().and_then(|operations| {
         operations.iter().find(|operation| operation["name"] == "list_rows")

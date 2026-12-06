@@ -77718,6 +77718,97 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
         handler: handle
+  /api/v4/trading/sim/coverage:
+    get:
+      operationId: getTradingSimCoverage
+      tags: [trading]
+      summary: Read retained simulation data coverage
+      description: Counts retained prices, indices, macro observations and dated intelligence over an inclusive calendar range. Requires the trading capability.
+      parameters:
+      - name: symbols
+        in: query
+        required: true
+        description: Comma-separated symbols to measure.
+        schema: { type: string, minLength: 1 }
+      - name: start_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      - name: end_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingCoverageReport'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/coverage
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read retained simulation data coverage
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs
+        handler: handle
   /api/v4/trading/sim/sessions:
     get:
       operationId: listTradingSimSessions
@@ -96887,6 +96978,59 @@ components:
         buy_date: { type: string }
         note: { type: string }
         expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingCoverageReport:
+      type: object
+      additionalProperties: false
+      required: [source, date_range, prices, indices, macro, intel]
+      properties:
+        source: { type: string, enum: [retained_archive] }
+        date_range:
+          $ref: '#/components/schemas/TradingCoverageDates'
+        prices:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingCoveragePrice'
+        indices:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingCoverageCount'
+        macro:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingCoverageCount'
+        intel:
+          $ref: '#/components/schemas/TradingCoverageIntel'
+    TradingCoverageDates:
+      type: object
+      additionalProperties: false
+      required: [start, end]
+      properties:
+        start: { type: string, format: date }
+        end: { type: string, format: date }
+    TradingCoveragePrice:
+      type: object
+      additionalProperties: false
+      required: [count, first, last]
+      properties:
+        count: { type: integer, minimum: 0, format: int64 }
+        first: { type: [string, 'null'], format: date }
+        last: { type: [string, 'null'], format: date }
+    TradingCoverageCount:
+      type: object
+      additionalProperties: false
+      required: [count]
+      properties:
+        count: { type: integer, minimum: 0, format: int64 }
+    TradingCoverageIntel:
+      type: object
+      additionalProperties: false
+      required: [total_items, dates_covered, total_days, coverage_pct, avg_items_per_day]
+      properties:
+        total_items: { type: integer, minimum: 0, format: int64 }
+        dates_covered: { type: integer, minimum: 0, format: int64 }
+        total_days: { type: integer, minimum: 1, format: int64 }
+        coverage_pct: { type: number, minimum: 0, maximum: 100 }
+        avg_items_per_day: { type: number, minimum: 0 }
     TradingSimIdentity:
       type: object
       additionalProperties: false

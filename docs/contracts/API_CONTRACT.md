@@ -34,6 +34,13 @@ order. Unfiltered entries are newest first. A missing session returns 404.
 The storage authorities omit reports and decision text from index pages.
 The route verifies and reads the chosen rows by canonical key.
 
+GET `/api/v4/trading/sim/coverage` reports retained prices, indices,
+macro observations and dated intelligence. Supply comma-separated symbols
+and inclusive start and end dates. The response gives count and date
+bounds for each requested symbol. Missing dates stay null. Counts for
+the shared archive are derived from date and group fields. Intelligence
+content and provenance URLs stay out of the coverage response.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore

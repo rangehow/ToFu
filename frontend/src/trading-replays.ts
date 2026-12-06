@@ -8,6 +8,7 @@ import { mountTradingHoldings } from './trading-holdings';
 import { mountTradingReplayJob } from './trading-replay-jobs';
 import { mountTradingTransactions } from './trading-transactions';
 import { mountTradingSimArchive } from './trading-sim-archive';
+import { mountTradingCoverage } from './trading-market-coverage';
 import { mountTradingMarketHistory } from './trading-market-history';
 
 const STATUS_LABEL = {
@@ -20,6 +21,7 @@ export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void 
   const refreshJournal = mountTradingTransactions(root, host);
   mountTradingHoldings(root, host, refreshJournal);
   mountTradingSimArchive(root, host);
+  mountTradingCoverage(root, host);
   mountTradingMarketHistory(root, host);
   mountTradingReplayJob(root, host);
   const form = root.querySelector<HTMLFormElement>('#tradingReplayQuery');

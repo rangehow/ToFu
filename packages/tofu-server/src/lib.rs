@@ -48,6 +48,8 @@ pub mod server;
 pub mod storage;
 mod timer_schedule;
 
+#[cfg(unix)]
+mod antigravity_install;
 mod browser_bridge;
 mod motion_subtitles;
 mod presentation_preview;
@@ -56,6 +58,9 @@ mod slide_page_inventory;
 #[cfg(target_os = "linux")]
 mod slide_page_patch;
 mod resource_network;
+mod plan_quota_network;
+mod trading_asset_search;
+mod trading_provider_history;
 mod research_protocol_draft;
 mod oci_runtime;
 

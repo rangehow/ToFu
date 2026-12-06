@@ -29,6 +29,80 @@ return HTTP 200 in the fixture. Six audit tests passed. The remaining mocked
 failures were 12 HTTP 500 and four HTTP 503 responses. The billing HTTP
 fixture also passed on SQLite and standalone TofuDB.
 
+The v4 dispatch inventory on `2945ebae1` matched all 759 indexed
+operations (316 reads and 443 writes), including the two separately mounted
+FrontHost streams. Its mock authority and fixture requests returned 13 HTTP
+500, two HTTP 502 and four HTTP 503 responses. The accompanying conversation
+and Flow Trace route test also passed. The storage-backed cases below exercise
+application state and the selected authority.
+
+The frozen `storage_backed_route` run on `2945ebae1` finished with 301 passed,
+104 ignored and zero failed among 405 cases. Its server and test executable
+were built from that revision. The standalone TofuDB executable came from
+`1ac9c7c50`. The intervening diff changes only the Antigravity browser test.
+All three executable hashes matched before and after the run. The SQLite
+document regeneration and three SQLite Research cases that timed out during
+resident startup on the earlier `50d5824bb` run passed in this rerun.
+
+The standalone TofuDB opt-in pass recorded 94 successes and one timeout while
+waiting for the second provider request in Research creation. The Research
+case passed a serial rerun with the frozen server, runner and standalone
+authority. Both Router compatibility cases passed with the actual legacy
+resident from `52761366`. The six Chromium opt-in PDF, PPTX and slide-edit
+cases passed. The research MCP catalog case passed with a locally built host
+from `2945ebae1`.
+
+The dispatch inventory on `400436909` matched 764 indexed v4 operations
+(318 reads and 446 writes). The six audit cases passed. The inventory fixture
+returned 13 HTTP 500, three HTTP 502 and four HTTP 503 responses and counted
+both separately mounted streams.
+
+On `b589025c2`, the inventory fixture used the native paginated array shapes
+for Router instructions, applications and portfolio records. The instructions
+and portfolio routes returned HTTP 200. All six audit cases passed and the
+inventory registered 11 HTTP 500 responses.
+
+On `02a43bf34`, the six route audit cases passed for 772 indexed v4
+operations (324 reads and 448 writes) and two separate streams. The dispatch
+fixture returned 11 HTTP 500, seven HTTP 502 and four HTTP 503 responses.
+
+The combined server and standalone TofuDB suite on `ce50e6062` used the tree
+published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
+and one failure among 424 cases. Both execution gate tests passed. All four
+executable hashes matched before and after the run. The SQLite Coordinator
+Board test timed out waiting for the combined tool receipts while the board
+was still advancing. It passed an isolated replay with the same executables.
+On `f9893104a`, the fixture observes each receipt as it arrives. The Board
+and Office publication tests passed together on SQLite and standalone TofuDB.
+
+The frozen `ce50e6062` executables also passed 108 supplemental cases, including
+102 standalone TofuDB cases and six Chromium cases. All four executable
+hashes still matched. The earlier frozen legacy-resident and MCP results
+above cover their separate fixture dependencies.
+
+The frozen `82c057fb2` server and standalone TofuDB run passed 313 of 430 cases,
+with 116 opt-in cases ignored and one SQLite knowledge upload failure. The
+multipart fixture reached its 10-second socket read deadline. The isolated
+rerun and a four-case parallel run with nearby knowledge and attachment tests
+passed with the same frozen binaries. Both execution gate cases and all 110
+selected supplemental cases passed. All four executable hashes matched after
+the runs. The five-case follow-up with the corrected SQLite relay passed the
+knowledge upload and nearby tests, including direct idle-close propagation.
+Multipart read failures now include the route, fixture filenames and response
+progress.
+
+The native server and standalone TofuDB built from `28203fdab` passed all
+335 default storage-backed cases, with 136 opt-in cases ignored by that
+invocation. A supplemental run enabled 110 of those cases and passed all 110.
+The remaining 26 cases were outside those runs. Both native execution gate
+checks passed. The five frozen executable digests matched after the default
+and supplemental runs.
+
+The frontend gate on `4babc4c2` passed the runtime and contract checks, type
+checking, the Vite build and the browser bundle canary. The build generated
+248 assets and the main entry compressed to 604.5 KiB within the 628 KiB budget.
+The Rust note registry executable matched its pre-run hash.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

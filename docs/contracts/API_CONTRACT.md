@@ -15,6 +15,94 @@ under `/api/v4/licensing/admin` require the `admin` scope before entering
 the Rust licensing handlers. The OpenAPI operation records in
 `contracts/api_v1.yaml` supply this policy to the front host.
 
+The native historical trading replay reads are
+`GET /api/v4/trading/replays/{run_id}` and
+`GET /api/v4/trading/replays/{run_id}/days/{date}`.
+The generated route policy requires `tasks`. The handler checks the
+`agents:trading` capability and the authenticated owner before querying the
+selected storage authority. It returns the retained status or the accepted
+day receipt through the standard v4 envelope.
+
+GET `/api/v4/trading/replays/{run_id}/performance` reads the accepted days
+of one completed or cancelled owner-scoped replay. It returns a date-ordered
+equity and cash curve, cumulative fees and trade counts, return from the first
+accepted equity when positive, and maximum observed drawdown. A running run
+returns `409 trading_replay_report_pending`. An empty cancelled run has an
+empty curve, null equity and drawdown, and zero cumulative totals. Storage
+projects each owned run day to its equity and settlement totals. The route
+checks the terminal frontier and expected receipt count before reporting.
+
+The risk projection uses the retained backtest’s 252-observation convention
+and a 2.5% annual CNY reference for Sharpe and Sortino. It reports annualized
+return and volatility, Sharpe, Sortino, Calmar, the factor of positive to
+negative returns, and the share of closed positions that sold above their
+entry price. Absent or
+unrepresentable equity metrics stay null. An observed series with no losses
+has a null profit factor.
+
+
+
+GET `/api/v4/trading/replays/{run_id}/benchmark` compares the accepted
+equity curve with one retained index (default CSI 300). The comparison uses
+only common observation dates and normalizes the index to replay equity on
+the first common date. The latest retained close wins for each index date.
+Fewer than two common dates leave returns and alpha null. The route applies
+the same terminal receipt and owner checks as the performance report.
+
+DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
+selection of holding IDs and versions. A bodyless retry with the same
+`Idempotency-Key` resumes the stored selection. Each accepted sale and
+holding removal commit together. Changed or missing holdings are reported
+individually and the final receipt remains readable through the same command.
+
+GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
+jobs from compact storage metadata in descending creation order. A suspended
+job appears as queued. The individual job route owns cancellation state. Inspecting a
+cancelled job also reports whether its retained replay can be opened. The
+cancellation reply remains available independently of that report lookup.
+When submitting a replay, an explicit null market source means the same
+thing as omitting that field. The other source must supply an array.
+
+GET `/api/v4/trading/search` and `/api/v4/trading/sim/search` read the same
+public listed-security and open-end fund catalogues through the authenticated
+owner's network settings. The Rust server uses the generated API types for
+these responses. Each result carries its market and code. Matching listed and fund codes keep
+their separate market identities. A partial response lists unavailable
+catalogues, and complete catalogue failure returns 503. Blank queries
+return an empty response. Search does not write to the book or archive.
+
+GET `/api/v4/trading/market/history` reads published provider history for
+a six-digit code, an explicit market and inclusive dates. The same code can
+name different instruments on an exchange and in the open-end fund catalogue.
+The response identifies the provider and the price basis. Shanghai and
+Shenzhen use historical unadjusted daily open and close. Open-end
+funds return published NAV and a null opening price. Verified observations
+are date ordered. The route reports an incomplete or malformed source page
+as 502 and a provider connection failure as 503.
+
+The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
+`/api/v4/trading/sim/session/{session_id}` and
+`/api/v4/trading/sim/journal/{session_id}`. These reads use the same
+owner, tenant, `tasks` and `agents:trading` checks.
+The list and journal default to 20 and 100 rows respectively and use the
+trading storage page size as the request limit. Filtering the journal by
+`type` returns matching entries in ascending simulated date and numeric ID
+order. Unfiltered entries are newest first. A missing session returns 404.
+The storage authorities omit reports and decision text from index pages.
+The route verifies and reads the chosen rows by canonical key.
+
+GET `/api/v4/trading/sim/coverage` reports retained prices, indices,
+macro observations and dated intelligence. Supply comma-separated symbols
+and inclusive start and end dates. The response gives count and date
+bounds for each requested symbol. Missing dates stay null. Counts for
+the shared archive are derived from date and group fields. Intelligence
+content and provenance URLs stay out of the coverage response.
+
+GET `/api/v4/trading/sim/strategies` lists saved definitions and summarizes
+recorded returns for the same owner. Unknown observations stay null and
+do not enter the measured sample count. A strategy retains its five most
+recent observations in descending timestamp and row ID order.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore
@@ -129,6 +217,13 @@ Frontend callers use the shared API transport. Rust handlers use the native
 route helpers for request validation and v4 envelopes.
 
 ### Conversation sidebar search
+
+`POST /api/v4/conversations/{id}/generate-title` reads the caller's stored
+transcript and saves its result through the same metadata transaction as a
+manual rename. The native route uses the existing local title fallback, which
+selects the first user text or returns `Untitled` for messages without user
+text. A conversation with no messages returns HTTP 400. The public request
+retains the optional `lang` field for model-based generation.
 
 [`contracts/conversation_search_v2.json`](../../contracts/conversation_search_v2.json) owns `GET /api/v4/conversations/search?q=...&cursor=...`: bounded `items`, `nextCursor`, `coverage` (`ready`, `indexing`, `partial`) and non-sensitive `coverageReasons`. Hits contain match field/role/snippet, the matching live main-lane Turn (`matchTurnId`/`matchTurnOrdinal`, null for title/id hits and retained archive text) and standalone metadata, never transcripts. The Rust route uses the configured TofuDB or SQLite search projection. Owner filtering precedes matching and metadata loading, and foreign or deleted hits are withheld.
 Queries are bounded to 512 characters/32 terms and ordinary pages to 50 hits. Opaque cursors bind query/owner; empty pages with cursors are not exhausted searches. Storage failures remain errors, not empty successes. Timing logs contain length/count/elapsed time, never search text.
@@ -1042,6 +1137,11 @@ roll back or fail the valid selection; omitting `recentPaths` retains the
 side-effect-free reconciliation behavior used by background/status callers.
 
 ### 2.15 Conversation resolver fusion and settings commit
+
+`PATCH /api/v4/conversations/{id}/settings` merges the caller's public
+settings through an owner-scoped transaction on the selected authority. The
+write preserves the conversation's activity timestamp. Both SQLite and
+TofuDB use the same native request.
 
 `lib/conv_config/` remains the only merge-policy authority. A send that needs
 both runtime config and the settings snapshot persisted with its accepted Turn

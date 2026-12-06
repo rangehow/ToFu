@@ -46,6 +46,10 @@ pub mod guidance;
 pub mod ignore_coverage;
 pub mod impact_core;
 pub mod insertion_conflicts;
+#[cfg(unix)]
+pub mod file_write_journal;
+#[cfg(unix)]
+pub mod file_undo_journal;
 pub mod journal_core;
 pub mod landing_core;
 pub mod landing_ops_core;

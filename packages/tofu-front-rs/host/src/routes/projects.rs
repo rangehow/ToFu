@@ -5034,7 +5034,7 @@ pub(super) async fn coordinator_progress_summary(
     Ok(Some(summary))
 }
 
-async fn read_progress_head(
+pub(super) async fn read_progress_head(
     routes: &NativeRoutes,
     owner: i64,
     project: &str,
@@ -5074,7 +5074,7 @@ fn build_task_history_entry(
     board: Option<&Value>,
     task: Option<&Value>,
     now_ms: i64,
-) -> Value {
+) -> Result<Value, ProjectRouteError> {
     let mut entry = Map::new();
     for name in [
         "key",
@@ -5124,7 +5124,10 @@ fn build_task_history_entry(
             entry.remove("blocker");
         }
         if let Some(due) = t.get("due") {
+            let due_at = tofu_turn_lifecycle::commitments::due_ms(due)
+                .map_err(|error| integrity_err(error.message))?;
             entry.insert("due".to_owned(), due.clone());
+            entry.insert("dueAt".to_owned(), json!(due_at));
         } else {
             entry.remove("due");
             entry.remove("dueAt");
@@ -5163,7 +5166,7 @@ fn build_task_history_entry(
         };
         entry.insert("dueOutcome".to_owned(), Value::String(outcome.to_owned()));
     }
-    Value::Object(entry)
+    Ok(Value::Object(entry))
 }
 
 async fn load_committed_history_entries(
@@ -5204,16 +5207,6 @@ async fn load_committed_history_entries(
     } else {
         return Ok(None);
     };
-    // If any board task has `due` without precomputed `dueAt` on record, fall through for ISO parser.
-    if conversation_filter.is_none()
-        && board
-            .get("tasks")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(|t| t.get("due").is_some()))
-    {
-        return Ok(None);
-    }
-
     let prefix = task_history_scope_prefix(
         owner,
         project,
@@ -5267,7 +5260,7 @@ async fn load_committed_history_entries(
     )
     .into_iter()
     .map(|(record, task)| build_task_history_entry(&record, Some(board), task, now))
-    .collect();
+    .collect::<Result<Vec<_>, _>>()?;
     Ok(Some((state.binding, state.head, entries)))
 }
 

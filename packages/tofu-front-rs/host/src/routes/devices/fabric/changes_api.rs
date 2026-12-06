@@ -1,8 +1,10 @@
 //! Owner review and replayable settlement for resource change drafts.
 
 mod colab_allocation;
+mod command_access;
 mod model_endpoint;
 mod oci_service;
+mod review_origin;
 mod service_endpoint;
 #[cfg(unix)]
 mod workspace_migration;
@@ -154,6 +156,48 @@ async fn named_service_move(
         .map(|plan| ChangeIntent::MoveNamedService { plan }))
 }
 
+async fn check_named_service_consumer(
+    _routes: &NativeRoutes, _owner: i64, tenant: &str, _consumer: &tofu_resource_fabric::NodeId,
+) -> Result<(), String> {
+    if !cfg!(target_os = "linux") || !tenant.is_empty() {
+        return Err("Extending named command service access requires a personal Linux Home.".into());
+    }
+    #[cfg(target_os = "linux")]
+    if crate::routes::devices::registered_resource_node_link(_routes, _owner, tenant, _consumer.as_str())
+        .await.map_err(|_| "The paired node could not be verified.")?.is_some()
+    {
+        return Ok(());
+    }
+    Err("The recipient must still have an active pairing with this Home.".into())
+}
+
+async fn extend_named_service_access(
+    _routes: &NativeRoutes, _owner: i64, tenant: &str,
+    existing: serde_json::Map<String, Value>,
+    plan: &tofu_resource_fabric::changes::NamedServiceAccess,
+) -> Result<Result<serde_json::Map<String, Value>, String>, RouteStorageError> {
+    if !cfg!(target_os = "linux") || !tenant.is_empty() {
+        return Ok(Err("Extending named command service access requires a personal Linux Home.".into()));
+    }
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let candidate = match plan.apply(existing, now) {
+        Ok(candidate) => candidate,
+        Err(message) => return Ok(Err(message)),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let Some(link) = crate::routes::devices::registered_resource_node_link(
+            _routes, _owner, tenant, plan.request.consumer.as_str(),
+        ).await? else {
+            return Ok(Err("The recipient must still have an active pairing with this Home.".into()));
+        };
+        if !_routes.named_access_extension_ready(_owner, &link, plan, &candidate, None).await? {
+            return Ok(Err("No currently eligible route to the approved endpoint for this paired node.".into()));
+        }
+    }
+    Ok(Ok(candidate))
+}
+
 pub(in crate::routes::devices) async fn create(
     routes: &NativeRoutes,
     method: &Method,
@@ -166,11 +210,15 @@ pub(in crate::routes::devices) async fn create(
     let Some(user) = may_view(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let value = match parse_json_body(body, headers, true, true, None) {
-        Ok(map) => Value::Object(map),
+    let mut value = match parse_json_body(body, headers, true, true, None) {
+        Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let request = match DraftRequest::parse(&value, "Invalid resource change request.") {
+    let origin = match review_origin::ReviewOrigin::take(user as u64, &tenant_id_str(principal), &mut value) {
+        Ok(origin) => origin,
+        Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
+    let request = match DraftRequest::parse(&Value::Object(value), "Invalid resource change request.") {
         Ok(request) => request,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
@@ -179,6 +227,29 @@ pub(in crate::routes::devices) async fn create(
             return v4_bad_request(method, &message, path, request_id);
         }
     }
+    let anchored_id = if let Some(origin) = origin {
+        if !matches!(&request,
+            DraftRequest::ApproveCommandAccess(_) | DraftRequest::ShareNamedService(_)
+                | DraftRequest::ExtendNamedServiceAccess(_)
+                | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. }
+                    | ChangeIntent::SharePublicPageFromSite { .. })
+                | DraftRequest::Exact(ChangeIntent::SetPublicWebAudience {
+                    scope: tofu_resource_fabric::network::public_page::PublicWebScope::Page, paired_nodes: true, ..
+                })
+        ) {
+            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites.", path, request_id);
+        }
+        match origin.open(routes, user as u64).await {
+            Ok(Ok(review_origin::ReviewSlot::Existing(record))) => return response(
+                method, path, request_id, &record, owner(principal).is_some(), StatusCode::OK,
+            ),
+            Ok(Ok(review_origin::ReviewSlot::Create(id))) => Some(id),
+            Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    } else {
+        None
+    };
     let (config, base_revision) = if request.needs_config() {
         match load_config(routes, user).await {
             Ok(pair) => pair,
@@ -189,6 +260,13 @@ pub(in crate::routes::devices) async fn create(
     };
     let (intent, workspace_move_review, paired_workspace_review, named_service_request) = match request {
         DraftRequest::Exact(intent) => (intent, None, None, None),
+        DraftRequest::ApproveCommandAccess(requests) => match command_access::resolve(
+            routes, user, &tenant_id_str(principal), &config, requests,
+        ).await {
+            Ok(Ok(intent)) => (intent, None, None, None),
+            Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        },
         DraftRequest::MoveNamedService(request) => match Box::pin(named_service_move(
             routes, user, &tenant_id_str(principal), &config, request,
         )).await {
@@ -198,14 +276,24 @@ pub(in crate::routes::devices) async fn create(
         },
         DraftRequest::ShareNamedService(request) => {
             let providers = match super::public_page::available_web_providers(
-                routes, user, &tenant_id_str(principal),
+                routes, user, &tenant_id_str(principal), None,
             ).await {
                 Ok(providers) => providers,
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             };
             let now = crate::routes::now_millis() as f64 / 1000.0;
-            match request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now) {
+            match super::public_page::resolve_named_service_review(routes, &request, &providers, now) {
                 Ok(intent) => (intent, None, None, Some(request)),
+                Err(message) => return v4_bad_request(method, &message, path, request_id),
+            }
+        }
+        DraftRequest::ExtendNamedServiceAccess(request) => {
+            if let Err(message) = check_named_service_consumer(routes, user, &tenant_id_str(principal), &request.consumer).await {
+                return v4_bad_request(method, &message, path, request_id);
+            }
+            let now = crate::routes::now_millis() as f64 / 1000.0;
+            match request.resolve(&config, now) {
+                Ok(plan) => (ChangeIntent::ExtendNamedServiceAccess { plan }, None, None, None),
                 Err(message) => return v4_bad_request(method, &message, path, request_id),
             }
         }
@@ -232,15 +320,18 @@ pub(in crate::routes::devices) async fn create(
         Ok(review) => review,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
-    let suffix = match random_hex(16) {
-        Ok(suffix) => suffix,
-        Err(message) => {
-            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
-        }
+    let id = match anchored_id.as_ref() {
+        Some(id) => id.clone(),
+        None => match random_hex(16) {
+            Ok(suffix) => format!("rch-{suffix}"),
+            Err(message) => {
+                return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+            }
+        },
     };
     let record = ChangeRecord {
         owner: user as u64,
-        id: format!("rch-{suffix}"),
+        id,
         base_revision,
         conversation_id: None,
         intent,
@@ -259,6 +350,15 @@ pub(in crate::routes::devices) async fn create(
             owner(principal).is_some(),
             StatusCode::CREATED,
         ),
+        Err(error) if anchored_id.is_some() && error.code == "database_conflict" => {
+            match read_change(routes, user as u64, &record.id).await {
+                Ok(Some((saved, _))) => response(
+                    method, path, request_id, &saved, owner(principal).is_some(), StatusCode::OK,
+                ),
+                Ok(None) => v4_storage_problem(method, &error, path, request_id, false),
+                Err(read_error) => v4_storage_problem(method, &read_error, path, request_id, false),
+            }
+        }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
@@ -464,38 +564,13 @@ pub(in crate::routes::devices) async fn confirm(
         record.settlement = if revision != record.base_revision {
             Settlement::RevisionChanged { revision }
         } else {
-            let workspace = if let Some(review) = &record.workspace_execution_review {
-                Some((review.path.as_str(), review.native_share(), true))
-            } else if let ChangeIntent::RegisterWorkspace { workspace_root, workspace_write, native, .. } = &record.intent {
-                Some((workspace_root.trim(), native.clone(), *workspace_write))
-            } else {
-                None
-            };
-            if let Some((workspace_root, Some(share), write)) = workspace.as_ref() {
-                match super::verify_native_workspace(routes, owner, share, workspace_root, *write).await {
-                    Ok(Ok(())) => {},
+            if let ChangeIntent::RegisterWorkspace { workspace_root, workspace_write, native, .. } = &record.intent {
+                match command_access::verify_workspace(
+                    routes, owner, workspace_root.trim(), native.as_ref(), *workspace_write,
+                ).await {
+                    Ok(Ok(())) => {}
                     Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
                     Err(error) => return storage(error),
-                }
-            } else if let Some((workspace_root, None, _)) = workspace {
-                let root = workspace_root.to_owned();
-                let data = routes.data_dir();
-                let verified = tokio::task::spawn_blocking(move || {
-                    let path = std::path::Path::new(&root);
-                    let resolved = path.canonicalize().map_err(|_| "Choose an existing Home directory.")?;
-                    let protected = data.canonicalize().map_err(|_| "Home server storage could not be verified.")?;
-                    if resolved != path || !resolved.is_dir() {
-                        return Err("Choose the canonical path of an existing Home directory.");
-                    }
-                    if resolved.starts_with(&protected) || protected.starts_with(&resolved) {
-                        return Err("The workspace directory overlaps Home server storage.");
-                    }
-                    Ok(())
-                }).await;
-                match verified {
-                    Ok(Ok(())) => {},
-                    Ok(Err(message)) => return v4_bad_request(method, message, path, request_id),
-                    Err(_) => return storage(integrity_err("The Home workspace verification worker stopped.")),
                 }
             }
             let default_trust_file = if record.intent.needs_default_known_hosts() {
@@ -516,50 +591,35 @@ pub(in crate::routes::devices) async fn confirm(
             } else {
                 String::new()
             };
-            #[cfg(unix)]
-            let tcp_candidate = if let ChangeIntent::ShareTcpService { service_id, endpoint, audience } = &record.intent {
-                match super::tcp::approve(routes, owner, &tenant_id_str(Some(principal)), &existing, service_id, endpoint, *audience).await {
-                    Ok(candidate) => Some(candidate),
-                    Err(error) => return storage(error),
-                }
-            } else {
-                None
-            };
-            #[cfg(not(unix))]
-            let tcp_candidate = matches!(record.intent, ChangeIntent::ShareTcpService { .. })
-                .then(|| Err("TCP forwarding requires a POSIX Home.".into()));
-            let candidate = if let ChangeIntent::MoveNamedService { plan } = &record.intent {
-                match Box::pin(super::public_page::verify_named_service_move(
-                    routes, owner, &tenant_id_str(Some(principal)), plan,
-                )).await {
+            let tenant = tenant_id_str(Some(principal));
+            let candidate = match &record.intent {
+                ChangeIntent::MoveNamedService { plan } => match Box::pin(
+                    super::public_page::verify_named_service_move(routes, owner, &tenant, plan)
+                ).await {
                     Ok(Ok(now)) => plan.apply(existing, now),
                     Ok(Err(message)) => Err(message),
                     Err(error) => return storage(error),
-                }
-            } else if let Some(candidate) = tcp_candidate {
-                candidate
-            } else if let ChangeIntent::ShareHttpService { service_id, endpoint, paired_nodes } = &record.intent {
-                match super::public_page::approve_http_service(
-                    routes, owner, &tenant_id_str(Some(principal)), existing, service_id, endpoint, *paired_nodes,
+                },
+                ChangeIntent::ApproveCommandAccess { review } => match command_access::stage_group(
+                    routes, owner, &tenant, existing, review,
                 ).await {
-                    Ok(result) => result,
+                    Ok(candidate) => candidate,
                     Err(error) => return storage(error),
-                }
-            } else if record.intent.public_web_request().is_some_and(|(_, _, share)| share) {
-                match super::public_page::approve_web_share(
-                    routes,
-                    owner,
-                    &tenant_id_str(Some(principal)),
-                    existing,
-                    &record.intent,
+                },
+                ChangeIntent::ExtendNamedServiceAccess { .. }
+                | ChangeIntent::ShareTcpService { .. }
+                | ChangeIntent::ShareHttpService { .. }
+                | ChangeIntent::SharePublicPage { .. }
+                | ChangeIntent::SharePublicPageFromSite { .. }
+                | ChangeIntent::SharePublicSite { .. }
+                | ChangeIntent::SetPublicWebAudience { .. }
+                | ChangeIntent::EnableWorkspaceExecution { .. } => match command_access::stage(
+                    routes, owner, &tenant, existing, &record.intent, record.workspace_execution_review.as_ref(),
                 ).await {
-                    Ok(result) => result,
+                    Ok(candidate) => candidate,
                     Err(error) => return storage(error),
-                }
-            } else if let Some(review) = &record.workspace_execution_review {
-                review.apply(existing, crate::routes::now_millis() as f64 / 1000.0)
-            } else {
-                record.intent.next_config(existing, &default_trust_file)
+                },
+                _ => record.intent.next_config(existing, &default_trust_file),
             };
             let candidate = match candidate {
                 Ok(candidate) => candidate,

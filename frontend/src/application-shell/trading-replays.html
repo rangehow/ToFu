@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh" data-theme="tofu">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="topbar.trading">交易</title>
+  <!-- TOFU_TRADING_ASSETS -->
+</head>
+<body class="trading-replay-page">
+  <main class="trading-replay-shell" id="tradingReplay">
+    <a class="trading-replay-back" href="./" data-i18n="topbar.backToChat">返回对话</a>
+    <h1 data-i18n="topbar.trading">交易</h1>
+    <details id="tradingPortfolio" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.portfolio">持仓</summary>
+      <p id="tradingPortfolioStatus" role="status"></p>
+      <div class="trading-holding-form">
+        <button type="button" id="tradingClearHoldings" data-i18n="trading.clearHoldings" disabled>清空当前持仓</button>
+      </div>
+      <p id="tradingClearHoldingsStatus" role="status"></p>
+      <div id="tradingPortfolioContent" hidden>
+        <form id="tradingPortfolioCashForm" class="trading-portfolio-cash">
+          <label for="tradingPortfolioCash" data-i18n="trading.availableCash">可用现金</label>
+          <input id="tradingPortfolioCash" type="number" step="any" required>
+          <button type="submit" data-i18n="editMsg.save" disabled>保存</button>
+        </form>
+        <div class="trading-table">
+          <table aria-label="持仓" data-i18n-aria-label="trading.portfolio">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="trading.asset">标的</th>
+                <th scope="col" data-i18n="trading.shares">份额</th>
+                <th scope="col" data-i18n="trading.buyPrice">买入价</th>
+                <th scope="col" data-i18n="trading.buyDate">买入日期</th>
+                <th scope="col" data-i18n="trading.note">备注</th>
+                <th scope="col" data-i18n="trading.holdingActions">操作</th>
+              </tr>
+            </thead>
+            <tbody id="tradingPortfolioRows"></tbody>
+          </table>
+        </div>
+        <details class="trading-holding-editor" id="tradingHoldingEditor">
+          <summary class="ui-disclosure" data-i18n="trading.addHolding">新增持仓</summary>
+          <details id="tradingAssetSearch">
+            <summary class="ui-disclosure" data-i18n="trading.assetSearch">搜索标的</summary>
+            <form class="trading-replay-query">
+              <label><span data-i18n="trading.asset">标的</span><input type="search" name="q" required></label>
+              <button type="submit" data-i18n="trading.assetSearch">搜索标的</button>
+            </form>
+            <p role="status"></p>
+            <ul></ul>
+          </details>
+          <form id="tradingAddHolding" class="trading-holding-form">
+            <label><span data-i18n="trading.asset">标的</span><input name="symbol" type="text" required></label>
+            <label><span data-i18n="trading.assetName">标的名称</span><input name="asset_name" type="text"></label>
+            <label><span data-i18n="trading.shares">份额</span><input name="shares" type="number" min="0" step="any" required></label>
+            <label><span data-i18n="trading.buyPrice">买入价</span><input name="buy_price" type="number" min="0" step="any" required></label>
+            <label><span data-i18n="trading.buyDate">买入日期</span><input name="buy_date" type="date"></label>
+            <label><span data-i18n="trading.note">备注</span><input name="note" type="text"></label>
+            <button type="submit" data-i18n="editMsg.save">保存</button>
+            <button id="tradingCancelHoldingEdit" type="button" data-i18n="editMsg.cancel" hidden>取消</button>
+          </form>
+        </details>
+      </div>
+    </details>
+    <details id="tradingTransactions" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.transactions">交易记录</summary>
+      <p id="tradingTransactionsStatus" role="status"></p>
+      <div class="trading-table" id="tradingTransactionsContent" hidden>
+        <table aria-label="交易记录" data-i18n-aria-label="trading.transactions">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="trading.asset">标的</th>
+              <th scope="col" data-i18n="trading.side">方向</th>
+              <th scope="col" data-i18n="trading.shares">份额</th>
+              <th scope="col" data-i18n="trading.price">单价</th>
+              <th scope="col" data-i18n="trading.amount">金额</th>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.note">备注</th>
+            </tr>
+          </thead>
+          <tbody id="tradingTransactionRows"></tbody>
+        </table>
+      </div>
+    </details>
+    <details id="tradingMarketHistory" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.marketHistory">历史行情</summary>
+      <form id="tradingMarketHistoryQuery" class="trading-replay-query">
+        <label>
+          <span data-i18n="trading.marketSource">行情来源</span>
+          <select name="market">
+            <option value="" data-i18n="trading.marketArchive">本地归档</option>
+            <option value="SH" data-i18n="trading.marketShanghai">上交所</option>
+            <option value="SZ" data-i18n="trading.marketShenzhen">深交所</option>
+            <option value="fund" data-i18n="trading.marketFund">开放式基金</option>
+          </select>
+        </label>
+        <label><span data-i18n="trading.asset">标的</span><input name="code" type="text" required></label>
+        <label><span data-i18n="trading.startDate">开始日期</span><input name="start_date" type="date"></label>
+        <label><span data-i18n="trading.endDate">结束日期</span><input name="end_date" type="date"></label>
+        <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+      </form>
+      <p id="tradingMarketHistoryStatus" role="status"></p>
+      <div class="trading-table" id="tradingMarketHistoryContent" hidden>
+        <table aria-label="历史行情" data-i18n-aria-label="trading.marketHistory">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.navOrClose">收盘价或净值</th>
+              <th scope="col" data-i18n="trading.openPrice">开盘价</th>
+            </tr>
+          </thead>
+          <tbody id="tradingMarketHistoryRows"></tbody>
+        </table>
+      </div>
+    </details>
+    <details id="tradingManagedReplay" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.startReplay">运行历史回放</summary>
+      <details id="tradingActiveReplayJobs">
+        <summary class="ui-disclosure" data-i18n="trading.activeReplayJobs">正在处理的回放</summary>
+        <p id="tradingActiveReplayStatus" role="status"></p>
+        <ul id="tradingActiveReplayRows"></ul>
+      </details>
+      <form id="tradingManagedReplayForm" class="trading-replay-query">
+        <label><span data-i18n="trading.scenarioFile">场景文件（JSON）</span><input type="file" accept=".json,application/json" required></label>
+        <button type="submit" data-i18n="trading.startReplay">运行历史回放</button>
+      </form>
+      <p id="tradingManagedReplayStatus" role="status"></p>
+      <div id="tradingManagedReplayActions" hidden>
+        <button id="tradingManagedReplayRefresh" type="button" data-i18n="trading.refreshReplay">刷新状态</button>
+        <button id="tradingManagedReplayCancel" type="button" data-i18n="editMsg.cancel">取消</button>
+        <a id="tradingManagedReplayOpen" data-i18n="projectCoordination.graph.open" hidden>打开</a>
+      </div>
+    </details>
+    <details id="tradingStrategyArchive" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.strategyArchive">归档策略</summary>
+      <p id="tradingStrategyStatus" role="status"></p>
+      <div id="tradingStrategyContent" class="trading-table" hidden>
+        <table aria-label="归档策略" data-i18n-aria-label="trading.strategyArchive">
+          <thead><tr>
+            <th scope="col" data-i18n="trading.strategyName">策略</th>
+            <th scope="col" data-i18n="settings.status">状态</th>
+            <th scope="col" data-i18n="trading.strategyWinRate">胜率</th>
+            <th scope="col" data-i18n="trading.strategyMeanReturn">平均收益</th>
+            <th scope="col" data-i18n="trading.strategyObservations">有效样本</th>
+          </tr></thead>
+          <tbody id="tradingStrategyRows"></tbody>
+        </table>
+      </div>
+    </details>
+    <details id="tradingCoverage" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.coverage">归档数据覆盖</summary>
+      <form id="tradingCoverageQuery" class="trading-replay-query">
+        <label><span data-i18n="trading.coverageSymbols">标的代码（逗号分隔）</span><input name="symbols" type="text" required></label>
+        <label><span data-i18n="trading.startDate">开始日期</span><input name="start" type="date" required></label>
+        <label><span data-i18n="trading.endDate">结束日期</span><input name="end" type="date" required></label>
+        <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+      </form>
+      <p id="tradingCoverageStatus" role="status"></p>
+      <div class="trading-table" id="tradingCoverageResult" hidden>
+        <p id="tradingCoverageIntel"></p>
+        <table aria-label="归档数据覆盖" data-i18n-aria-label="trading.coverage">
+          <thead><tr>
+            <th scope="col" data-i18n="trading.coverageDataset">数据</th>
+            <th scope="col" data-i18n="trading.coverageRecords">记录数</th>
+            <th scope="col" data-i18n="trading.coverageFirst">首条日期</th>
+            <th scope="col" data-i18n="trading.coverageLast">末条日期</th>
+          </tr></thead>
+          <tbody id="tradingCoverageRows"></tbody>
+        </table>
+      </div>
+    </details>
+    <details id="tradingSimArchive" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.simArchive">归档模拟</summary>
+      <form id="tradingSimQuery" class="trading-replay-query">
+        <label>
+          <span data-i18n="trading.simSessionId">模拟会话 ID</span>
+          <input name="session_id" list="tradingSimSessions" type="text" required autocomplete="off" spellcheck="false">
+          <datalist id="tradingSimSessions"></datalist>
+        </label>
+        <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+      </form>
+      <p id="tradingSimCatalogStatus" role="status"></p>
+      <p id="tradingSimStatus" role="status"></p>
+      <section id="tradingSimResult" class="trading-replay-result" hidden>
+        <dl>
+          <dt data-i18n="trading.simProfit">盈亏</dt>
+          <dd id="tradingSimProfit"></dd>
+          <dt data-i18n="trading.simTrades">成交笔数</dt>
+          <dd id="tradingSimTrades"></dd>
+          <dt data-i18n="trading.simFees">费用</dt>
+          <dd id="tradingSimFees"></dd>
+        </dl>
+        <details>
+          <summary class="ui-disclosure" data-i18n="timer.details">详细信息</summary>
+          <pre id="tradingSimReport"></pre>
+        </details>
+        <p id="tradingSimJournalEmpty" data-i18n="trading.simJournalEmpty" hidden>没有模拟流水</p>
+        <div class="trading-table" id="tradingSimJournal" hidden>
+          <table aria-label="模拟流水" data-i18n-aria-label="trading.simJournal">
+            <thead><tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.asset">标的</th>
+              <th scope="col" data-i18n="trading.side">方向</th>
+              <th scope="col" data-i18n="trading.note">备注</th>
+            </tr></thead>
+            <tbody id="tradingSimJournalRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </details>
+    <form id="tradingReplayQuery" class="trading-replay-query">
+      <label>
+        <span data-i18n="swarm.messagesRunId">运行 ID</span>
+        <input name="run" type="text" required autocomplete="off" spellcheck="false">
+      </label>
+      <label>
+        <span data-i18n="relayAdmin.colTime">时间</span>
+        <input name="date" type="date">
+      </label>
+      <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+    </form>
+    <p id="tradingReplayStatus" role="status"></p>
+    <details id="tradingReplayPerformance" class="trading-panel" hidden>
+      <summary class="ui-disclosure" data-i18n="trading.replayPerformance">回放表现</summary>
+      <p role="status"></p>
+      <section class="trading-replay-result" hidden>
+        <dl>
+          <dt data-i18n="trading.replayEquity">期末净值</dt>
+          <dd data-field="equity"></dd>
+          <dt data-i18n="trading.replayReturn">总收益率</dt>
+          <dd data-field="return"></dd>
+          <dt data-i18n="trading.replayDrawdown">最大回撤</dt>
+          <dd data-field="drawdown"></dd>
+          <dt data-i18n="trading.simFees">费用</dt>
+          <dd data-field="fees"></dd>
+        </dl>
+        <dl id="tradingReplayRisk" hidden>
+          <dt data-i18n="trading.annualizedReturn">年化收益率</dt>
+          <dd data-field="annualized_return_pct"></dd>
+          <dt data-i18n="trading.annualizedVolatility">年化波动率</dt>
+          <dd data-field="annualized_volatility_pct"></dd>
+          <dt data-i18n="trading.sharpeRatio">夏普比率</dt>
+          <dd data-field="sharpe_ratio"></dd>
+          <dt data-i18n="trading.sortinoRatio">索提诺比率</dt>
+          <dd data-field="sortino_ratio"></dd>
+          <dt data-i18n="trading.calmarRatio">卡玛比率</dt>
+          <dd data-field="calmar_ratio"></dd>
+          <dt data-i18n="trading.profitFactor">盈亏比</dt>
+          <dd data-field="profit_factor"></dd>
+          <dt data-i18n="trading.winRate">胜率</dt>
+          <dd data-field="win_rate_pct"></dd>
+        </dl>
+        <div class="trading-table">
+          <table data-i18n-aria-label="trading.replayPerformance">
+            <thead><tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.replayDailyEquity">净值</th>
+              <th scope="col" data-i18n="trading.availableCash">可用现金</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </details>
+    <details id="tradingReplayBenchmark" class="trading-panel" hidden>
+      <summary class="ui-disclosure" data-i18n="trading.replayBenchmark">指数基准</summary>
+      <p role="status"></p>
+      <section class="trading-replay-result" hidden>
+        <dl>
+          <dt data-i18n="trading.replayBenchmark">指数基准</dt>
+          <dd data-field="index"></dd>
+          <dt data-i18n="trading.replayReturn">回放收益率</dt>
+          <dd data-field="replay"></dd>
+          <dt data-i18n="trading.replayBenchmarkReturn">基准收益率</dt>
+          <dd data-field="benchmark"></dd>
+          <dt data-i18n="trading.replayBenchmarkAlpha">相对基准超额收益率</dt>
+          <dd data-field="alpha"></dd>
+        </dl>
+        <p data-benchmark-empty hidden></p>
+        <div class="trading-table">
+          <table data-i18n-aria-label="trading.replayBenchmark">
+            <thead><tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.replayDailyEquity">净值</th>
+              <th scope="col" data-i18n="trading.replayBenchmarkClose">指数收盘点位</th>
+              <th scope="col" data-i18n="trading.replayBenchmarkEquity">基准净值</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </details>
+    <section id="tradingReplayResult" class="trading-replay-result" hidden>
+      <h2 data-i18n="orch.ribbon.result">结果</h2>
+      <dl>
+        <dt data-i18n="relayAdmin.colBalance">余额</dt>
+        <dd id="tradingReplayCash"></dd>
+      </dl>
+      <details>
+        <summary class="ui-disclosure" data-i18n="projectCoordination.graph.details">详情</summary>
+        <pre id="tradingReplayReport"></pre>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

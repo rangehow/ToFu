@@ -201,6 +201,7 @@ pub fn compose_with_resident(
             .with_task_execution(Arc::clone(&task_execution))
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
+    let routes = routes.with_project_root(crate::config::project_root());
     let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())
@@ -225,7 +226,22 @@ pub fn compose_with_resident(
     let resource_network = Arc::new(crate::resource_network::ResourceNetwork::new(
         config.data_dir.join("config"),
     ));
+    #[cfg(unix)]
+    let routes = {
+        let install_data = config.data_dir.clone();
+        let install_network = resource_network.clone();
+        routes.with_antigravity_installer(Arc::new(move |owner| {
+            Box::pin(crate::antigravity_install::install(
+                install_data.clone(),
+                install_network.clone(),
+                owner,
+            ))
+        }))
+    };
     let routes = routes.with_colab_transport(resource_network.clone())
+        .with_plan_quota_network(resource_network.clone())
+        .with_trading_asset_search(resource_network.clone())
+        .with_trading_provider_history(resource_network.clone())
         .with_resource_endpoint_probe(resource_network)
         .with_resource_oci_runtime(Arc::new(crate::oci_runtime::DockerRuntime::default()));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {

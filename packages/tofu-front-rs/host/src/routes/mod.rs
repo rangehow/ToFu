@@ -78,6 +78,9 @@ pub mod myday;
 pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
+pub mod plan_quota_network;
+mod oauth_codex_store;
+mod oauth_device;
 pub mod oauth_ext;
 pub mod optimizer;
 pub mod orchestrations;
@@ -85,6 +88,20 @@ pub mod orchestrations_ext;
 pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;
+mod trading;
+pub mod trading_asset_search;
+mod trading_cash;
+mod trading_holdings;
+mod trading_holdings_clear;
+mod trading_holdings_write;
+mod trading_market_coverage;
+mod trading_nav_history;
+pub mod trading_provider_history;
+mod trading_replay_jobs;
+mod trading_replays;
+mod trading_sim_archive;
+mod trading_strategy_archive;
+mod trading_transactions;
 pub mod paper_pipeline;
 pub mod pricing;
 pub mod project_workspace;
@@ -232,6 +249,17 @@ pub trait ApiStoragePort: Send + Sync {
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError>;
 
+    fn query_many(
+        &self,
+        operation: &str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Value>, RouteStorageError> {
+        payloads
+            .iter()
+            .map(|payload| self.query(operation, payload))
+            .collect()
+    }
+
     fn command(
         &self,
         operation: &str,
@@ -270,6 +298,22 @@ impl ApiStoragePort for StorageV2ApiPort {
         self.client
             .query(operation, Some(payload), None, None)
             .map_err(RouteStorageError::from_storage_error)
+    }
+
+    fn query_many(
+        &self,
+        operation: &str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Value>, RouteStorageError> {
+        let requests: Vec<_> = payloads
+            .into_iter()
+            .map(|payload| (operation.to_owned(), Some(payload)))
+            .collect();
+        self.client
+            .query_many(&requests, None)
+            .into_iter()
+            .map(|result| result.map_err(RouteStorageError::from_storage_error))
+            .collect()
     }
 
     fn command(
@@ -317,8 +361,13 @@ pub struct NativeRoutes {
     #[cfg(unix)]
     pub(crate) workspace_bridge: Arc<desktop_workspace::WorkspaceBridge>,
     desktop_commands: Arc<devices::DesktopCommands>,
+    trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
+    trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
+    oauth_device: oauth_device::Flights,
+    antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
@@ -350,6 +399,7 @@ pub struct NativeRoutes {
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     paper_build_instance: String,
+    local_paper_builds: paper_builds_ext::ActiveLocalBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
     /// `paper.build.task.v1` remains the source of truth; this only lets a
     /// caller wait for "something changed" instead of polling a fixed count.
@@ -443,8 +493,13 @@ impl NativeRoutes {
             #[cfg(unix)]
             workspace_bridge: Default::default(),
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
+            trading_asset_search: None,
+            trading_provider_history: None,
             colab_transport: None,
+            plan_quota_network: None,
             resource_endpoint_probe: None,
+            oauth_device: oauth_device::Flights::default(),
+            antigravity_installer: None,
             resource_oci_runtime: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
@@ -476,6 +531,7 @@ impl NativeRoutes {
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             paper_build_instance: paper_build_instance(),
+            local_paper_builds: paper_builds_ext::ActiveLocalBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
             dispatch_effects: None,
             license_store: OnceLock::new(),
@@ -580,9 +636,39 @@ impl NativeRoutes {
         self
     }
 
+    pub fn with_trading_provider_history(
+        mut self: Arc<Self>,
+        transport: Arc<dyn trading_provider_history::TradingProviderHistoryPort>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("trading provider history attaches before routes are shared")
+            .trading_provider_history = Some(transport);
+        self
+    }
+
+    pub fn with_trading_asset_search(
+        mut self: Arc<Self>,
+        transport: Arc<dyn trading_asset_search::TradingAssetSearchPort>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("trading asset search attaches before routes are shared")
+            .trading_asset_search = Some(transport);
+        self
+    }
+
     pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
+        self
+    }
+
+    pub fn with_plan_quota_network(
+        mut self: Arc<Self>,
+        transport: Arc<dyn plan_quota_network::PlanQuotaNetwork>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("plan quota network attaches before routes are shared")
+            .plan_quota_network = Some(transport);
         self
     }
 
@@ -593,6 +679,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("resource probe attaches before routes are shared")
             .resource_endpoint_probe = Some(transport);
+        self
+    }
+
+    pub fn with_antigravity_installer(
+        mut self: Arc<Self>,
+        installer: Arc<oauth::AntigravityInstaller>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Antigravity installer attaches before routes are shared")
+            .antigravity_installer = Some(installer);
         self
     }
 
@@ -1099,6 +1195,25 @@ impl NativeRoutes {
         self.store.query(operation, payload).await
     }
 
+    pub(crate) async fn query_many(
+        &self,
+        operation: &'static str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Value>, RouteStorageError> {
+        let store = Arc::clone(&self.store.0);
+        tokio::task::spawn_blocking(move || store.query_many(operation, payloads))
+            .await
+            .map_err(|error| {
+                RouteStorageError::new(
+                    "database_unavailable",
+                    format!("storage worker task failed: {error}"),
+                    true,
+                    Some(100),
+                    None,
+                )
+            })?
+    }
+
     pub(crate) async fn command(
         &self, operation: &'static str, payload: Map<String, Value>, command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
@@ -1154,6 +1269,10 @@ impl NativeRoutes {
             || users::claims_mutation(method, path)
             || credentials::claims_mutation(method, path)
             || folders::claims_mutation(method, path)
+            || trading_replay_jobs::claims_mutation(method, path)
+            || trading_cash::claims_mutation(method, path)
+            || trading_holdings_clear::claims_mutation(method, path)
+            || trading_holdings_write::claims_mutation(method, path)
             || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
             || conversations::claims_mutation(method, path)
@@ -1445,6 +1564,71 @@ impl NativeRoutes {
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_cash::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_holdings_clear::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_holdings_write::handle(self, method, path, query, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_holdings::handle(self, method, path, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_transactions::handle(self, method, path, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_asset_search::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_market_coverage::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_provider_history::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_nav_history::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_replay_jobs::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_strategy_archive::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_sim_archive::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_replays::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

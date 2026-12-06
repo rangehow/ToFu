@@ -803,7 +803,9 @@ fn verify_paid_headless_tools(
     };
     let wait_event = |address, task: &str, kind: &str| {
         let route = format!("/api/v4/tasks/{task}/events");
-        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+        // Each HTTP request already has a response deadline. The event also
+        // waits for the resident round and durable payment settlement.
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
         loop {
             let data = json_response(&request_with_token(address, "GET", &route, Some(token)), 200);
             if let Some(event) = data["data"]["events"].as_array().unwrap().iter()

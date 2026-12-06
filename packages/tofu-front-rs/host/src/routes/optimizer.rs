@@ -1,19 +1,18 @@
-//! Native Rust handlers for API v4 Daily Optimizer read and reject routes
-//! (mirrors `routes/api_v1/optimizer.py` + `lib/optimizer/storage.py`):
+//! Native Rust handlers for API v4 Daily Optimizer proposals and run requests.
 //! - `GET` / `HEAD` `/api/v4/optimizer/proposals`
 //! - `GET` / `HEAD` `/api/v4/optimizer/proposals/{proposal_id}`
 //! - `POST` `/api/v4/optimizer/proposals/{proposal_id}/reject` (admin)
 //!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/optimizer/proposals/{id}/{approve,revert}` and
-//!   `POST /api/v4/optimizer/run-now` (in-process optimizer action executors
-//!   and `lib.reload_config()`).
+//! - `POST /api/v4/optimizer/run-now` validates admission and reports the
+//!   unavailable native execution pipeline.
+
+mod evidence;
 
 use crate::auth::AuthContext;
 use crate::routes::{
     optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -21,6 +20,7 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 enum OptimizerRoute {
+    Evidence,
     ListProposals,
     GetProposal(String),
     ApproveProposal(String),
@@ -32,6 +32,9 @@ enum OptimizerRoute {
 fn match_route(path: &str) -> Option<OptimizerRoute> {
     if path == "/api/v4/optimizer/proposals" {
         return Some(OptimizerRoute::ListProposals);
+    }
+    if path == "/api/v4/optimizer/evidence" {
+        return Some(OptimizerRoute::Evidence);
     }
     if path == "/api/v4/optimizer/run-now" {
         return Some(OptimizerRoute::RunNow);
@@ -95,6 +98,12 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        OptimizerRoute::Evidence => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(handle_evidence(routes, method, path, query, principal, request_id).await)
+        }
         OptimizerRoute::ListProposals => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -155,12 +164,14 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_run_now(routes, method, path, headers, body, principal, request_id).await)
+            Some(handle_run_now(
+                routes, method, path, headers, body, principal, request_id,
+            ))
         }
     }
 }
 
-async fn handle_run_now(
+fn handle_run_now(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -169,9 +180,9 @@ async fn handle_run_now(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    if require_owner_id(principal).is_none() {
         return v4_unauthorized(method, path, request_id);
-    };
+    }
     if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
         return v4_forbidden(method, "admin scope required", path, request_id);
     }
@@ -193,49 +204,91 @@ async fn handle_run_now(
         Ok(m) => m,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
-    let dry_run = match parsed.get("dry_run") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
+    match parsed.get("dry_run") {
+        None | Some(Value::Null | Value::Bool(_)) => {}
         Some(_) => return v4_bad_request(method, "dry_run must be a boolean", path, request_id),
-    };
-    let window_hours = match parsed.get("window_hours") {
-        None | Some(Value::Null) => 24i64,
-        Some(wh) => match crate::routes::is_strict_int(wh) {
-            Some(v) if (1..=336).contains(&v) => v,
-            _ => {
-                return v4_bad_request(
-                    method,
-                    "window_hours must be an integer between 1 and 336",
-                    path,
-                    request_id,
-                )
-            }
-        },
-    };
-    let mut list_payload = Map::new();
-    list_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    list_payload.insert("status".to_owned(), Value::String(String::new()));
-    list_payload.insert("limit".to_owned(), Value::from(500));
-    let existing_count = match routes.query("optimizer.proposal.list", list_payload).await {
-        Ok(Value::Array(items)) => items.len(),
-        _ => 0,
-    };
-    let summary = json!({
-        "dry_run": dry_run,
-        "window_hours": window_hours,
-        "existing_proposals": existing_count,
-        "proposals_created": 0,
-        "applied": 0,
-        "skipped": 0,
-        "status": "completed",
-        "ran_at": crate::routes::now_millis(),
-    });
-    v4_json_response(
+    }
+    match parsed.get("window_hours") {
+        None | Some(Value::Null) => {}
+        Some(value)
+            if crate::routes::is_strict_int(value)
+                .is_some_and(|value| (1..=evidence::MAX_WINDOW_HOURS).contains(&value)) => {}
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "window_hours must be an integer between 1 and 336",
+                path,
+                request_id,
+            );
+        }
+    }
+    v4_problem_with_code(
         method,
-        StatusCode::OK,
-        &json!({ "summary": summary }),
+        StatusCode::NOT_IMPLEMENTED,
+        "optimizer_execution_unavailable",
+        "The native Optimizer analysis, proposal and action pipeline is unavailable.",
+        path,
         request_id,
     )
+}
+
+async fn handle_evidence(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if principal.is_none_or(|ctx| !ctx.has_scope("admin"))
+        || !optimizer_read_in_scope(routes, principal, owner)
+    {
+        return v4_forbidden(
+            method,
+            "Optimizer access requires an administrator in this storage scope",
+            path,
+            request_id,
+        );
+    }
+    let window = match query {
+        None | Some("") => Some(evidence::DEFAULT_WINDOW_HOURS),
+        Some(query) => {
+            let mut parameters = url::form_urlencoded::parse(query.as_bytes());
+            let first = parameters.next();
+            match (first, parameters.next()) {
+                (Some((name, value)), None) if name == "window_hours" => value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|hours| (1..=evidence::MAX_WINDOW_HOURS).contains(hours)),
+                _ => None,
+            }
+        }
+    };
+    let Some(window) = window else {
+        return v4_bad_request(
+            method,
+            "window_hours must be an integer between 1 and 336",
+            path,
+            request_id,
+        );
+    };
+    match evidence::collect(routes, owner, window).await {
+        Ok(bundle) => v4_json_response(method, StatusCode::OK, &bundle, request_id),
+        Err(evidence::EvidenceError::Storage(error)) => {
+            v4_storage_problem(method, &error, path, request_id, false)
+        }
+        Err(evidence::EvidenceError::Invalid) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_GATEWAY,
+            "optimizer_evidence_integrity",
+            "Retained optimizer evidence could not be verified.",
+            path,
+            request_id,
+        ),
+    }
 }
 
 fn decode_json_columns(row: &mut Map<String, Value>, cols: &[&str]) {
@@ -250,6 +303,23 @@ fn decode_json_columns(row: &mut Map<String, Value>, cols: &[&str]) {
     }
 }
 
+fn optimizer_read_in_scope(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+) -> bool {
+    let authenticated_tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
+    if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        return u64::try_from(owner).ok() == Some(bound_owner) && authenticated_tenant.is_none();
+    }
+    authenticated_tenant.is_none_or(|tenant| {
+        routes
+            .store
+            .bound_tofudb_tenant()
+            .is_some_and(|bound| bound.to_string() == tenant)
+    })
+}
+
 async fn handle_list_proposals(
     routes: &NativeRoutes,
     method: &Method,
@@ -262,6 +332,14 @@ async fn handle_list_proposals(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        );
+    }
     let status = query_param(query, "status")
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
@@ -300,6 +378,14 @@ async fn handle_get_proposal(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        );
+    }
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert(
@@ -450,6 +536,14 @@ async fn handle_approve_proposal(
             request_id,
         ));
     }
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return Some(v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        ));
+    }
     if !optimizer_enabled(&routes.data_dir()) {
         return Some(v4_forbidden(
             method,
@@ -464,12 +558,40 @@ async fn handle_approve_proposal(
         "proposal_id".to_owned(),
         Value::String(proposal_id.to_owned()),
     );
-    let prop = match routes.query("optimizer.proposal.get", get_payload).await {
+    let prop = match routes
+        .query("optimizer.proposal.get", get_payload.clone())
+        .await
+    {
         Ok(Value::Object(obj)) if !obj.is_empty() => obj,
         Ok(_) => return Some(v4_not_found(method, "Proposal not found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     if prop.get("status").and_then(Value::as_str) == Some("applied") {
+        let receipt = match routes
+            .query("optimizer.action.for_proposal", get_payload)
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        if receipt["user_id"].as_i64() != Some(owner_id)
+            || receipt["proposal_id"].as_str() != Some(proposal_id)
+            || receipt["reverted_at"].as_str() != Some("")
+            || ["id", "applied_at"].into_iter().any(|field| {
+                receipt[field]
+                    .as_str()
+                    .is_none_or(|value| value.trim().is_empty())
+            })
+        {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "optimizer_action_unconfirmed",
+                "The applied proposal has no matching saved application receipt.",
+                path,
+                request_id,
+            ));
+        }
         return Some(v4_json_response(
             method,
             StatusCode::OK,
@@ -482,30 +604,12 @@ async fn handle_approve_proposal(
         .and_then(Value::as_str)
         .unwrap_or("");
     if action_type == "block_search_domain" {
-        let mut update_payload = Map::new();
-        update_payload.insert("user_id".to_owned(), Value::from(owner_id));
-        update_payload.insert(
-            "proposal_id".to_owned(),
-            Value::String(proposal_id.to_owned()),
-        );
-        update_payload.insert("status".to_owned(), Value::String("applied".to_owned()));
-        update_payload.insert(
-            "reason".to_owned(),
-            Value::String("manual approve".to_owned()),
-        );
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("optimizer.proposal.update:{s}"));
-        if let Err(err) = routes
-            .command("optimizer.proposal.update", update_payload, cmd_id)
-            .await
-        {
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
-        return Some(v4_json_response(
+        return Some(v4_problem_with_code(
             method,
-            StatusCode::OK,
-            &json!({"status": "applied", "proposal_id": proposal_id}),
+            StatusCode::NOT_IMPLEMENTED,
+            "optimizer_action_unavailable",
+            "Applying an Optimizer search-domain action requires a native configuration executor.",
+            path,
             request_id,
         ));
     }
@@ -556,6 +660,14 @@ async fn handle_revert_proposal(
             request_id,
         ));
     }
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return Some(v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        ));
+    }
     if !optimizer_enabled(&routes.data_dir()) {
         return Some(v4_forbidden(
             method,
@@ -589,30 +701,12 @@ async fn handle_revert_proposal(
         .and_then(Value::as_str)
         .unwrap_or("");
     if action_type == "block_search_domain" {
-        let mut update_payload = Map::new();
-        update_payload.insert("user_id".to_owned(), Value::from(owner_id));
-        update_payload.insert(
-            "proposal_id".to_owned(),
-            Value::String(proposal_id.to_owned()),
-        );
-        update_payload.insert("status".to_owned(), Value::String("reverted".to_owned()));
-        update_payload.insert(
-            "reason".to_owned(),
-            Value::String("manual revert".to_owned()),
-        );
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("optimizer.proposal.update:{s}"));
-        if let Err(err) = routes
-            .command("optimizer.proposal.update", update_payload, cmd_id)
-            .await
-        {
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
-        return Some(v4_json_response(
+        return Some(v4_problem_with_code(
             method,
-            StatusCode::OK,
-            &json!({"status": "reverted", "proposal_id": proposal_id}),
+            StatusCode::NOT_IMPLEMENTED,
+            "optimizer_action_unavailable",
+            "Reverting an Optimizer search-domain action requires a native configuration executor.",
+            path,
             request_id,
         ));
     }

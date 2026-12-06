@@ -165,6 +165,23 @@ export interface FabricSharedResource {
   authorized: boolean;
 }
 
+export interface ResourceNetworkRouteScope {
+  network: string;
+  workspace?: string;
+}
+
+export interface ResourceNetworkRouteAdvice {
+  evidence: 'authorized_resource_placement';
+  network: {
+    consumer: string;
+    target: string;
+    mode?: 'service_relay';
+    state?: 'approval_required';
+    provider?: string;
+    protocol?: string;
+  };
+}
+
 export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
 
 export interface FabricNetworkResourceProvider {
@@ -252,7 +269,7 @@ export interface FabricResourceCenter {
   services: FabricServiceSummary[];
   reachability_matrix?: FabricReachabilityMatrix;
   network_exports?: FabricSharedResource[];
-  delegated_public_web?: { target: string; paired_nodes: boolean }[];
+  delegated_public_web?: { target: string; paired_nodes: boolean; from_site?: boolean }[];
   network_resources?: FabricNetworkResource[];
   discovered?: {
     workspaces?: { node_id: string; directory_id: string; name: string }[];
@@ -539,18 +556,21 @@ export interface ColabSpec {
   shape: string;
 }
 
-export type ResourceChangeIntent =
+type SingleResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
   | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
+  | { operation: 'share_public_page_from_site'; endpoint: string; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_page'; endpoint: string }
   | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: boolean }
   | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_http_service'; service_id: string }
   | { operation: 'share_tcp_service'; service_id: string; endpoint: string; audience?: 'paired_nodes' | 'home_commands' | 'home_and_paired_nodes' }
   | { operation: 'revoke_tcp_service'; service_id: string }
+  | { operation: 'extend_named_service_access'; service_id: string; consumer: string; endpoint: string; providers: string[] }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
@@ -573,16 +593,65 @@ export interface NamedServiceOfferSelector {
 
 export type DiscoveredResourceReview =
   | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
-  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector };
+  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector; offer_digest?: string }
+  | { operation: 'extend_named_service_access'; service_id: string; consumer: string; grant: string };
 
-export type ResourceChangeRequest = ResourceChangeIntent | DiscoveredResourceReview;
+export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
+
+export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_public_page_from_site' | 'share_named_service' }>
+  | ServiceAccessReviewRequest
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: true };
+
+export type CommandAccessReviewRequest = {
+  operation: 'approve_command_access';
+  changes: CommandAccessPrerequisiteRequest[];
+};
+
+interface WorkspaceExecutionReview {
+  node_id: string;
+  path: string;
+  addresses: string[];
+}
+
+interface CommandAccessPreviewItem {
+  preview: {
+    address?: string;
+    node_name?: string;
+    site?: string;
+    intent: Extract<SingleResourceChangeIntent, {
+      operation: 'enable_workspace_execution' | 'share_public_page' | 'share_http_service'
+        | 'share_public_page_from_site' | 'share_tcp_service' | 'extend_named_service_access' | 'set_public_web_audience';
+    }>;
+  };
+  workspace_execution_review?: WorkspaceExecutionReview;
+}
+
+export type ResourceChangeIntent = SingleResourceChangeIntent | {
+  operation: 'approve_command_access';
+  changes: CommandAccessPreviewItem[];
+  follow_delegated_providers: boolean;
+};
+
+export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview | CommandAccessReviewRequest;
+
+export interface ResourceReviewOrigin {
+  conversation_id: string;
+  turn_id: string;
+  round: number;
+}
+
+export type ResourceChangeDraftRequest = ResourceChangeRequest & {
+  review_origin?: ResourceReviewOrigin;
+  replace_review?: string;
+};
 
 export interface ResourceChange {
   id: string;
   state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
-  preview: { resource_id?: string; address?: string; node_name?: string; intent: ResourceChangeIntent };
+  preview: { resource_id?: string; address?: string; node_name?: string; site?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
   oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
   model_endpoint?: {
@@ -591,7 +660,7 @@ export interface ResourceChange {
     after: { id: string; target: { endpoint: string; readiness: string } };
   };
   service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
-  workspace_execution_review?: { node_id: string; path: string; addresses: string[] };
+  workspace_execution_review?: WorkspaceExecutionReview;
   workspace_move_review?: {
     workspace_name: string;
     address: string;

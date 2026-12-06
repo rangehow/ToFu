@@ -15,14 +15,16 @@
 use crate::auth::AuthContext;
 use crate::routes::http_client::request_bytes;
 use crate::routes::{
-    is_strict_int, json_bytes_response, parse_json_body, query_param, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_unauthorized,
-    NativeRoutes,
+    is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, require_owner_id,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use tofu_oauth::flow_manager::project_oauth_status;
+use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
@@ -73,24 +75,118 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-fn is_human_ui_provenance(principal: &AuthContext, headers: &HeaderMap) -> bool {
-    // Mirrors `routes/api_v1/auth.py:human_ui_provenance`:
-    // Must be UI session cookie or open-mode UI (never an API key/bearer header)
-    // and carry same-origin browser evidence (Sec-Fetch-Site: same-origin or Origin).
-    let ui_cred = principal.via_open_mode || principal.key_id == "session";
-    if !ui_cred {
-        return false;
+pub(super) fn is_human_ui_provenance(
+    principal: &AuthContext,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    owner: i64,
+) -> bool {
+    !headers.contains_key(http::header::AUTHORIZATION)
+        && super::config_surface::build_human_ui_provenance(headers, query, None, principal, owner)
+            .is_ok()
+}
+
+#[cfg(unix)]
+fn antigravity_host_subject() -> Option<String> {
+    let system = rustix::system::uname();
+    let node = system.nodename().to_string_lossy();
+    let node = if node.is_empty() {
+        "host"
+    } else {
+        node.as_ref()
+    };
+    Some(format!(
+        "antigravity-cli:{node}:{}",
+        rustix::process::getuid().as_raw()
+    ))
+}
+
+#[cfg(not(unix))]
+fn antigravity_host_subject() -> Option<String> {
+    None
+}
+
+async fn update_antigravity_binding(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    operation: super::oauth::AntigravityCliOperation,
+) -> Result<Value, super::RouteStorageError> {
+    use super::model_routing::{
+        empty_model_routing_document, model_routing_boundary, validate_stored_document,
+    };
+    use tofu_oauth::accounts::{accounts_bind_local_cli, accounts_clear_local_cli, ACCOUNT_FIELD};
+
+    let Some(subject) = antigravity_host_subject()
+        .filter(|_| super::oauth::supports_antigravity(routes, principal))
+    else {
+        return Ok(json!({"state":"unsupported"}));
+    };
+    let mut boundary = model_routing_boundary(owner, "");
+    let stored = routes.query("model_routing.get", boundary.clone()).await?;
+    use super::oauth::AntigravityCliOperation;
+
+    let clear_missing_cli = matches!(operation, AntigravityCliOperation::Probe);
+    let mut result = super::oauth::run_antigravity_cli(routes, operation).await;
+    let ready = match result["state"].as_str() {
+        Some("ready") => true,
+        Some("login_required") => false,
+        Some("missing_cli") if clear_missing_cli => false,
+        _ => return Ok(result),
+    };
+
+    let storage_error = || {
+        super::RouteStorageError::new(
+            "database_integrity",
+            "Invalid Antigravity model routing authority",
+            false,
+            None,
+            None,
+        )
+    };
+    let (revision, mut document) = if stored.is_null() {
+        (0, empty_model_routing_document(0))
+    } else {
+        let (revision, document) = validate_stored_document(&stored).ok_or_else(storage_error)?;
+        (revision, Value::Object(document.clone()))
+    };
+    let accounts = match document.get(ACCOUNT_FIELD) {
+        Some(accounts) => accounts.as_array().ok_or_else(storage_error)?.as_slice(),
+        None => &[],
+    };
+    let verified_at = super::now_seconds() as u64;
+    let updated = if ready {
+        accounts_bind_local_cli(accounts, "antigravity", &subject, verified_at as f64)
+            .map_err(|_| storage_error())?
+    } else {
+        accounts_clear_local_cli(accounts, "antigravity")
+    };
+    if ready || updated["changed"] == true {
+        let next_revision = revision.checked_add(1).ok_or_else(storage_error)?;
+        document["revision"] = json!(next_revision);
+        document[ACCOUNT_FIELD] = updated["rows"].clone();
+        boundary.insert("expected_revision".into(), json!(revision));
+        boundary.insert("updated_at".into(), json!(verified_at));
+        boundary.insert("document".into(), document);
+        let command_id = super::random_hex(16).map_err(|_| storage_error())?;
+        routes
+            .command(
+                "model_routing.commit",
+                boundary,
+                Some(format!("oauth.antigravity.binding:{command_id}")),
+            )
+            .await?;
     }
-    if headers.contains_key("authorization") {
-        return false;
+
+    if ready {
+        result["account"] = json!({"account_id":updated["account_id"],"verified_at":verified_at});
+        result["quota"] =
+            json!({"source":"provider_api","status":"unavailable","reason":"cli_usage_only"});
+    } else {
+        let _ =
+            tokio::fs::remove_file(super::oauth::antigravity_cache_path(&routes.data_dir())).await;
     }
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        return sfs.eq_ignore_ascii_case("same-origin");
-    }
-    headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty())
+    Ok(result)
 }
 
 fn is_hex_32(s: &str) -> bool {
@@ -101,7 +197,7 @@ fn is_valid_account_id(s: &str) -> bool {
     s.strip_prefix("oa_").is_some_and(is_hex_32)
 }
 
-async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> {
+async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContext) -> Option<bool> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner));
     match routes.query("oauth_token.list", payload).await {
@@ -116,7 +212,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> 
         }
         Ok(Value::Null) => Some(false),
         Ok(_) => Some(true),
-        Err(_) => {
+        Err(_) if super::oauth::can_use_host_oauth_files(routes, ctx) => {
             // Fallback to checking legacy token file in data_dir/oauth_tokens.json.
             let p = routes.data_dir().join("oauth_tokens.json");
             if !p.is_file() {
@@ -129,6 +225,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> 
                 .unwrap_or(false);
             Some(!empty)
         }
+        Err(_) => Some(false),
     }
 }
 
@@ -193,6 +290,41 @@ fn unauthenticated_provider_status(provider: &str) -> Value {
         );
     }
     Value::Object(obj)
+}
+
+pub(super) async fn owned_host_codex_status(
+    routes: &NativeRoutes,
+    owner: i64,
+    ctx: &AuthContext,
+) -> Option<Value> {
+    if !super::oauth::can_use_host_oauth_files(routes, ctx) {
+        return None;
+    }
+    let config = routes.config_dir();
+    tokio::task::spawn_blocking(move || {
+        let (mut stored, proof) = read_owned_codex_record(&config, owner, "", Some(owner))?;
+        let expiry = codex_snapshot_expiry(&stored, &proof)?;
+        if expiry <= 0.0 {
+            return None;
+        }
+        let stored = stored.as_object_mut()?;
+        stored.insert("expire".to_owned(), json!(expiry));
+        let provider_fields = Map::from_iter([
+            ("logged_in".to_owned(), Value::Bool(true)),
+            ("expires_at".to_owned(), json!(expiry)),
+        ]);
+        let mut status = unauthenticated_provider_status("codex");
+        let Value::Object(projection) =
+            project_oauth_status("codex", None, Some(stored), &provider_fields, now_seconds())
+        else {
+            return None;
+        };
+        status.as_object_mut()?.extend(projection);
+        Some(status)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,7 +408,9 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            let has_tokens = has_any_oauth_token(routes, owner).await.unwrap_or(false);
+            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx)
+                .await
+                .unwrap_or(false);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             let stored_rows: Vec<Map<String, Value>> = if has_tokens {
@@ -296,6 +430,22 @@ pub(crate) async fn handle(
             } else {
                 Vec::new()
             };
+            let local_codex = if (provider.is_empty() || provider == "codex")
+                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+            {
+                let mut status = owned_host_codex_status(routes, owner, auth_ctx)
+                    .await.unwrap_or_else(|| unauthenticated_provider_status("codex"));
+                if let Some(flow) = is_human_ui_provenance(auth_ctx, headers, query, owner)
+                    .then(|| routes.oauth_device.projection()).flatten()
+                {
+                    for key in ["status", "device", "error"] {
+                        status[key] = flow[key].clone();
+                    }
+                }
+                Some(status)
+            } else {
+                None
+            };
             let status_for = |p: &str| -> Value {
                 if let Some(row) = stored_rows
                     .iter()
@@ -312,6 +462,8 @@ pub(crate) async fn handle(
                         }
                     }
                     st
+                } else if let Some(status) = local_codex.as_ref().filter(|_| p == "codex") {
+                    status.clone()
                 } else {
                     unauthenticated_provider_status(p)
                 }
@@ -325,6 +477,11 @@ pub(crate) async fn handle(
                 }
                 Value::Object(all)
             };
+            if data["device"].is_object() || data["codex"]["device"].is_object() {
+                return Some(super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &data, request_id, Some("no-store"), &[],
+                ));
+            }
             Some(v4_conditional_read_response(
                 method, headers, &data, request_id,
             ))
@@ -360,6 +517,14 @@ pub(crate) async fn handle(
                     "Device login is only available for provider=codex or kimi",
                     path,
                     request_id,
+                ));
+            }
+            let flow = (provider == "codex" && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                && is_human_ui_provenance(auth_ctx, headers, query, owner))
+                .then(|| routes.oauth_device.projection()).flatten();
+            if let Some(flow) = flow {
+                return Some(super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &flow, request_id, Some("no-store"), &[],
                 ));
             }
             Some(v4_conditional_read_response(
@@ -399,13 +564,31 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            if provider == "kimi" {
+                return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
+                    "device_login_unavailable",
+                    "Native Kimi device authorization is unavailable.", path, request_id));
+            }
+            if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                || !is_human_ui_provenance(auth_ctx, headers, query, owner)
+            {
+                return Some(v4_forbidden(method, "Start Codex device login from your own Settings page.", path, request_id));
+            }
+            Some(match super::oauth_device::start(routes, owner).await {
+                Ok(started) => super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &started, request_id, Some("no-store"), &[],
+                ),
+                Err(error) => json_bytes_response(method, error.status, serde_json::to_vec(&json!({
+                    "error":error.message,"reason":error.reason,
+                    "status_code":if error.status == StatusCode::SERVICE_UNAVAILABLE { 0 } else { error.status.as_u16() },
+                })).unwrap_or_default(), Some("no-store"), &[]),
+            })
         }
         OAuthExtRoute::ResetOfferConsume => {
             if let Err(msg) = parse_json_body(body, headers, false, false, None) {
                 return Some(v4_bad_request(method, &msg, path, request_id));
             }
-            if has_any_oauth_token(routes, owner).await == Some(false) {
+            if has_any_oauth_token(routes, owner, auth_ctx).await == Some(false) {
                 let bytes = serde_json::to_vec(&json!({
                     "ok": false,
                     "error": "not_authenticated",
@@ -430,7 +613,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if !is_human_ui_provenance(auth_ctx, headers) {
+            if !is_human_ui_provenance(auth_ctx, headers, query, owner) {
                 return Some(v4_forbidden(
                     method,
                     "Send Antigravity prompts from the signed-in Tofu browser.",
@@ -451,7 +634,21 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            let result = if super::oauth::supports_antigravity(routes, auth_ctx) {
+                super::oauth::run_antigravity_cli(
+                    routes,
+                    super::oauth::AntigravityCliOperation::Prompt(prompt.to_owned()),
+                )
+                .await
+            } else {
+                json!({"state":"unsupported"})
+            };
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &result,
+                request_id,
+            ))
         }
         OAuthExtRoute::AntigravityVerify
         | OAuthExtRoute::AntigravityLogout
@@ -480,7 +677,7 @@ pub(crate) async fn handle(
                 }
                 _ => unreachable!(),
             };
-            if !is_human_ui_provenance(auth_ctx, headers) {
+            if !is_human_ui_provenance(auth_ctx, headers, query, owner) {
                 return Some(v4_forbidden(method, deny_msg, path, request_id));
             }
             if !matches!(route, OAuthExtRoute::AntigravityLogin) && !body.is_empty() {
@@ -491,7 +688,49 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            let operation = match route {
+                OAuthExtRoute::AntigravityVerify => super::oauth::AntigravityCliOperation::Probe,
+                OAuthExtRoute::AntigravityLogout => super::oauth::AntigravityCliOperation::Logout,
+                OAuthExtRoute::AntigravityLogin => {
+                    let result = if super::oauth::supports_antigravity(routes, auth_ctx) {
+                        super::oauth::run_antigravity_cli(
+                            routes,
+                            super::oauth::AntigravityCliOperation::Login,
+                        )
+                        .await
+                    } else {
+                        json!({"state":"unsupported"})
+                    };
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &result,
+                        request_id,
+                    ));
+                }
+                OAuthExtRoute::AntigravityInstall => {
+                    let result = if !super::oauth::supports_antigravity(routes, auth_ctx) {
+                        json!({"provider":"antigravity","status":"unsupported"})
+                    } else if let Some(install) = routes.antigravity_installer.as_ref() {
+                        install(u64::try_from(owner).expect("personal owner is positive")).await
+                    } else {
+                        json!({"provider":"antigravity","status":"failed","reason":"install_failed"})
+                    };
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &result,
+                        request_id,
+                    ));
+                }
+                _ => return None,
+            };
+            Some(
+                match update_antigravity_binding(routes, auth_ctx, owner, operation).await {
+                    Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                },
+            )
         }
         OAuthExtRoute::AccountsCommands => {
             if !auth_ctx.has_scope("admin") {

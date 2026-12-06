@@ -25,7 +25,9 @@
 //! The loop is synchronous and deterministic: time and randomness enter only
 //! through ports (`Ports::pause`), so a scripted session replays exactly.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+pub(super) mod attended_tool_budget;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -46,13 +48,13 @@ use super::intent_stall::{
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
-    StoreError, StreamItem, ToolPort, WorkingFactWireInput,
+    StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
 use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
 use super::steer::{delivery_record, inject_steers, take_steers, SteerLedger};
 use super::tool_effect::{
-    decide_entry, plan_effect, project_failure, settle_effect, EffectScope, EntryDecision,
+    decide_entry, intent_event, plan_effect, project_failure, settle_effect, EffectScope, EntryDecision,
     EntryRefusal, ExecutionEffect, FailureContext, RecoveryPolicy, ToolFailure, TypedToolError,
     INTENT_NOT_ACKNOWLEDGED,
 };
@@ -170,6 +172,7 @@ enum RoundEnd {
         text: String,
         tool_calls: Vec<ToolCall>,
         finish_reason: String,
+        carried_steers: BTreeSet<String>,
         pre_executed: PreExecutedMap,
     },
     /// The stream ended without a provider finish: resend the identical
@@ -204,6 +207,10 @@ struct Loop<'a> {
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
     live_text: String,
+    deadline_usage_unconfirmed: bool,
+    tool_limit: Option<u64>,
+    admitted_tool_calls: u64,
+    bounded_tool_receipt_error: Option<StoreError>,
     trace: SessionOutcome,
 }
 
@@ -263,6 +270,10 @@ pub fn run_with_runtime(
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
+        deadline_usage_unconfirmed: false,
+        tool_limit: ports.tools.attended_tool_limit(),
+        admitted_tool_calls: 0,
+        bounded_tool_receipt_error: None,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -374,9 +385,10 @@ impl Loop<'_> {
                     text,
                     tool_calls,
                     finish_reason,
+                    carried_steers,
                     pre_executed,
                 } => {
-                    let confirmed = self.ledger.confirm_consumed();
+                    let confirmed = self.ledger.confirm_consumed(&carried_steers);
                     let records: Vec<_> = confirmed
                         .iter()
                         .map(|item| delivery_record(item, round, "delivered"))
@@ -421,6 +433,7 @@ impl Loop<'_> {
                                 content: text.trim_end().to_string(),
                                 tool_calls: Vec::new(),
                                 tool_call_id: None,
+                                steer_blocks: Vec::new(),
                             });
                             let answer = format!("{}{text}", self.live_text);
                             self.trace.content = delivered_answer(&answer).into_owned();
@@ -453,8 +466,21 @@ impl Loop<'_> {
                         content: text.trim_end().to_string(),
                         tool_calls: tool_calls.clone(),
                         tool_call_id: None,
+                        steer_blocks: Vec::new(),
                     });
+                    if let Some(reason) = self.tool_limit.and_then(|limit| {
+                        attended_tool_budget::refusal(limit, self.admitted_tool_calls, &tool_calls)
+                    }) {
+                        self.refuse_tool_batch(round, &tool_calls, reason);
+                        if let Some(error) = self.bounded_tool_receipt_error.take() {
+                            return self.settle_storage_failure(&error);
+                        }
+                        return self.settle_failed(round, "error", "budget_exceeded", reason);
+                    }
                     self.run_tools(round, &tool_calls, pre_executed);
+                    if let Some(error) = self.bounded_tool_receipt_error.take() {
+                        return self.settle_storage_failure(&error);
+                    }
                     self.checkpoint(None);
                     self.emit(
                         "round_end",
@@ -468,7 +494,18 @@ impl Loop<'_> {
 
     fn inject_round_steers(&mut self) -> Result<bool, StoreError> {
         let records = self.retry_transient(|store| store.take_steers())?;
-        let items = take_steers(&records, Vec::new(), &self.ledger);
+        let mut items = Vec::new();
+        for mut item in take_steers(&records, Vec::new(), &self.ledger) {
+            if let Some(witness) = &item.report_witness {
+                let Some(text) = self.retry_transient(|store| {
+                    store.read_router_report_steer(witness, &item.injection_id, &item.value)
+                })? else {
+                    continue;
+                };
+                item.value = text;
+            }
+            items.push(item);
+        }
         let steered = !items.is_empty();
         inject_steers(&mut self.trace.messages, items, &mut self.ledger);
         Ok(steered)
@@ -493,6 +530,12 @@ impl Loop<'_> {
             &mut summary_usage,
             scheduled,
         );
+        if summary_usage.is_none()
+            && matches!(outcome, ContextEnforcement::Cancelled)
+            && self.cancel.reason().as_deref() == Some(super::serve::attended_deadline::EXCEEDED)
+        {
+            self.deadline_usage_unconfirmed = true;
+        }
         if let Some(usage) = summary_usage {
             let fields = self.trace.usage_totals.record_round(round, model, "SUMMARY", &usage);
             self.trace.usage_rounds.push(usage);
@@ -531,8 +574,9 @@ impl Loop<'_> {
                 .fallback
                 .begin_request(in_refused_tool_loop)
                 .to_string();
+            let planner_text_only = self.ports.tools.planner_text_only();
             let mut request = ProviderRequest {
-                allow_tools: true,
+                allow_tools: !planner_text_only,
                 model,
                 messages: self.trace.messages.clone(),
                 round,
@@ -557,7 +601,9 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let enable_spec = self.runtime.enable_streaming_tool_exec && attempt == 0;
+            let enable_spec = !planner_text_only && self.runtime.enable_streaming_tool_exec
+                && attempt == 0
+                && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
             let tool_schemas = self.runtime.tool_schemas;
 
@@ -586,6 +632,10 @@ impl Loop<'_> {
                             }
                         }
                         StreamItem::ToolCall(call) => {
+                            if planner_text_only {
+                                announced.push(call);
+                                return;
+                            }
                             // A round's first attempt announces each call as it
                             // streams, durably, before the stream ends.
                             if attempt == 0 {
@@ -660,7 +710,35 @@ impl Loop<'_> {
             });
 
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
+                if self.cancel.reason().as_deref() == Some(super::serve::attended_deadline::EXCEEDED) {
+                    match &outcome {
+                        ProviderOutcome::Completed { usage, .. }
+                            if ["prompt_tokens", "input_tokens", "promptTokenCount"]
+                                .iter().any(|key| usage[*key].is_u64())
+                            && ["completion_tokens", "output_tokens", "candidatesTokenCount"]
+                                .iter().any(|key| usage[*key].is_u64()) =>
+                        {
+                            self.record_reply_usage(round, &request.model, usage);
+                        }
+                        _ => self.deadline_usage_unconfirmed = true,
+                    }
+                }
                 return RoundEnd::Stopped { partial: streamed };
+            }
+            if planner_text_only && (!announced.is_empty() || matches!(
+                &outcome,
+                ProviderOutcome::Completed { tool_calls, finish_reason, .. }
+                    if !tool_calls.is_empty() || finish_reason == "tool_calls"
+            )) {
+                if let ProviderOutcome::Completed { usage, .. } = &outcome {
+                    self.record_reply_usage(round, &request.model, usage);
+                }
+                self.reset_live_text(round, &streamed);
+                return RoundEnd::Failed {
+                    finish_reason: "error".into(),
+                    kind: "planning_tool_call".into(),
+                    detail: "Plan Mode admits text responses only".into(),
+                };
             }
             let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
             if let ProviderOutcome::Dropped { detail, .. } = outcome {
@@ -692,26 +770,7 @@ impl Loop<'_> {
                     if let Some(input) = fact_input.as_ref().filter(|_| facts_returned) {
                         self.ports.tools.confirm_working_fact_input(input, self.cancel);
                     }
-                    let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
-                    if has_usage {
-                        self.trace.usage_rounds.push(usage.clone());
-                    }
-                    let tag = if request.model != self.config.primary_model {
-                        "FALLBACK".to_owned()
-                    } else {
-                        format!("R{round}")
-                    };
-                    if has_usage || self.runtime.emit_round_usage {
-                        let ev_fields = self.trace.usage_totals.record_round(
-                            round,
-                            &request.model,
-                            &tag,
-                            &usage,
-                        );
-                        if self.runtime.emit_round_usage {
-                            self.emit("round_usage", ev_fields);
-                        }
-                    }
+                    self.record_reply_usage(round, &request.model, &usage);
                     if !tool_calls.is_empty() {
                         let streamed_live = attempt == 0 && !announced.is_empty();
                         self.announce_tools(round, &tool_calls, attempt == 0, streamed_live);
@@ -720,6 +779,7 @@ impl Loop<'_> {
                         text,
                         tool_calls,
                         finish_reason,
+                        carried_steers: self.ledger.carried_blocks(&request.messages),
                         pre_executed,
                     };
                 }
@@ -798,6 +858,29 @@ impl Loop<'_> {
 
     /// Streamed calls are announced as they arrive on a round's first
     /// attempt; a retried attempt announces them after its reset.
+    fn record_reply_usage(&mut self, round: u32, model: &str, usage: &Value) {
+        let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
+        if has_usage {
+            self.trace.usage_rounds.push(usage.clone());
+        }
+        let tag = if model != self.config.primary_model {
+            "FALLBACK".to_owned()
+        } else {
+            format!("R{round}")
+        };
+        if has_usage || self.runtime.emit_round_usage {
+            let ev_fields = self.trace.usage_totals.record_round(
+                round,
+                model,
+                &tag,
+                usage,
+            );
+            if self.runtime.emit_round_usage {
+                self.emit("round_usage", ev_fields);
+            }
+        }
+    }
+
     fn announce_tools(
         &mut self,
         round: u32,
@@ -851,6 +934,22 @@ impl Loop<'_> {
     /// Plan every call, repair/validate arguments, enforce optional human
     /// approval gates, commit durable intents in call order, run the admitted
     /// calls at once (one thread per call, no pool), then settle in order.
+    fn refuse_tool_batch(&mut self, round: u32, calls: &[ToolCall], reason: &str) {
+        self.flush_events();
+        for (index, call) in calls.iter().enumerate() {
+            let effect = plan_effect(
+                call,
+                i64::from(round),
+                RecoveryPolicy::from(self.ports.tools.effect_class(&call.name)),
+                EffectScope::Attempt,
+                operation_id(&self.config.attempt_id, round, index, &call.id),
+            ).effect;
+            self.settle_tool(round, call, effect, ToolRun::RefusedBeforeEntry {
+                reason: reason.into(),
+            });
+        }
+    }
+
     fn run_tools(&mut self, round: u32, calls: &[ToolCall], mut pre_executed: PreExecutedMap) {
         let mut effective_calls: Vec<ToolCall> = calls.to_vec();
         let mut admitted = Vec::new();
@@ -985,6 +1084,9 @@ impl Loop<'_> {
             }
             match decide_entry(planned, ack, self.cancel.is_cancelled()) {
                 EntryDecision::Enter(effect) => {
+                    if self.tool_limit.is_some() {
+                        self.admitted_tool_calls = self.admitted_tool_calls.saturating_add(1);
+                    }
                     if policy == RecoveryPolicy::ReadOnly {
                         if let Some((pre_name, pre_args, pre_run)) = pre_executed.remove(&call.id) {
                             if pre_name == call.name && pre_args == call.arguments {
@@ -1053,6 +1155,12 @@ impl Loop<'_> {
                 }
             }
         }
+        let issued: HashMap<_, _> = admitted.iter()
+            .filter(|(index, _, _)| effective_calls[*index].name == "write_file"
+                && tools.requires_live_events("write_file"))
+            .map(|(index, effect, _)| (*index, effect.clone()))
+            .collect();
+        let mut prepared_files = HashMap::new();
         let runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
             let (events, live_events) = std::sync::mpsc::channel();
             let handles: Vec<_> = admitted
@@ -1068,7 +1176,7 @@ impl Loop<'_> {
                                     let tool_call_id = call.id.clone();
                                     let publish = std::sync::Arc::new(move |kind, fields: Value| {
                                         let (complete, ack) = std::sync::mpsc::sync_channel(1);
-                                        events.send((kind, fields, tool_call_id.clone(), complete))
+                                        events.send((index, kind, fields, tool_call_id.clone(), complete))
                                             .ok().map(|()| ack)
                                     });
                                     tools.run_with_live_events(call, round, &effect.operation_id, publish, cancel)
@@ -1083,7 +1191,32 @@ impl Loop<'_> {
                 })
                 .collect();
             drop(events);
-            for (kind, fields, tool_call_id, ack) in live_events {
+            for (index, kind, fields, tool_call_id, ack) in live_events {
+                if kind == FILE_WRITE_PREPARED {
+                    let accepted = if let Some(effect) = issued.get(&index)
+                        .filter(|effect| !prepared_files.contains_key(&index)
+                            && fields["kind"] == "project_file_write"
+                            && fields["changeId"] == effect.operation_id
+                            && !cancel.is_cancelled())
+                    {
+                        let mut effect = effect.clone();
+                        effect.recovery = RecoveryPolicy::Reconcile;
+                        effect.reconciliation = Some(fields);
+                        let intent = intent_event(&effective_calls[index], i64::from(round), &effect);
+                        if self.commit_pending_events()
+                            && self.retry_transient(|store| store.commit_tool_intent(&intent)).is_ok()
+                        {
+                            prepared_files.insert(index, effect);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let _ = ack.send(accepted);
+                    continue;
+                }
                 let mut fields = self.ports.redactor.redact_value(self.config.owner_user_id, &fields);
                 fields["roundNum"] = json!(round);
                 fields["toolCallId"] = json!(tool_call_id);
@@ -1102,8 +1235,9 @@ impl Loop<'_> {
         for (index, effect, run) in runs {
             settled[index] = Some((effect, run));
         }
-        for (call, slot) in effective_calls.iter().zip(settled) {
+        for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
             let (effect, run) = slot.expect("every call is planned");
+            let effect = prepared_files.remove(&index).unwrap_or(effect);
             self.settle_tool(round, call, effect, run);
         }
     }
@@ -1192,7 +1326,8 @@ impl Loop<'_> {
                 result = notice.preview;
             }
         }
-        if effect.recovery != RecoveryPolicy::ReadOnly {
+
+        if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
                 "toolCallId": call.id, "executionEffect": effect.to_json(),
@@ -1200,7 +1335,11 @@ impl Loop<'_> {
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.
-            let _ = self.retry_transient(|store| store.commit_tool_settlement(&settlement));
+            if let Err(error) = self.retry_transient(|store| store.commit_tool_settlement(&settlement)) {
+                if self.tool_limit.is_some() {
+                    self.bounded_tool_receipt_error.get_or_insert(error);
+                }
+            }
         }
         self.emit(
             "tool_complete",
@@ -1423,7 +1562,10 @@ impl Loop<'_> {
         envelope.insert("detail".into(), Value::from(detail));
         let fields = json!({"finishReason": finish_reason, "error": Value::Object(envelope)});
         let done = serde_json::from_value(fields).expect("DoneEvent fields");
-        let projection = self.projection("error");
+        let mut projection = self.projection("error");
+        if self.deadline_usage_unconfirmed {
+            projection["usageComplete"] = Value::Bool(false);
+        }
         self.commit_terminal(TerminalCandidate::done(done, projection));
     }
 
@@ -1434,8 +1576,11 @@ impl Loop<'_> {
 
     fn settle_stopped(&mut self, pre_abort_finish: &str) {
         let reason = self.cancel.reason().unwrap_or_default();
-        let plan = settle_plan(Some(&reason), false);
         let round = self.trace.requests.last().map_or(1, |r| r.round);
+        if reason == super::serve::attended_deadline::EXCEEDED {
+            return self.settle_failed(round, "error", "budget_exceeded", &reason);
+        }
+        let plan = settle_plan(Some(&reason), false);
         self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
         if plan.save_checkpoint_first {
             self.checkpoint(Some(&reason));

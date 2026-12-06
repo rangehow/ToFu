@@ -811,6 +811,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "weezl",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2172,6 +2181,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tofu-agent-core"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+]
+
+[[package]]
+name = "tofu-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "tofu-browser"
 version = "0.1.0"
 dependencies = [
@@ -2279,11 +2309,14 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "libc",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
  "sha1_smol",
  "sha2 0.10.9",
+ "tofu-agent-core",
+ "tofu-agent-runtime",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-channels-router",
@@ -2322,9 +2355,11 @@ dependencies = [
  "chrono",
  "crc32fast",
  "flate2",
+ "gif",
  "hex",
  "indexmap",
  "percent-encoding",
+ "png",
  "regex",
  "rustix",
  "serde",
@@ -2333,6 +2368,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3112,6 +3148,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3503,4 +3545,19 @@ checksum = "aeec9eaf2dffbbd09201e23bd0ffcbaa33bb8e9266a10734fd7ed90a85eca078"
 dependencies = [
  "cc",
  "pkg-config",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core",
 ]

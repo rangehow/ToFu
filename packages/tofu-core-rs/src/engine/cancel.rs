@@ -6,7 +6,8 @@
 //! report `ToolRun::Cancelled { entered }` themselves.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 type CancelHook = Box<dyn FnOnce() + Send>;
 
@@ -18,6 +19,7 @@ pub struct CancelToken {
 #[derive(Default)]
 struct Inner {
     cancelled: AtomicBool,
+    deadline: OnceLock<(Instant, &'static str)>,
     reason: Mutex<Option<String>>,
     next_hook_id: AtomicU64,
     hooks: Mutex<Vec<(u64, CancelHook)>>,
@@ -86,8 +88,21 @@ impl CancelToken {
         }
     }
 
+    // The timer wakes active I/O. Admission checks independently observe the
+    // same deadline even if that timer thread has not been scheduled yet.
+    pub(crate) fn set_deadline(&self, deadline: Instant, reason: &'static str) {
+        let _ = self.inner.deadline.set((deadline, reason));
+    }
+
+    fn elapsed_deadline(&self) -> Option<&'static str> {
+        self.inner
+            .deadline
+            .get()
+            .and_then(|(deadline, reason)| (Instant::now() >= *deadline).then_some(*reason))
+    }
+
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::SeqCst)
+        self.inner.cancelled.load(Ordering::SeqCst) || self.elapsed_deadline().is_some()
     }
 
     pub fn reason(&self) -> Option<String> {
@@ -96,6 +111,7 @@ impl CancelToken {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+            .or_else(|| self.elapsed_deadline().map(str::to_owned))
     }
 }
 
@@ -110,6 +126,19 @@ mod tests {
         assert!(!token.cancel("restart"));
         assert!(token.is_cancelled());
         assert_eq!(token.reason().as_deref(), Some("user_stop"));
+    }
+
+    #[test]
+    fn elapsed_deadline_blocks_admission_before_the_timer_wakes_io() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        token.set_deadline(Instant::now(), "execution_deadline_exceeded");
+        assert!(token.is_cancelled());
+        assert_eq!(
+            token.reason().as_deref(),
+            Some("execution_deadline_exceeded")
+        );
+        assert!(token.cancel("execution_deadline_exceeded"));
     }
 
     #[test]

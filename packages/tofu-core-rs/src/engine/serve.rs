@@ -20,7 +20,7 @@
 //! `engine::recovery`, `engine::provider_wire`, `engine::session`, and
 //! `engine::storage_v2`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -88,13 +88,15 @@ pub const FAILURE_BACKOFF_MS: u64 = 1_000;
 pub const ACTION_WAIT_MS: u64 = 1_000;
 pub const HORIZON_REANCHOR_MS: u64 = 60_000;
 
-const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
-const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+use tofu_contracts::conversation_dispatch::{CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT, PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT};
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
+pub(super) mod attended_deadline;
+mod attended_limits;
 mod automation;
 mod assignment_delivery;
+mod antigravity;
 mod integration;
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
@@ -108,6 +110,8 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+mod trading_replay;
+mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -277,8 +281,11 @@ fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {
 
 fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
     let exe = std::env::current_exe().ok()?;
-    let mut file = File::open(exe).ok()?;
-    let mut hasher = Sha256::new();
+    fingerprint_binary(File::open(exe).ok()?)
+}
+
+fn fingerprint_binary(mut file: impl Read) -> Option<RetainedSourceFingerprint> {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 16384];
     loop {
         let n = file.read(&mut buf).ok()?;
@@ -288,7 +295,8 @@ fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
         hasher.update(&buf[..n]);
     }
     let hex: String = hasher
-        .finalize()
+        .finish()
+        .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -296,6 +304,22 @@ fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
         source_sha256: hex,
         source_files: 1,
     })
+}
+
+#[cfg(test)]
+mod source_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn retained_source_fingerprint_hashes_every_byte() {
+        let bytes = b"resident fingerprint evidence\n".repeat(1501);
+        let fingerprint = fingerprint_binary(bytes.as_slice()).unwrap();
+        assert_eq!(fingerprint.source_files, 1);
+        assert_eq!(
+            fingerprint.source_sha256,
+            format!("{:x}", Sha256::digest(&bytes)),
+        );
+    }
 }
 
 /// Read an existing manager-published `tofu.execution-service/v1` record if
@@ -781,6 +805,7 @@ mod signals {
 /// composed host can bind the same projection to `StorageV2DurableStore`
 /// instead of growing a second projection implementation.
 pub struct LiveProjection {
+    planner: bool,
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
     state: Mutex<ProjectionAccumulator>,
@@ -790,6 +815,10 @@ struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    file_changes: BTreeMap<String, Value>,
+    file_task: Option<String>,
+    file_undo_operation: Option<String>,
+    file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
 }
@@ -802,13 +831,19 @@ impl LiveProjection {
         initial_thinking: String,
         initial_tool_rounds: Vec<Value>,
     ) -> Self {
+        let file_undo_exclusive = initial_tool_rounds.is_empty();
         Self {
+            planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
             state: Mutex::new(ProjectionAccumulator {
                 content: initial_content,
                 thinking: initial_thinking,
                 tool_rounds: initial_tool_rounds,
+                file_changes: BTreeMap::new(),
+                file_task: None,
+                file_undo_operation: None,
+                file_undo_exclusive,
                 rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
             }),
@@ -817,6 +852,11 @@ impl LiveProjection {
 }
 
 impl LiveProjection {
+    fn with_planner(mut self, planner: bool) -> Self {
+        self.planner = planner;
+        self
+    }
+
     fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -887,7 +927,37 @@ impl StorageProjection for LiveProjection {
                 }));
             }
             Some("tool_effect") => {
-                let state = event["executionEffect"]["state"].as_str().unwrap_or("");
+                let effect = &event["executionEffect"];
+                let state = effect["state"].as_str().unwrap_or("");
+                let reference = &effect["reconciliation"];
+                let journaled = event["toolName"] == "write_file" && reference["kind"] == "project_file_write";
+                if effect["recovery"] != "read_only" {
+                    let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
+                    if event["toolName"] != "write_file" || operation.is_none()
+                        || guard.file_undo_operation.as_deref().is_some_and(|known| Some(known) != operation)
+                    {
+                        guard.file_undo_exclusive = false;
+                    } else if let Some(operation) = operation {
+                        guard.file_undo_operation.get_or_insert_with(|| operation.to_owned());
+                    }
+                }
+                if journaled && state == "entered" {
+                    guard.tool_rounds.push(json!({
+                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":"write_file",
+                        "taskId":reference["taskId"],"executionEffect":effect,"status":"running",
+                    }));
+                }
+                if journaled && state == "returned" && event["isError"] == false {
+                    if let (Some(path), Some(task)) = (reference["path"].as_str(), reference["taskId"].as_str()) {
+                        if guard.file_task.as_deref().is_none_or(|current| current == task) {
+                            guard.file_task.get_or_insert_with(|| task.to_owned());
+                            guard.file_changes.insert(path.to_owned(), json!({
+                                "changeId":reference["changeId"],"path":path,
+                                "rootPath":reference["basePath"],"action":"written",
+                            }));
+                        }
+                    }
+                }
                 if matches!(state, "returned" | "not_started" | "unknown") {
                     let finished = json!({
                         "toolCallId": event["toolCallId"],
@@ -897,10 +967,11 @@ impl StorageProjection for LiveProjection {
                         "status": if event["isError"] == true { "error" } else { "done" },
                     });
                     if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        round["toolCallId"] == event["toolCallId"] && (
+                        (journaled && round["executionEffect"]["operationId"] == effect["operationId"])
+                            || (round["toolCallId"] == event["toolCallId"] && (
                             round["status"] == "awaiting_human"
                             || (round["stdinId"].is_string() && matches!(round["status"].as_str(), Some("awaiting_stdin" | "running")))
-                        )
+                        ))
                     }) {
                         prompt.as_object_mut().expect("guidance round is an object")
                             .extend(finished.as_object().expect("finished round is an object").clone());
@@ -931,15 +1002,34 @@ impl StorageProjection for LiveProjection {
         .as_object()
         .unwrap()
         .clone();
+        if let Some(task) = &guard.file_task {
+            // The Conversation Sync contract bounds projected file rows to 512.
+            const MAX_PROJECTED_FILE_CHANGES: usize = 512;
+            let count = guard.file_changes.len();
+            projection.insert("fileChanges".into(), json!({
+                "blockId":"file-changes","taskId":task,"count":count,"state":"applied","undoAvailable":false,
+                "truncated":count > MAX_PROJECTED_FILE_CHANGES,
+                "files":guard.file_changes.values().take(MAX_PROJECTED_FILE_CHANGES).collect::<Vec<_>>(),
+            }));
+        }
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
         }
+        let mut attempt_error = Value::Null;
         let (status, event_type, settlement) = if let Some(summary) = terminal {
             let status = match summary.get("status").and_then(Value::as_str) {
                 Some("aborted" | "interrupted") => "interrupted",
                 Some("error") => "failed",
                 _ => "completed",
             };
+            if status == "completed" && guard.file_undo_exclusive && guard.file_changes.len() == 1
+                && guard.file_changes.values().next().and_then(|file| file["changeId"].as_str())
+                    == guard.file_undo_operation.as_deref()
+            {
+                if let Some(file_changes) = projection.get_mut("fileChanges") {
+                    file_changes["undoAvailable"] = json!(true);
+                }
+            }
             let finish_reason = event
                 .get("finishReason")
                 .or_else(|| summary.get("finishReason"))
@@ -948,8 +1038,35 @@ impl StorageProjection for LiveProjection {
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
+            if self.planner && status == "completed" && finish_reason == "stop" {
+                if let Some(plan) = tofu_core_lib::turn_contracts::proposed_plan_document(
+                    None, true, projection.get("content"),
+                ) {
+                    projection.insert("proposedPlan".into(), plan);
+                }
+            }
             settlement_map.insert("finishReason".into(), finish_reason);
-            settlement_map.insert("usage".into(), guard.usage.to_projection_json());
+            if summary["usageComplete"] == false {
+                projection.insert("usageComplete".into(), Value::Bool(false));
+                if guard.usage.rounds == 0 {
+                    projection.remove("usage");
+                } else {
+                    settlement_map.insert("usage".into(), guard.usage.to_projection_json());
+                }
+            } else {
+                settlement_map.insert("usage".into(), guard.usage.to_projection_json());
+            }
+            let error = &event["error"];
+            if error["kind"] == "budget_exceeded" {
+                if let Some(detail @ (attended_deadline::EXCEEDED
+                    | super::session::attended_tool_budget::EXHAUSTED
+                    | super::session::attended_tool_budget::UNAVAILABLE)) = error["detail"].as_str()
+                {
+                    settlement_map.insert("cause".into(), json!(detail));
+                    attempt_error = json!({"code":"budget_exceeded","detail":detail});
+                    settlement_map.insert("error".into(), attempt_error.clone());
+                }
+            }
             if status == "interrupted" {
                 let (cause, evidence) = if user_stopped {
                     ("user_abort", "user_abort")
@@ -983,7 +1100,7 @@ impl StorageProjection for LiveProjection {
             base_revision,
             status,
             settlement,
-            error: Value::Null,
+            error: attempt_error,
             event_type,
             event_payload: json!({"updateKind": event["type"]})
                 .as_object()
@@ -1296,6 +1413,15 @@ impl DurableStore for ResidentDurableStore {
         Ok(combined)
     }
 
+    fn read_router_report_steer(
+        &self,
+        witness: &tofu_contracts::router_report_notice::SteerWitness,
+        command: &str,
+        preview: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.inner.read_router_report_steer(witness, command, preview)
+    }
+
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
         let delivered_ids: HashSet<&str> = steers
             .iter()
@@ -1455,6 +1581,9 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    trading_replay: Option<trading_replay::Runner>,
+    coordinator_board_available: bool,
+    coordinator_deadline_available: bool,
     coordinator_report_files_available: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
@@ -1748,6 +1877,14 @@ fn load_initial_messages(
         let projection = parent["projection"].as_object();
         let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
         let mut formatted = content.to_owned();
+        if actor == "human" && parent["kind"] == "plan_execution" {
+            let handoff = &parent["projection"]["planExecution"];
+            formatted = tofu_core_lib::turn_contracts::plan_execution_model_prompt(handoff)
+                .map_err(|error| error.to_string())?;
+            if submitted_parent.as_deref() == Some(parent_id.as_str()) && handoff["contextMode"] == "fresh" {
+                cursor = None;
+            }
+        }
         let mut images = Vec::new();
         let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
@@ -1831,7 +1968,7 @@ fn load_initial_messages(
             }
         }
         if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
-            let role = if actor == "assistant" { Role::Assistant } else { Role::User };
+            let role = if matches!(actor, "assistant" | "planner") { Role::Assistant } else { Role::User };
             let mut message = Message::text(role, formatted);
             message.images = images;
             message.videos = videos;
@@ -2137,7 +2274,7 @@ fn finish_worker_job(
 }
 
 fn pending_interruption_error(cause: &str) -> Value {
-    if cause == PROJECT_DISPATCH_RUNTIME_UNAVAILABLE {
+    if matches!(cause, PROJECT_DISPATCH_RUNTIME_UNAVAILABLE | "external_runtime_admission_required") {
         json!({"code": cause})
     } else {
         json!({})
@@ -2224,6 +2361,7 @@ fn recover_crashed_running_attempt(
         .cloned()
         .unwrap_or_default();
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
+    let external_runtime = antigravity::selected(&attempt["config"]);
 
     // Fail closed if the original worker execution witness names a live PID.
     if let Some(recorded_pid) = config_map
@@ -2291,8 +2429,11 @@ fn recover_crashed_running_attempt(
     // Project authorization names the original physical Attempt. Only the
     // project continuation owner can admit a successor under that grant.
     // A second recovery of an explicit checkpoint Continue would need the
-    // paid lineage of more than one source Attempt, so retain its interrupted head.
+    // paid lineage of more than one source Attempt. A bounded execution also
+    // needs its original usage and deadline; retain the interrupted head.
     if project_dispatch
+        || external_runtime
+        || attended_limits::from_saved_config(&Value::Object(config_map.clone()), ctx.owner_user_id).is_some()
         || is_attended_checkpoint_recovery(attempt, &config_map)
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
@@ -2368,6 +2509,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == tofu_storage_client::trading_replay_job::kind() {
+        trading_replay::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
         swarm_native::execute(ctx, &job, task_id, &claim);
         return;
@@ -2390,6 +2535,25 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
     if job["taskKind"] == tofu_contracts::assignment_publication::JOB_KIND {
         assignment_delivery::execute(ctx, &job, task_id, &claim);
+        return;
+    }
+    if job["taskKind"] == tofu_contracts::coordinator_deadline::JOB_KIND {
+        let delivery = tofu_contracts::coordinator_deadline::Delivery {
+            user_id: ctx.owner_user_id,
+            task_id: task_id.to_owned(),
+            worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                worker_id: claim.worker_id.clone(), fencing_token: claim.fencing_token,
+            },
+        };
+        let payload = json!({
+            "user_id":ctx.owner_user_id, "key":task_id,
+            "namespace":tofu_contracts::coordinator_board::namespace(),
+            (tofu_contracts::coordinator_deadline::DELIVERY):delivery,
+        });
+        let command = format!("{task_id}:deadline:{}", claim.fencing_token);
+        if let Err(error) = ctx.client.command("record.put", payload.as_object(), Some(&command), None) {
+            eprintln!("tofu-engine serve: Coordinator deadline delivery failed: {}", error.code);
+        }
         return;
     }
     if job["taskKind"] == tofu_contracts::router_report_notice::JOB_KIND {
@@ -2451,7 +2615,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if payload.get("contract").and_then(Value::as_str) != Some(CONVERSATION_JOB_CONTRACT) {
+    let planner_job = job["taskKind"] == PLANNER_JOB_KIND;
+    let job_contract = if planner_job { PLANNER_JOB_CONTRACT } else { CONVERSATION_JOB_CONTRACT };
+    if payload.get("contract").and_then(Value::as_str) != Some(job_contract) {
         finish_worker_job(
             &ctx.client,
             task_id,
@@ -2599,7 +2765,24 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         settle_pending("user_abort");
         return;
     }
+    let external_runtime = antigravity::selected(&attempt["config"]);
+    if external_runtime {
+        let identity = StorageIdentity {
+            owner_user_id: ctx.owner_user_id,
+            conversation_id: conversation_id.to_owned(),
+            task_id: task_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+        };
+        if !antigravity::admitted(ctx, &identity, &attempt["config"], &job["payload"]["principal"]) {
+            settle_pending("external_runtime_admission_required");
+            return;
+        }
+    }
 
+    let deadline_notice = tofu_contracts::coordinator_deadline::is_resident_notice(
+        &job["payload"]["principal"], ctx.owner_user_id,
+    );
     let staged_consultation = attempt["config"][project_consultation::MARKER].is_string();
     let staged_automation_agent =
         attempt["config"][tofu_contracts::automation_agent::ATTEMPT_FIELD].is_object();
@@ -2692,6 +2875,65 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         return;
     }
 
+    let identity = StorageIdentity {
+        owner_user_id: ctx.owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        task_id: task_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+    };
+    let limits = (!staged_consultation && !staged_file_grant && !staged_automation_agent && !deadline_notice)
+        .then(|| attended_limits::read(&attempt, &job, ctx.owner_user_id))
+        .flatten();
+    let limits = match limits {
+        Some(limits) => match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
+            Ok(turn) if turn["laneId"] == "main" => Some(limits),
+            Ok(_) => None,
+            Err(error) => {
+                settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code, &error.message,
+                    "execution_deadline_scope_unavailable");
+                return;
+            }
+        },
+        None => None,
+    };
+    let mut inherited_limit = limits.is_some();
+    if matches!(attempt["operation"].as_str(), Some("continue" | "checkpoint_resume" | "answer_guidance")) {
+        if let Some(source_id) = attempt["config"]["_resumeSource"]["attemptId"].as_str() {
+            match read_attempt(&ctx.client, ctx.owner_user_id, source_id, true) {
+                Ok(source) if source["conversationId"] == conversation_id && source["turnId"] == turn_id => {
+                    inherited_limit |= attended_limits::from_saved_config(&source["config"], ctx.owner_user_id).is_some();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code,
+                        &error.message, "execution_budget_scope_unavailable");
+                    return;
+                }
+            }
+        }
+    }
+    if inherited_limit && attempt["operation"] != "generate" {
+        let reason = "execution_budget_resume_unavailable";
+        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        return;
+    }
+    if let Some(reason) = limits.as_ref().and_then(|limits| {
+        attended_limits::model_preflight_refusal(limits, now_unix_ms() as f64 / 1000.0)
+    }) {
+        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        return;
+    }
+    let tool_limit = limits.as_ref().and_then(|limits| limits.max_tool_calls);
+    let deadline = limits.as_ref().and_then(attended_deadline::Deadline::from_limits);
+    if deadline.as_ref().is_some_and(attended_deadline::Deadline::expired) {
+        settle_attempt_refusal(
+            ctx, &identity, &claim, "error", "budget_exceeded",
+            attended_deadline::EXCEEDED, attended_deadline::EXCEEDED,
+        );
+        return;
+    }
+
     let mut attempt_config = attempt
         .get("config")
         .and_then(Value::as_object)
@@ -2778,6 +3020,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if ctx.shutdown.load(Ordering::SeqCst) {
         cancel.cancel("server_shutdown");
     }
+    let deadline_watch = deadline.as_ref().and_then(|deadline| deadline.arm(&cancel));
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         task_id.to_owned(),
@@ -2785,13 +3028,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         cancel.clone(),
     );
 
-    let identity = StorageIdentity {
-        owner_user_id: ctx.owner_user_id,
-        conversation_id: conversation_id.to_owned(),
-        task_id: task_id.to_owned(),
-        turn_id: turn_id.to_owned(),
-        attempt_id: attempt_id.to_owned(),
-    };
+    if external_runtime {
+        match antigravity::run(ctx, &identity, &claim, &attempt_config, &cancel) {
+            Ok((status, error)) => {
+                ctx.registry.set_status(task_id, status);
+                finish_worker_job(&ctx.client, task_id, &claim, status, error);
+            }
+            Err(error) => {
+                eprintln!("tofu-engine serve: Antigravity settlement could not be recorded for {attempt_id}: {}", error.code);
+                integration::defer_claimed_effect(ctx, &job, &claim);
+            }
+        }
+        return;
+    }
     let file_worker = if staged_file_grant {
         match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
             Ok(worker) => Some(worker),
@@ -2803,6 +3052,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    let planner = planner_job || attempt_config.get("planMode") == Some(&Value::Bool(true));
     let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
@@ -2843,7 +3093,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !restricted_project
+    let conversation_input_allowed = !planner && !restricted_project && !deadline_notice
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
         && ctx.client.backend() == StorageBackend::Sqlite
@@ -2860,6 +3110,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             .filter(|scope| scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id)
             .map(|scope| super::tools::coordinator_report::Binding {
                 accepts_files: false,
+                accepts_board_updates: ctx.coordinator_board_available,
+                accepts_board_deadlines: ctx.coordinator_deadline_available,
                 scope,
                 turn_id: turn_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -2874,6 +3126,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert(super::tools::coordinator_report::NAME.to_owned());
+        builtins.insert(super::tools::coordinator_board::NAME.to_owned());
         builtins.insert("produce_research".to_owned());
         builtins.insert(swarm_native::TOOL.to_owned());
         builtins.insert(super::tools::swarm_archive::NAME.to_owned());
@@ -2899,7 +3152,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
 
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| spec["function"]["name"] != super::tools::coordinator_report::NAME);
+        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
+            Some(super::tools::coordinator_report::NAME | super::tools::coordinator_board::NAME)));
     }
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
@@ -2993,6 +3247,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         binding.accepts_files = ctx.coordinator_report_files_available && response_publication.is_some();
         if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
             specs.push(super::tools::coordinator_report::specification(binding.accepts_files).clone());
+            if binding.accepts_board_updates {
+                specs.push(super::tools::coordinator_board::specification().clone());
+            }
         }
     }
     if response_publication.is_some() {
@@ -3052,7 +3309,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = (!restricted_project)
+    let browser = (!planner && !restricted_project)
         .then(|| {
             super::tools::browser::BrowserTools::for_turn(
                 &ctx.browser,
@@ -3099,6 +3356,22 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
     if let Some(scope) = &automation_mcp {
         attempt_config.insert("tools".into(), json!(scope.specs()));
+    }
+    if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
+        settle_attempt_refusal(
+            ctx, &identity, &claim, "error", "budget_exceeded",
+            attended_deadline::EXCEEDED, attended_deadline::EXCEEDED,
+        );
+        return;
+    }
+    if let Some(limit) = tool_limit {
+        if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+            specs.retain(|spec| limit > 0 && spec["function"]["name"].as_str()
+                .is_some_and(super::session::attended_tool_budget::advertises));
+        }
+    }
+    if planner {
+        attempt_config.remove("tools");
     }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
@@ -3263,9 +3536,16 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         }
     }
     if let Some(publication) = response_publication {
+        #[cfg(unix)]
+        if !attended_checkpoint && attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE).is_none() {
+            tools.managed_file_write = Some(super::tools::managed_file_write::Binding {
+                data_root: ctx.data_root.clone(), claim: claim.clone(),
+            });
+        }
         tools = tools.with_response_publication(publication);
     }
     tools.client_tools = client_tools;
+    tools.attended_tool_limit = tool_limit;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
         tools = tools.with_command_stdin().with_owner_command_background(
@@ -3274,11 +3554,15 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id)
             .with_managed_owner_guidance(managed_owner_guidance);
     }
-    let no_tools = project_consultation::NoTools;
+    if deadline_notice {
+        attempt_config.insert("tools".into(), json!([]));
+    }
+    let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
+        _ if planner => &no_tools,
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
-        (None, None) if consultation.is_some() || staged_automation_agent => &no_tools,
+        (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
         (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
@@ -3491,17 +3775,31 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(mut messages) => {
+                        if planner {
+                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            messages.insert(end, Message::text(Role::System, concat!(
+                                "Draft a plan using the supplied conversation context. ",
+                                "Only text is available. Do not call tools or perform the work. ",
+                                "When the plan is ready, finish with one complete <proposed_plan> block ",
+                                "containing the summary, key changes, test plan, and open questions. ",
+                                "The user accepts and starts execution in a separate action."
+                            )));
+                        }
                         if let Some(material) = automation_skill_material {
                             let end = messages.iter().take_while(|message| message.role == Role::System).count();
                             messages.insert(end, material);
                         }
-                        let projection = Arc::new(LiveProjection::new(
-                            base_revision,
-                            1,
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                        ));
+                        let planner_turn = planner && turn["actor"] == "planner" && turn["kind"] == "plan";
+                        let projection = Arc::new(
+                            LiveProjection::new(
+                                base_revision,
+                                1,
+                                String::new(),
+                                String::new(),
+                                Vec::new(),
+                            )
+                            .with_planner(planner_turn),
+                        );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
                             identity.clone(),
@@ -3605,9 +3903,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         }
     };
 
+    drop(deadline_watch);
     match outcome {
         Ok(session_outcome) => {
-            let cancelled = cancel.is_cancelled()
+            let cancelled = (cancel.is_cancelled()
+                && cancel.reason().as_deref() != Some(attended_deadline::EXCEEDED))
                 || session_outcome.finish_reason.as_deref() == Some("aborted");
             let terminal_status = if !session_outcome.terminal_committed {
                 "failed"
@@ -3635,7 +3935,13 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     }
                 }
             }
-            finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
+                || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
+            {
+                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
+            } else {
+                finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+            }
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
             }
@@ -3674,6 +3980,23 @@ fn settle_checkpoint_refusal(
     code: &str,
     detail: &str,
 ) {
+    settle_attempt_refusal(ctx, identity, claim, "checkpoint_refused", code, detail, "checkpoint_refused");
+}
+
+fn settle_attempt_refusal(
+    ctx: &ServeContext,
+    identity: &StorageIdentity,
+    claim: &WorkerClaim,
+    finish_reason: &str,
+    code: &str,
+    detail: &str,
+    cause: &str,
+) {
+    let command_prefix = if cause == "checkpoint_refused" {
+        "checkpoint-refused"
+    } else {
+        cause
+    };
     let settled = (|| {
         let turn = read_turn_record(
             &ctx.client,
@@ -3717,7 +4040,7 @@ fn settle_checkpoint_refusal(
             .emit(
                 "done",
                 json!({
-                    "finishReason":"checkpoint_refused","error":{"kind":code,"detail":detail},
+                    "finishReason":finish_reason,"error":{"kind":code,"detail":detail},
                 }),
             )
             .ok()?;
@@ -3727,8 +4050,12 @@ fn settle_checkpoint_refusal(
             "event_type":"terminal_settlement","error":error,
             "task_event":{"task_id":identity.task_id,"sequence":1,"user_id":identity.owner_user_id,
                 "event":terminal_event},
-            "settlement":{"outcome":"failed","cause":"checkpoint_refused","error":error,
-                "resumeOptions":[{"operation":"regenerate","anchor":{}}]},
+            "settlement":{"outcome":"failed","cause":cause,"error":error,
+                "resumeOptions":if cause == "checkpoint_refused" {
+                    json!([{"operation":"regenerate","anchor":{}}])
+                } else {
+                    json!([])
+                }},
             "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision.checked_add(1)?,
                 "operations":[{"op":"set","path":[],"value":turn["projection"]}]},
         });
@@ -3737,7 +4064,7 @@ fn settle_checkpoint_refusal(
                 "turn.event.record",
                 payload.as_object(),
                 Some(&format!(
-                    "checkpoint-refused:{}:{}",
+                    "{command_prefix}:{}:{}",
                     identity.attempt_id, claim.fencing_token
                 )),
                 None,
@@ -3748,12 +4075,33 @@ fn settle_checkpoint_refusal(
     })();
     if let Some((status, error)) = settled {
         ctx.registry.set_status(&identity.task_id, status);
-        finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
+        if code == "budget_exceeded" {
+            finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
+        } else {
+            finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
+        }
     } else {
         eprintln!(
-            "tofu-engine serve: checkpoint refusal could not settle {}",
+            "tofu-engine serve: {cause} refusal could not settle {}",
             identity.attempt_id
         );
+    }
+}
+
+fn finish_budget_worker_job(
+    ctx: &ServeContext,
+    task: &str,
+    claim: &WorkerClaim,
+    status: &str,
+    error: Value,
+) {
+    if finish_worker_job(&ctx.client, task, claim, status, error.clone()).is_none()
+        && status != "cancelled"
+        && verify_worker_claim_state(&ctx.client, task, claim, now_unix_ms())
+            .is_ok_and(|active| active["ok"] == true && worker_cancellation_requested(&active))
+        && finish_worker_job(&ctx.client, task, claim, "cancelled", error).is_some()
+    {
+        ctx.registry.set_status(task, "cancelled");
     }
 }
 
@@ -3956,7 +4304,15 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
+    let trading_replay = if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+        trading_replay::Runner::discover(&config.storage_config)
+    } else {
+        None
+    };
+    if trading_replay.is_some() {
+        kinds.push(tofu_storage_client::trading_replay_job::kind());
+    }
     let native_swarm = authority.backend == StorageBackend::TofuDb
         || (authority.backend == StorageBackend::Sqlite
             && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);
@@ -3987,6 +4343,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
         kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
+    }
+    if storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1 {
+        kinds.push(tofu_contracts::coordinator_deadline::JOB_KIND);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {
@@ -4172,6 +4531,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         record.insert("startedAt".into(), json!(started_at_ms));
         record.insert("workerId".into(), json!(worker_id));
         record.insert("implementation".into(), json!("rust"));
+        if cfg!(unix) {
+            record.insert("nativeCapabilities".into(),
+                json!([tofu_core_utils::antigravity::RESIDENT_CAPABILITY]));
+        }
         record.insert("state".into(), json!("ready"));
         record.insert("error".into(), json!(""));
         record.insert(
@@ -4228,7 +4591,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         research_harvest_available,
         native_swarm,
         automation_execution,
+        trading_replay,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
+        coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
+        coordinator_deadline_available: storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1,
         coordinator_report_files_available: storage_health[tofu_contracts::coordinator_report::FILES_CAPABILITY] == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
@@ -4268,7 +4634,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         &ctx.data_root, Arc::clone(&ctx.client), Arc::clone(&shutdown),
         Arc::clone(&registry),
     );
+    if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1
+        && !shutdown.load(Ordering::SeqCst)
+    {
+        coordinator_deadline_recovery::recover(&ctx.client, ctx.owner_user_id, &ctx.data_root);
+    }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
+    let claim_incarnation = random_hex(16);
     let mut claim_seq: u64 = 1;
     let mut watch_cursor = Value::Null;
 
@@ -4314,7 +4686,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let cmd_id = format!("claim:{worker_id}:{claim_seq}");
+                let cmd_id = format!("claim:{claim_incarnation}:{claim_seq}");
                 claim_seq += 1;
                 match claim_next_worker_job(
                     &authority.client,

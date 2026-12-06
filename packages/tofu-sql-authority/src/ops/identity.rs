@@ -246,6 +246,16 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     }
 }
 
+pub(crate) fn admin_create_user(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let request: tofu_contracts::account_patch::AdminUserCreate =
+        serde_json::from_value(Value::Object(payload.clone()))
+            .map_err(|_| StorageError::protocol("Invalid administrator account creation request"))?;
+    if request.sqlite_actor_owner().is_none() || !active_administrator(session, &request.actor)? {
+        return fail("database_forbidden", "Account creation requires an active administrator");
+    }
+    tenant_user_create(session, payload)
+}
+
 fn tenant_user_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let empty = Value::String(String::new());
     let user_id = payload.get("user_id").unwrap_or(&empty);
@@ -323,12 +333,19 @@ fn active_administrator(
     session: &Session<'_>,
     actor: &tofu_contracts::account_patch::AccountPatchActor,
 ) -> OpResult<bool> {
+    Ok(active_administrator_account(session, actor)?.is_some())
+}
+
+fn active_administrator_account(
+    session: &Session<'_>,
+    actor: &tofu_contracts::account_patch::AccountPatchActor,
+) -> OpResult<Option<String>> {
     use tofu_contracts::account_patch::AccountPatchActor;
     let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = actor else {
-        return Ok(false);
+        return Ok(None);
     };
     if !tenant_id.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let owner_user_id = *owner_user_id as i64;
     let now = std::time::SystemTime::now()
@@ -342,12 +359,54 @@ AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
         &params![credential_id.as_str(), owner_user_id, tenant_id.as_str(), now],
     )?;
     let Some(actor) = actor else {
-        return Ok(false);
+        return Ok(None);
     };
     let scopes = codec::load(actor.require("scopes")?)?;
     let account_user_id = actor.text("account_user_id");
-    Ok(scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
-        && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?))
+    if scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
+        && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?)
+    {
+        return Ok(Some(account_user_id));
+    }
+    Ok(None)
+}
+
+pub(crate) fn operator_key_mutation(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::OperatorKeyMutation;
+
+    let request: OperatorKeyMutation = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator key request"))?;
+    if request.sqlite_actor_owner(operation).is_none() {
+        return fail("database_forbidden", "Administrator key request escaped the configured SQLite scope");
+    }
+    let Some(account) = active_administrator_account(session, &request.actor)? else {
+        return fail("database_forbidden", "Key management requires an active administrator");
+    };
+    let key = &request.operator_key;
+    match operation {
+        "credential.create" => {
+            if get(key, "account_user_id").as_str() != Some(account.as_str()) {
+                return fail("database_forbidden", "Key account must match the administrator credential");
+            }
+            credential_create(session, key)
+        }
+        "credential.update" => {
+            if let Some(requested) = get(key, "updates").get("scopes") {
+                let current = credential_get(session, key)?;
+                if current.is_null() {
+                    return Ok(Value::Null);
+                }
+                let current_scopes = scopes(&current["scopes"])?;
+                let requested_scopes = scopes(requested)?;
+                let admin = |scopes: &[String]| scopes.iter().any(|scope| scope == "admin");
+                if requested_scopes.is_empty() || admin(&current_scopes) != admin(&requested_scopes) {
+                    return fail("database_forbidden", "Key update must preserve the current administrator tier");
+                }
+            }
+            credential_update(session, key)
+        }
+        _ => protocol("Invalid administrator key operation"),
+    }
 }
 
 pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -404,15 +463,57 @@ fn tenant_user_set_role(session: &Session<'_>, payload: &Payload) -> OpResult<Va
 
 fn tenant_user_authentication(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let email = py_strip(&required_text(payload, "email", 320)?).to_lowercase();
+    let owner = if payload.get(tofu_contracts::password_session::LOOKUP_SCOPE_FIELD) == Some(&Value::Bool(true)) {
+        Some(integer(payload, "user_id", None, Some(1), None)?)
+    } else {
+        None
+    };
     let row = session.fetch_one(
-        &format!("SELECT {TENANT_USER_COLUMNS}, password_hash FROM tenant_users WHERE email = ?"),
-        &params![email],
+        &format!("SELECT {TENANT_USER_COLUMNS}, password_hash FROM tenant_users WHERE email = ? AND (? IS NULL OR owner_user_id = ?)"),
+        &params![email, owner, owner],
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
     Ok(json!({
         "user": tenant_user_document(&row)?,
         "password_hash": or_empty(&row, "password_hash")?,
     }))
+}
+
+pub(crate) fn mint_password_session(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use sha2::{Digest, Sha256};
+    use tofu_contracts::password_session::{scopes, PasswordSessionMint};
+    let mint: PasswordSessionMint = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid password session request"))?;
+    if !mint.valid() {
+        return protocol("Invalid password session request");
+    }
+    let owner = mint.owner_user_id as i64;
+    let account_id = mint.account_user_id.as_str();
+    let account = session.fetch_one(
+        "SELECT email, role, password_hash FROM tenant_users WHERE id = ? AND owner_user_id = ? AND status = 'active'",
+        &params![account_id, owner],
+    )?;
+    let Some(account) = account else {
+        return Ok(Value::Null);
+    };
+    let password_hash = account.text("password_hash");
+    let observed_digest = format!("{:x}", Sha256::digest(password_hash));
+    if account.text("role") != mint.role || observed_digest != mint.password_record_digest {
+        return Ok(Value::Null);
+    }
+    let email = account.text("email");
+    let key = json!({
+        "owner_user_id":owner,"account_user_id":account_id,"credential_id":mint.credential_id,
+        "name":format!("session:{email}"),"prefix":mint.prefix,"secret_hash":mint.secret_hash,
+        "scopes":scopes(&mint.role, mint.model_relay),"rate_limit_rpm":60,"rate_limit_tpd":0,
+        "created_at":mint.created_at,"metadata":{"origin":"login","email":email},
+    });
+    let created = credential_create(session, key.as_object().expect("password session credential object"))?;
+    session.execute(
+        "UPDATE tenant_users SET last_login_at = MAX(last_login_at, ?) WHERE id = ? AND owner_user_id = ?",
+        &params![mint.created_at as i64, account_id, owner],
+    )?;
+    Ok(created)
 }
 
 fn tenant_user_record_login(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

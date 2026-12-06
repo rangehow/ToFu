@@ -1428,10 +1428,13 @@ document.addEventListener("click", handleToolExecutionDisclosureClick);
 document.addEventListener("click", (event) => handleToolCardClick(
   event,
   (conversationId) => loadConversation(conversationId),
-  (request, isCurrent) => loadLazyFeature(
+  (request, isCurrent, origin) => loadLazyFeature(
     "conversationResourceReview", () => import("../features/devices/conversation-resource-review"))
-    .then((feature) => feature.openConversationResourceReview(request, isCurrent))
+    .then((feature) => feature.openConversationResourceReview(
+      request, () => isCurrent() && (!origin || activeConvId === origin.conversation_id), origin,
+      () => isBranchModeActive() || (imageGenMode && !planMode) ? null : document.getElementById('userInput')))
     .catch(() => {}), // Lazy loading owns its recovery prompt.
+  activeConvId,
 ));
 
 /* Disclosure rows may contain a nested source/copy control, so the row cannot

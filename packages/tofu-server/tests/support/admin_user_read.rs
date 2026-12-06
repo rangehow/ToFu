@@ -13,10 +13,28 @@ const ADMIN_TOKEN: &str = "tofu_live_admin_user_fixture_admin";
 const USER_TOKEN: &str = "tofu_live_admin_user_fixture_member";
 const NAMED_TENANT_ADMIN: &str = "tofu_live_admin_user_fixture_named_tenant";
 
+/// The signed request proof binds the command identity and exact payload.
+/// Count logical commands while checking any repeated delivery stays identical.
+fn distinct_signed_dispatches<'a>(
+    deliveries: impl Iterator<Item = &'a (String, Value)>,
+    proof_field: &str,
+) -> Vec<(&'a str, &'a Value)> {
+    let mut signed = std::collections::BTreeMap::new();
+    for (operation, payload) in deliveries {
+        let proof = payload[proof_field].as_str().filter(|proof| {
+            proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }).expect("signed admin storage dispatch");
+        if let Some(prior) = signed.insert((operation.as_str(), proof), payload) {
+            assert_eq!(prior, payload, "authorized replay must preserve its exact payload");
+        }
+    }
+    signed.into_iter().map(|((operation, _), payload)| (operation, payload)).collect()
+}
+
 #[test]
 fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     let root = scratch("sqlite-admin-user-detail");
-    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let sidecar = manual_compaction_sql::Sidecar::start_losing_command_reply(&root, "credential.update");
     seed(|op, payload, id| sidecar.seed(op, payload, id));
     verify(
         root.clone(),
@@ -25,23 +43,47 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
     );
-    use tofu_db::account_patch::{ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD, ADMIN_USER_PATCH_PROOF_FIELD};
+    use tofu_db::account_patch::{
+        ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
+        ADMIN_USER_PATCH_PROOF_FIELD, OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
+    };
     {
         let dispatched = sidecar.authority.seen.lock().unwrap();
         assert!(!dispatched.iter().any(|(operation, _)| {
             matches!(operation.as_str(), "tenant.user.set_role" | "tenant.user.set_status")
         }));
-        let commands = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH);
-        assert!(commands.count() >= 3);
-        assert!(dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH)
-            .all(|(_, payload)| payload[ADMIN_USER_PATCH_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)));
-        let issued = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_KEY_MINT)
-            .map(|(_, payload)| payload).collect::<Vec<_>>();
+        let commands = distinct_signed_dispatches(
+            dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH),
+            ADMIN_USER_PATCH_PROOF_FIELD,
+        );
+        assert!(commands.len() >= 3);
+        let issued = distinct_signed_dispatches(
+            dispatched.iter().filter(|(operation, payload)| {
+                operation == ADMIN_USER_KEY_MINT && payload.get(ADMIN_USER_KEY_MINT_PROOF_FIELD).is_some()
+            }),
+            ADMIN_USER_KEY_MINT_PROOF_FIELD,
+        );
         assert_eq!(issued.len(), 1);
-        assert!(issued[0][ADMIN_USER_KEY_MINT_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64));
-        assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
-        assert_eq!(issued[0]["user_id"], OWNER);
-        assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
+        let (_, receipt) = issued[0];
+        assert_eq!(receipt["actor"]["owner_user_id"], OWNER);
+        assert_eq!(receipt["user_id"], OWNER);
+        assert_eq!(receipt["owner_user_id"], OWNER + 1);
+        let delivered_keys = dispatched.iter().filter(|(_, payload)| payload.get(OPERATOR_KEY_FIELD).is_some());
+        let operator_keys = distinct_signed_dispatches(delivered_keys.clone(), OPERATOR_KEY_PROOF_FIELD);
+        assert!(delivered_keys.count() > operator_keys.len(), "fixture should replay a dropped receipt");
+        assert_eq!(operator_keys.iter().filter(|(op, _)| *op == "credential.create").count(), 2);
+        // Three route updates and two explicitly rejected authority updates.
+        assert_eq!(operator_keys.iter().filter(|(op, _)| *op == "credential.update").count(), 5);
+        assert!(operator_keys.iter().all(|(_, payload)| {
+            payload["actor"]["owner_user_id"] == OWNER
+                && payload[OPERATOR_KEY_FIELD]["owner_user_id"] == OWNER
+        }));
+        let account_creations = distinct_signed_dispatches(
+            dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_CREATE),
+            ADMIN_USER_CREATE_PROOF_FIELD,
+        );
+        assert_eq!(account_creations.len(), 2);
+        assert!(account_creations.iter().all(|(_, payload)| payload["actor"]["owner_user_id"] == OWNER));
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
@@ -109,6 +151,41 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             .unwrap_err().code,
         "database_forbidden",
     );
+    let mut create = json!({
+        "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-member","tenant_id":""},
+        "user_id":"fixture-forbidden-account","email":"fixture-forbidden-account@example.test",
+        "password_hash":"","display_name":"","role":"user","created_at":100,
+    });
+    let create_account = |payload: &Value, receipt| {
+        client.command(ADMIN_USER_CREATE, payload.as_object(), Some(receipt), None)
+    };
+    assert_eq!(create_account(&create, "admin-create:member").unwrap_err().code, "database_forbidden");
+    create["actor"]["owner_user_id"] = json!(OWNER + 1);
+    assert_eq!(create_account(&create, "admin-create:other-owner").unwrap_err().code, "database_forbidden");
+    assert!(sidecar.query_fixture("tenant.user.get", json!({"user_id":"fixture-forbidden-account"})).is_null());
+}
+
+#[test]
+fn sqlite_admin_user_detail_keeps_open_bridge_policy() {
+    let root = scratch("sqlite-open-bridge-key");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root,
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
+        |_, _| {},
+    );
+    let create = |scopes, metadata| {
+        request_with_body(
+            server.address, "POST", "/api/v4/keys", None,
+            &json!({"name":"Open mode key fixture","scopes":scopes,"metadata":metadata}).to_string(),
+        )
+    };
+    json_response(&create(["conversations"], json!({})), 403);
+    json_response(&create(["agents:bridge"], json!({"other":"metadata"})), 403);
+    let bridge = json_response(&create(["agents:bridge"], json!({})), 201);
+    assert_eq!(bridge["data"]["key"]["owner_user_id"], 1);
+    assert_eq!(bridge["data"]["key"]["scopes"], json!(["agents:bridge"]));
 }
 
 #[cfg(target_os = "linux")]
@@ -326,6 +403,104 @@ fn verify(root: PathBuf, connection: Value) {
     let final_account = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
     assert_eq!(final_account["data"]["role"], "admin");
     assert_eq!(final_account["data"]["status"], "suspended");
+
+    let create = |token| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/users",
+            token,
+            r#"{"email":"created-by-admin@example.test","display_name":"Created by fixture"}"#,
+        )
+    };
+    json_response(&create(None), 401);
+    json_response(&create(Some(USER_TOKEN)), 403);
+    let created = json_response(&create(Some(ADMIN_TOKEN)), 201);
+    let account = &created["data"]["user"];
+    assert_eq!(account["email"], "created-by-admin@example.test");
+    assert_eq!(account["display_name"], "Created by fixture");
+    assert_eq!(account["role"], "user");
+    assert_eq!(account["status"], "active");
+    assert!(account.get("password_hash").is_none());
+    let created_path = format!("/api/v4/users/{}", account["id"].as_str().unwrap());
+    assert_eq!(json_response(&get(&created_path, Some(ADMIN_TOKEN)), 200)["data"], *account);
+    let duplicate = json_response(&create(Some(ADMIN_TOKEN)), 400);
+    assert_eq!(duplicate["detail"], "email already registered");
+
+    let create_key = |token| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/keys",
+            token,
+            r#"{"name":"Operator fixture key","scopes":["conversations"],"metadata":{"source":"fixture"}}"#,
+        )
+    };
+    json_response(&create_key(None), 401);
+    json_response(&create_key(Some(USER_TOKEN)), 403);
+    let minted = json_response(&create_key(Some(ADMIN_TOKEN)), 201);
+    let key = &minted["data"]["key"];
+    let token = minted["data"]["token"].as_str().unwrap();
+    let path = format!("/api/v4/keys/{}", key["id"].as_str().unwrap());
+    assert_eq!(key["owner_user_id"], OWNER);
+    assert_eq!(key["account_user_id"], ACCOUNT);
+    assert!(key.get("secret_hash").is_none());
+    let identity = json_response(&get("/api/v4/keys/whoami", Some(token)), 200);
+    assert_eq!(identity["data"]["authenticated"], true);
+    assert_eq!(identity["data"]["scopes"], json!(["conversations"]));
+    json_response(&request_with_body(
+        server.address, "PATCH", &path, Some(USER_TOKEN), r#"{"name":"Rejected member update"}"#,
+    ), 403);
+    let updated = json_response(&request_with_body(
+        server.address,
+        "PATCH",
+        &path,
+        Some(ADMIN_TOKEN),
+        r#"{"name":"Updated operator fixture key","rate_limit_rpm":120,"rate_limit_tpd":480,"expires_at":4102444800}"#,
+    ), 200);
+    assert_eq!(updated["data"]["key"]["name"], "Updated operator fixture key");
+    assert_eq!(updated["data"]["key"]["rate_limit_rpm"], 120);
+    assert_eq!(updated["data"]["key"]["rate_limit_tpd"], 480);
+    assert_eq!(updated["data"]["key"]["expires_at"].as_f64(), Some(4_102_444_800.0));
+    assert_eq!(updated["data"]["key"]["metadata"], json!({"source":"fixture"}));
+    assert_eq!(json_response(&get(&path, Some(ADMIN_TOKEN)), 200)["data"]["key"], updated["data"]["key"]);
+    let updated_metadata = json_response(&request_with_body(
+        server.address, "PATCH", &path, Some(ADMIN_TOKEN), r#"{"metadata":{"source":"updated"},"expires_at":null}"#,
+    ), 200);
+    assert_eq!(updated_metadata["data"]["key"]["metadata"], json!({"source":"updated"}));
+    assert!(updated_metadata["data"]["key"]["expires_at"].is_null());
+    if client.backend() == StorageBackend::Sqlite {
+        let payload = json!({"owner_user_id":OWNER,"tenant_id":"","credential_id":key["id"],
+            "updates":{"scopes":["conversations","admin"]}});
+        let mut signed = json!({
+            "user_id":OWNER,
+            "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-admin","tenant_id":""},
+            "operator_key": payload,
+        });
+        let write = |payload: &Value, id| client.command("credential.update", payload.as_object(), Some(id), None);
+        assert_eq!(write(&payload, "operator-key:raw-patch").unwrap_err().code, "database_unsupported");
+        assert_eq!(write(&signed, "operator-key:change-tier").unwrap_err().code, "database_forbidden");
+        signed["user_id"] = json!(OWNER + 1);
+        assert_eq!(write(&signed, "operator-key:wrong-requester").unwrap_err().code, "database_forbidden");
+        signed["user_id"] = json!(OWNER);
+        signed["operator_key"]["updates"] = json!({"name":"Rejected member command"});
+        signed["actor"]["credential_id"] = json!("admin-user-fixture-member");
+        assert_eq!(write(&signed, "operator-key:member-patch").unwrap_err().code, "database_forbidden");
+        assert_eq!(json_response(&get(&path, Some(ADMIN_TOKEN)), 200)["data"]["key"], updated_metadata["data"]["key"]);
+    }
+    json_response(&request_with_token(server.address, "DELETE", &path, Some(ADMIN_TOKEN)), 200);
+    json_response(&get("/api/v4/keys/whoami", Some(token)), 401);
+
+    let admin = json_response(&request_with_body(
+        server.address, "POST", "/api/v4/keys", Some(ADMIN_TOKEN),
+        r#"{"name":"Second administrator key","admin":true}"#,
+    ), 201);
+    let admin_path = format!("/api/v4/keys/{}", admin["data"]["key"]["id"].as_str().unwrap());
+    let admin_scopes = json_response(&request_with_body(
+        server.address, "PATCH", &admin_path, Some(ADMIN_TOKEN), r#"{"scopes":["conversations"]}"#,
+    ), 200);
+    assert_eq!(admin_scopes["data"]["key"]["scopes"], json!(["admin","conversations"]));
+    json_response(&request_with_token(server.address, "DELETE", &admin_path, Some(ADMIN_TOKEN)), 200);
 }
 
 fn verify_authority_receipts(client: &StorageV2Client) {

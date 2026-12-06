@@ -27,6 +27,25 @@ The HTTP response returns the plaintext token once. A SQLite server accepts
 the key when it is configured for the target owner. Generic owner-scoped key
 creation on the Sidecar uses the existing bridge token contract.
 
+The Rust machine-vault listing reads redacted entries from the encrypted
+vault. Legacy .secrets files stay in place and leave that listing readable.
+Explicit vault writes populate the encrypted store.
+
+The personal administrator's Antigravity status route opens a temporary
+session through the Rust ACP adapter. A verified session supplies the model
+catalog to the response and refreshes the owner-scoped runtime cache.
+
+CatPaw Settings reads the saved connection and model count from the signed
+owner and tenant’s model-routing document. The read does not inspect installed
+bundles or start a provider. Local import and interactive login still lack a
+native owner, so the status reports local import and CLI onboarding as
+unavailable.
+
+The access-matrix status read identifies an interrupted saved probe when the
+legacy provider identity and credential roster match current owner-scoped
+model routing. It returns no partial verdicts for that run and leaves the
+saved snapshot intact. The read does not start or rerun a probe.
+
 ## Ownership
 
 | Concern | Owner |
@@ -42,7 +61,7 @@ creation on the Sidecar uses the existing bridge token contract.
 | Subscription OAuth | `lib/oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code device sign-in and refresh | `lib/oauth/kimi.py` |
-| Device-code login loop (Codex, Kimi) | `lib/oauth/manager/_device.py` |
+| Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
 | Codex account usage / earned resets | `lib/oauth/codex_usage.py` |
 | Provider-specific outbound identity | `lib/oauth/outbound.py` |
@@ -83,13 +102,26 @@ Specifications: `packages/tofu-model-routing` unit tests (`cargo test`), `tests/
 
 **What does not fit.** Antigravity exposes one host profile per OS user, so this subscription has no multi-account rotation, no verified email or plan-tier claim, and no machine-readable quota. The official product exposes quota only in the interactive [`agy /usage` panel](https://antigravity.google/docs/cli/commands/usage), and its FAQ prohibits third-party quota access. The verify response therefore carries `quota.status = unavailable` with `reason = cli_usage_only`, and the card states that Tofu neither reads nor estimates a number. Do not add a quota scraper, a zero/estimate, or a second credential store.
 
-**Interactive chat selection.** Once verified, Antigravity's verified ACP model list is written to a reconstructible owner-scoped cache under `data/runtime-catalog-cache/` (cleared on disconnect/logout) and projected by `GET /api/v4/server-config` (`external_runtimes`) into the composer model picker under **Antigravity (CLI)**. Selecting a model persists `externalRuntime: {runtime: "acp", subscription: "antigravity"}` (declared in `contracts/conversation_settings_v1.json`) rather than a `model-routing/v2` HTTP provider route, and executes interactive standard chat turns through the Rust `packages/tofu-agent-runtime` binary (`lib/tasks_pkg/external_runtime_bridge.py` thin glue). Because durable conversation attempts strip raw HTTP scopes (`executionScopes: []`), admin command acceptance mints the attempt-bound `external_runtime.local_cli.antigravity` capability in `contracts/conversation_execution_identity_v1.json`, which the worker verifies against the exact `(conversationId, turnId, attemptId)` binding and current personal host mode before starting the CLI (keeping non-admin `chat`-only keys refused). Model-round support tasks (titles, translation, L2 compaction, embeddings), Flows, Goal Mode, and multi-agent workers remain strictly refused.
+**Interactive chat selection.** The Rust configuration response projects the verified account and its owner-scoped ACP model cache under `external_runtimes`. An admitted Antigravity selection carries `externalRuntime: {runtime: "acp", subscription: "antigravity"}` as defined by `contracts/conversation_settings_v1.json`. The execution identity contract defines the attempt-bound `external_runtime.local_cli.antigravity` grant for a personal admin request, bound to the exact `(conversationId, turnId, attemptId)`. The native Turn submission routes an eligible interactive text selection through the ACP worker and rejects requests outside that scope.
 
-**Prompt capability.** The one-off text prompt is a capability, not an account operation. It lives at **Settings → MCP → Antigravity** (`antigravity-prompt-card.ts`) and uses the same ACP adapter; the subscription card has no prompt box. Readiness still does not certify a subscription tier or remaining quota. The prompt sends only that text, takes no project path or credentials, and is not retried; the service stops the child on any observed cancellation and bounds the turn to five minutes even behind a buffering proxy. The ACP handshake has a separate 30-second limit. The CLI owns upstream spend, credentials, and its conversation history. A scratch directory, denied ACP permissions, and `--sandbox` reduce scope but do not replace OS isolation or restrictive local Antigravity policy.
+The Rust server configuration read projects the saved personal CLI binding. A bound account with an empty cache exposes the refreshing state so the browser can call the ACP status endpoint. The configuration read uses the selected model-routing authority and the owner cache directly.
+
+The native verification route uses the shared same-origin human UI check before opening the ACP session. A successful handshake commits the host profile through the existing owner-scoped model-routing revision transaction. Subsequent verifications refresh the same account ID, and a definite missing CLI or login requirement clears the binding.
+
+The catalog marks verified models `available` when the current resident supports interactive Antigravity Turns. It projects `no_route` when the resident is absent or incompatible, and the picker disables those rows. A successful CLI probe refreshes the catalog without overriding the resident gate.
+
+The native sign-out route uses the same browser authority and account transaction as verification. A CLI that advertises ACP logout receives that request in a sandboxed process. The server clears the owner binding and cache after the CLI confirms sign-out or reports that authentication is required.
+
+The native `POST /api/v4/oauth/antigravity/login` uses the same-origin personal administrator session. A read-only status probe reports browser login availability when ACP requires authentication and advertises its personal agent method. An explicit login can pass the local desktop display settings to the sandboxed CLI. It requests that method once and then opens a new session to confirm sign-in. Settings bounds the handshake to 30 seconds and the complete login to five minutes. A client disconnect cancels the in-flight RPC and reaps the CLI. The browser then calls verification to bind the account and publish its model catalog.
+
+**Prompt capability.** Settings → MCP → Antigravity sends one text prompt through native `POST /api/v4/oauth/antigravity`. The same-origin personal administrator supplies only the text. The ACP adapter opens a fresh scratch session in `--sandbox` with the CLI's current model and denies permission requests. It accumulates text from that session and returns a reply only when ACP reports `end_turn` with text. The account binding stays with verification. The handshake has a 30-second limit. The five-minute deadline includes streaming and applies behind buffering proxies. An observed disconnect cancels the request and reaps the CLI. The CLI owns upstream spend, credentials, and its conversation history. Host isolation and the local Antigravity policy still apply.
+
+The prompt deadline and disconnect handling also cover a full CLI stdin pipe.
+The owned runtime retires its child process before joining the blocked writer.
 
 **Decision.** Direct OAuth using the CLI's embedded client id (as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/auth/antigravity/auth.go) does) was rejected: the official FAQ treats third-party Antigravity login as a Terms violation and reports external clients receiving `403 SERVICE_DISABLED`/`PERMISSION_DENIED`. Copying the CLI keyring was rejected as an undocumented secret duplication with no supported refresh or revocation. The chosen local-CLI binding keeps the credential with its owner, makes possession proof observable through an authenticated session, and uses the protocol's own logout. Verify with `tests/oauth/test_subscription_cli_install.py`, `tests/mcp_protocol/test_antigravity_local.py`, `tests/oauth/test_subscription_account_lifecycle.py`, and the Antigravity browser journeys.
 
-**Automatic CLI preparation.** Opening the directory only reads status. Entering Antigravity detail with a missing CLI starts one same-origin owner install (`POST /api/v4/oauth/antigravity/install`), displays progress, then reports the version and path and rechecks readiness. A failed attempt offers explicit retry rather than a retry loop. `lib/oauth/subscription_cli_install.py` follows the [Google installer manifest and SHA512 scheme](https://antigravity.google/cli/install.sh): Linux/macOS amd64/arm64 (including Linux musl), download through the shared subscription network policy, no redirects to arbitrary hosts, regular-file archive member only, and atomic no-overwrite publication in `~/.local/bin`. It does not execute a remote script, modify shell profiles, elevate privileges, replace an existing file, or start Google consent. A process lock coalesces repeated requests; accepted installs settle if Settings closes. The download has a 900-second wall-clock deadline, a bounded manifest body, and temporary payload cleanup. Only the original view paints its result.
+**Automatic CLI preparation.** Opening the directory only reads status. Entering Antigravity detail with a missing CLI starts one same-origin personal administrator install (`POST /api/v4/oauth/antigravity/install`), displays progress, then reports the version and path and rechecks readiness. A failed attempt offers explicit retry. The Rust server uses the [Google installer manifest and SHA-512 scheme](https://antigravity.google/cli/install.sh) on Linux and macOS amd64/arm64, including Linux musl. It downloads through the owner-bound subscription network policy with redirects disabled. It checks the release URL, verifies the full payload digest, copies only the regular `antigravity` archive member, and publishes `~/.local/bin/agy` atomically. A destination lock serializes installers across processes and an existing executable returns `already`. Accepted installs settle if Settings closes. Downloads have a 900-second deadline, a bounded manifest body, and temporary payload cleanup.
 
 ## Identity boundary
 
@@ -271,6 +303,21 @@ card owns no model-routing supply, so it has no roster to refresh. Ordinary
 status repolls and all-provider status reads remain read-only, and the existing
 Codex refresher owns later supply changes; no polling interval, tuning knob or
 new setting is added.
+
+The personal Settings browser can start Codex device authorization through
+`POST /api/v4/oauth/device-login`. The server uses the fixed OpenAI device and
+token endpoints through the shared subscription egress authority. The device ID,
+exchange code and credentials stay on the server. The same-origin status poll
+shows only the verification URL, user code and current outcome. Replacement,
+expiry and sign-out retire the old attempt. A successful exchange replaces the
+private Codex record only if the previously observed credential still matches,
+under the same locks as refresh. GET requests are read-only. Native Kimi device
+authorization remains unavailable. The resident resolves OAuth secrets from the
+owner's model-routing aggregate. Kimi device login needs a protected enrollment
+that binds the stored grant to the official Kimi Code endpoint and the current
+credential generation. Refresh needs the original device identity, the fixed
+first-party token endpoint and a generation-checked update on both authorities.
+The SQLite transport currently exposes no scoped OAuth secret refresh write.
 Alternatives rejected: shortening the background poll, refreshing on every
 status repoll, adding a browser-owned discovery timer, writing tracked source
 templates at runtime, widening unscoped Codex grants, and treating a cached
@@ -565,6 +612,15 @@ under `docs/evidence/subscription-tier-ranking-20261125/` and
 `docs/evidence/subscription-detail-progressive-20261126/`.
 
 ## Plan quota: the vendor's own meters
+
+The Rust quota route reads connected plan accounts from the owner's routing
+document. OpenCode Go and Command Code meters use first-party GET requests
+through the shared subscription network. Each request revalidates the routing
+revision and key before sending. Responses retain the existing 30-second
+per-request deadline and 1 MiB body limit. Plans that require console
+credentials or lack a connected key return account-level reasons. The local
+usage route remains independent of vendor reads.
+
 
 A coding plan's remaining allowance is provider accounting, never a local
 estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
@@ -935,6 +991,41 @@ RSA checks, bad merchant/amount/no-order refusals, opaque wallets, same-millisec
 orders, storage restart, concurrent delivery, committed lost ACKs and public HTTP.
 
 ## Subscription account model
+
+Host-local OAuth configuration belongs to the personal owner in Open or Private
+mode with no tenant. Other owners and tenant sessions use their own account
+authority. The presence of personal configuration does not change their
+subscription directory, account inventory, usage, or legacy login detection.
+
+In this personal scope, the OAuth status endpoint reads an existing service-owned
+Codex login through the same account-binding and expiry checks used by native
+Codex requests. The response reports the account's verified login state and
+effective expiry without exposing credentials. Routing and catalog readiness
+remain separate from local login status.
+
+The subscription directory uses the requesting owner's model-routing document
+for account and model projections. Personal mode includes an owned Codex
+record after its account binding and expiry have been verified. The directory
+uses that credential's expiry to distinguish a connected account from one
+ready to use.
+
+The directory counts cached Antigravity models only for a verified personal
+CLI account in the same owned routing document. It uses the same normalized
+cache as the Antigravity composer catalog. A leftover cache has no effect on
+the other subscriptions.
+
+The account inventory projects the owner's durable subscription accounts at
+their current routing revision. Native usage attributes receipts to exact
+account IDs. Receipts for removed accounts and those without an account ID
+appear under Unknown. Account availability and management fields remain
+readable when tenant scope or storage reads prevent attribution.
+
+The subscription usage endpoint compiles the owner's stored native Turn usage
+and aggregates distinct observed request receipts. It reads the conversation
+projections in a batch and reports unavailable analytics when the scope or
+storage reads cannot establish a result. Subscription pricing combines the
+published catalog with the owner's selected tiers and the recorded exchange
+rate.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 

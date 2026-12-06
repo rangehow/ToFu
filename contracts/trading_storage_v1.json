@@ -1,0 +1,1030 @@
+{
+  "sourceRevision": "341cea8748f2ab801c1047b18c456937d0124572",
+  "marketArchive": {
+    "table": "trading_sim_prices",
+    "ownerUserId": 0
+  },
+  "marketCoverage": {
+    "projection": "trading_shared_coverage_v1",
+    "indexCloseView": "index_closes",
+    "datasets": {
+      "indices": {
+        "table": "trading_sim_indices",
+        "dateField": "date",
+        "groupField": "secid",
+        "groups": {
+          "1.000001": "上证指数",
+          "0.399001": "深证成指",
+          "0.399006": "创业板指",
+          "1.000300": "沪深300",
+          "1.000905": "中证500",
+          "1.000852": "中证1000"
+        }
+      },
+      "macro": {
+        "table": "trading_sim_macro",
+        "dateField": "date",
+        "groupField": "indicator",
+        "groups": {
+          "cpi": "cpi",
+          "ppi": "ppi",
+          "pmi": "pmi",
+          "m2": "m2"
+        }
+      },
+      "intel": {
+        "table": "trading_intel_cache",
+        "dateField": "published_date"
+      }
+    }
+  },
+  "manifest": {
+    "namespace": "tofu.trading",
+    "version": 1,
+    "tables": [
+      {
+        "name": "rows",
+        "columns": [
+          {
+            "name": "key",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "logical_table",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "owner_user_id",
+            "type": "integer",
+            "required": true
+          },
+          {
+            "name": "row",
+            "type": "json",
+            "required": true
+          },
+          {
+            "name": "source",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "schema_version",
+            "type": "integer",
+            "required": true
+          }
+        ],
+        "primary_key": [
+          "key"
+        ],
+        "indexes": [
+          {
+            "name": "by_logical_owner",
+            "columns": [
+              "logical_table",
+              "owner_user_id"
+            ]
+          }
+        ]
+      }
+    ],
+    "operations": [
+      {
+        "name": "get_row",
+        "kind": "query",
+        "action": "get",
+        "table": "rows"
+      },
+      {
+        "name": "list_rows",
+        "kind": "query",
+        "action": "list",
+        "table": "rows",
+        "limit_max": 1000
+      },
+      {
+        "name": "put_row",
+        "kind": "command",
+        "action": "put",
+        "table": "rows"
+      },
+      {
+        "name": "mutate_rows",
+        "kind": "command",
+        "action": "batch",
+        "table": "rows",
+        "limit_max": 1000
+      },
+      {
+        "name": "scan_action",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_action",
+        "legacy_columns": [
+          "user_id",
+          "plan_date",
+          "symbol",
+          "side",
+          "shares",
+          "amount",
+          "price",
+          "drift_pct",
+          "reason",
+          "status",
+          "acted_at",
+          "actual_price",
+          "actual_shares",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "user_id",
+          "plan_date",
+          "symbol"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_autopilot_cycles",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_autopilot_cycles",
+        "legacy_columns": [
+          "id",
+          "cycle_id",
+          "cycle_number",
+          "analysis_content",
+          "structured_result",
+          "kpi_evaluations",
+          "correlations",
+          "confidence_score",
+          "market_outlook",
+          "status",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_autopilot_recommendations",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_autopilot_recommendations",
+        "legacy_columns": [
+          "id",
+          "cycle_id",
+          "symbol",
+          "asset_name",
+          "action",
+          "amount",
+          "confidence",
+          "reason",
+          "status",
+          "actual_return",
+          "evaluated_at",
+          "created_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_bg_tasks",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_bg_tasks",
+        "legacy_columns": [
+          "task_id",
+          "task_type",
+          "status",
+          "params_json",
+          "result_json",
+          "thinking",
+          "error",
+          "created_at",
+          "finished_at"
+        ],
+        "legacy_order_by": [
+          "task_id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_config",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_config",
+        "legacy_columns": [
+          "key",
+          "value"
+        ],
+        "legacy_order_by": [
+          "key"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_daily_briefing",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_daily_briefing",
+        "legacy_columns": [
+          "date",
+          "content",
+          "news_json",
+          "created_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "date"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_decision_history",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_decision_history",
+        "legacy_columns": [
+          "id",
+          "batch_id",
+          "strategy_group_id",
+          "strategy_group_name",
+          "briefing_content",
+          "recommendation_content",
+          "trades_json",
+          "status",
+          "applied_at",
+          "rolled_back_at",
+          "performance_json",
+          "created_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_fee_rules",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_fee_rules",
+        "legacy_columns": [
+          "symbol",
+          "asset_name",
+          "buy_fee_rate",
+          "sell_fee_rules",
+          "management_fee",
+          "custody_fee",
+          "data_source",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "symbol"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_holdings",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_holdings",
+        "legacy_columns": [
+          "id",
+          "symbol",
+          "asset_name",
+          "shares",
+          "buy_price",
+          "buy_date",
+          "note",
+          "created_at",
+          "updated_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_intel_analysis",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_intel_analysis",
+        "legacy_columns": [
+          "id",
+          "intel_id",
+          "analysis_type",
+          "content",
+          "metrics_json",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_intel_cache",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_intel_cache",
+        "legacy_columns": [
+          "id",
+          "category",
+          "title",
+          "summary",
+          "raw_content",
+          "source_url",
+          "source_name",
+          "analysis",
+          "relevance_score",
+          "sentiment",
+          "published_at",
+          "fetched_at",
+          "analyzed_at",
+          "expires_at",
+          "published_date",
+          "date_source",
+          "content_simhash"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_intel_crawl_log",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_intel_crawl_log",
+        "legacy_columns": [
+          "id",
+          "crawl_date",
+          "category",
+          "source_key",
+          "items_fetched",
+          "status",
+          "started_at",
+          "finished_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_livetest_journal",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_livetest_journal",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "entry_type",
+          "action",
+          "symbol",
+          "amount",
+          "reasoning",
+          "signals_json",
+          "confidence",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_livetest_learning",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_livetest_learning",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "lesson_type",
+          "content",
+          "old_value",
+          "new_value",
+          "trigger_reason",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_livetest_positions",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_livetest_positions",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "symbol",
+          "asset_name",
+          "shares",
+          "buy_price",
+          "buy_date",
+          "current_price",
+          "close_price",
+          "close_date",
+          "stop_loss",
+          "take_profit",
+          "pnl",
+          "pnl_pct",
+          "status",
+          "reason",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_livetest_sessions",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_livetest_sessions",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "initial_capital",
+          "current_cash",
+          "status",
+          "total_trades",
+          "winning_trades",
+          "total_pnl",
+          "max_daily_trades",
+          "config_json",
+          "created_at",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_position",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_position",
+        "legacy_columns": [
+          "user_id",
+          "symbol",
+          "asset_name",
+          "shares",
+          "cost",
+          "pending_shares",
+          "settle_date",
+          "as_of",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "user_id",
+          "symbol"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_price_cache",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_price_cache",
+        "legacy_columns": [
+          "symbol",
+          "asset_name",
+          "nav",
+          "nav_date",
+          "source",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "symbol"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_recommendations",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_recommendations",
+        "legacy_columns": [
+          "id",
+          "content",
+          "market_context",
+          "adopted",
+          "actual_result",
+          "created_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_sim_indices",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_sim_indices",
+        "legacy_columns": [
+          "id",
+          "secid",
+          "name",
+          "date",
+          "open",
+          "close",
+          "high",
+          "low",
+          "volume",
+          "amount",
+          "change_pct"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_sim_journal",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_sim_journal",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "sim_date",
+          "entry_type",
+          "action",
+          "symbol",
+          "amount",
+          "reasoning",
+          "signals_json",
+          "confidence",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_sim_macro",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_sim_macro",
+        "legacy_columns": [
+          "id",
+          "indicator",
+          "label",
+          "date",
+          "value"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_sim_positions",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_sim_positions",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "symbol",
+          "asset_name",
+          "shares",
+          "buy_price",
+          "buy_date",
+          "current_price",
+          "stop_loss",
+          "take_profit",
+          "status",
+          "close_price",
+          "close_date",
+          "pnl",
+          "pnl_pct",
+          "reason",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_sim_prices",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_sim_prices",
+        "legacy_columns": [
+          "id",
+          "symbol",
+          "date",
+          "nav",
+          "acc_nav",
+          "change_pct",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume",
+          "amount"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_sim_sessions",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_sim_sessions",
+        "legacy_columns": [
+          "id",
+          "session_id",
+          "status",
+          "initial_capital",
+          "current_cash",
+          "symbols",
+          "start_date",
+          "end_date",
+          "step_days",
+          "current_sim_date",
+          "total_steps",
+          "completed_steps",
+          "total_pnl",
+          "total_trades",
+          "winning_trades",
+          "config_json",
+          "result_json",
+          "created_at",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategies",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategies",
+        "legacy_columns": [
+          "id",
+          "name",
+          "type",
+          "status",
+          "logic",
+          "scenario",
+          "assets",
+          "result",
+          "source",
+          "created_at",
+          "updated_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategy_combo_outcomes",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategy_combo_outcomes",
+        "legacy_columns": [
+          "id",
+          "cycle_id",
+          "strategy_ids_json",
+          "market_regime",
+          "actual_return_pct",
+          "benchmark_return_pct",
+          "excess_return_pct",
+          "outcome",
+          "outcome_notes",
+          "evaluated_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategy_compatibility",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategy_compatibility",
+        "legacy_columns": [
+          "pair_key",
+          "strategy_id_a",
+          "strategy_id_b",
+          "compatibility_score",
+          "sample_count",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "pair_key"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategy_deployments",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategy_deployments",
+        "legacy_columns": [
+          "id",
+          "cycle_id",
+          "market_condition_json",
+          "strategy_ids_json",
+          "strategy_names_json",
+          "deployed_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategy_failures",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategy_failures",
+        "legacy_columns": [
+          "id",
+          "strategy_id",
+          "strategy_name",
+          "cycle_id",
+          "market_regime",
+          "actual_return_pct",
+          "excess_return_pct",
+          "failure_notes",
+          "created_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategy_groups",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategy_groups",
+        "legacy_columns": [
+          "id",
+          "name",
+          "description",
+          "strategy_ids",
+          "risk_level",
+          "created_at",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_strategy_performance",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_strategy_performance",
+        "legacy_columns": [
+          "id",
+          "strategy_id",
+          "strategy_group_id",
+          "period_start",
+          "period_end",
+          "return_pct",
+          "benchmark_return_pct",
+          "max_drawdown",
+          "sharpe_ratio",
+          "win_rate",
+          "trade_count",
+          "source",
+          "detail_json",
+          "created_at",
+          "decision_id",
+          "actual_outcome",
+          "lesson",
+          "evaluated_at"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_target",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_target",
+        "legacy_columns": [
+          "user_id",
+          "symbol",
+          "asset_name",
+          "target_weight",
+          "rationale",
+          "proposed_by",
+          "approved",
+          "valid_from",
+          "updated_at"
+        ],
+        "legacy_order_by": [
+          "user_id",
+          "symbol"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_trade_queue",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_trade_queue",
+        "legacy_columns": [
+          "id",
+          "batch_id",
+          "symbol",
+          "asset_name",
+          "action",
+          "shares",
+          "amount",
+          "price",
+          "est_fee",
+          "fee_detail",
+          "reason",
+          "status",
+          "created_at",
+          "executed_at",
+          "rolled_back_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_transactions",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_transactions",
+        "legacy_columns": [
+          "id",
+          "symbol",
+          "asset_name",
+          "type",
+          "shares",
+          "price",
+          "amount",
+          "note",
+          "tx_date",
+          "created_at",
+          "user_id"
+        ],
+        "legacy_order_by": [
+          "id"
+        ],
+        "limit_max": 500
+      },
+      {
+        "name": "scan_user_config",
+        "kind": "query",
+        "action": "legacy_scan",
+        "table": "rows",
+        "legacy_table": "trading_user_config",
+        "legacy_columns": [
+          "user_id",
+          "key",
+          "value"
+        ],
+        "legacy_order_by": [
+          "user_id",
+          "key"
+        ],
+        "limit_max": 500
+      }
+    ]
+  },
+  "ownerScopedTables": [
+    "trading_action",
+    "trading_autopilot_cycles",
+    "trading_autopilot_recommendations",
+    "trading_bg_tasks",
+    "trading_daily_briefing",
+    "trading_decision_history",
+    "trading_holdings",
+    "trading_livetest_journal",
+    "trading_livetest_learning",
+    "trading_livetest_positions",
+    "trading_livetest_sessions",
+    "trading_position",
+    "trading_recommendations",
+    "trading_sim_journal",
+    "trading_sim_positions",
+    "trading_sim_sessions",
+    "trading_strategies",
+    "trading_strategy_combo_outcomes",
+    "trading_strategy_compatibility",
+    "trading_strategy_deployments",
+    "trading_strategy_failures",
+    "trading_strategy_groups",
+    "trading_strategy_performance",
+    "trading_target",
+    "trading_trade_queue",
+    "trading_transactions",
+    "trading_user_config"
+  ],
+  "ownedRuntimeTables": [
+    {
+      "table": "trading_holding_clear_receipts",
+      "columns": ["request_id", "holdings", "result"],
+      "primaryKey": ["request_id"]
+    },
+    {
+      "table": "trading_holding_change_receipts",
+      "columns": ["request_id", "input_digest", "holding_id"],
+      "primaryKey": ["request_id"]
+    },
+    {
+      "table": "trading_holding_add_receipts",
+      "columns": ["request_id", "input_digest", "holding_id"],
+      "primaryKey": ["request_id"]
+    },
+    {
+      "table": "trading_replay_runs",
+      "columns": [
+        "run_id",
+        "state"
+      ],
+      "primaryKey": [
+        "run_id"
+      ]
+    },
+    {
+      "table": "trading_replay_steps",
+      "columns": [
+        "run_id",
+        "date",
+        "receipt"
+      ],
+      "primaryKey": [
+        "run_id",
+        "date"
+      ]
+    }
+  ]
+}

@@ -1,19 +1,60 @@
-//! Authoritative same-owner reservation and passive Router notice delivery.
+//! Authoritative same-owner reservation and Router notice delivery.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::coordinator_report::ReportScope;
-use tofu_contracts::router_report_notice::{Delivery, Reservation, JOB_KIND};
+use tofu_contracts::router_report_notice::{Delivery, Reservation, SteerWitness, JOB_KIND};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TurnDefaults;
 use crate::semantic_executor::conflict_fence;
-use crate::turn::AppendSettledRequest;
+use crate::turn::{self, AppendSettledRequest, SteerCommitRequest};
 use crate::worker_job::{self, CompleteRequest, DeferRequest, EnqueueRequest, PublicationClaim};
 
 fn digest(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+fn steer_running_router(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    reservation: &Reservation,
+    command: &str,
+    text: &str,
+    now_ms: u64,
+) -> io::Result<()> {
+    let conversation = &reservation.destination.coordinator_id;
+    let Some((attempt, turn)) =
+        turn::dispatchable_index::single_live_main_attempt(database, tx, conversation)?
+    else {
+        return Ok(());
+    };
+    let task = format!("conversation-attempt:{attempt}");
+    let config = turn::current_main_attempt_config(
+        database, tx, conversation, &turn, &attempt, &task, Some("conversation_executor"),
+    )?;
+    if !config.as_ref().is_some_and(|config| reservation.matches_running_router(config))
+        || !worker_job::has_live_router_attempt_job(database, tx, &task, conversation, &turn, &attempt)?
+    {
+        return Ok(());
+    }
+    turn::steer_commit(
+        database,
+        tx,
+        &SteerCommitRequest {
+            conversation_id: conversation.clone(),
+            attempt_id: attempt,
+            command_id: command.to_owned(),
+            text: text.to_owned(),
+            images: Vec::new(),
+            author: None,
+            router_report_notice: SteerWitness::for_text(&reservation.source, text, digest),
+            updated_at_ms: now_ms,
+            committed_at_ms: now_ms,
+        },
+    )?;
+    Ok(())
 }
 
 pub(crate) fn reserve(
@@ -112,7 +153,7 @@ pub(crate) fn deliver(
                     database,
                     tx,
                     &AppendSettledRequest {
-                        conversation_id: reservation.destination.coordinator_id,
+                        conversation_id: reservation.destination.coordinator_id.clone(),
                         actor: "human".into(),
                         status: "completed".into(),
                         projection_json: serde_json::to_vec(&projection)?,
@@ -136,6 +177,10 @@ pub(crate) fn deliver(
                         },
                     },
                 )?;
+                let text = projection["content"].as_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Router notice content is missing")
+                })?;
+                steer_running_router(database, tx, &reservation, &request.task_id, text, now_ms)?;
                 json!({"outcome":"delivered","turnId":request.task_id})
             }
             None => json!({"outcome":"source_missing"}),

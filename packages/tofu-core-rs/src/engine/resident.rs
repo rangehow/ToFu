@@ -252,7 +252,7 @@ impl ControlEndpoint {
     /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
     /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
     pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
-        Self::read_service_state(path, false)?
+        Self::read_service_state(path, false, None)?
             .map(|(endpoint, _)| endpoint)
             .ok_or_else(|| "execution incarnation is no longer current".into())
     }
@@ -265,13 +265,21 @@ impl ControlEndpoint {
 
     /// Return an absent endpoint only when the published incarnation is proven gone.
     pub fn probe_current_service_state(path: &Path) -> Result<Option<Self>, String> {
-        Self::read_service_state(path, true).map(|state| state.map(|(endpoint, _)| endpoint))
+        Self::read_service_state(path, true, None).map(|state| state.map(|(endpoint, _)| endpoint))
+    }
+
+    /// Locate the current ready incarnation only when it declares the requested capability.
+    pub fn current_service_with_capability(path: &Path, capability: &str) -> Option<Self> {
+        Self::read_service_state(path, true, Some(capability))
+            .ok()
+            .flatten()
+            .map(|(endpoint, _)| endpoint)
     }
 
     /// Return the verified PID of the manager's current ready execution process.
     #[cfg(target_os = "linux")]
     pub fn current_service_pid(path: &Path) -> Result<u32, String> {
-        Self::read_service_state(path, true)?
+        Self::read_service_state(path, true, None)?
             .and_then(|(_, pid)| pid)
             .ok_or_else(|| "execution incarnation is no longer current".into())
     }
@@ -279,6 +287,7 @@ impl ControlEndpoint {
     fn read_service_state(
         path: &Path,
         verify_incarnation: bool,
+        required_capability: Option<&str>,
     ) -> Result<Option<(Self, Option<u32>)>, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
@@ -292,6 +301,13 @@ impl ControlEndpoint {
         }
         if obj.get("state").and_then(Value::as_str) != Some("ready") {
             return Err("execution service state is not ready".into());
+        }
+        if required_capability.is_some_and(|capability| {
+            !obj.get("nativeCapabilities").and_then(Value::as_array).is_some_and(|values| {
+                values.iter().any(|value| value.as_str() == Some(capability))
+            })
+        }) {
+            return Ok(None);
         }
         let service_id = obj
             .get("serviceId")

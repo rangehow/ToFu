@@ -1061,6 +1061,15 @@ impl StorageV2Client {
             }
             (None, _) => None,
         };
+        if operation == "record.put"
+            && payload.is_some_and(|payload| payload.contains_key(tofu_db::coordinator_board_contract::WRITE))
+            && payload != redacted.as_ref()
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Task board contains values requiring credential redaction",
+            ).not_dispatched());
+        }
         if operation == "artifact.create"
             && payload.is_some_and(|payload| payload.get("source").and_then(Value::as_str) == Some("response_file"))
             && payload != redacted.as_ref()
@@ -1086,6 +1095,14 @@ impl StorageV2Client {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Environment checkpoints contain values requiring credential redaction",
+            ).not_dispatched());
+        }
+        if matches!(operation, crate::contract::TRADING_PUT | crate::contract::TRADING_BATCH)
+            && payload != redacted.as_ref()
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Trading records contain values requiring credential redaction",
             ).not_dispatched());
         }
         self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)

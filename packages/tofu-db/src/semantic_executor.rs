@@ -1279,6 +1279,11 @@ fn compile_turn_event_record_request(
                 .and_then(|event| compile_event_item(event, logical_now))
         })
         .transpose()?;
+    let provider_event = payload.get("task_event").and_then(|carrier| carrier.get("event"));
+    let steer_delivery = tofu_contracts::turn_steer::Delivery::from_event(
+        payload.get("steer_delivery"),
+        provider_event.unwrap_or(&Value::Null),
+    ).map_err(SemanticExecutionError::InvalidPayloadFence)?;
     let preceding_task_events = match payload
         .get("task_event")
         .and_then(Value::as_object)
@@ -1312,6 +1317,7 @@ fn compile_turn_event_record_request(
     Ok(crate::turn::EventRecordRequest {
         worker_claim: crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
             .map_err(|_| SemanticExecutionError::InvalidPayload)?,
+        steer_delivery,
         model_continuation: payload
             .get("model_continuation")
             .cloned()
@@ -2552,6 +2558,10 @@ fn compile_turn(
                 _ => Err(SemanticExecutionError::InvalidPayload),
             };
             let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
+            let planner_dispatch = dispatch_mode == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
+            if planner_dispatch {
+                dispatch_mode = "conversation_executor".to_owned();
+            }
             let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
                 let birth = crate::turn::project_birth::Request::parse(&payload)
                     .ok_or(SemanticExecutionError::InvalidPayload)?;
@@ -2716,6 +2726,15 @@ fn compile_turn(
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            let output_kind = defaulted_text("kind", "reply", 128)?;
+            if planner_dispatch && (!dispatch_worker || input_actor != "human"
+                || !payload.contains_key("dispatch_principal")
+                || !tofu_contracts::conversation_dispatch::managed_planner(
+                    config.get("planMode").unwrap_or(&Value::Null), &output_actor, &output_kind,
+                ))
+            {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
             use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
             let automation_agent: Option<QueueClaim> = payload.get(QUEUE_FIELD)
                 .map(|value| serde_json::from_value(value.clone()).map_err(|_| SemanticExecutionError::InvalidPayload))
@@ -2771,7 +2790,7 @@ fn compile_turn(
                         input_presentation_id,
                         output_presentation_id,
                         input_kind: defaulted_text("input_kind", "input", 128)?,
-                        output_kind: defaulted_text("kind", "reply", 128)?,
+                        output_kind,
                         run_id: defaulted_text("run_id", "", 256)?,
                         config,
                         parent_turn_id,
@@ -2864,6 +2883,7 @@ fn compile_turn(
                         text,
                         images,
                         author,
+                        router_report_notice: None,
                         updated_at_ms: now_unix_ms,
                         committed_at_ms: now_unix_ms,
                     },
@@ -4123,6 +4143,68 @@ fn compile_record(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
+    if payload.contains_key(tofu_contracts::coordinator_deadline::RECOVERY) {
+        if admitted.operation.name != "record.put" {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+        let request = tofu_contracts::coordinator_deadline::Recovery::from_payload(&payload)
+            .ok_or(SemanticExecutionError::InvalidPayload)?;
+        if request.user_id != admitted.request.owner_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
+        return Ok(TransactionIr {
+            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            owner_user_id: request.user_id,
+            operation: admitted.operation.name.to_owned(),
+            operation_kind: admitted.operation.kind,
+            steps: vec![TransactionIrStep::RecoverCoordinatorDeadline {
+                request, updated_at_ms: now_unix_ms.max(1), slot: 0,
+            }],
+            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+        });
+    }
+    if payload.contains_key(tofu_contracts::coordinator_deadline::DELIVERY) {
+        if admitted.operation.name != "record.put" {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+        let delivery = tofu_contracts::coordinator_deadline::Delivery::from_payload(&payload)
+            .ok_or(SemanticExecutionError::InvalidPayload)?;
+        if delivery.user_id != admitted.request.owner_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
+        return Ok(TransactionIr {
+            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            owner_user_id: delivery.user_id,
+            operation: admitted.operation.name.to_owned(),
+            operation_kind: admitted.operation.kind,
+            steps: vec![TransactionIrStep::CoordinatorDeadline {
+                delivery, updated_at_ms: now_unix_ms.max(1), slot: 0,
+            }],
+            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+        });
+    }
+    if payload.contains_key(tofu_contracts::coordinator_board::WRITE) {
+        if admitted.operation.name != "record.put" {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+        let write = tofu_contracts::coordinator_board::from_payload(&payload, |input| {
+            format!("{:x}", Sha256::digest(input.as_bytes()))
+        }).ok_or(SemanticExecutionError::InvalidPayload)?;
+        if write.scope.owner != admitted.request.owner_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
+        return Ok(TransactionIr {
+            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            owner_user_id: write.scope.owner,
+            operation: admitted.operation.name.to_owned(),
+            operation_kind: admitted.operation.kind,
+            steps: vec![TransactionIrStep::CoordinatorBoard { write, updated_at_ms: now_unix_ms.max(1), slot: 0 }],
+            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+        });
+    }
     use tofu_contracts::working_facts_records as facts;
     if payload.contains_key(crate::tool_archive_records::CONVERSATION)
         && crate::tool_archive_records::scope(admitted.request.owner_id, admitted.operation.name, &payload,
@@ -6963,7 +7045,7 @@ fn scheduler_truncated_text(
     }
 }
 
-fn scheduler_create_document(
+pub(crate) fn scheduler_create_document(
     payload: &Map<String, Value>,
     task_id: &str,
     owner_user_id: u64,

@@ -50,6 +50,37 @@ impl<'a> ScopedFilesystem<'a> {
         })
     }
 
+    /// Read one complete binary snapshot under the caller's file-format limit.
+    pub fn capture_binary_file(
+        &self,
+        relative: &str,
+        max_bytes: usize,
+    ) -> io::Result<(Vec<u8>, String)> {
+        self.with_read_file(relative, |file| {
+            let length = usize::try_from(file.metadata()?.len())
+                .map_err(|_| invalid("The scoped file is too large"))?;
+            if !(1..=max_bytes).contains(&length) {
+                return Err(invalid("The scoped file is empty or too large"));
+            }
+            let mut content = Vec::with_capacity(length);
+            let (sha256, bytes) = stream_digest(
+                file,
+                || Ok(()),
+                |chunk| {
+                    if chunk.len() > length.saturating_sub(content.len()) {
+                        return Err(invalid("The scoped file changed during its read"));
+                    }
+                    content.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )?;
+            if bytes != length as u64 {
+                return Err(invalid("The scoped file changed during its read"));
+            }
+            Ok((content, sha256))
+        })
+    }
+
     /// Verify a sealed file version against the original physical workspace.
     pub fn digest_file(
         &self,
@@ -120,7 +151,7 @@ impl<'a> ScopedFilesystem<'a> {
         })
     }
 
-    fn root_identity(&self) -> io::Result<[u64; 2]> {
+    pub fn root_identity(&self) -> io::Result<[u64; 2]> {
         let root = fstat(&self.directory)?;
         Ok([root.st_dev as u64, root.st_ino as u64])
     }
@@ -156,6 +187,23 @@ impl<'a> ScopedFilesystem<'a> {
     }
 
     pub fn read_edit_preimage(&self, relative: &str) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, None).map(|(bytes, _)| bytes)
+    }
+
+    pub fn read_edit_preimage_bounded(&self, relative: &str, bound: usize) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, Some(bound)).map(|(bytes, _)| bytes)
+    }
+
+    /// Read an edit's complete bytes and inode through the same verified parent.
+    pub fn read_edit_preimage_and_identity(
+        &self, relative: &str, bound: usize,
+    ) -> io::Result<(Vec<u8>, [u64; 2])> {
+        self.read_edit_preimage_with_limit(relative, Some(bound))
+    }
+
+    fn read_edit_preimage_with_limit(
+        &self, relative: &str, bound: Option<usize>,
+    ) -> io::Result<(Vec<u8>, [u64; 2])> {
         self.require(FileAccess::Write(relative))?;
         let (parent, name) = self.parent(relative, false)?;
         let mut file = open_regular_file(&parent, name)?;
@@ -164,14 +212,21 @@ impl<'a> ScopedFilesystem<'a> {
             return Err(invalid("A scoped edit requires a file with one link"));
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        if let Some(bound) = bound {
+            file.take((bound as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+            if bytes.len() > bound {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
         self.require(FileAccess::Write(relative))?;
         self.check_parent(relative, &parent)?;
         let current = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if !super::mutation::same_entry(&before, &current) {
             return Err(io::Error::other("The scoped edit preimage changed"));
         }
-        Ok(bytes)
+        Ok((bytes, [before.st_dev as u64, before.st_ino as u64]))
     }
 
     pub fn replace_edit(
@@ -181,6 +236,46 @@ impl<'a> ScopedFilesystem<'a> {
         content: &[u8],
     ) -> io::Result<String> {
         super::mutation::replace_scoped_edit(self, relative, previous, content)
+    }
+
+    /// The project journal persists the exact staged inode before replacement.
+    pub fn replace_journaled_file(
+        &self,
+        relative: &str,
+        previous: &[u8],
+        content: &[u8],
+        root_identity: [u64; 2],
+        stage_name: &str,
+        before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
+    ) -> io::Result<String> {
+        self.require_root(root_identity)?;
+        super::mutation::replace_journaled_file(
+            self, relative, previous, content, stage_name, before_publish,
+        )
+    }
+
+    /// Finish the same staged replacement after a process interrupted it.
+    pub fn resume_journaled_file(
+        &self,
+        relative: &str,
+        previous: &[u8],
+        content: &[u8],
+        root_identity: [u64; 2],
+        stage: &str,
+        staged_identity: [u64; 2],
+    ) -> io::Result<()> {
+        self.require_root(root_identity)?;
+        super::mutation::resume_journaled_file(self, relative, previous, content, stage, staged_identity)
+    }
+
+    /// Persist a rename verified from the evidence of an interrupted process.
+    pub fn sync_file_parent(&self, relative: &str, root_identity: [u64; 2]) -> io::Result<()> {
+        self.require_root(root_identity)?;
+        self.require(FileAccess::Write(relative))?;
+        let (directory, _) = self.parent(relative, false)?;
+        self.check_parent(relative, &directory)?;
+        rustix::fs::fsync(directory)?;
+        Ok(())
     }
 
     pub(super) fn require(&self, access: FileAccess<'_>) -> io::Result<()> {
@@ -319,6 +414,40 @@ mod tests {
     }
 
     #[test]
+    fn journaled_resume_requires_the_prepared_inode_and_current_image() {
+        use std::os::unix::fs::MetadataExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("note.txt");
+        let temporary = ".tofu_atomic_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let stage = root.join(temporary);
+        fs::write(&file, b"new").unwrap();
+        fs::write(&stage, b"old").unwrap();
+        let meta = fs::metadata(&stage).unwrap();
+        let staged = [meta.dev(), meta.ino()];
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Write("note.txt") => Ok(()),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let scoped = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let root_identity = scoped.root_identity().unwrap();
+        let resume = |expected, identity| {
+            scoped.resume_journaled_file("note.txt", expected, b"old", root_identity, temporary, identity)
+        };
+        assert!(resume(b"new", [staged[0], staged[1] + 1]).is_err());
+        assert!(resume(b"elsewhere", staged).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(fs::read(&stage).unwrap(), b"old");
+        resume(b"new", staged).unwrap();
+        assert!(matches!(fs::metadata(&stage), Err(error) if error.kind() == io::ErrorKind::NotFound));
+        assert_eq!(
+            scoped.read_edit_preimage_and_identity("note.txt", 3).unwrap(),
+            (b"old".to_vec(), staged)
+        );
+    }
+
+    #[test]
     fn sealed_digest_rejects_root_replacement_and_changes_during_read() {
         use std::os::unix::fs::MetadataExt;
 
@@ -368,6 +497,26 @@ mod tests {
         assert!(replacement
             .digest_file("result.txt", identity, || Ok(()))
             .is_err());
+    }
+
+    #[test]
+    fn binary_snapshot_captures_all_bytes_within_the_callers_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let name = "result.bin";
+        let content = b"\x00\xff\x01";
+        fs::write(root.join(name), content).unwrap();
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Read("result.bin") => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        };
+        let scope = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let (bytes, digest) = scope.capture_binary_file(name, content.len()).unwrap();
+        assert_eq!(&bytes, content);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(content)));
+        assert!(scope.capture_binary_file(name, content.len() - 1).is_err());
+        fs::write(root.join(name), []).unwrap();
+        assert!(scope.capture_binary_file(name, content.len()).is_err());
     }
 
     #[test]

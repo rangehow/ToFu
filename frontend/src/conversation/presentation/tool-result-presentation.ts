@@ -1188,19 +1188,40 @@ export function createToolResultPresentation(
     )) : '';
     const failureHtml = failure
       ? `<span class="ptool-artifact-failure ptool-error-reason"${effectOutcome ? ` data-tool-effect-outcome="${effectOutcome}"` : ''}>${escapeHtmlText(failure)}</span>` : '';
-    const reviewButton = (request: ToolResourceReviewRequest, accessibleLabel?: string) =>
-      `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-resource-review="${escapeHtmlText(JSON.stringify(request))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
-    const reviewHtml = review && !grouped ? reviewButton(review.request) : '';
-    const reviewListHtml = grouped ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight">${reviews.map(({ request, label }) => {
+    const hasChoices = reviews.some(item => 'choices' in item);
+    const reviewPlan = reviews.map(item => 'request' in item ? item.request : null);
+    const fixedReviews = reviewPlan.filter(item => item !== null);
+    const reviewButton = (request: ToolResourceReviewRequest | null, accessibleLabel?: string) => {
+      const attribute = request ? 'data-tool-resource-review' : 'data-tool-resource-offer-review';
+      return `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" ${attribute}="${escapeHtmlText(JSON.stringify(request ?? reviewPlan))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
+    };
+    const groupedLabel = grouped ? translate('tool.resourcesRequireApproval') : undefined;
+    const reviewHtml = hasChoices || !fixedReviews.length ? '' : grouped
+      ? reviewButton({ operation: 'approve_command_access', changes: fixedReviews }, groupedLabel)
+      : reviewButton(fixedReviews[0]);
+    const offerControls = hasChoices ? ` data-tool-resource-offer-choices="" data-rn="${escapeHtmlText(round.roundNum)}"` : '';
+    const reviewListHtml = grouped || hasChoices ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight"${offerControls}>${reviews.map(item => {
+      if ('choices' in item) {
+        const options = item.choices.map(choice => {
+          const label = 'endpoint' in choice ? choice.endpoint : translate(choice.label);
+          return `<option value="${escapeHtmlText(JSON.stringify(choice.request))}">${escapeHtmlText(label)}</option>`;
+        }).join('');
+        const prompt = escapeHtmlText(translate(item.prompt));
+        return `<template data-tool-resource-offer-field="${escapeHtmlText(item.address)}"><option value="">${prompt}</option>${options}</template>`;
+      }
+      const { request, label } = item;
       let address: string;
       switch (request.operation) {
         case 'enable_workspace_execution': address = request.workspace; break;
-        case 'share_named_service': address = request.service_id; break;
-        case 'share_public_page': address = request.endpoint; break;
+        case 'share_named_service':
+        case 'extend_named_service_access': address = request.service_id; break;
+        case 'share_public_page':
+        case 'share_public_page_from_site':
+        case 'set_public_web_audience': address = request.endpoint; break;
       }
       const reason = translate(label);
-      return `<div class="ui-row ui-row--between ui-row--wrap"><span>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></span>${reviewButton(request, `${translate('devicesPage.change.review')} · ${address}`)}</div>`;
-    }).join('')}</div>` : '';
+      return `<div>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></div>`;
+    }).join('')}${hasChoices ? `<div>${reviewButton(null, groupedLabel)}</div>` : ''}</div>` : '';
     const closingHtml = `</details>${reviewListHtml}`;
     const openingHtml = `<details class="ptool-result-block"${failed ? ' data-tool-failure-evidence="collapsed"' : ''}${isDeferred ? ' data-lazy-tool-result=""' : ''} data-tool-result-authority="${
       authoritative.source

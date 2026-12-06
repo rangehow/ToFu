@@ -24,6 +24,11 @@ detach/renew update the subscriber record by compare-and-set so build settlement
 preserves concurrent subscription changes. An unknown task or subscriber returns
 the corresponding `detached: false` or `renewed: false` response. Renewal requires
 an attached subscriber and an active build in the current server instance.
+An expired subscription cannot renew. For a local build, detachment or
+expiry stops source acquisition and the compiler, and the task settles as
+`aborted`. The compiler uses the same lease to check final publication, which
+serializes against a detach that has committed. Each local task abandons only
+its own requested document generation.
 A task whose owning route instance
 changed is reported as `interrupted by restart` instead of staying queued
 forever.
@@ -335,6 +340,14 @@ shipped Overleaf launch commands, including the interim upstream `uvx` shapes
 and the retired Python wrapper, migrate to the native launcher while preserving
 credentials, disabled tools and server enablement. Custom commands stay
 intact.
+
+The native host checks owner, project, request and lease identity before
+admitting artifact work. After that check it sends one release even when the
+remaining manifest is invalid, the transfer fails, or an agent stops the
+build. Release carries the exact lease identity and uses an independent MCP
+call so the Stop does not cancel cleanup. A Stop observed before retention
+abandons the matching document generation. If the manifest never reaches the
+host, the exporter still owns lease expiration.
 
 `POST /api/v1/paper/documents/overleaf/select` stores an owned project/server,
 optional main file and validated capability contracts in conversation settings;

@@ -105,7 +105,18 @@ fn multipart_with_token(
     ).unwrap();
     stream.write_all(&body).unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream.read_to_string(&mut response).unwrap_or_else(|error| {
+        let filenames: Vec<_> = files.iter().map(|(_, filename, _)| *filename).collect();
+        let status = response
+            .lines()
+            .next()
+            .filter(|line| line.starts_with("HTTP/"))
+            .unwrap_or("no response status");
+        panic!(
+            "read multipart response for {path} with files {filenames:?}, {status}, after {} bytes\n{error}",
+            response.len()
+        );
+    });
     response
 }
 

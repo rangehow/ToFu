@@ -1240,7 +1240,7 @@ pub(crate) fn require_conversation_publication_claim(
     let job = read_job(database, transaction, task_id)?
         .ok_or_else(|| conflict_fence("Worker claim cannot publish this attempt"))?;
     if job.user_id != transaction.owner_user_id()
-        || job.task_kind != "conversation-attempt"
+        || !tofu_contracts::conversation_dispatch::is_conversation_job(&job.task_kind)
         || job.payload.get("attemptId").and_then(Value::as_str) != Some(attempt_id)
         || !live_claim_matches(
             database,
@@ -1462,22 +1462,64 @@ pub(crate) fn require_native_swarm_claim(
     Ok(job.response())
 }
 
+pub(crate) fn require_coordinator_deadline_job(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    claim: &PublicationClaim,
+) -> io::Result<Value> {
+    require_notice_job(database, tx, task_id, claim, tofu_contracts::coordinator_deadline::JOB_KIND,
+        "Worker claim cannot publish this Coordinator deadline")
+}
+
 pub(crate) fn require_router_notice_job(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     task_id: &str,
     claim: &PublicationClaim,
 ) -> io::Result<Value> {
-    let refused = || crate::semantic_executor::conflict_fence("Worker claim cannot relay this Router report");
+    require_notice_job(database, tx, task_id, claim, tofu_contracts::router_report_notice::JOB_KIND,
+        "Worker claim cannot relay this Router report")
+}
+
+fn require_notice_job(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    claim: &PublicationClaim,
+    kind: &str,
+    reason: &'static str,
+) -> io::Result<Value> {
+    let refused = || crate::semantic_executor::conflict_fence(reason);
     claim.validate()?;
     let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
     if job.user_id != tx.owner_user_id() || job.tenant_id != tx.tenant_id().to_string()
-        || job.task_kind != tofu_contracts::router_report_notice::JOB_KIND || job.cancel_requested_at_ms > 0
+        || job.task_kind != kind || job.cancel_requested_at_ms > 0
         || !live_claim_matches(database, &job, &claim.worker_id, claim.fencing_token, database.worker_lease_now_ms()?)
     {
         return Err(refused());
     }
     Ok(job.response())
+}
+
+/// Pin the destination incarnation without accepting its lease from the relay caller.
+pub(crate) fn has_live_router_attempt_job(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    conversation: &str,
+    turn: &str,
+    attempt: &str,
+) -> io::Result<bool> {
+    let Some(job) = read_job(database, tx, task_id)? else { return Ok(false) };
+    Ok(job.user_id == tx.owner_user_id()
+        && job.tenant_id == tx.tenant_id().to_string()
+        && job.task_kind == "conversation-attempt"
+        && tofu_contracts::router_report_notice::matches_attempt_job(&job.payload, conversation, turn, attempt)
+        && job.cancel_requested_at_ms == 0
+        && !job.claim_owner.is_empty()
+        && job.fencing_token > 0
+        && live_claim_matches(database, &job, &job.claim_owner, job.fencing_token, database.worker_lease_now_ms()?))
 }
 
 pub(crate) fn require_research_harvest_claim(
@@ -1826,7 +1868,7 @@ pub(crate) fn request_cancel(
     }
     let suspended = job.status == "suspended";
     let domain_cancel = job.status == "queued"
-        && (job.task_kind == "conversation-attempt" || orchestration_role);
+        && (tofu_contracts::conversation_dispatch::is_conversation_job(&job.task_kind) || orchestration_role);
     if job.status == "queued" && !domain_cancel {
         remove_queued_index(database, transaction, &job)?;
         job.status = "cancelled".to_owned();

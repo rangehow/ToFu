@@ -673,7 +673,7 @@ const DEFER_FIELDS: &[&str] = &[
 
 /// Release a proved claim into indexed durable nonterminal waiting. An exact
 /// lost-ACK replay performs no write.
-fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     defer_job(session, payload, false)
 }
 
@@ -835,6 +835,36 @@ pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proo
         return fail("database_conflict", "Worker claim cannot publish this job");
     }
     job_document(row.as_ref().expect("live claim has a row"))
+}
+
+/// Pin the destination incarnation without accepting its lease from the relay caller.
+pub(crate) fn has_live_router_attempt_job(
+    session: &Session<'_>,
+    owner: i64,
+    task: &str,
+    conversation: &str,
+    turn: &str,
+    attempt: &str,
+) -> OpResult<bool> {
+    session.lock_key("worker_job", task);
+    let Some(row) = scoped_job_row(session, task, Some(owner), true)? else {
+        return Ok(false);
+    };
+    let job = job_document(&row)?;
+    let Some(worker) = job["claimOwner"].as_str().filter(|worker| !worker.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(fence) = job["fencingToken"].as_i64().filter(|fence| *fence > 0) else {
+        return Ok(false);
+    };
+    if job["tenantId"] != "" || job["taskKind"] != "conversation-attempt"
+        || job["cancelRequestedAtMs"] != 0
+        || !tofu_contracts::router_report_notice::matches_attempt_job(&job["payload"], conversation, turn, attempt)
+    {
+        return Ok(false);
+    }
+    let authority = lease_authority(session)?;
+    live_claim(Some(&row), worker, fence, &authority.epoch, authority.lease_now_ms)
 }
 
 fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -1071,7 +1101,7 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let queued = status == "queued";
     // Conversation cancellation still owes a terminal Turn. Keep its queued
     // job claimable for the domain cancel handler; transport is not settlement.
-    let domain_cancel = queued && (job_kind == "conversation-attempt" || role || chain_role);
+    let domain_cancel = queued && (tofu_contracts::conversation_dispatch::is_conversation_job(&job_kind) || role || chain_role);
     let next_status = if queued && !domain_cancel { "cancelled".to_owned() } else { status.clone() };
     let terminal_at_ms = if queued && !domain_cancel { now_ms } else { 0 };
     let cancel_sequence = col_int(&row, "cancel_sequence")? + 1;

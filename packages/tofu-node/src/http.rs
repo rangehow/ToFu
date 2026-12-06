@@ -12,6 +12,8 @@ use std::net::Ipv4Addr;
 use std::net::ToSocketAddrs;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(unix)]
+use tofu_resource_fabric::network::http_service::{ForwardProtocol, PROTOCOL_MEDIA_TYPE};
 use tofu_resource_fabric::network::public_page::{
     PeerPageRequest, PublicPage, PublicPageReply, MAX_REPLY_BYTES, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
 };
@@ -370,6 +372,51 @@ pub(crate) fn borrow_public_page(
     stream: bool,
 ) -> Result<BorrowedPage, BorrowPageFailure> {
     use BorrowPageFailure::Upstream;
+    let accept = if stream { STREAM_MEDIA_TYPE } else { "application/json" };
+    let reply = post_peer_web(base, credential, request, accept)?;
+    match reply.status() {
+        200 => {}
+        401 | 403 => return Err(BorrowPageFailure::PairingDenied),
+        404 => return Err(BorrowPageFailure::NoRoute),
+        _ => return Err(Upstream("The paired Home could not read this public page.")),
+    }
+    if stream && reply.header("Content-Type") == Some(STREAM_MEDIA_TYPE) {
+        return Ok(BorrowedPage::Stream(reply));
+    }
+    serde_json::from_slice(&peer_web_body(reply)?)
+        .map(BorrowedPage::Buffered)
+        .map_err(|_| Upstream("The paired Home returned an invalid public webpage response."))
+}
+
+#[cfg(unix)]
+pub(crate) fn forward_protocol(
+    base: &str,
+    credential: &str,
+    request: &PeerPageRequest,
+) -> Result<Option<ForwardProtocol>, BorrowPageFailure> {
+    use BorrowPageFailure::Upstream;
+    let reply = post_peer_web(base, credential, request, PROTOCOL_MEDIA_TYPE)?;
+    match reply.status() {
+        200 if reply.header("Content-Type") == Some(PROTOCOL_MEDIA_TYPE) => {
+            serde_json::from_slice(&peer_web_body(reply)?)
+                .map_err(|_| Upstream("The paired Home returned an invalid service protocol."))
+        }
+        // Older Homes treat the metadata request as an unsupported named web read.
+        400 | 404 => Ok(None),
+        401 | 403 => Err(BorrowPageFailure::PairingDenied),
+        409 => Err(Upstream("Use distinct IDs for HTTP and TCP services approved for this node.")),
+        _ => Err(Upstream("The paired Home could not resolve the service protocol.")),
+    }
+}
+
+fn post_peer_web(
+    base: &str,
+    credential: &str,
+    request: &PeerPageRequest,
+    accept: &str,
+) -> Result<ureq::Response, BorrowPageFailure> {
+    use BorrowPageFailure::Upstream;
+    let stream = accept == STREAM_MEDIA_TYPE;
     let url = format!("{base}{PEER_PAGE_PATH}");
     let ttl = crate::contract::bridge()["x-resource-limits"]["replay_retention_seconds"]
         .as_f64()
@@ -380,23 +427,18 @@ pub(crate) fn borrow_public_page(
         .post(&url);
     let post = if stream { post } else { post.timeout(timeout) };
     let body = serde_json::to_vec(request).expect("public page request serializes");
-    let reply = response(
+    response(
         post
             .set("Content-Type", "application/json")
-            .set("Accept", if stream { STREAM_MEDIA_TYPE } else { "application/json" })
+            .set("Accept", accept)
             .set("X-Bridge-Secret", credential)
             .send_bytes(&body),
     )
-    .map_err(|_| Upstream("The paired Home route is unavailable."))?;
-    match reply.status() {
-        200 => {}
-        401 | 403 => return Err(BorrowPageFailure::PairingDenied),
-        404 => return Err(BorrowPageFailure::NoRoute),
-        _ => return Err(Upstream("The paired Home could not read this public page.")),
-    }
-    if stream && reply.header("Content-Type") == Some(STREAM_MEDIA_TYPE) {
-        return Ok(BorrowedPage::Stream(reply));
-    }
+    .map_err(|_| Upstream("The paired Home route is unavailable."))
+}
+
+fn peer_web_body(reply: ureq::Response) -> Result<Vec<u8>, BorrowPageFailure> {
+    use BorrowPageFailure::Upstream;
     let mut body = Vec::new();
     reply
         .into_reader()
@@ -406,9 +448,7 @@ pub(crate) fn borrow_public_page(
     if body.len() > MAX_REPLY_BYTES {
         return Err(Upstream("The shared webpage response exceeds the bridge limit."));
     }
-    serde_json::from_slice(&body)
-        .map(BorrowedPage::Buffered)
-        .map_err(|_| Upstream("The paired Home returned an invalid public webpage response."))
+    Ok(body)
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {

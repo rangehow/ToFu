@@ -252,10 +252,27 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
 }
 
 pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    create_pair_owned(session, payload, None)
+}
+
+pub(super) fn create_deadline_pair(
+    session: &Session<'_>,
+    payload: &Payload,
+    job: &tofu_contracts::coordinator_deadline::Job,
+) -> OpResult<Value> {
+    create_pair_owned(session, payload, Some(job))
+}
+
+fn create_pair_owned(
+    session: &Session<'_>,
+    payload: &Payload,
+    deadline: Option<&tofu_contracts::coordinator_deadline::Job>,
+) -> OpResult<Value> {
     use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
 
     let (conv_id, user_id) = turn_identity(payload)?;
-    let dispatch_mode = attempt_dispatch_mode(payload)?;
+    let planner_dispatch = get(payload, "dispatch_mode") == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
+    let dispatch_mode = if planner_dispatch { "conversation_executor".to_owned() } else { attempt_dispatch_mode(payload)? };
     let command_id = required_text(payload, "command_id", 256)?;
     let lane_id = text_or(get(payload, "lane_id"), "main");
     let input_actor = text_or(get(payload, "input_actor"), "human");
@@ -284,6 +301,13 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }
     let dispatch_principal = payload.get("dispatch_principal");
+    if planner_dispatch && (!dispatch_worker || input_actor != "human" || dispatch_principal.is_none()
+        || !tofu_contracts::conversation_dispatch::managed_planner(
+            &get(payload, "config")["planMode"], &output_actor, &text_or(get(payload, "kind"), "reply"),
+        ))
+    {
+        return fail("database_protocol_error", "Invalid managed Planner Turn admission");
+    }
     let invalid_agent = |_| crate::error::StorageError::new(
         "database_protocol_error", "Invalid automation Agent Turn birth",
     );
@@ -302,7 +326,17 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     if !matches!(get(payload, "require_new_conversation"), Value::Null | Value::Bool(_)) {
         return fail("database_protocol_error", "require_new_conversation requires a boolean");
     }
-    if let Some(principal) = dispatch_principal {
+    if let Some(job) = deadline {
+        if !dispatch_worker || automation_agent.is_some() || input_actor != "virtual_user"
+            || lane_id != "main" || get(payload, "conversation_id").as_str() != Some(job.scope.coordinator_id.as_str())
+            || get(payload, "user_id") != job.scope.owner
+            || dispatch_principal != Some(&job.principal(None))
+            || get(payload, "config") != &Value::Object(job.reply_config())
+            || get(payload, "input_projection")["origin"]["initiator"] != "proactive"
+        {
+            return fail("database_protocol_error", "Invalid Coordinator deadline principal");
+        }
+    } else if let Some(principal) = dispatch_principal {
         let identity = &get(payload, "config")["_conversationExecutionIdentity"];
         if automation_agent.is_none() && (!dispatch_worker || input_actor != "human" || principal["kind"] != "user"
             || identity["version"] != 1 || identity["attended"] != true
@@ -945,6 +979,14 @@ pub fn turn_queue_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<V
 
 /// `_turn_steer_commit`.
 pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    turn_steer_commit_with_report(session, payload, None)
+}
+
+pub(super) fn turn_steer_commit_with_report(
+    session: &Session<'_>,
+    payload: &Payload,
+    report: Option<&tofu_contracts::router_report_notice::SteerWitness>,
+) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let command_id = required_text(payload, "command_id", 256)?;
@@ -969,13 +1011,18 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         Some(Value::Array(items)) => items.clone(),
         _ => vec![],
     };
-    let block_id = format!("injection:user-steer:{command_id}");
+    let block_prefix = if report.is_some() {
+        tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX
+    } else {
+        tofu_contracts::turn_steer::BLOCK_PREFIX
+    };
+    let block_id = format!("{block_prefix}{command_id}");
     let exists = records.iter().any(
         |item| matches!(item, Value::Object(record) if record.get("blockId") == Some(&Value::String(block_id.clone()))),
     );
     if !exists {
         let mut preview = Obj::new();
-        preview.insert("text".into(), Value::String(steer_text.chars().take(1200).collect()));
+        preview.insert("text".into(), Value::String(steer_text.chars().take(tofu_contracts::turn_steer::PREVIEW_CHARS).collect()));
         if !images.is_empty() {
             preview.insert("images".into(), Value::Array(images));
         }
@@ -987,6 +1034,9 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         record.insert("deliveryState".into(), json!("pending"));
         if author.is_object() {
             record.insert("author".into(), author.clone());
+        }
+        if let Some(witness) = report {
+            record.insert(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD.into(), json!(witness));
         }
         records.push(Value::Object(record));
     }
@@ -1886,6 +1936,11 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let source_config = current.as_ref()
         .map(|attempt| load(attempt.get("config_json"))).transpose()?;
+    if source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null())
+        || !raw_config["externalRuntime"].is_null()
+    {
+        return fail("database_conflict", "External-runtime Turns need a new interactive dispatch");
+    }
     if managed_late_guidance {
         let managed = |config: &Value| {
             config.as_object().is_some_and(|config| {
@@ -2585,11 +2640,14 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
     if row.int("projection_revision")? != expected {
         return fail("turn_projection_stale", "The turn changed since editing began.");
     }
-    let projection = match projection {
+    let mut projection = match projection {
         Value::Object(map) => map,
         other => as_obj(&json!({"content": text(&other)})),
     };
     let previous = projection_map(session, &row)?;
+    tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(
+        &previous, &mut projection,
+    );
     let mut display_offset = row.opt_int("model_context_display_offset").unwrap_or(0);
     if same_json(
         &Value::Object(model_projection_for_context(&previous)),

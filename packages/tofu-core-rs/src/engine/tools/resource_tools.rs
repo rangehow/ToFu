@@ -8,8 +8,8 @@ use crate::engine::types::ToolRun;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
-    change_key, select_paired_node, ChangeIntent, ChangeRecord, DraftRequest, NamedServiceMoveRequest,
-    PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
+    change_key, select_paired_node, valid_change_id, ChangeIntent, ChangeRecord, DraftRequest,
+    NamedServiceMoveRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 use tofu_resource_fabric::{
     inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
@@ -18,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -51,6 +51,7 @@ fn query_schema() -> Value {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
+            "review_id": {"type": "string", "description": "Exact rch- ID from the resource approval. Reads the saved preview and settlement. Use by itself."},
             "placement": placement_advice::schema(),
             "observations": tofu_resource_fabric::observations::schema(),
             "discoveries": {"type":"boolean","description":"Find directories and named services advertised by paired nodes. Returns registration identities and protocols without requiring an endpoint or granting access."},
@@ -428,7 +429,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use extend_named_service_access with the review_request from placement or command admission to add one paired node to an existing service. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. When a command or placement result already shows several approvals, use its combined owner review. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -597,6 +598,15 @@ pub(super) fn query(
 ) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
+    }
+    if let Some(input) = args.get("review_id") {
+        if args.as_object().is_none_or(|fields| fields.len() != 1) {
+            return draft_error("Use review_id by itself to read a resource approval.");
+        }
+        let Some(id) = input.as_str().filter(|id| valid_change_id(id)) else {
+            return draft_error("Use the exact rch- ID from the resource approval.");
+        };
+        return read_review(ctx, id);
     }
     if let Some(input) = args.get("observations") {
         if args.get("placement").is_some() || args["shared_roots_on"].as_str().is_some()
@@ -916,10 +926,36 @@ fn named_service_move(
 }
 
 fn change_schema() -> Value {
-    json!({
+    let operations = [
+        "register_ssh",
+        "register_workspace",
+        "enable_workspace_execution",
+        "register_service",
+        "share_public_page",
+        "share_public_page_from_site",
+        "revoke_public_page",
+        "share_public_site",
+        "revoke_public_site",
+        "set_public_web_audience",
+        "share_named_service",
+        "extend_named_service_access",
+        "share_http_service",
+        "revoke_http_service",
+        "share_tcp_service",
+        "revoke_tcp_service",
+        "prepare_colab",
+        "move_workspace",
+        "rollback_workspace",
+        "move_service",
+        "rollback_service",
+        "move_model_endpoint",
+        "rollback_model_endpoint",
+        "deploy_oci_service",
+    ];
+    let mut schema = json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "enable_workspace_execution", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_named_service", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "operation": {"type": "string", "enum": operations},
             "workspace":{"type":"string","description":"For enable_workspace_execution, supply the registered writable workspace name, ID, or tofu://workspace binding URI. This follows the current binding without requiring a host or path."},
             "paired_workspace":{
                 "type":"object",
@@ -994,7 +1030,8 @@ fn change_schema() -> Value {
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
             "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
             "audience":{"type":"string","enum":["paired_nodes","home_commands","home_and_paired_nodes"],"description":"Audience for share_tcp_service. Use paired_nodes for paired-only TCP access. share_named_service uses paired_nodes separately to include paired nodes alongside Home."},
-            "paired_nodes":{"type":"boolean","description":"Include this Home’s current and future paired nodes in the reviewed public web or named service share."},
+            "scope":{"type":"string","enum":["page","site"],"description":"Exact existing public web share scope for set_public_web_audience. Use the approved address as endpoint."},
+            "paired_nodes":{"type":"boolean","description":"Include this Home’s current and future paired nodes. Use set_public_web_audience with endpoint, scope and an explicit paired_nodes value to change an existing web share's audience while retaining its providers."},
             "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
             "workspace_exec":{"type":"boolean","description":"For register_workspace, request command execution on Home or its paired Linux node when the owner explicitly asks for it. Requires workspace_write."},
             "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
@@ -1004,7 +1041,20 @@ fn change_schema() -> Value {
         },
         "required": ["operation"],
         "additionalProperties": false
-    })
+    });
+    let properties = &mut schema["properties"];
+    properties["follow_delegated_providers"] = json!({
+        "type": "boolean",
+        "description": "For share_public_page_from_site, copy this field from the placement review request when present. The page inherits the existing site provider policy."
+    });
+    properties["consumer"] = json!({"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."});
+    properties["grant"] = json!({"type":"string","description":"Approval snapshot from extend_named_service_access review_request."});
+    properties["offer_digest"] = json!({
+        "type":"string",
+        "pattern":"^[a-f0-9]{64}$",
+        "description":"For share_named_service, copy this value from review_request when present. It selects the exact endpoint verified by placement."
+    });
+    schema
 }
 
 fn draft_error(message: &str) -> ToolRun {
@@ -1014,13 +1064,36 @@ fn draft_error(message: &str) -> ToolRun {
     }
 }
 
-fn draft_result(record: &ChangeRecord) -> ToolRun {
+fn read_review(ctx: &StorageToolContext<'_>, id: &str) -> ToolRun {
+    let read = json!({
+        "namespace": NAMESPACE, "key": change_key(ctx.owner_user_id, id),
+        "user_id": ctx.owner_user_id,
+    });
+    let row = match ctx.client.query("record.get", read.as_object(), None, None) {
+        Ok(row) => row,
+        Err(error) => return storage_err_run("resource_query", error),
+    };
+    let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone()) else {
+        return draft_error("Resource review not found.");
+    };
+    if record.owner != ctx.owner_user_id || record.id != id || record.base_revision < 0
+        || !row["version"].as_i64().is_some_and(|version| version > 0)
+    {
+        return draft_error("Resource review not found.");
+    }
+    review_result(&record, Some("saved_resource_review"))
+}
+
+fn review_result(record: &ChangeRecord, evidence: Option<&str>) -> ToolRun {
     match record.view(false) {
         Ok(mut view) => {
             if record.intent.uses_model_routing() {
                 view.as_object_mut().expect("resource view object").remove("model_endpoint");
             }
             view["review_url"] = json!(format!("#/devices/changes/{}", record.id));
+            if let Some(evidence) = evidence {
+                view["evidence"] = json!(evidence);
+            }
             ToolRun::Finished {
                 output: view.to_string(),
                 is_error: false,
@@ -1062,6 +1135,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         let mut recorded_intent = record.intent.clone();
         recorded_intent.follow_public_web_delegation();
         let same_request = match &request {
+            DraftRequest::ApproveCommandAccess(_) => false,
             DraftRequest::MoveWorkspace(selection) => record.workspace_move_review.as_ref()
                 .is_some_and(|review| review.selection == *selection)
                 && matches!(recorded_intent, ChangeIntent::MoveWorkspace { .. }),
@@ -1071,6 +1145,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             DraftRequest::ShareNamedService(selection) => record.named_service_request.as_ref() == Some(selection)
                 && matches!(recorded_intent, ChangeIntent::ShareHttpService { .. } | ChangeIntent::ShareTcpService { .. }),
             DraftRequest::MoveNamedService(selection) => matches!(recorded_intent, ChangeIntent::MoveNamedService { plan } if plan.request == *selection),
+            DraftRequest::ExtendNamedServiceAccess(selection) => matches!(recorded_intent, ChangeIntent::ExtendNamedServiceAccess { plan } if plan.request == *selection),
             DraftRequest::Exact(intent) => record.workspace_move_review.is_none()
                 && record.paired_workspace_review.is_none() && record.named_service_request.is_none()
                 && *intent == recorded_intent,
@@ -1078,7 +1153,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         if record.owner != ctx.owner_user_id || !same_request || record.id != id {
             return draft_error("The recorded draft belongs to a different resource change.");
         }
-        return draft_result(&record);
+        return review_result(&record, None);
     }
     let (base_revision, config) = if !request.needs_config() {
         (0, Value::Null)
@@ -1105,6 +1180,9 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     };
     let (intent, workspace_move_review, paired_workspace_review, named_service_request) = match request {
         DraftRequest::Exact(intent) => (intent, None, None, None),
+        DraftRequest::ApproveCommandAccess(_) => {
+            return draft_error("Open the combined approval on the command or placement result.");
+        }
         DraftRequest::MoveNamedService(selection) => {
             let Some(config) = config["value"].as_object() else {
                 return if config.is_null() {
@@ -1130,6 +1208,23 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             };
             match selection.resolve(&manifests, now) {
                 Ok(intent) => (intent, None, None, Some(selection)),
+                Err(message) => return draft_error(&message),
+            }
+        }
+        DraftRequest::ExtendNamedServiceAccess(selection) => {
+            let Some(config) = config["value"].as_object() else {
+                return draft_error("Share the named service before extending its access.");
+            };
+            let paired = match paired_resource_nodes(ctx, "resource_change", Some(selection.consumer.as_str())) {
+                Ok(paired) => paired,
+                Err(error) => return error,
+            };
+            if !paired.credentials.contains_key(selection.consumer.as_str()) {
+                return draft_error("The recipient must still have an active pairing with this Home.");
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+            match selection.resolve(config, now) {
+                Ok(plan) => (ChangeIntent::ExtendNamedServiceAccess { plan }, None, None, None),
                 Err(message) => return draft_error(&message),
             }
         }
@@ -1204,7 +1299,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         .client
         .command("record.put", write.as_object(), Some(&command), None)
     {
-        Ok(_) => draft_result(&record),
+        Ok(_) => review_result(&record, None),
         Err(error) => storage_err_run("resource_change", error),
     }
 }

@@ -1,4 +1,5 @@
 //! Authenticated editor patch against an existing owned PPTD deck.
+use super::artifact_owner_reads::managed_browser_fixture;
 use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
 use super::slides_editor_html::{owner_credential, save_media, OWNER_KEY};
 use super::slides_page_elements::materialize_deck;
@@ -85,8 +86,12 @@ fn verify_patch(root: PathBuf, owner: Value, other: Value) {
         std::fs::set_permissions(&source_page, std::fs::Permissions::from_mode(0o640)).unwrap();
     }
     let original = std::fs::read(&source_page).unwrap();
+    let browser = tofu_browser::pdf_print::managed_chromium(Path::new("."))
+        .expect("install managed Chromium before running slide editor certification");
+    let browser_cache = managed_browser_fixture(&root, Some(&browser));
     let server = start_server_at_connection(root.clone(), owner, |_, command| {
-        command.env("TOFU_AUTH_MODE", "multi-user");
+        command.env("TOFU_AUTH_MODE", "multi-user")
+            .env("PLAYWRIGHT_BROWSERS_PATH", browser_cache);
     });
     let before = json_response(
         &request_with_token(server.address, "GET", ELEMENTS, Some(OWNER_KEY)),

@@ -5,6 +5,7 @@ use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect, connect_authority, launch_server, read_request, send, MODEL};
 use super::*;
+use tofu_storage_client::StorageV2Client;
 
 const CONVERSATION: &str = "coordinator-native-report-publication";
 const TITLE: &str = "Verified project checkpoint";
@@ -73,6 +74,50 @@ fn tofudb_office_push_observes_native_report_publication_and_read() {
     verify(false, ReportExercise::OfficeLive);
 }
 
+#[test]
+fn sqlite_coordinator_commits_board_updates_and_history() {
+    verify(true, ReportExercise::BoardWriter);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_commits_board_updates_and_history() {
+    verify(false, ReportExercise::BoardWriter);
+}
+
+#[test]
+fn sqlite_office_emits_a_committed_coordinator_board_update() {
+    verify(true, ReportExercise::OfficeBoard);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_office_emits_a_committed_coordinator_board_update() {
+    verify(false, ReportExercise::OfficeBoard);
+}
+
+#[test]
+fn sqlite_coordinator_delivers_a_due_board_commitment() {
+    verify(true, ReportExercise::CommitmentDue);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_delivers_a_due_board_commitment() {
+    verify(false, ReportExercise::CommitmentDue);
+}
+
+#[test]
+fn sqlite_coordinator_recovers_a_retained_deadline_schedule() {
+    verify(true, ReportExercise::RetainedDeadline);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_recovers_a_retained_deadline_schedule() {
+    verify(false, ReportExercise::RetainedDeadline);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportExercise {
     Completion,
@@ -80,13 +125,195 @@ enum ReportExercise {
     TaskLinks,
     Files,
     OfficeLive,
+    BoardWriter,
+    OfficeBoard,
+    CommitmentDue,
+    RetainedDeadline,
+}
+
+enum BoardFixtureEvent {
+    ToolReceipt(&'static str),
+    ReadyToReplaceBinding(Value),
+}
+
+fn start_resident(root: &Path, address: SocketAddr, state: &Path, log: &Path) -> RunningServer {
+    RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "checkpoint_continue::resident_child", "--nocapture"])
+            .env("TOFU_CHECKPOINT_FIXTURE", root)
+            .env("TOFU_TEST_GUIDANCE_STATE", state)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    }
+}
+
+fn verify_retained_deadline(
+    root: &Path,
+    project: &str,
+    connection: &Value,
+    client: &StorageV2Client,
+    provider: TcpListener,
+    seed: impl Fn(&str, Value, &str) -> Value,
+) {
+    use sha2::{Digest, Sha256};
+    use tofu_contracts::{
+        coordinator_deadline::Job,
+        router_report_notice::json_dumps_ascii_compact,
+        utc::format_utc_iso8601,
+    };
+    let scope = tofu_contracts::coordinator_report::ReportScope {
+        owner: 1,
+        project_path: project.into(),
+        coordinator_id: CONVERSATION.into(),
+        binding_revision: 1,
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let due = (now / 60 * 60 - 120) * 1000;
+    let board = json!({
+        "namespace":"project.coordinator.progress.v1", "user_id":1,
+        "key":tofu_contracts::coordinator_board::head_key(&scope, |text| format!("{:x}", Sha256::digest(text))),
+    });
+    let mut saved = board.clone();
+    saved["expected_version"] = json!(0);
+    saved["value"] = json!({
+        "scope":scope,
+        "board":{"summary":"Retained pilot board", "revision":8,"updatedAt":due - 1000,
+            "tasks":[{"title":"Review the retained prototype","status":"pending",
+                "due":format_utc_iso8601((due / 1000) as i64)}]},
+        "taskKeys":[BOARD_TASK],
+        "historyDelta":[],
+        "commitments":[{"title":"Review the retained prototype","state":"open","dueAt":due,
+            "firstDueAt":due,"slips":0,"createdAt":due - 1000}],
+    });
+    seed("record.put", saved, "retained-deadline-board");
+    let job = Job::new(&scope, due, MODEL).unwrap();
+    let candidate = |at, revision| {
+        let schedule = job.schedule(at);
+        let identity = json_dumps_ascii_compact(&json!([1, CONVERSATION, &schedule[5..]]));
+        let hash = format!("{:x}", Sha256::digest(identity));
+        let id = format!("commitment-due-{}", &hash[..24]);
+        seed("scheduler.task.create", json!({
+            "task_id":id,"user_id":1,"name":"Coordinator commitment due","schedule":schedule,
+            "command":json!({"projectPath":project,"coordinatorId":CONVERSATION,
+                "bindingRevision":revision}).to_string(),"target_conv_id":CONVERSATION,
+            "task_type":"coordinator_commitment_due",
+        }), &id);
+        id
+    };
+    let legacy_id = candidate(due + 60_000, 1);
+    let stale_id = candidate(due, 2);
+    let read = || client.query("record.get", board.as_object(), None, None).unwrap();
+    let task = |id: &str| {
+        let request = json!({"user_id":1,"task_id":id});
+        client.query("scheduler.task.get", request.as_object(), None, None).unwrap()
+    };
+    let native_id = job.id(|text| format!("{:x}", Sha256::digest(text)));
+    assert!(task(&native_id).is_null());
+    assert!(read()["value"]["commitments"][0]["wake"].is_null());
+
+    let api = launch_server(root, connection, true);
+    let address = provider.local_addr().unwrap();
+    let (notice_seen, observe_notice) = mpsc::channel();
+    let responder = thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["content"].as_str().is_some_and(|content|
+                content.starts_with(tofu_contracts::coordinator_deadline::NOTICE)
+                && content.contains("Review the retained prototype"))
+        }), "{request}");
+        send(&mut wire, json!({"content":"The retained due commitment reached me.\n[END_TURN: done]"}), "stop");
+        notice_seen.send(()).unwrap();
+        provider
+    });
+    let state = root.join("data/execution-service.json");
+    let log = root.join("resident-retained-deadline.stderr");
+    let mut resident = start_resident(root, address, &state, &log);
+    wait_for_resident_ready(&mut resident, &state, &log);
+    observe_notice.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap_or_else(|error| panic!(
+        "Retained schedule {legacy_id} produced no notice: {error}\n{}",
+        std::fs::read_to_string(&log).unwrap(),
+    ));
+    let provider = responder.join().unwrap();
+    let completed = task(&native_id);
+    assert_eq!(completed["last_result"], "started", "{completed}");
+    let attempt = json!({"user_id":1,"task_id":completed["last_execution_task_id"]});
+    let worker = client.query("worker_job.get", attempt.as_object(), None, None).unwrap();
+    assert_eq!(worker["payload"]["principal"]["kind"], "system", "{worker}");
+    assert_eq!(worker["payload"]["principal"]["owner_user_id"], 1, "{worker}");
+    assert_eq!(worker["payload"]["principal"]["scopes"], json!([]), "{worker}");
+    let attempt_id = completed["last_execution_task_id"].as_str().unwrap()
+        .strip_prefix("conversation-attempt:").unwrap();
+    wait_for_resident_attempt(client, attempt_id, &mut resident, &log);
+    let settled = read()["value"]["commitments"][0]["wake"].clone();
+    assert_eq!(settled["disposition"], "started", "{settled}");
+    let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let visible = json_response(&get(api.address, &format!(
+        "/api/v4/project/coordination/progress?path={encoded}"
+    )), 200);
+    assert_eq!(visible["data"]["commitments"][0]["wake"], settled, "{visible}");
+    let retired = task(&legacy_id);
+    assert!(retired["enabled"] == false || retired["enabled"] == 0, "{retired}");
+    let stale = task(&stale_id);
+    assert!(stale["enabled"] == true || stale["enabled"] == 1, "{stale}");
+    assert_eq!(retired["schedule"], job.schedule(due + 60_000));
+    assert_eq!(completed["schedule"], retired["schedule"]);
+
+    drop(resident);
+    std::fs::remove_file(&state).unwrap();
+    let mut resident = start_resident(root, address, &state, &log);
+    wait_for_resident_ready(&mut resident, &state, &log);
+    let witness = "Check that the Coordinator can take my next request after restarting.";
+    let next_model_call = thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == witness
+        }), "{request}");
+        send(&mut wire, json!({"content":"The Coordinator is ready.\n[END_TURN: done]"}), "stop");
+        provider
+    });
+    let submitted = json_response(&request_with_body(
+        api.address, "POST", &format!("/api/v4/conversations/{CONVERSATION}/turns"), None,
+        &json!({"commandId":"retained-deadline-restart-witness", "message":witness,
+            "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
+    ), 200);
+    let following_attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    wait_for_resident_attempt(client, following_attempt, &mut resident, &log);
+    let provider = next_model_call.join().unwrap();
+    assert_eq!(read()["value"]["commitments"][0]["wake"], settled);
+    assert_eq!(task(&native_id), completed);
+    let schedules = json!({"user_id":1,"limit":0});
+    let retained_tasks = client.query("scheduler.task.list", schedules.as_object(), None, None).unwrap();
+    assert_eq!(retained_tasks.as_array().unwrap().len(), 3, "{retained_tasks}");
+    provider.set_nonblocking(true).unwrap();
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    drop(api);
 }
 
 fn verify(sqlite: bool, exercise: ReportExercise) {
     let publish = exercise != ReportExercise::Completion;
     let task_links = exercise == ReportExercise::TaskLinks;
     let report_files = exercise == ReportExercise::Files;
-    let office_live = exercise == ReportExercise::OfficeLive;
+    let office_board = exercise == ReportExercise::OfficeBoard;
+    let office_live = exercise == ReportExercise::OfficeLive || office_board;
+    let board_writer = exercise == ReportExercise::BoardWriter;
+    let commitment_due = exercise == ReportExercise::CommitmentDue;
+    let instruction = if board_writer || office_board || commitment_due {
+        "Update the project task board."
+    } else {
+        "Publish the verified checkpoint."
+    };
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| {
@@ -118,7 +345,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     let project = project.to_str().unwrap();
-    let seed = |operation, payload: Value, command| {
+    let seed = |operation: &str, payload: Value, command: &str| {
         if let Some(sql) = &sql {
             sql.seed(operation, payload, command)
         } else {
@@ -127,10 +354,14 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .unwrap()
         }
     };
+    let mut settings = json!({"projectPath":project});
+    if exercise == ReportExercise::RetainedDeadline {
+        settings["model"] = json!(MODEL);
+    }
     seed(
         "conversation.create",
         json!({
-            "conv_id":CONVERSATION,"user_id":1,"settings":{"projectPath":project},
+            "conv_id":CONVERSATION,"user_id":1,"settings":settings,
         }),
         "report-coordinator-conversation",
     );
@@ -206,6 +437,10 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             None,
         )
         .unwrap();
+    if exercise == ReportExercise::RetainedDeadline {
+        verify_retained_deadline(&root, project, &connection, &client, provider, seed);
+        return;
+    }
     let initial = launch_server(&root, &connection, false);
     let path = format!("/api/v4/conversations/{CONVERSATION}/turns");
     let unrelated = root.join("unrelated-project");
@@ -233,7 +468,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     assert!(forged.starts_with("HTTP/1.1 403 "), "{forged}");
     let submitted = json_response(&request_with_body(
         initial.address, "POST", &path, None,
-        &json!({"commandId":"report-coordinator-turn","message":"Publish the verified checkpoint.",
+        &json!({"commandId":"report-coordinator-turn","message":instruction,
             "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
     ), 200);
     let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
@@ -250,25 +485,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
 
     let state = root.join("data/execution-service.json");
     let log = root.join("resident-report.stderr");
-    let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "checkpoint_continue::resident_child",
-                "--nocapture",
-            ])
-            .env("TOFU_CHECKPOINT_FIXTURE", &root)
-            .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .env_remove("TOFU_CHECKPOINT_MOCK")
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root.clone(),
-        stderr: Arc::new(Mutex::new(String::new())),
-    };
+    let mut resident = start_resident(&root, address, &state, &log);
     wait_for_resident_ready(&mut resident, &state, &log);
     let api = launch_server(&root, &connection, true);
     let foreign_office = sql.as_ref().filter(|_| office_live).map(|_| {
@@ -282,6 +499,9 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         &api, foreign_office.as_ref().map_or(api.address, |server| server.address),
     ));
     let (offer, observed) = mpsc::channel();
+    let (notice_seen, observe_notice) = mpsc::channel();
+    let (board_progress, board_events) = mpsc::channel();
+    let (binding_replaced, wait_for_binding) = mpsc::channel();
     let responder = thread::spawn(move || {
         let receive = || {
             let (socket, _) = provider.accept().unwrap();
@@ -300,10 +520,98 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .iter()
                 .any(|message| {
                     message["role"] == "user"
-                        && message["content"] == "Publish the verified checkpoint."
+                        && message["content"] == instruction
                 }),
             "{request}"
         );
+        if commitment_due {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            // Give the real Worker time to settle before the scheduler's next due minute.
+            let due = (now + HTTP_RESPONSE_TIMEOUT.as_secs() * 2).div_ceil(60) * 60;
+            let text = tofu_contracts::utc::format_utc_iso8601(due as i64);
+            let arguments = json!({"summary":"A deadline the Coordinator promised",
+                "tasks":[{"title":"Deliver the verified findings","status":"in_progress","due":text}]});
+            let id = "commit-board-deadline-fixture";
+            send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":"update_task_progress",
+                    "arguments":arguments.to_string()}}]}), "tool_calls");
+            let (mut wire, followup) = receive();
+            let receipt = followup["messages"].as_array().unwrap().iter()
+                .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                .and_then(|row| row["content"].as_str()).expect("deadline board receipt");
+            let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+            send(&mut wire, json!({"content":"The promise is recorded.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(json!({"receipt":receipt,"due":due}))).unwrap();
+            if receipt["changed"] != true {
+                return;
+            }
+            let (mut wire, wake) = receive();
+            let notification = wake["messages"].as_array().unwrap().iter()
+                .filter_map(|message| message["content"].as_str())
+                .find(|text| text.starts_with("[Commitment due: nonhuman notice"));
+            assert!(notification.is_some_and(|text| text.contains("Deliver the verified findings")), "{wake}");
+            assert!(wake["tools"].as_array().into_iter().flatten().all(|tool| {
+                !matches!(tool["function"]["name"].as_str(),
+                    Some("delegate_project_work" | "dispatch_project_assignment" | "spawn_agents"))
+            }), "{wake}");
+            send(&mut wire, json!({"content":"Checking the verified findings.\n[END_TURN: done]"}), "stop");
+            notice_seen.send(()).unwrap();
+            return;
+        }
+        if office_board {
+            let tools = request["tools"].as_array().unwrap();
+            let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
+            let arguments = json!({"summary":"Prototype verified",
+                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+            let id = "commit-office-board-fixture";
+            send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":"update_task_progress",
+                    "arguments":arguments.to_string()}}]}), "tool_calls");
+            let (mut wire, followup) = receive();
+            let receipt = followup["messages"].as_array().unwrap().iter()
+                .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                .and_then(|row| row["content"].as_str()).expect("Office board tool receipt");
+            let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+            send(&mut wire, json!({"content":"Board update checked.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(json!({"offered":offered,"tool":receipt}))).unwrap();
+            return;
+        }
+        if board_writer {
+            let tools = request["tools"].as_array().unwrap();
+            let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
+            let report = tools.iter().any(|tool| tool["function"]["name"] == "report_to_user");
+            let update = |mut wire: BufReader<_>, id: &'static str, arguments: Value| {
+                send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":"update_task_progress","arguments":arguments.to_string()}}]}), "tool_calls");
+                let (wire, followup) = receive();
+                let receipt = followup["messages"].as_array().unwrap().iter()
+                    .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                    .and_then(|row| row["content"].as_str()).expect("board tool receipt");
+                let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+                board_progress.send(BoardFixtureEvent::ToolReceipt(id)).unwrap();
+                (wire, receipt)
+            };
+            let arguments = json!({"summary":"Prototype verified",
+                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+            let (wire, first) = update(wire, "commit-board-fixture", arguments.clone());
+            let (wire, noop) = update(wire, "same-board-fixture", arguments);
+            let (wire, patch) = update(wire, "patch-board-fixture", json!({
+                "changes":[{"title":"Deliver prototype","progress":"Verified in storage"}],
+            }));
+            let (wire, read) = update(wire, "read-board-fixture", json!({"read":{}}));
+            let (wire, replacement) = update(wire, "remove-task-fixture",
+                json!({"summary":"Prototype delivered","tasks":[],"remove_titles":["Deliver prototype"]}));
+            board_progress.send(BoardFixtureEvent::ReadyToReplaceBinding(json!({
+                "offered":offered,"reportOffered":report,"first":first,"noop":noop,
+                "patch":patch,"read":read,"replacement":replacement,
+            }))).unwrap();
+            wait_for_binding.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+            let (mut wire, stale) = update(wire, "stale-coordinator-fixture",
+                json!({"summary":"Stale Coordinator board","changes":[]}));
+            send(&mut wire, json!({"content":"Board update checked.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(stale)).unwrap();
+            return;
+        }
         if !publish {
             send(
                 &mut wire,
@@ -376,6 +684,105 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             "stop",
         );
     });
+    if board_writer {
+        let mut last_receipt = "none";
+        let receipts = loop {
+            let event = board_events.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+                .unwrap_or_else(|error| panic!(
+                    "board fixture stopped after {last_receipt}: {error}\n{}",
+                    std::fs::read_to_string(&log).unwrap()
+                ));
+            match event {
+                BoardFixtureEvent::ToolReceipt(id) => last_receipt = id,
+                BoardFixtureEvent::ReadyToReplaceBinding(receipts) => break receipts,
+            }
+        };
+        let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let progress = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        assert!(receipts["reportOffered"] == true && receipts["offered"] == true,
+            "native Coordinator board tool missing: {receipts}");
+        assert_eq!(receipts["first"]["changed"], true, "{receipts}");
+        assert_eq!(receipts["noop"]["changed"], false, "{receipts}");
+        assert_eq!(receipts["patch"]["changed"], true, "{receipts}");
+        assert_eq!(receipts["read"]["tasks"][0]["title"], "Deliver prototype", "{receipts}");
+        assert_eq!(receipts["read"]["tasks"][0]["progress"], "Verified in storage", "{receipts}");
+        assert!(!receipts["read"].as_object().unwrap().contains_key("revision"));
+        assert_eq!(receipts["replacement"]["changed"], true, "{receipts}");
+        assert_eq!(progress["data"]["board"]["revision"], 3, "{progress}");
+        assert_eq!(progress["data"]["board"]["tasks"], json!([]), "{progress}");
+        let history = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress/history?path={encoded}")), 200);
+        assert!(history["data"]["tasks"].as_array().unwrap().iter().any(|record| {
+            record["title"] == "Deliver prototype" && record["onBoard"] == false
+                && record["progress"] == "Verified in storage"
+                && record["key"] == receipts["read"]["taskKeys"][0]
+        }), "{history}");
+        let head_request = json!({
+            "namespace":"project.coordinator.progress.v1", "user_id":1,
+            "key":format!("1:{}", tofu_project::dispatch_repo_ext::seg_key(&json!(project).to_string())),
+        });
+        let head = client.query("record.get", head_request.as_object(), None, None).unwrap();
+        let task = format!("conversation-attempt:{attempt}");
+        let worker_payload = json!({"user_id":1,"task_id":task});
+        let worker = client.query("worker_job.get", worker_payload.as_object(), None, None).unwrap();
+        let turn = submitted["data"]["turn"]["turnId"].as_str().expect("submitted Turn");
+        let mut next_head = head["value"].clone();
+        next_head["board"]["summary"] = json!("Verified the durable receipt");
+        next_head["board"]["revision"] = json!(4);
+        next_head["board"]["updatedAt"] = json!(next_head["board"]["updatedAt"].as_u64().unwrap() + 1);
+        next_head["historyDelta"] = json!([]);
+        let command = json!({
+            "namespace":head_request["namespace"], "user_id":1, "key":head_request["key"],
+            "expected_version":3,
+            "coordinator_board_write":{
+                "scope":next_head["scope"],"turn_id":turn,"attempt_id":attempt,"task_id":task,
+                "worker_claim":{"worker_id":worker["claimOwner"],"fencing_token":worker["fencingToken"]},
+                "expected_version":3,"head":next_head,
+            },
+        });
+        let commit = |payload: &Value, id| {
+            client.command("record.put", payload.as_object(), Some(id), None)
+        };
+        let commit_id = "board-fixture-replay";
+        let accepted = commit(&command, commit_id).expect("real fenced board mutation");
+        assert_eq!(accepted["version"], 4, "{accepted}");
+        assert_eq!(commit(&command, commit_id).unwrap(), accepted);
+        let stale_version = commit(&command, "board-fixture-stale-version").unwrap_err();
+        assert_eq!(stale_version.code, "database_conflict", "{stale_version:?}");
+        let mut next_command = command.clone();
+        next_command["expected_version"] = json!(4);
+        next_command["coordinator_board_write"]["expected_version"] = json!(4);
+        next_command["coordinator_board_write"]["head"]["board"]["revision"] = json!(5);
+        next_command["coordinator_board_write"]["head"]["board"]["updatedAt"] =
+            json!(next_head["board"]["updatedAt"].as_u64().unwrap() + 1);
+        let mut forged_lease = next_command.clone();
+        forged_lease["coordinator_board_write"]["worker_claim"]["fencing_token"] =
+            json!(worker["fencingToken"].as_u64().unwrap() + 1);
+        assert!(commit(&forged_lease, "board-fixture-forged-lease").is_err());
+
+        seed("record.put", json!({
+            "namespace":"project.coordination.binding.v1", "key":format!("1:{binding}"),
+            "user_id":1, "expected_version":1, "value":{
+                "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+            },
+        }), "advance-board-coordinator-binding");
+        assert!(commit(&next_command, "board-fixture-stale-binding").is_err());
+        assert_eq!(commit(&command, commit_id).unwrap(), accepted);
+        binding_replaced.send(()).unwrap();
+        let refusal = observed.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap().unwrap();
+        assert!(refusal.to_string().contains("board or binding changed"), "{refusal}");
+        wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+        responder.join().unwrap();
+        let head = client.query("record.get", head_request.as_object(), None, None).unwrap();
+        assert_eq!(head["version"], 4, "{head}");
+        assert_eq!(head["value"]["scope"]["bindingRevision"], 1, "{head}");
+        let visible = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        assert!(visible["data"]["board"].is_null(), "{visible}");
+
+        return;
+    }
     let receipt = observed
         .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
@@ -388,6 +795,83 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
         })
     );
+    if commitment_due {
+        let submission = receipt.unwrap();
+        assert_eq!(submission["receipt"]["changed"], true,
+            "The model's dated commitment was not persisted: {submission}");
+        let due = submission["due"].as_u64().unwrap();
+        let owner_tasks = json!({"user_id":1,"include_disabled":true});
+        let scheduled = client.query("scheduler.task.list", owner_tasks.as_object(), None, None).unwrap();
+        assert!(scheduled.as_array().unwrap().iter().any(|task| {
+            task["task_type"] == "coordinator_commitment_due" && task["target_conv_id"] == CONVERSATION
+        }), "The committed deadline did not arm its owned schedule: {scheduled}");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        observe_notice.recv_timeout(Duration::from_secs(due.saturating_sub(now)) + FIXTURE_STARTUP_TIMEOUT)
+            .unwrap_or_else(|error| panic!("The due wake did not reach the Coordinator model: {error}\n{}",
+                std::fs::read_to_string(&log).unwrap()));
+        let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let saved = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        let history = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress/history?path={encoded}")), 200);
+        assert!(history["data"]["tasks"].as_array().unwrap().iter().any(|task| {
+            task["title"] == "Deliver the verified findings" && task["dueAt"] == due * 1000
+                && task["onBoard"] == true
+        }), "{history}");
+        let commitment = &saved["data"]["commitments"][0];
+        assert_eq!(commitment["dueAt"], due * 1000, "{saved}");
+        assert_eq!(commitment["wake"]["disposition"], "started", "{saved}");
+        assert_eq!(commitment["wake"]["via"], "notice", "{saved}");
+        assert!(commitment["wake"]["commandId"].as_str().is_some_and(|id| id.starts_with("commitment-due:")), "{saved}");
+        let settled = client.query("scheduler.task.list", owner_tasks.as_object(), None, None).unwrap();
+        let rows: Vec<_> = settled.as_array().unwrap().iter().filter(|task| {
+            task["task_type"] == "coordinator_commitment_due" && task["target_conv_id"] == CONVERSATION
+        }).collect();
+        assert_eq!(rows.len(), 1, "{settled}");
+        let row = rows[0];
+        assert!(row["enabled"] == false || row["enabled"] == 0, "{row}");
+        assert_eq!(row["last_result"], "started", "{row}");
+        let claim = json!({"user_id":1,"task_id":row["last_execution_task_id"]});
+        let task = client.query("worker_job.get", claim.as_object(), None, None).unwrap();
+        assert_eq!(task["payload"]["principal"]["kind"], "system", "{task}");
+        assert_eq!(task["payload"]["principal"]["owner_user_id"], 1, "{task}");
+        assert_eq!(task["payload"]["principal"]["scopes"], json!([]), "{task}");
+        responder.join().unwrap();
+        return;
+    }
+    if office_board {
+        let mut probe = office.expect("Office subscription");
+        let receipt = receipt.unwrap();
+        assert!(receipt["offered"] == true && receipt["tool"]["changed"] == true, "{receipt}");
+        let frame = office_receive(&mut probe.owner).expect("committed board delta");
+        assert_eq!(frame["type"], "office.fact");
+        assert_eq!(frame["fact"], "board");
+        assert_eq!(frame["source"], "task_board");
+        assert_eq!(frame["state"], "set");
+        assert_eq!(frame["userId"], 1);
+        assert_eq!(frame["streamId"], probe.baseline["streamId"]);
+        assert_eq!(frame["seq"], probe.baseline["seq"].as_u64().unwrap() + 1);
+        assert_eq!(frame["key"], format!("board:{project}"));
+        assert_eq!(frame["revision"], 1);
+        assert_eq!(frame["conversationId"], CONVERSATION);
+        assert!(!frame.to_string().contains("Deliver prototype"));
+        office_barrier(&mut probe.other, 2);
+        office_barrier(&mut probe.owner, 2);
+        let current = json_response(&get(api.address, "/api/v4/router/office"), 200);
+        assert_eq!(current["data"]["seq"], frame["seq"]);
+        assert_eq!(current["data"]["facts"][0]["key"], frame["key"]);
+        assert_eq!(current["data"]["coverage"]["boards"], "complete");
+        assert_eq!(current["data"]["coverage"]["reports"], "unsupported");
+        drop(probe);
+        drop(api);
+        let restarted = launch_server(&root, &connection, true);
+        let cold = json_response(&get(restarted.address, "/api/v4/router/office"), 200);
+        assert_ne!(cold["data"]["streamId"], current["data"]["streamId"]);
+        assert_eq!(cold["data"]["seq"], 0);
+        assert_eq!(cold["data"]["facts"], current["data"]["facts"]);
+        responder.join().unwrap();
+        return;
+    }
     if !publish {
         responder.join().unwrap();
         let conversation_query =

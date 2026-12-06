@@ -52,6 +52,8 @@ pub(in crate::engine) fn specification(accepts_files: bool) -> &'static Value {
 
 pub(in crate::engine) struct Binding {
     pub accepts_files: bool,
+    pub accepts_board_updates: bool,
+    pub accepts_board_deadlines: bool,
     pub scope: ReportScope,
     pub turn_id: String,
     pub attempt_id: String,

@@ -2,11 +2,12 @@
 //! turn_lifecycle.py and tasks_pkg/persistence_store.py; application projection
 //! and scheduled-turn admission remain explicit borrowed host authorities.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::turn_steer::{committed_record, Delivery as SteerDelivery};
 use tofu_storage_client::{StorageBackend, StorageError, StorageV2Client};
 
 use super::super::events::admit;
@@ -81,6 +82,7 @@ pub struct StorageV2DurableStore {
     worker_claim: Option<Value>,
     flow_root_attempt_id: Option<String>,
     model_continuation: Mutex<Option<Value>>,
+    steer_deliveries: Mutex<HashMap<u32, BTreeSet<String>>>,
     // A failed command may have committed: keep its exact prepared payload
     // until acknowledgement, rather than re-projecting changed live state.
     pending: Mutex<HashMap<String, Value>>,
@@ -619,6 +621,7 @@ pub fn claim_next_worker_job(
         "task_kinds": task_kinds,
         "now_ms": now_ms,
         "lease_ms": lease_ms,
+        "retain_claim": true,
     });
     client
         .command(
@@ -766,6 +769,7 @@ impl StorageV2DurableStore {
             worker_claim: None,
             flow_root_attempt_id: None,
             model_continuation: Mutex::new(None),
+            steer_deliveries: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -938,12 +942,62 @@ impl StorageV2DurableStore {
         if let Some(root) = &self.flow_root_attempt_id {
             payload["flow_root_attempt_id"] = json!(root);
         }
+        if event["type"] == "round_end" {
+            if let Some(round) = event["roundNum"].as_u64().and_then(|round| u32::try_from(round).ok()) {
+                let deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(blocks) = deliveries.get(&round) {
+                    let delivery = json!(SteerDelivery { round, blocks: blocks.clone() });
+                    if SteerDelivery::from_event(Some(&delivery), event).is_ok() {
+                        payload["steer_delivery"] = delivery;
+                    }
+                }
+            }
+        }
         if terminal.is_some() && prepared.status == "completed" {
             if let Some(candidate) = self.model_continuation.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 payload["model_continuation"] = candidate.clone();
             }
         }
         Ok(payload)
+    }
+
+    fn read_prepared_file_intent(&self, payload: &Value) -> Result<bool, StoreError> {
+        let row = &payload["task_event"];
+        let event = &row["event"];
+        let effect = &event["executionEffect"];
+        let reference = &effect["reconciliation"];
+        if self.worker_claim.is_none()
+            || payload["terminal"] != false
+            || payload["attempt_id"] != self.identity.attempt_id
+            || payload["user_id"] != self.identity.owner_user_id
+            || row["task_id"] != self.identity.task_id
+            || row["user_id"] != self.identity.owner_user_id
+            || event["type"] != "tool_effect" || event["toolName"] != "write_file"
+            || effect["state"] != "entered" || reference["kind"] != "project_file_write"
+            || reference["taskId"] != self.identity.task_id
+            || effect["operationId"] != reference["changeId"]
+        {
+            return Ok(false);
+        }
+        let Some(sequence) = row["sequence"].as_u64().and_then(|sequence| sequence.checked_sub(1)) else {
+            return Ok(false);
+        };
+        let query = json!({"task_id": self.identity.task_id, "after_sequence": sequence, "limit": 1});
+        let rows = self.client.query("event.list", query.as_object(), None, None).map_err(storage_error)?;
+        let Some(stored) = rows.as_array().and_then(|rows| rows.first()) else {
+            return Ok(false);
+        };
+        // The native event owner stamps its reserved format field after
+        // admission. Compare the complete format-stamped producer event.
+        let mut expected = event.clone();
+        expected["v"] = json!(tofu_db::generated_tofudb_ir::EVENT_FORMAT_VERSION);
+        if stored["sequence"] != row["sequence"] || stored["event"] != expected {
+            return Ok(false);
+        }
+        let turn = read_turn_record(
+            &self.client, self.identity.owner_user_id, &self.identity.conversation_id, &self.identity.turn_id,
+        )?;
+        Ok(prepared_file_projection_matches(&turn, &self.identity, payload))
     }
 
     fn record(&self, events: &[Value], terminal: Option<&Value>) -> Result<(), StoreError> {
@@ -1007,20 +1061,46 @@ impl StorageV2DurableStore {
             };
             pending.insert(id.clone(), payload);
         }
-        let result = self.command(operation, &pending[&id], &id)?;
-        let exact_ack = |result: &Value| {
+        let result = match self.command(operation, &pending[&id], &id) {
+            Ok(result) => result,
+            Err(error) if self.client.backend() == StorageBackend::TofuDb
+                && operation == "turn.event.record"
+                && (error.code == "turn_projection_stale" || error.message == "turn_projection_stale")
+                && self.read_prepared_file_intent(&pending[&id])? =>
+            {
+                // Nonterminal TofuDB events lack a generic receipt. Adopt only this
+                // exact persisted task event and its matching projection revision.
+                pending.remove(&id);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let exact_ack = |result: &Value, entry: &Value| {
             result.get("applied") == Some(&Value::Bool(true))
                 && result.get("task_event_count").and_then(Value::as_u64) == Some(1)
+                && entry.get("steer_delivery")
+                    .is_none_or(|delivery| result.get("steer_delivery") == Some(delivery))
         };
+        let entries = pending[&id]["entries"].as_array()
+            .map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
         let applied = if events.len() == 1 {
-            exact_ack(&result)
+            exact_ack(&result, &entries[0])
         } else {
             result.as_array().is_some_and(|results| {
-                results.len() == events.len() && results.iter().all(exact_ack)
+                results.len() == entries.len()
+                    && results.iter().zip(entries).all(|(result, entry)| exact_ack(result, entry))
             })
         };
         if !applied {
             return Err(acknowledgement("Storage did not apply every engine event"));
+        }
+        {
+            let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+            for entry in entries {
+                if let Some(round) = entry["steer_delivery"]["round"].as_u64().and_then(|round| u32::try_from(round).ok()) {
+                    deliveries.remove(&round);
+                }
+            }
         }
         let payload = pending.remove(&id).expect("acknowledged prepared event payload");
         if !include_sequences {
@@ -1037,6 +1117,60 @@ impl StorageV2DurableStore {
         };
         Ok(Some(applied_sequences))
     }
+}
+
+fn prepared_file_projection_matches(turn: &Value, identity: &StorageIdentity, payload: &Value) -> bool {
+    let event = &payload["task_event"]["event"];
+    let effect = &event["executionEffect"];
+    if turn["turnId"] != identity.turn_id
+        || turn["conversationId"] != identity.conversation_id
+        || turn["currentAttemptId"] != identity.attempt_id
+        || turn["projectionRevision"] != payload["projection_patch"]["targetRevision"]
+    {
+        return false;
+    }
+    let Some(rounds) = turn["projection"]["toolRounds"].as_array() else {
+        return false;
+    };
+    let mut matches = rounds.iter().filter(|round| round["executionEffect"]["operationId"] == effect["operationId"]);
+    matches.next().is_some_and(|round| {
+        round["toolCallId"] == event["toolCallId"] && round["toolName"] == "write_file"
+            && round["taskId"] == identity.task_id && round["status"] == "running"
+            && round["executionEffect"] == *effect
+    }) && matches.next().is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_file_ack_requires_the_exact_committed_projection() {
+    let identity = StorageIdentity {
+        owner_user_id: 1, conversation_id: "owned-conversation".into(),
+        turn_id: "owned-turn".into(), attempt_id: "current-attempt".into(),
+        task_id: "current-task".into(),
+    };
+    let effect = json!({
+        "state":"entered","operationId":"file-id",
+        "reconciliation":{"kind":"project_file_write","postDigest":"expected-digest"}
+    });
+    let payload = json!({
+        "projection_patch":{"targetRevision":9},
+        "task_event":{"event":{"toolCallId":"same-call","executionEffect":effect}}
+    });
+    let mut turn = json!({
+        "turnId":identity.turn_id,"conversationId":identity.conversation_id,
+        "currentAttemptId":identity.attempt_id,"projectionRevision":9,
+        "projection":{"toolRounds":[{"toolCallId":"same-call","toolName":"write_file",
+            "taskId":identity.task_id,"status":"running","executionEffect":effect}]}
+    });
+    assert!(prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projection"]["toolRounds"][0]["executionEffect"]["reconciliation"]["postDigest"] = json!("different-digest");
+    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projection"]["toolRounds"][0]["executionEffect"] = effect;
+    turn["projectionRevision"] = json!(10);
+    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projectionRevision"] = json!(9);
+    turn["currentAttemptId"] = json!("different-attempt");
+    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
 }
 
 impl DurableStore for StorageV2DurableStore {
@@ -1207,8 +1341,52 @@ impl DurableStore for StorageV2DurableStore {
         }
     }
 
+    fn read_router_report_steer(
+        &self,
+        witness: &tofu_contracts::router_report_notice::SteerWitness,
+        command: &str,
+        preview: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if self.worker_claim.is_none() || self.flow_root_attempt_id.is_some() {
+            return Ok(None);
+        }
+        let conversation = &self.identity.conversation_id;
+        let turn = read_turn_record(&self.client, self.identity.owner_user_id, conversation, command)?;
+        Ok(witness.resolve(&turn, command, conversation, preview, |text| {
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        }).map(str::to_owned))
+    }
+
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
-        self.requeue.confirm(&self.identity, steers)
+        self.requeue.confirm(&self.identity, steers)?;
+        if self.worker_claim.is_none()
+            || self.flow_root_attempt_id.is_some()
+            || self.identity.task_id != format!("conversation-attempt:{}", self.identity.attempt_id)
+        {
+            return Ok(());
+        }
+        let turn = self.read_turn()?;
+        if turn["currentAttemptId"] != self.identity.attempt_id || turn["status"] != "running"
+            || turn["laneId"] != "main"
+        {
+            return Ok(());
+        }
+        let committed = turn["projection"]["_userSteerInjects"].as_array()
+            .map(Vec::as_slice).unwrap_or_default();
+        let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+        for steer in steers {
+            let round = steer["round"].as_u64().and_then(|round| u32::try_from(round).ok())
+                .filter(|round| *round > 0)
+                .ok_or_else(|| refused("Confirmed steer has no provider round"))?;
+            let block = committed_record(steer)
+                .ok_or_else(|| refused("Confirmed steer has no block identity"))?;
+            if committed.iter().any(|record| record["deliveryState"] == "pending"
+                && committed_record(record) == Some(block))
+            {
+                deliveries.entry(round).or_default().insert(block.into());
+            }
+        }
+        Ok(())
     }
 
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {

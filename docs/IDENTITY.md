@@ -17,6 +17,18 @@ numeric owner from a transactionally locked Sidecar sequence. An account ID is
 never parsed into a number and an owner ID is never exposed as the account
 subject.
 
+The Rust login route verifies PBKDF2 and existing bcrypt password records.
+SQLite reads the verifier for the service's configured owner. A signed
+session command binds successful verification to the account's current
+password record and role. The Sidecar checks both and records the new
+credential and login time in one transaction. The plaintext session key
+appears only in the HTTP login response and cookie.
+
+SQLite's administrator account creation uses the same account allocator and
+unique email check as the existing identity transaction. The signed command
+ties the request to the authenticated administrator whose credential is
+checked again before the account is created.
+
 ### Exact owner normalization
 
 Problem: generic `int(value)` silently truncated fractional IDs and accepted
@@ -149,6 +161,13 @@ authority or deny an already validated request. Disabled,
 expired, revoked, unknown, and suspended-account credentials fail closed.
 Admin privilege is a credential tier: updating scopes cannot promote a live
 credential to admin or demote an admin credential accidentally.
+
+SQLite routes ordinary API-key creation and updates through the signed,
+owner-scoped administrator credential. The credential transaction checks that
+the administrator remains active, binds a new key to the administrator's
+account, and preserves an existing key's administrator tier during scope edits.
+Personal open mode continues to use SQLite's existing bridge-only issuance
+allowlist.
 
 ### Credential transport and request resolution
 

@@ -3,11 +3,19 @@ import { t } from '../../i18n';
 import { createButton, createDisclosureSummary, createField } from '../../ui';
 import { el } from './dom';
 import { reachabilityBadgeClass, reachabilityLabel } from './labels';
+import type { OpenResourceRouteCheck } from './resource_network_route';
 import type { OpenResourceObservations } from './resource_observations';
 import type {
-  DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
-  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary,
+  CommandAccessPrerequisiteRequest, DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
+  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary, ResourceChangeRequest,
 } from './model';
+
+type WebShareReview = Extract<ResourceChangeRequest, {
+  operation: 'share_public_page' | 'share_public_site';
+}>;
+export type ResourceCatalogReview = CommandAccessPrerequisiteRequest | DiscoveredResourceReview | WebShareReview | Extract<ResourceChangeRequest, {
+  operation: 'set_public_web_audience' | 'revoke_public_page' | 'revoke_public_site';
+}>;
 
 export interface ResourceCatalogSelection {
   id: string;
@@ -43,6 +51,7 @@ interface ResourceRow extends ResourceCatalogSelection {
   observationNode?: string;
   providers?: readonly (FabricNetworkResourceProvider & { name: string; reviewable?: boolean })[];
   review?: DiscoveredResourceReview;
+  webShare?: { scope: 'page' | 'site'; home: boolean; paired: boolean };
 }
 
 const networkKindLabels = {
@@ -167,11 +176,27 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       key: 'network/' + asset.kind + '/' + asset.id, id: asset.id, name: asset.name, address: asset.address,
       kind: t(networkKindLabels[asset.kind]), location: '', status,
       capabilities: asset.access.map(access => t(accessLabels[access])), details: [], providers,
+      ...(asset.kind !== 'service' && { webShare: {
+        scope: asset.kind === 'public_site' ? 'site' : 'page',
+        home: asset.access.includes('home_web_read'),
+        paired: asset.access.includes('paired_web_read'),
+      } }),
       ...(needsReview && { registration: { kind: 'service' } }),
       ...(needsReview && offered?.reviewable && { review: { operation: 'share_named_service', service_id: asset.address } }),
     });
   }
   return result.sort((left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key));
+}
+
+/** Recognize a complete address in search. The review API admits and canonicalizes the target. */
+function webAddress(value: string): URL | undefined {
+  const authority = /^https?:\/\/([^/\\?#\s]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes('@') || /[\s\\?#\p{Cc}]/u.test(value)) return;
+  try {
+    return new URL(value);
+  } catch {
+    return;
+  }
 }
 
 export interface ResourceCatalogState {
@@ -184,24 +209,27 @@ export function renderResourceCatalog(
   center: FabricResourceCenter,
   state: ResourceCatalogState,
   ask: (resource: ResourceCatalogSelection) => void,
-  review?: (request: DiscoveredResourceReview, focusKey: string) => void,
+  review?: (request: ResourceCatalogReview, focusKey: string) => void,
   observe?: OpenResourceObservations,
+  checkRoute?: OpenResourceRouteCheck,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
   section.setAttribute('aria-label', t('devicesPage.resources.inventory'));
   const field = createField({ label: t('devicesPage.resources.search'), value: state.query, size: 'sm' });
   const input = field.control as HTMLInputElement;
   input.type = 'search';
+  if (review) input.placeholder = t('devicesPage.resources.searchOrPaste');
   input.dataset.focusKey = 'resource-search';
   const list = el('div', 'resource-catalog__list');
   const all = rows(center);
-  const reviewButton = (request: DiscoveredResourceReview, key: string, subject: string) => {
+  const reviewButton = (request: ResourceCatalogReview, key: string, subject: string,
+    label = t('devicesPage.change.review')) => {
     const button = createButton({
-      label: t('devicesPage.change.review'), variant: 'secondary', size: 'sm',
+      label, variant: 'secondary', size: 'sm',
       onClick: () => { if (!state.reviewing) review?.(request, key); },
     });
     button.dataset.focusKey = key;
-    button.setAttribute('aria-label', `${t('devicesPage.change.review')} · ${subject}`);
+    button.setAttribute('aria-label', `${label} · ${subject}`);
     if (state.reviewing) button.setAttribute('aria-disabled', 'true');
     if (state.reviewing === key) button.setAttribute('aria-busy', 'true');
     return button;
@@ -210,12 +238,19 @@ export function renderResourceCatalog(
   function update(): void {
     const entered = state.query.trim();
     const query = entered.toLocaleLowerCase();
-    const matches = all.filter(row => [
+    const web = webAddress(entered);
+    const site = web && `${web.origin}/`;
+    const coversWebAddress = (row: ResourceRow) => !!web && (
+      (row.webShare?.scope === 'page' && row.address === web.href)
+      || (row.webShare?.scope === 'site' && row.address === site)
+    );
+    const matches = all.filter(row => coversWebAddress(row) || [
       row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities, ...row.details,
       ...(row.providers ?? []).flatMap(provider => [provider.name, provider.node_id, provider.protocol]),
     ].some(value => value.toLocaleLowerCase().includes(query)));
-    const items = matches.map(row => {
+    const items: HTMLElement[] = matches.map(row => {
       const address = row.bindings?.find(binding => binding === entered) ?? row.address;
+      const chatAddress = coversWebAddress(row) ? web?.href : address;
       const facts = row.details.filter(value => value !== address);
       const item = el('details', 'resource-catalog__item');
       item.open = state.expanded.has(row.key);
@@ -266,20 +301,43 @@ export function renderResourceCatalog(
         }
         detail.append(routes);
       }
+      const resourceActions = el('div', 'ui-row ui-row--wrap');
       if (review && row.review) {
-        detail.append(reviewButton(row.review, 'review-resource:' + row.key, row.name));
+        resourceActions.append(reviewButton(row.review, 'review-resource:' + row.key, row.name));
       } else if (!reviewProviders || !row.providers?.length || row.providers.some(provider => !provider.reviewable)) {
         const action = createButton({
           label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
           onClick: () => ask({
             id: row.id, name: row.name,
-            ...(address && { address }),
+            ...(chatAddress && { address: chatAddress }),
             ...(row.registration && { registration: row.registration }),
           }),
         });
         action.dataset.focusKey = 'ask-resource:' + row.key;
-        detail.append(action);
+        resourceActions.append(action);
       }
+      if (checkRoute && row.providers && chatAddress) {
+        const key = 'check-resource-route:' + row.key;
+        const button = createButton({
+          label: t('devicesPage.resources.checkRoute'), variant: 'secondary', size: 'sm',
+          onClick: () => checkRoute({ id: row.id, name: row.name, address: chatAddress }, key),
+        });
+        button.dataset.focusKey = key;
+        resourceActions.append(button);
+      }
+      if (review && address && row.webShare) {
+        const { scope, home, paired } = row.webShare;
+        if (home) {
+          resourceActions.append(reviewButton({
+            operation: 'set_public_web_audience', endpoint: address, scope, paired_nodes: !paired,
+          }, 'review-resource:audience:' + row.key, address,
+          t(paired ? 'devicesPage.change.limitWebToHome' : 'devicesPage.change.allowPairedWeb')));
+        }
+        const operation = scope === 'site' ? 'revoke_public_site' : 'revoke_public_page';
+        resourceActions.append(reviewButton({ operation, endpoint: address }, 'review-resource:revoke:' + row.key, address,
+          t(scope === 'site' ? 'devicesPage.change.revokePublicSite' : 'devicesPage.change.revokePublicPage')));
+      }
+      if (resourceActions.childElementCount) detail.append(resourceActions);
       if (observe && (row.observationNode || row.bindings?.length)) {
         const targets = row.observationNode
           ? [{ scope: { node: row.observationNode }, subject: row.location }]
@@ -303,6 +361,25 @@ export function renderResourceCatalog(
       item.append(summary, detail);
       return item;
     });
+    if (review && web && site && !matches.some(coversWebAddress)) {
+      const newShares: WebShareReview[] = [
+        { operation: 'share_public_site', endpoint: site, paired_nodes: true, follow_delegated_providers: true },
+      ];
+      if (web.href !== site) {
+        newShares.unshift({
+          operation: 'share_public_page', endpoint: web.href, paired_nodes: true, follow_delegated_providers: true,
+        });
+      }
+      items.unshift(...newShares.map(request => {
+        const row = el('div', 'resource-catalog__item resource-catalog__web-review');
+        const label = t(request.operation === 'share_public_page'
+          ? 'devicesPage.change.sharePublicPage' : 'devicesPage.change.sharePublicSite');
+        const key = `review-resource:${request.operation}:${request.endpoint}`;
+        row.append(el('code', 'resource-catalog__address', request.endpoint),
+          reviewButton(request, key, request.endpoint, label));
+        return row;
+      }));
+    }
     list.replaceChildren(...items);
     if (!items.length) {
       const empty = el('p', 'resource-catalog__empty', t(query ? 'devicesPage.resources.noMatches' : 'devicesPage.resources.empty'));

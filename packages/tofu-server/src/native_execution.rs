@@ -30,7 +30,7 @@ use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole,
-    LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
+    LocalPaperBuildControl, LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
     TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
@@ -53,13 +53,45 @@ pub struct NativeExecution {
     compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
 }
 
-struct StoragePaperStore<'a>(&'a tofu_storage_client::StorageV2Client);
+struct StoragePaperStore<'a> {
+    client: &'a tofu_storage_client::StorageV2Client,
+    control: &'a LocalPaperBuildControl,
+}
 
 impl PaperBuildStore for StoragePaperStore<'_> {
     fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
-        self.0
-            .command(operation, payload.as_object(), None, None)
-            .map_err(|error| format!("{error:?}"))
+        let command = || self.client.command(operation, payload.as_object(), None, None)
+            .map_err(|error| format!("{error:?}"));
+        if operation == "paper.document.finish" {
+            self.control.finish(|| {
+                let owner = self.client.owner_id();
+                let selector = json!({
+                    "namespace": tofu_storage_client::contract::PAPER_BUILD_TASK_NAMESPACE,
+                    "key": format!("{owner}:{}", self.control.task_id),
+                });
+                let task = self.client.query("record.get", selector.as_object(), None, None)
+                    .map_err(|error| format!("{error:?}"))?;
+                let task = &task["value"];
+                if task["owner_user_id"].as_u64() != Some(owner)
+                    || task["task_id"] != self.control.task_id
+                {
+                    return Err("Missing owned paper task".into());
+                }
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?.as_millis();
+                let expires = task["expires_at_ms"].as_u64().ok_or("Missing paper viewer lease")?;
+                if task["detached"] == true || u128::from(expires) <= now
+                    || !matches!(task["status"].as_str(), Some("queued" | "running"))
+                {
+                    return Ok(None);
+                }
+                command().map(Some)
+            })?.ok_or_else(|| "Paper build cancelled".into())
+        } else if self.control.cancelled() {
+            Err("Paper build cancelled".into())
+        } else {
+            command()
+        }
     }
 }
 
@@ -112,6 +144,42 @@ impl NativeExecution {
             ).ok();
         }
         binding.clone()
+    }
+
+    async fn post_codex_authorization(
+        &self,
+        owner: i64,
+        endpoint: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Value), StatusCode> {
+        use tofu_front_host::routes::execution::MAX_AUXILIARY_RESPONSE_BYTES;
+
+        let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if u64::try_from(owner).ok() != Some(storage.owner_id()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .exact_client(Some("subscription".into()));
+        // The Codex authorization endpoints use the existing 30-second request deadline.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut response = client.send(endpoint, |client| {
+                client.post(endpoint)
+                    .header("Content-Type", content_type)
+                    .header("Accept", "application/json")
+                    .body(body.clone())
+            }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let status = response.status();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Ok((status, payload))
+        }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
     }
 
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
@@ -724,9 +792,31 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn antigravity_turn_ready(&self) -> bool {
+        let (Some(path), Some((storage, _))) = (&self.resident_control, &self.compaction_storage) else {
+            return false;
+        };
+        let Some(endpoint) = ControlEndpoint::current_service_with_capability(
+            path,
+            tofu_core_utils::antigravity::RESIDENT_CAPABILITY,
+        ) else {
+            return false;
+        };
+        let Ok(health) = CommandControlClient::call(
+            &endpoint, "health", "", storage.owner_id(), json!({}), None,
+        ) else {
+            return false;
+        };
+        let (host, port) = storage.endpoint();
+        health["state"] == "ready"
+            && health["durableJobs"]["storageEndpoint"] == json!([host, port])
+            && health["durableJobs"]["storageTenantId"] == json!(storage.tenant_id())
+    }
+
     fn run_local_paper_build(
         &self,
         request: &LocalPaperBuildExecutionRequest,
+        control: &LocalPaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         let unavailable = || {
             TaskExecutionFailure::new(
@@ -736,6 +826,15 @@ impl TaskExecutionPort for NativeExecution {
                 "The local paper compiler is unavailable.",
             )
         };
+        let cancelled = || TaskExecutionFailure::new(
+            StatusCode::CONFLICT,
+            "paper_build_cancelled",
+            "Paper build cancelled",
+            "The paper build no longer has an active viewer.",
+        );
+        if control.cancelled() {
+            return Err(cancelled());
+        }
         let (storage, _) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
         if request.owner_user_id <= 0
             || storage.owner_id() != request.owner_user_id as u64
@@ -782,7 +881,7 @@ impl TaskExecutionPort for NativeExecution {
         let request_key = format!(
             "{:x}",
             sha2::Sha256::digest(
-                format!("{}:{}", request.conversation_id, document_id).as_bytes()
+                format!("{}:{}:{}", request.conversation_id, document_id, control.task_id).as_bytes()
             )
         );
         let requested = client
@@ -811,6 +910,14 @@ impl TaskExecutionPort for NativeExecution {
                 )
             })?;
         let generation = requested["generation"].as_u64().ok_or_else(unavailable)?;
+        let abandon = || {
+            let payload = json!({
+                "user_id": request.owner_user_id,
+                "document_id": document_id,
+                "generation": generation,
+            });
+            let _ = client.command("paper.document.abandon", payload.as_object(), None, None);
+        };
         let build_id = uuid::Uuid::new_v4().simple().to_string();
         let engine = if request.engine.trim().is_empty() {
             "auto"
@@ -824,35 +931,25 @@ impl TaskExecutionPort for NativeExecution {
             &document_id,
             &build_id,
             engine,
+            &|| control.cancelled(),
         ) {
             Ok(result) => result,
             Err(error) => {
-                let _ = client.command(
-                    "paper.document.abandon",
-                    Some(
-                        &json!({
-                            "user_id": request.owner_user_id,
-                            "document_id": document_id,
-                            "generation": generation,
-                        })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                    ),
-                    None,
-                    None,
-                );
+                abandon();
+                if error.code() == Some("cancelled") {
+                    return Err(cancelled());
+                }
                 return Err(TaskExecutionFailure::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "paper_build_failed",
                     "Paper build failed",
-                    error,
+                    error.python_text(),
                 ));
             }
         };
         let mut receipt = result.receipt;
         receipt["target"] = json!("host");
-        let store = StoragePaperStore(client);
+        let store = StoragePaperStore { client, control };
         let retained = match retain_paper_build(
             &store,
             request.owner_user_id as u64,
@@ -863,21 +960,10 @@ impl TaskExecutionPort for NativeExecution {
         ) {
             Ok(retained) => retained,
             Err(error) => {
-                let _ = client.command(
-                    "paper.document.abandon",
-                    Some(
-                        &json!({
-                            "user_id": request.owner_user_id,
-                            "document_id": document_id,
-                            "generation": generation,
-                        })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                    ),
-                    None,
-                    None,
-                );
+                abandon();
+                if control.cancelled() {
+                    return Err(cancelled());
+                }
                 return Err(TaskExecutionFailure::new(
                     StatusCode::BAD_GATEWAY,
                     "paper_build_unavailable",
@@ -972,35 +1058,29 @@ impl TaskExecutionPort for NativeExecution {
         owner: i64,
         form: Vec<u8>,
     ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
-        use tofu_front_host::routes::execution::{CODEX_TOKEN_URL, MAX_AUXILIARY_RESPONSE_BYTES};
+        use tofu_oauth::providers::CODEX_TOKEN_URL;
 
-        Box::pin(async move {
-            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            if u64::try_from(owner).ok() != Some(storage.owner_id()) {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-                .exact_client(Some("subscription".into()));
-            // The legacy Codex token exchange used a 30-second request deadline.
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                let mut response = client.send(CODEX_TOKEN_URL, |client| {
-                    client.post(CODEX_TOKEN_URL)
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .header("Accept", "application/json")
-                        .body(form.clone())
-                }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let status = response.status();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
-                        return Err(StatusCode::BAD_GATEWAY);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                Ok((status, payload))
-            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        })
+        Box::pin(self.post_codex_authorization(owner, CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form))
+    }
+
+    fn codex_device_request(
+        &self,
+        owner: i64,
+        request: tofu_front_host::routes::execution::CodexDeviceRequest,
+    ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
+        use tofu_front_host::routes::execution::CodexDeviceRequest;
+        use tofu_oauth::providers::{CODEX_CLIENT_ID, CODEX_DEVICE_TOKEN_URL, CODEX_DEVICE_USERCODE_URL, CODEX_TOKEN_URL};
+
+        let (endpoint, content_type, body) = match request {
+            CodexDeviceRequest::Start => (
+                CODEX_DEVICE_USERCODE_URL, "application/json", json!({"client_id":CODEX_CLIENT_ID}).to_string().into_bytes(),
+            ),
+            CodexDeviceRequest::Poll { device_auth_id, user_code } => (
+                CODEX_DEVICE_TOKEN_URL, "application/json", json!({"device_auth_id":device_auth_id,"user_code":user_code}).to_string().into_bytes(),
+            ),
+            CodexDeviceRequest::Exchange { form } => (CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form),
+        };
+        Box::pin(self.post_codex_authorization(owner, endpoint, content_type, body))
     }
 
     fn send_codex_text(
@@ -1268,6 +1348,15 @@ impl TaskExecutionPort for NativeExecution {
             "message":format!("Server \"{server}\" removed"),
             "execution":{"state":"removed"},
         }))
+    }
+
+    fn trading_replay_worker_availability(&self, owner: i64) -> DurableJobAvailability {
+        let capability = self.compaction_storage.as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedWorkerClaims");
+        self.orchestration_job_availability(
+            owner, tofu_storage_client::trading_replay_job::kind(), capability, DurableJobAvailability::Unsupported,
+        )
     }
 
     fn research_review_worker_availability(&self, owner: i64) -> DurableJobAvailability {

@@ -1,14 +1,22 @@
 /** Read reviewed resource intents from Home tool results and delegated clicks. */
 import { toolEffectOutcome } from './tool-effect-presentation';
-import type { ResourceChangeRequest } from '../../features/devices/model';
+import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest } from '../../features/devices/model';
 
-export type ToolResourceReviewRequest = Extract<ResourceChangeRequest,
-  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }>;
+export type ToolResourceReviewRequest = CommandAccessPrerequisiteRequest | CommandAccessReviewRequest;
+export type { ResourceReviewOrigin } from '../../features/devices/model';
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'
-  | 'tool.namedServiceShareApprovalRequired';
-type ToolResourceReview = { request: ToolResourceReviewRequest; label: ReviewLabel };
+  | 'tool.namedServiceShareApprovalRequired' | 'tool.namedServiceConsumerApprovalRequired';
+type NamedOfferRequest = Extract<CommandAccessPrerequisiteRequest, { operation: 'share_named_service' }>;
+type NamedOfferChoice = { endpoint: string; request: NamedOfferRequest };
+type ScopeChoice = { label: 'tool.shareRequestedPages' | 'tool.shareEntireSite'; request: ToolResourceReviewRequest };
+type ToolResourceReview =
+  | { request: CommandAccessPrerequisiteRequest; label: ReviewLabel }
+  | ({ address: string; label: ReviewLabel } & (
+    { choices: NamedOfferChoice[]; prompt: 'tool.chooseNamedServiceEndpoint' }
+    | { choices: ScopeChoice[]; prompt: 'tool.choosePublicWebScope' }
+  ));
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -27,18 +35,32 @@ function isPublicPageAddress(value: unknown): value is string {
   }
 }
 
-function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
+function isNamedServiceAddress(value: unknown): value is string {
+  return typeof value === 'string' && /^tofu:\/\/service\/[A-Za-z0-9_.-]{1,128}$/u.exec(value)?.[0] === value
+    && !['.', '..'].includes(value.slice('tofu://service/'.length));
+}
+
+function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null {
   if (!value || typeof value !== 'object') return null;
   const request = value as Record<string, unknown>;
   if (request.operation === 'enable_workspace_execution' && isWorkspaceBindingAddress(request.workspace)) {
     return { operation: request.operation, workspace: request.workspace };
   }
-  if (request.operation === 'share_named_service' && typeof request.service_id === 'string'
-      && /^tofu:\/\/service\/[A-Za-z0-9_.-]{1,128}$/u.exec(request.service_id)?.[0] === request.service_id
-      && !['.', '..'].includes(request.service_id.slice('tofu://service/'.length))
-      && (request.paired_nodes === undefined || request.paired_nodes === true)) {
+  if (request.operation === 'share_named_service' && isNamedServiceAddress(request.service_id)
+      && (request.paired_nodes === undefined || request.paired_nodes === true)
+      && (request.offer_digest === undefined || (typeof request.offer_digest === 'string'
+        && request.offer_digest.length === 64 && /^[a-f0-9]{64}$/u.test(request.offer_digest)))) {
     return { operation: request.operation, service_id: request.service_id,
+      ...(typeof request.offer_digest === 'string' ? { offer_digest: request.offer_digest } : {}),
       ...(request.paired_nodes ? { paired_nodes: true } : {}) };
+  }
+  if (request.operation === 'extend_named_service_access' && isNamedServiceAddress(request.service_id)
+      && typeof request.consumer === 'string' && request.consumer !== 'home'
+      && /^[A-Za-z0-9_.-]{1,128}$/u.exec(request.consumer)?.[0] === request.consumer
+      && !['.', '..'].includes(request.consumer)
+      && typeof request.grant === 'string' && request.grant.length === 64 && /^[a-f0-9]{64}$/u.test(request.grant)) {
+    return { operation: request.operation, service_id: request.service_id,
+      consumer: request.consumer, grant: request.grant };
   }
   if (request.operation === 'share_public_page' && isPublicPageAddress(request.endpoint)
       && request.follow_delegated_providers === true
@@ -46,24 +68,141 @@ function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
     return { operation: request.operation, endpoint: request.endpoint, follow_delegated_providers: true,
       ...(request.paired_nodes ? { paired_nodes: true } : {}) };
   }
+  if (request.operation === 'set_public_web_audience' && isPublicPageAddress(request.endpoint)
+      && (request.scope === 'page' || request.scope === 'site') && request.paired_nodes === true) {
+    return { operation: request.operation, endpoint: request.endpoint, scope: request.scope, paired_nodes: true };
+  }
+  if (request.operation === 'share_public_page_from_site' && isPublicPageAddress(request.endpoint)
+      && (request.follow_delegated_providers === undefined || request.follow_delegated_providers === true)
+      && Object.keys(request).every(key => ['operation', 'endpoint', 'follow_delegated_providers'].includes(key))) {
+    return { operation: request.operation, endpoint: request.endpoint,
+      ...(request.follow_delegated_providers ? { follow_delegated_providers: true } : {}) };
+  }
   return null;
 }
 
 export function parseToolResourceReviewRequest(encoded: string | undefined): ToolResourceReviewRequest | null {
   if (!encoded) return null;
-  try { return reviewRequest(JSON.parse(encoded)); } catch { return null; }
+  try {
+    const value = JSON.parse(encoded);
+    if (value?.operation === 'approve_command_access') {
+      if (!Array.isArray(value.changes) || value.changes.length < 2) return null;
+      const changes = value.changes.map(reviewRequest);
+      if (!changes.every((request: CommandAccessPrerequisiteRequest | null) => request !== null)) return null;
+      return { operation: 'approve_command_access', changes };
+    }
+    return reviewRequest(value);
+  } catch {
+    return null;
+  }
 }
 
-function networkReview(value: unknown): ToolResourceReview | null {
+function namedOfferChoices(network: Record<string, unknown>): ToolResourceReview | null {
+  if (!isNamedServiceAddress(network.target) || typeof network.consumer !== 'string' || !network.consumer
+      || 'review_request' in network || !Array.isArray(network.offer_choices)) return null;
+  const choices: NamedOfferChoice[] = [];
+  const endpoints = new Set<string>();
+  const digests = new Set<string>();
+  for (const choice of network.offer_choices) {
+    const request = reviewRequest(choice?.review_request);
+    const endpoint = choice?.endpoint;
+    if (request?.operation !== 'share_named_service' || !request.offer_digest || request.service_id !== network.target
+        || (network.consumer !== 'home') !== (request.paired_nodes === true) || typeof endpoint !== 'string'
+        || (!isPublicPageAddress(endpoint) && !/^tcp:\/\/[^/?#@\s]+:[0-9]+$/u.test(endpoint))
+        || endpoints.has(endpoint) || digests.has(request.offer_digest)) return null;
+    endpoints.add(endpoint);
+    digests.add(request.offer_digest);
+    choices.push({ endpoint, request });
+  }
+  return choices.length > 1 ? { choices, address: network.target, label: 'tool.namedServiceShareApprovalRequired',
+    prompt: 'tool.chooseNamedServiceEndpoint' } : null;
+}
+
+function siteAccessChoices(network: Record<string, unknown>): ToolResourceReview | null {
+  if (!isPublicPageAddress(network.target) || typeof network.consumer !== 'string' || !network.consumer
+      || network.consumer === 'home' || 'review_request' in network) return null;
+  const origin = new URL(network.target).origin;
+  if (network.target !== origin + '/') return null;
+  const offered = network.review_choices as { pages?: unknown; site?: unknown } | null;
+  const site = reviewRequest(offered?.site);
+  if (site?.operation !== 'set_public_web_audience' || site.scope !== 'site'
+      || site.endpoint !== network.target || !Array.isArray(offered?.pages)) return null;
+  const pages: CommandAccessPrerequisiteRequest[] = [];
+  const seen = new Set<string>();
+  for (const raw of offered.pages) {
+    const page = reviewRequest(raw);
+    if (page?.operation !== 'share_public_page_from_site' || new URL(page.endpoint).origin !== origin
+        || seen.has(page.endpoint)) return null;
+    seen.add(page.endpoint);
+    pages.push(page);
+  }
+  if (pages.length < 2) return null;
+  return {
+    address: network.target,
+    label: 'tool.publicWebAudienceApprovalRequired',
+    prompt: 'tool.choosePublicWebScope',
+    choices: [
+      { label: 'tool.shareRequestedPages', request: { operation: 'approve_command_access', changes: pages } },
+      { label: 'tool.shareEntireSite', request: site },
+    ],
+  };
+}
+
+export function resolveToolResourceOfferReview(
+  encoded: string | undefined, selections: string[],
+): ToolResourceReviewRequest | null {
+  if (!encoded) return null;
+  try {
+    const plan: unknown = JSON.parse(encoded);
+    if (!Array.isArray(plan) || !selections.length) return null;
+    let selected = 0;
+    const changes: CommandAccessPrerequisiteRequest[] = [];
+    for (const entry of plan) {
+      const request = entry === null
+        ? parseToolResourceReviewRequest(selections[selected++])
+        : reviewRequest(entry);
+      if (!request) return null;
+      if (request.operation === 'approve_command_access') {
+        if (!request.changes.every(change => change.operation === 'share_public_page_from_site')) return null;
+        changes.push(...request.changes);
+      } else {
+        if (entry === null && !(
+          (request.operation === 'share_named_service' && request.offer_digest)
+          || (request.operation === 'set_public_web_audience' && request.scope === 'site')
+        )) return null;
+        changes.push(request);
+      }
+    }
+    if (selected !== selections.length || changes.length === 0) return null;
+    return changes.length === 1 ? changes[0] : { operation: 'approve_command_access', changes };
+  } catch {
+    return null;
+  }
+}
+
+export function parseNetworkResourceReview(value: unknown): ToolResourceReview | null {
   if (!value || typeof value !== 'object') return null;
   const network = value as Record<string, unknown>;
   if (network.state !== 'approval_required' || 'provider' in network) return null;
+  if (network.reason === 'service_offer_choice_required') return namedOfferChoices(network);
+  if (network.reason === 'site_access_choice_required') return siteAccessChoices(network);
   const request = reviewRequest(network.review_request);
+  if (request?.operation === 'extend_named_service_access') {
+    if (network.reason !== 'consumer_access_missing' || network.target !== request.service_id
+        || network.consumer !== request.consumer) return null;
+    return { request, label: 'tool.namedServiceConsumerApprovalRequired' };
+  }
   if (request?.operation === 'share_named_service') {
     if (network.reason !== 'share_missing' || network.target !== request.service_id
         || typeof network.consumer !== 'string' || !network.consumer
         || (network.consumer !== 'home') !== (request.paired_nodes === true)) return null;
     return { request, label: 'tool.namedServiceShareApprovalRequired' };
+  }
+  if (request?.operation === 'set_public_web_audience' || request?.operation === 'share_public_page_from_site') {
+    if ((request.operation === 'set_public_web_audience' && request.scope !== 'page')
+        || network.reason !== 'paired_audience_missing' || network.target !== request.endpoint
+        || typeof network.consumer !== 'string' || !network.consumer || network.consumer === 'home') return null;
+    return { request, label: 'tool.publicWebAudienceApprovalRequired' };
   }
   if (request?.operation !== 'share_public_page' || request.endpoint !== network.target) return null;
   if (network.reason === 'share_missing') return { request, label: 'tool.publicWebShareApprovalRequired' };
@@ -79,9 +218,9 @@ export function toolResourceReviewPresentation(
   const placement = toolName === 'resource_query' && (status === 'done' || status === 'completed');
   const effect = toolEffectOutcome(executionEffect, status);
   const refused = toolName === 'run_command' && effect === 'not_started';
-  const publicRead = (toolName === 'web_fetch' || toolName === 'fetch_url' || toolName === 'download_file')
+  const webRead = (toolName === 'web_fetch' || toolName === 'fetch_url' || toolName === 'download_file')
     && (status === 'done' || status === 'completed' || status === 'error') && effect === null;
-  if ((!placement && !refused && !publicRead) || typeof content !== 'string' || !content.includes('review_request')) {
+  if ((!placement && !refused && !webRead) || typeof content !== 'string' || !content.includes('review_request')) {
     return { reviews: [] };
   }
   try {
@@ -91,14 +230,31 @@ export function toolResourceReviewPresentation(
     if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return { reviews: [] };
     const reviews = new Map<string, ToolResourceReview>();
     const add = (review: ToolResourceReview | null) => {
-      if (review) reviews.set(JSON.stringify(review.request), review);
+      if (!review) return;
+      if ('choices' in review && review.prompt === 'tool.choosePublicWebScope') {
+        for (const { request } of review.choices) {
+          if (request.operation === 'approve_command_access') {
+            for (const page of request.changes) reviews.delete(JSON.stringify(page));
+          }
+        }
+      }
+      reviews.set('request' in review ? JSON.stringify(review.request) : review.address, review);
     };
-    if (publicRead) {
-      if (result?.code !== 'public_web_approval_required' || result.state !== 'approval_required'
+    if (webRead) {
+      const includesNamedServices = result?.code === 'web_read_approval_required';
+      if ((!includesNamedServices && result?.code !== 'public_web_approval_required') || result.state !== 'approval_required'
           || typeof result.output !== 'string' || !Array.isArray(result.service_reviews)) return { reviews: [] };
       for (const item of result.service_reviews) {
-        const review = networkReview(item);
-        if (review?.request.operation === 'share_public_page' && !review.request.paired_nodes && item.consumer === 'home') {
+        if (item?.consumer !== 'home') continue;
+        const review = parseNetworkResourceReview(item);
+        if (!review) continue;
+        if ('choices' in review) {
+          if (includesNamedServices && review.choices.every(choice => 'endpoint' in choice && isPublicPageAddress(choice.endpoint))) add(review);
+        } else if (
+          (review.request.operation === 'share_public_page'
+            || (includesNamedServices && review.request.operation === 'share_named_service' && review.request.offer_digest))
+          && !review.request.paired_nodes
+        ) {
           add(review);
         }
       }
@@ -111,11 +267,11 @@ export function toolResourceReviewPresentation(
         add({ request, label: 'tool.workspaceExecutionApprovalRequired' });
       }
     }
-    if (placement) add(networkReview(result.network));
+    if (placement) add(parseNetworkResourceReview(result.network));
     const reviewRefusal = refused && (execution?.code === 'workspace_execution_approval_required'
       || execution?.code === 'command_service_approval_required');
     if ((placement || reviewRefusal) && execution?.state === 'approval_required' && Array.isArray(execution.service_reviews)) {
-      for (const item of execution.service_reviews) add(networkReview(item));
+      for (const item of execution.service_reviews) add(parseNetworkResourceReview(item));
     }
     return { reviews: [...reviews.values()] };
   } catch {

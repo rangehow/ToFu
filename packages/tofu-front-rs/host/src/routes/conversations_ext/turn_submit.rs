@@ -12,13 +12,15 @@ use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_contracts::image_attachments::submitted_image_ids;
 use tofu_contracts::video_attachments::submitted_video_ids;
 use tofu_conversation_sync::execution_identity::{
-    capture_execution_identity, validate_restore_execution_identity, IdentityContract,
+    capture_execution_identity, validate_restore_execution_identity, CapabilityIssuance,
+    IdentityContract, ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
 };
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
 use super::turn_references::owned_references;
 use super::*;
 use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
+use tofu_core_utils::antigravity;
 
 fn identity_contract() -> &'static IdentityContract {
     static CONTRACT: OnceLock<IdentityContract> = OnceLock::new();
@@ -48,6 +50,15 @@ pub(super) fn coordinator_workspace_matches(settings: &Map<String, Value>, proje
         && selected.as_ref().filter(|value| meaningful(value)).is_none_or(|path| path == project)
         && roots.as_ref().filter(|value| meaningful(value)).is_none_or(|roots| roots == &json!([project]))
         && read_only.as_ref().is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
+}
+
+fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
+    if !settings.contains_key("planMode") {
+        return protected(conversation, settings);
+    }
+    let mut other = settings.clone();
+    other.remove("planMode");
+    protected(conversation, &other)
 }
 
 struct TextInput<'a> {
@@ -223,6 +234,7 @@ pub(super) fn ordinary_config(
     tenant: Option<&str>,
     config: &Map<String, Value>,
     stored_settings: Option<&Map<String, Value>>,
+    external_account: Option<&str>,
 ) -> Result<Map<String, Value>, AdmissionError> {
     let subject_id = if principal.account_user_id.is_empty() {
         format!("user:{owner}")
@@ -260,6 +272,9 @@ pub(super) fn ordinary_config(
         .and_then(Value::as_str)
         .is_none_or(|model| model.trim().is_empty())
     {
+        if external_account.is_some() {
+            return Err(AdmissionError::BadRequest("An Antigravity model is required"));
+        }
         let default = crate::routes::server_config::default_conversation_model(routes);
         if default.trim().is_empty() {
             return Err(AdmissionError::BadRequest(
@@ -268,7 +283,10 @@ pub(super) fn ordinary_config(
         }
         ordinary.insert("model".into(), json!(default));
     }
-    if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
+    if external_account.is_some() {
+        ordinary.remove("preferredProviderId");
+        ordinary.insert("externalRuntime".into(), json!({"runtime":"acp","subscription":"antigravity"}));
+    } else if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
         let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
         else {
             return Err(AdmissionError::BadRequest("Invalid modelRef"));
@@ -305,8 +323,12 @@ pub(super) fn ordinary_config(
         "user",
         &subject_id,
         tenant,
-        &[],
-        false,
+        &principal.scopes.iter().cloned().collect::<Vec<_>>(),
+        if external_account.is_some() {
+            CapabilityIssuance::Only(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION)
+        } else {
+            CapabilityIssuance::None
+        },
     ) {
         Ok(config) => config,
         Err(_) => return Err(AdmissionError::Unavailable),
@@ -326,9 +348,12 @@ pub(super) fn ordinary_config(
         Ok(resolved) => resolved,
         Err(_) => return Err(AdmissionError::Unavailable),
     };
-    let Some(config) = resolved["config"].as_object().cloned() else {
+    let Some(mut config) = resolved["config"].as_object().cloned() else {
         return Err(AdmissionError::Unavailable);
     };
+    if let Some(account) = external_account {
+        config.insert(antigravity::ATTEMPT_ACCOUNT.into(), json!(account));
+    }
     let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
         return Err(AdmissionError::Unavailable);
     };
@@ -450,7 +475,6 @@ pub(super) async fn submit(
                 |character| matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'),
             )
         || [
-            "externalRuntime",
             "tools",
             "_explicitToolSchemas",
             "providerRoute",
@@ -481,10 +505,62 @@ pub(super) async fn submit(
         .and_then(|doc| doc.get("settings"))
         .or_else(|| metadata.and_then(|meta| meta.get("settings")))
         .and_then(Value::as_object);
-    let protected_selection = protected(conversation_id, config)
-        || raw_settings.is_some_and(|settings| protected(conversation_id, settings))
-        || stored_settings.is_some_and(|settings| protected(conversation_id, settings))
-        || metadata.is_some_and(|meta| protected(conversation_id, meta));
+    let plan_mode = match config.get("planMode")
+        .or_else(|| raw_settings.and_then(|settings| settings.get("planMode")))
+        .or_else(|| stored_settings.and_then(|settings| settings.get("planMode")))
+    {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return bad_request("planMode must be a boolean"),
+    };
+    let protected_selection = [Some(config), raw_settings, stored_settings, metadata]
+        .into_iter().flatten().any(|settings| protected_except_plan(conversation_id, settings));
+    let external = config.get("externalRuntime")
+        .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
+        .filter(|value| !value.is_null());
+    if plan_mode && (protected_selection || external.is_some() || text.trim().is_empty()) {
+        return unsupported("Plan Mode requires a managed text Turn");
+    }
+    let external_account = if let Some(selection) = external {
+        use crate::auth_mode::AuthMode;
+        if selection != &json!({"runtime":"acp","subscription":"antigravity"}) {
+            return bad_request("Invalid externalRuntime selection");
+        }
+        if !cfg!(unix) || owner != crate::auth::PERSONAL_USER_ID
+            || principal.tenant_id.is_some()
+            || !matches!(routes.auth_mode_state().mode, AuthMode::Open | AuthMode::Private)
+            || !antigravity::personal_host_enabled(&routes.data_dir())
+            || !principal.has_scope("admin")
+        {
+            return v4_forbidden(method, "Antigravity requires the personal administrator", path, request_id);
+        }
+        use tofu_tasks_core::runtime_and_workspace::check_external_runtime_interactive_only;
+        if protected_selection
+            || parsed.get("laneId").is_some_and(|lane| lane != "main")
+            || text.trim().is_empty() || quotes.is_some_and(meaningful) || references.is_some_and(meaningful)
+            || !attachment_ids.is_empty() || !image_ids.is_empty() || !video_ids.is_empty()
+            || [Some(config), raw_settings, stored_settings, metadata].into_iter().flatten()
+                .any(|settings| check_external_runtime_interactive_only(settings, false, false)
+                    || settings.get("chatMode").is_some_and(|mode| meaningful(mode) && mode != "chat"))
+        {
+            return unsupported("Antigravity requires an interactive standard text Turn");
+        }
+        let routing = match routes.query("model_routing.get",
+            super::super::model_routing::model_routing_boundary(owner, "")).await
+        {
+            Ok(routing) => routing,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        let Some(account) = antigravity::verified_account(&routing) else {
+            return v4_forbidden(method, "A verified Antigravity CLI account is required", path, request_id);
+        };
+        if !super::super::oauth::antigravity_turn_ready(routes).await {
+            return unavailable();
+        }
+        Some(account.to_owned())
+    } else {
+        None
+    };
     let coordinator = if protected_selection
         && principal.has_scope("conversations")
         && !conversation_id.starts_with("worker-")
@@ -542,6 +618,7 @@ pub(super) async fn submit(
         tenant.as_deref(),
         config,
         stored_settings,
+        external_account.as_deref(),
     ) {
         Ok(config) => config,
         Err(error) => return error.response(method, path, request_id),
@@ -550,6 +627,7 @@ pub(super) async fn submit(
     // Existing owners control saved settings; only public title and creation defaults are caller-owned here.
     let defaults_settings = [
         "model",
+        "externalRuntime",
         "modelRef",
         "preferredProviderId",
         "reasoningEffort",
@@ -569,7 +647,15 @@ pub(super) async fn submit(
         .private_conversation_setting_keys
         .clone();
     private.insert("_portableImport".to_owned());
+    if plan_mode {
+        config.insert("planMode".into(), Value::Bool(true));
+    }
+    let (output_actor, output_kind) =
+        tofu_tasks_core::policy_and_modes::interaction_mode_generated_turn_identity(
+            Some(&json!({"planMode":plan_mode})),
+        );
     let planning = json!({
+        "plan_mode":plan_mode,"output_actor_override":output_actor,"output_kind_override":output_kind,
         "data":parsed,"config":{},"command_id":command,"request_started_at":request_started_at_ms as f64 / 1000.0,
         "expected_conversation_revision":expected_revision,"raw_defaults":defaults,"raw_message":{"text":text},
         "private_setting_keys":private.iter().collect::<BTreeSet<_>>(),
@@ -621,6 +707,9 @@ pub(super) async fn submit(
         }).collect());
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
+    if plan_mode {
+        payload.insert("dispatch_mode".into(), json!(tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE));
+    }
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation_id)),
         ("user_id".into(), json!(owner)),

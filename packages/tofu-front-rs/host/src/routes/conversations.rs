@@ -63,6 +63,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 mod reference_export;
+mod usage_recovery_preview;
 
 const CONVERSATION_SETTINGS_JSON: &str =
     include_str!("../../../../../contracts/conversation_settings_v1.json");
@@ -2300,8 +2301,7 @@ async fn handle_turn_read(
         obj.insert("presentationId".to_owned(), Value::String(fallback_id));
     }
     adapt_turn_read(&mut stored);
-    if !normalize_public_turn(&mut stored) {
-        // Legacy archived Turn requiring Python backfill; fall through to proxy.
+    if !normalize_public_turn(&mut stored) && !snapshot_projection::normalize_legacy(&mut stored) {
         return None;
     }
 
@@ -3318,6 +3318,20 @@ async fn handle_rename_conversation(
         .collect::<String>()
         .trim_end()
         .to_owned();
+    persist_title(routes, owner_id, conv_id, method, path, headers, title, request_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn persist_title(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    title: String,
+    request_id: &str,
+) -> Response<BoxBody> {
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -3972,6 +3986,27 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
 fn delete_receipt_command_id(kind: &str, identities: &[&str]) -> String {
     let joined = identities.join("\0");
     format!("{kind}:{}", sha256_hex_bytes(joined.as_bytes()))
+}
+
+/// Apply the public Turn adapters to a stored file-history command replay.
+pub(super) fn prepare_public_point_turn(stored: &mut Value) -> bool {
+    let Some(obj) = stored.as_object_mut() else {
+        return false;
+    };
+    if !obj
+        .get("presentationId")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+    {
+        let fallback_id = obj
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        obj.insert("presentationId".to_owned(), Value::String(fallback_id));
+    }
+    adapt_turn_read(stored);
+    normalize_public_turn(stored) || snapshot_projection::normalize_legacy(stored)
 }
 
 pub(super) fn raw_v3_ok(method: &Method, val: &Value) -> Response<BoxBody> {
@@ -4675,7 +4710,7 @@ const UNSAFE_TOOL_FLAGS: [&str; 10] = [
     "error",
 ];
 const UNSAFE_TOOL_STATUSES: [&str; 5] = ["error", "failed", "rejected", "interrupted", "running"];
-const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
+const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
     "_turnOwnerUserId",
     "_turnPrincipalKind",
     "_turnPrincipalSubject",
@@ -4688,6 +4723,7 @@ const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
     "_dispatchAuthority",
     "_workerExecutionIdentity",
     "_workspaceTaskId",
+    tofu_contracts::conversation_dispatch::USAGE_RECOVERY_CONFIRMATION_FIELD,
 ];
 
 fn server_boot_id() -> &'static str {
@@ -8466,48 +8502,15 @@ async fn handle_chat_flow_trace(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    // If an active durable worker job matches this task_id, fall through to Python's live registry.
-    let mut active_payload = Map::new();
-    active_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    active_payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
-    if let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", active_payload).await {
-        if rows.iter().any(|row| {
-            row.get("taskId").and_then(Value::as_str) == Some(task_id)
-                || row.get("jobId").and_then(Value::as_str) == Some(task_id)
-        }) {
-            return None;
-        }
-    }
-    let mut get_payload = Map::new();
-    get_payload.insert(
-        "namespace".to_owned(),
-        Value::String("task_results".to_owned()),
-    );
-    get_payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
-    let record = match routes.query("record.get", get_payload).await {
-        Ok(v) => v,
+    let checkpoint = match super::tasks::owned_task_replay_record(
+        routes, task_id, owner_id, false, true,
+    ).await {
+        Ok(Some((checkpoint, _))) => checkpoint,
+        Ok(None) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let Some(val) = record.get("value").and_then(Value::as_object) else {
+    let Some(meta) = checkpoint.get("metadata").filter(|value| json_val_truthy(Some(value))) else {
         return Some(v4_not_found(method, "Task not found", path, request_id));
-    };
-    let row_uid = val
-        .get("user_id")
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .unwrap_or(0);
-    if row_uid != owner_id {
-        return Some(v4_not_found(method, "Task not found", path, request_id));
-    }
-    let Some(meta_raw) = val.get("metadata").filter(|v| json_val_truthy(Some(v))) else {
-        return Some(v4_not_found(method, "Task not found", path, request_id));
-    };
-    let meta = match meta_raw {
-        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
-        Value::Object(m) => Value::Object(m.clone()),
-        _ => json!({}),
     };
     let flow_label = meta
         .get("flowLabel")
@@ -9191,88 +9194,6 @@ async fn schedule_compaction_or_get_pending(
     })
 }
 
-fn compute_usage_recovery_budget(
-    config: &Map<String, Value>,
-    attempt: &Map<String, Value>,
-) -> Map<String, Value> {
-    let default_max_tokens: i64 = 100_000;
-    let max_tokens_cap: i64 = 9_007_199_254_740_991;
-    let reserve: i64 = match config.get("maxTokens") {
-        Some(Value::Number(n)) if !n.is_f64() => n.as_i64().filter(|&v| v > 0).unwrap_or(4096),
-        _ => 4096,
-    };
-    let sized = 2i64.saturating_mul(reserve);
-    let mut max_tokens = default_max_tokens.max(sized).min(max_tokens_cap);
-    let mut max_tool_calls: i64 = 100;
-    let mut duration_seconds: i64 = 900;
-    if let Some(limits) = config.get("executionLimits").and_then(Value::as_object) {
-        if let Some(cap) = limits.get("max_tokens").and_then(is_strict_int) {
-            if cap >= 0 {
-                max_tokens = max_tokens.min(cap);
-            }
-        }
-        if let Some(cap) = limits.get("max_tool_calls").and_then(is_strict_int) {
-            if cap >= 0 {
-                max_tool_calls = max_tool_calls.min(cap);
-            }
-        }
-        let deadline = limits.get("deadline").and_then(Value::as_f64);
-        let created = attempt.get("createdAt").and_then(Value::as_f64);
-        if let (Some(d), Some(c)) = (deadline, created) {
-            if d.is_finite() && c.is_finite() {
-                let dur = (d - c / 1000.0).ceil() as i64;
-                duration_seconds = duration_seconds.min(dur).max(1);
-            }
-        }
-    }
-    let mut out = Map::new();
-    out.insert("maxTokens".to_owned(), Value::from(max_tokens));
-    out.insert("maxToolCalls".to_owned(), Value::from(max_tool_calls));
-    out.insert("durationSeconds".to_owned(), Value::from(duration_seconds));
-    out
-}
-
-fn usage_recovery_preliminary(
-    conv_id: &str,
-    turn_id: &str,
-    source: &Map<String, Value>,
-    attempt: &Map<String, Value>,
-) -> (&'static str, Map<String, Value>) {
-    let empty_map = Map::new();
-    let projection = source
-        .get("projection")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let config = attempt
-        .get("config")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let budget = compute_usage_recovery_budget(config, attempt);
-    let max_tokens = budget.get("maxTokens").and_then(Value::as_i64).unwrap_or(0);
-    let actor_ok = source.get("actor").and_then(Value::as_str) == Some("assistant");
-    let status_ok = matches!(
-        source.get("status").and_then(Value::as_str),
-        Some("failed" | "interrupted")
-    );
-    let usage_incomplete = projection.get("usageComplete") == Some(&Value::Bool(false));
-    let att_status_ok = matches!(
-        attempt.get("status").and_then(Value::as_str),
-        Some("completed" | "failed" | "interrupted" | "superseded")
-    );
-    let reason = if !actor_ok || !status_ok || !usage_incomplete || !att_status_ok {
-        "not_applicable"
-    } else if (!json_val_truthy(config.get("model")) && !json_val_truthy(config.get("modelRef")))
-        || max_tokens == 0
-        || attempt.get("turnId").and_then(Value::as_str) != Some(turn_id)
-        || attempt.get("conversationId").and_then(Value::as_str) != Some(conv_id)
-    {
-        "configuration_unavailable"
-    } else {
-        "check_operations"
-    };
-    (reason, budget)
-}
-
 async fn load_usage_recovery_source_and_attempt(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -9305,8 +9226,8 @@ async fn load_usage_recovery_source_and_attempt(
         att_payload.insert("attempt_id".to_owned(), Value::String(att_id.to_owned()));
         att_payload.insert("user_id".to_owned(), Value::from(owner_id));
         att_payload.insert("include_execution_config".to_owned(), Value::Bool(true));
-        match routes.query("attempt.get", att_payload).await {
-            Ok(Value::Object(m)) => m,
+        match routes.query("turn.attempt.get", att_payload).await {
+            Ok(Value::Object(m)) if m.get("attemptId").and_then(Value::as_str) == Some(att_id) => m,
             Ok(_) => Map::new(),
             Err(err) => return Err(err),
         }
@@ -9314,31 +9235,6 @@ async fn load_usage_recovery_source_and_attempt(
         Map::new()
     };
     Ok((source, attempt))
-}
-
-fn build_usage_recovery_preview(
-    conv_id: &str,
-    turn_id: &str,
-    source_proj_rev: i64,
-    reason: &str,
-    budget: &Map<String, Value>,
-) -> Value {
-    let mut b = budget.clone();
-    let mt = b
-        .get("maxTokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(1);
-    b.insert("maxTokens".to_owned(), Value::from(mt));
-    json!({
-        "ok": true,
-        "conversationId": conv_id,
-        "sourceTurnId": turn_id,
-        "sourceProjectionRevision": source_proj_rev,
-        "state": if reason == "ready" { "ready" } else { "blocked" },
-        "reason": reason,
-        "budget": Value::Object(b),
-    })
 }
 
 async fn handle_usage_recovery_get_v3(
@@ -9376,15 +9272,14 @@ async fn handle_usage_recovery_get_v3(
                 return Some(resp);
             }
         };
-    let (reason, budget) = usage_recovery_preliminary(conv_id, turn_id, &source, &attempt);
-    if reason == "check_operations" {
-        return None;
-    }
+    let (reason, budget) = usage_recovery_preview::blocked_reason(conv_id, turn_id, &source, &attempt);
     let proj_rev = source
         .get("projectionRevision")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let preview = build_usage_recovery_preview(conv_id, turn_id, proj_rev, reason, &budget);
+    let preview = tofu_conversation_sync::usage_recovery::build_recovery_preview(
+        conv_id, turn_id, proj_rev, reason, &budget,
+    );
     let mut resp = raw_v3_ok(method, &preview);
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -9512,7 +9407,6 @@ async fn handle_usage_recovery_post_v3(
                 ));
             }
         };
-    let (reason, _budget) = usage_recovery_preliminary(conv_id, turn_id, &source, &attempt);
     let source_rev = source
         .get("projectionRevision")
         .and_then(Value::as_i64)
@@ -9525,16 +9419,13 @@ async fn handle_usage_recovery_post_v3(
             &source,
         ));
     }
-    if reason != "check_operations" {
-        return Some(raw_v3_lifecycle_conflict(
-            method,
-            "usage_recovery_blocked",
-            reason,
-            &source,
-        ));
-    }
-    // Ready / check_operations creates a new turn and starts execution -> fall through.
-    None
+    let (reason, _) = usage_recovery_preview::blocked_reason(conv_id, turn_id, &source, &attempt);
+    Some(raw_v3_lifecycle_conflict(
+        method,
+        "usage_recovery_blocked",
+        reason,
+        &source,
+    ))
 }
 
 #[cfg(test)]

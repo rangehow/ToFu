@@ -9,7 +9,7 @@
 import { ApiError, request as transportRequest, type RequestOptions } from '../../api/transport';
 import type {
   DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
-  HomeFacts, PermissionsView, ResourceChange, ResourceChangeRequest, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
+  HomeFacts, PermissionsView, ResourceChange, ResourceChangeDraftRequest, ResourceNetworkRouteAdvice, ResourceNetworkRouteScope, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
 } from './model';
 
 import type { ColabInventory } from './colab';
@@ -33,6 +33,7 @@ export interface DevicesClient {
   waits(signal: AbortSignal): Promise<Source<WireWait[]>>;
   home(signal: AbortSignal): Promise<Source<HomeFacts>>;
   fabric?(signal: AbortSignal): Promise<Source<FabricSnapshot>>;
+  resourceNetworkRoute?(scope: ResourceNetworkRouteScope, signal: AbortSignal): Promise<ResourceNetworkRouteAdvice>;
   resourceObservations?(scope: ResourceObservationScope, signal: AbortSignal): Promise<ResourceObservations>;
   pairCode(base: string): Promise<PairCode>;
   confirm(nodeId: string, name: string): Promise<unknown>;
@@ -42,7 +43,7 @@ export interface DevicesClient {
   setCeiling(nodeId: string, tiers: Partial<Tiers>, expectedRevision: number): Promise<DevicePermissions>;
   setDefault(kind: DefaultKind, nodeId: string | null): Promise<DefaultsWriteResponse>;
   saveFabricConfig?(config: FabricOwnerConfig, expectedVersion?: number): Promise<FabricSnapshot>;
-  createResourceChange?(intent: ResourceChangeRequest): Promise<ResourceChange>;
+  createResourceChange?(intent: ResourceChangeDraftRequest): Promise<ResourceChange>;
   resourceChange?(id: string, signal: AbortSignal): Promise<ResourceChange>;
   prepareResourceChange?(id: string): Promise<ResourceChange>;
   confirmResourceChange?(id: string, followDelegatedProviders?: boolean): Promise<ResourceChange>;
@@ -119,6 +120,7 @@ export function createDevicesClient(request: Request = transportRequest): Device
     }),
     fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
     resourceObservations: (scope, signal) => get('/api/v4/resources/observations', signal, scope),
+    resourceNetworkRoute: (scope, signal) => get('/api/v4/resources/network-route', signal, { ...scope }),
     colabInventory: signal => get('/api/v4/resources/colab', signal),
     authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),

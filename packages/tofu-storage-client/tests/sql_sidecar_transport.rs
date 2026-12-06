@@ -698,3 +698,70 @@ fn paper_build_task_checkpoints_are_owner_scoped_and_compare_and_set() {
     assert_eq!(stale.code, "database_conflict");
     assert_eq!(query(&owner, "record.get", key)["value"], write["value"]);
 }
+
+#[test]
+fn sqlite_trading_manifest_lookup_is_read_only_and_bound_to_the_configured_owner() {
+    use tofu_storage_client::contract::{trading_storage_manifest, TRADING_MANIFEST_GET};
+    let sidecar = Sidecar::start();
+    let storage = sidecar.client("sqlite", TOKEN, 11);
+    let manifest = trading_storage_manifest();
+    let scope = json!({"namespace":manifest["namespace"]});
+    assert!(query(&storage, TRADING_MANIFEST_GET, scope.clone()).is_null());
+    let wrong_owner = json!({"namespace":manifest["namespace"],"user_id":12});
+    let error = storage.query(TRADING_MANIFEST_GET, wrong_owner.as_object(), None, None).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
+    command(&storage, "plugin.register", "register-trading-manifest-fixture", json!({"manifest":manifest}));
+    assert_eq!(query(&storage, TRADING_MANIFEST_GET, scope)["namespace"], manifest["namespace"]);
+}
+
+#[test]
+fn sqlite_trading_only_deletes_canonical_owned_holdings_and_keeps_the_sale_atomic() {
+    use tofu_storage_client::contract::{
+        trading_owner_prefix, trading_row_key, trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_PUT,
+    };
+
+    let sidecar = Sidecar::start();
+    let storage = sidecar.client("sqlite", TOKEN, 11);
+    command(
+        &storage, "plugin.register", "register-trading-holding-removal",
+        json!({"manifest":trading_storage_manifest()}),
+    );
+    let owner = 11;
+    let holding_key = trading_row_key(owner, "trading_holdings", &[json!(2)]).unwrap();
+    let transaction_key = trading_row_key(owner, "trading_transactions", &[json!(3)]).unwrap();
+    let other_key = trading_row_key(12, "trading_holdings", &[json!(2)]).unwrap();
+    let document = |table: &str, key: &str, id| json!({
+        "key":key, "logical_table":table, "owner_user_id":owner, "row":{"id":id,"user_id":owner},
+        "source":"runtime", "schema_version":1,
+    });
+    command(
+        &storage, TRADING_PUT, "seed-trading-holding-removal",
+        json!({"expected_version":0,"document":document("trading_holdings", &holding_key, 2)}),
+    );
+    for unsafe_mutation in [
+        json!({"action":"delete","key":other_key,"expected_version":1}),
+        json!({"action":"delete","key":transaction_key,"expected_version":1}),
+        json!({"action":"delete","key":holding_key,"expected_version":0}),
+        json!({"action":"delete","key":format!("{}eyJpZCI6Mn0",trading_owner_prefix(owner, "trading_holdings").unwrap()),"expected_version":1}),
+    ] {
+        let body = json!({"mutations":[unsafe_mutation]});
+        let error = storage.command(TRADING_BATCH, body.as_object(), Some("rejected-delete"), None).unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
+
+    let put_sale = json!({"action":"put","expected_version":0,
+        "document":document("trading_transactions", &transaction_key, 3)});
+    let body = json!({"mutations":[put_sale, {"action":"delete","key":holding_key,"expected_version":2}]});
+    let error = storage.command(TRADING_BATCH, body.as_object(), Some("stale-delete"), None).unwrap_err();
+    assert_eq!(error.code, "database_conflict");
+    assert!(query(&storage, TRADING_GET, json!({"key":transaction_key})).is_null());
+    assert_eq!(query(&storage, TRADING_GET, json!({"key":holding_key}))["version"], 1);
+
+    let body = json!({"mutations":[put_sale, {"action":"delete","key":holding_key,"expected_version":1}]});
+    let committed = command(&storage, TRADING_BATCH, "accepted-delete", body.clone());
+    assert_eq!(committed["results"][1], json!({"key":holding_key,"deleted":true}));
+    let reopened = sidecar.client("sqlite", TOKEN, owner);
+    assert_eq!(command(&reopened, TRADING_BATCH, "accepted-delete", body), committed);
+    assert!(query(&reopened, TRADING_GET, json!({"key":holding_key})).is_null());
+    assert_eq!(query(&reopened, TRADING_GET, json!({"key":transaction_key}))["version"], 1);
+}

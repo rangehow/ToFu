@@ -1,14 +1,24 @@
 //! Named HTTP reads bind a logical address to an exact node offer and Home grant.
 
-use super::placement::{place_network_with_exports, NetworkPlacementRequest, PlacementPaths};
+use super::placement::{place_network_in_topology, NetworkPlacementRequest, PlacementPaths};
 use super::public_page::MAX_TARGET_BYTES;
-use super::{BridgeKind, DataClassification, NetworkServiceExport};
+use super::{BridgeKind, DataClassification, NetworkServiceExport, NetworkTopology};
 use crate::{discovery::NodeManifest, domain::Inventory, NodeId, ServiceId};
+use std::collections::BTreeMap;
 use url::Url;
 
 pub const FEATURE: &str = "fabric_http_service";
 pub const ADDRESS_PREFIX: &str = "tofu://service/";
+pub const PROTOCOL_MEDIA_TYPE: &str = "application/vnd.tofu.service-protocol+json";
 const TARGET_PREFIX: &str = "http-service:";
+
+/// Protocol selected from an active consumer's existing named-service grants.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardProtocol {
+    Http,
+    Tcp,
+}
 
 pub fn parse_address(raw: &str) -> Option<ServiceId> {
     let name = raw.strip_prefix(ADDRESS_PREFIX)?;
@@ -107,48 +117,71 @@ pub fn place_http_service(
     shared_export: bool,
     now: f64,
 ) -> Option<(NodeId, HttpService)> {
-    let service = inventory
-        .network_exports
-        .iter()
-        .filter_map(HttpService::from_export)
-        .find(|service| service.id() == id)?;
-    let request = NetworkPlacementRequest {
-        task_id: None,
-        task_scope: None,
-        consumer_node_id: consumer.clone(),
-        home_id: None,
-        target: address(id),
-        protocol: service.protocol().into(),
-        configured_proxy_available: false,
-        data_classification: DataClassification::Internal,
-        requires_source_egress: false,
-        preferred_provider_nodes: Vec::new(),
-        excluded_provider_nodes: if shared_export { Default::default() } else { [consumer.clone()].into() },
-    };
-    // The exact endpoint remains in the grant and observation. The alias is
-    // only the caller's address and never a destination to dial.
-    let selected = place_network_with_exports(
-        inventory,
-        &request,
-        now,
-        if shared_export { PlacementPaths::ApprovedRelay } else { PlacementPaths::Ordinary },
-        |_| false,
-        |export| {
-            export.data_policy.allowed_environments.is_empty()
-                && HttpService::from_export(export).is_some_and(|service| {
-                    service.id() == id
-                        && inventory
-                            .manifest(&export.provider_node_id)
-                            .is_some_and(|manifest| service.is_declared_by(manifest, now))
-                })
-        },
-    )
-    .ok()?;
-    let export = inventory
-        .network_exports
-        .iter()
-        .find(|export| selected.export_id.as_deref() == Some(export.id.as_str()))?;
-    Some((selected.provider_node_id, HttpService::from_export(export)?))
+    let topology = NetworkTopology::build(inventory, now).ok()?;
+    HttpServicePlacement::new(inventory, &topology, now)
+        .place_for(consumer, id, shared_export, |_| true)
+}
+
+/// Named HTTP placement across one current provider inventory.
+pub struct HttpServicePlacement<'a> {
+    inventory: &'a Inventory,
+    topology: &'a NetworkTopology,
+    services: BTreeMap<ServiceId, Vec<(HttpService, &'a NetworkServiceExport)>>,
+    now: f64,
+}
+
+impl<'a> HttpServicePlacement<'a> {
+    pub fn new(inventory: &'a Inventory, topology: &'a NetworkTopology, now: f64) -> Self {
+        let mut services: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for export in &inventory.network_exports {
+            if let Some(service) = HttpService::from_export(export) {
+                services.entry(service.id().clone()).or_default().push((service, export));
+            }
+        }
+        Self { inventory, topology, services, now }
+    }
+
+    pub fn place_for(
+        &self, consumer: &NodeId, id: &ServiceId, shared_export: bool,
+        provider_supports_http: impl Fn(&NodeId) -> bool,
+    ) -> Option<(NodeId, HttpService)> {
+        let services = self.services.get(id)?;
+        let supported = || services.iter().filter(|(_, export)| provider_supports_http(&export.provider_node_id));
+        let (service, _) = supported().next()?;
+        let request = NetworkPlacementRequest {
+            task_id: None,
+            task_scope: None,
+            consumer_node_id: consumer.clone(),
+            home_id: None,
+            target: address(id),
+            protocol: service.protocol().into(),
+            configured_proxy_available: false,
+            data_classification: DataClassification::Internal,
+            requires_source_egress: false,
+            preferred_provider_nodes: Vec::new(),
+            excluded_provider_nodes: if shared_export { Default::default() } else { [consumer.clone()].into() },
+        };
+        // The alias is the consumer address. The grant, declaration and
+        // observation all bind the exact endpoint on the provider.
+        let selected = place_network_in_topology(
+            self.inventory,
+            self.topology,
+            &request,
+            self.now,
+            if shared_export { PlacementPaths::ApprovedRelay } else { PlacementPaths::Ordinary },
+            |_| false,
+            |export| export.target.as_str(),
+            supported().filter_map(|(service, export)| {
+                (export.data_policy.allowed_environments.is_empty()
+                    && self.inventory.manifest(&export.provider_node_id)
+                        .is_some_and(|manifest| service.is_declared_by(manifest, self.now)))
+                .then_some(*export)
+            }),
+        ).ok()?;
+        let (service, _) = services.iter()
+            .find(|(_, export)| selected.export_id.as_deref() == Some(export.id.as_str()))?;
+        Some((selected.provider_node_id, service.clone()))
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ mod file_snapshot;
 mod image_worker;
 mod pdf_export;
 mod preview;
+mod response_assets;
 mod response_files;
 mod review;
 mod scanner;
@@ -21,6 +22,7 @@ use serde_json::Value;
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 use crate::rpc::RpcState;
+pub use response_assets::decode_published_image;
 pub use response_files::{compute_file_info as response_file_info, decode_response_file_row};
 
 pub const OP_NAMES: &[&str] = &[

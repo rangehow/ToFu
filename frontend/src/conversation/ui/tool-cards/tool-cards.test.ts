@@ -136,6 +136,25 @@ describe('delegate_project_work', () => {
   });
 });
 
+it('identifies the exact tool round when opening a conversation resource review', () => {
+  const turn = document.createElement('article');
+  turn.dataset.turnId = 'assistant-turn';
+  const details = document.createElement('details');
+  details.dataset.rn = '4';
+  const button = document.createElement('button');
+  const request = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  button.dataset.toolResourceReview = JSON.stringify(request);
+  turn.append(details);
+  details.append(button);
+  const event = new MouseEvent('click', { cancelable: true });
+  Object.defineProperty(event, 'target', { value: button });
+  const openReview = vi.fn().mockResolvedValue(undefined);
+  handleToolCardClick(event, vi.fn(), openReview, 'reports');
+  expect(openReview).toHaveBeenCalledExactlyOnceWith(request, expect.any(Function), {
+    conversation_id: 'reports', turn_id: 'assistant-turn', round: 4,
+  });
+});
+
 it('opens one execution review and tracks the conversation that requested it', async () => {
   const workspace = 'tofu://workspace/reports/files/';
   const request = { operation: 'enable_workspace_execution', workspace };

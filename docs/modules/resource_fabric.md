@@ -263,12 +263,23 @@ providers under that address. Route evidence is reported separately.
 The Home config stores one `delegated_public_web` row per reviewed scope.
 The loopback fixture's site row occupies 67 compact JSON bytes. Refresh,
 provider joins and reads add no durable rows. Renewal replaces the row
-and revocation removes it.
+and revocation removes it. A page approved using a site's providers adds
+one exact-page export for each fixed provider and one delegated scope row
+if the site followed delegation. It reuses the site probe and creates no
+per-provider records when delegating nodes join.
 
 A share can also authorize this Home's paired nodes. In chat, ask to share
 the site or page with the paired network. The confirmation shows that current
 and future pairings may use the route. Existing Home-only shares require a
-new approval to extend their audience. A paired node can then run
+new approval to extend their audience. `set_public_web_audience` takes the
+approved address, its exact page or site scope, and the intended paired-node
+access. Home applies the new audience to the existing standing export grants
+and exact delegation row. This uses the same configuration revision check and
+confirmation receipt as the initial approval and works while providers are
+offline. Current provider declarations, reachability, and policy determine
+whether each subsequent request can use the route. Node-specific grants
+require individual reviews. The change adds one ordinary review receipt and
+no additional configuration rows. A paired node can then run
 `tofu node fetch <URL>`. It tries its ordinary connection and consults the
 selected Home after a DNS or TCP failure. A single saved pairing is selected
 automatically. With several pairings, use `--home <attachment ID or name>`.
@@ -322,7 +333,8 @@ The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or
 `tofu node config unshare-page <URL>`. Page and site grants settle
 independently. Site commands use the paired protocol's `fabric_public_site`
-capability. Page commands retain `fabric_public_page`. The current
+capability, including exact pages approved through a site's providers.
+An independent page declaration uses `fabric_public_page`. The current
 process-local relay accepts the owner and execution process of a personal
 Linux Home. Tenant-bound execution requires a tenant identity at that
 boundary. The buffered Desktop response limit applies to chat previews,
@@ -409,6 +421,27 @@ outside the review. Raw node URLs would tie each caller to the service's
 placement and require callers to know where the private address is valid.
 
 
+**Problem.** Reading a newly advertised named HTTP service in chat produced a
+connection error. The user or model needed a separate placement query to find
+an approval before retrying the read.
+
+**Decision.** The authenticated Home stream can return an approval alongside
+its existing response and unavailable outcomes. Home uses the same live
+offer selection as command placement, restricted to HTTP(S) for this entry
+point. A single usable endpoint produces a pinned review. Several usable
+endpoints appear in the conversation's existing address selector.
+`web_fetch`, `fetch_url` and `download_file` surface these reviews for the
+current user. The review starts with Home as its audience. Actual reads
+still require a current grant, and a download awaiting approval publishes
+no destination file. Creating the advice sends no GET and writes no
+configuration or review records. Named reads obtain their content through
+the current route and skip public archive recovery.
+
+**Alternatives considered.** Retrying through placement after a generic
+stream error would add a second Home request and could offer a TCP
+destination in an HTTP read. Serving a cached response after denial would
+bypass the current grant.
+
 A registered destination uses its current binding when publication begins.
 Home applies the same writable path grants, paired node ceilings and
 migration lease as other file writes. The byte transport works with local
@@ -421,6 +454,29 @@ An origin-wide tunnel would admit additional methods and payloads. The
 chosen scope describes public reads and keeps the destination explicit.
 Selecting a node in chat for every read would also duplicate the existing
 routing authority.
+
+### Local forwarding for named services
+
+**Problem.** A local application could use a stable named TCP address
+through `tofu node forward`, but a named HTTP address required a different
+client or an orchestrated command.
+
+**Decision.** Run `tofu node forward tofu://service/<id>` on a paired POSIX node.
+The selected Home returns the protocol from that node's current service
+grants in one metadata request. It contacts no provider and creates no
+record. The local listener prints an HTTP URL for a named HTTP read, or
+`host:port` for TCP. A named HTTP URL has one unguessable path for the exact
+reviewed endpoint. Each GET checks current authorization and resolves the
+provider again, so a move keeps the local URL and revocation stops new reads.
+The same approved provider can serve its own node's explicit local forward.
+The Home must be reachable at named-forward startup. Legacy Homes and
+addresses with no current protocol approval retain the TCP listener behavior.
+Ambiguous approvals require distinct IDs, as in `run_command.services`.
+
+**Alternatives considered.** Making the caller select HTTP or TCP would
+make the same logical service address behave differently across tools.
+Trying an actual GET or opening a TCP stream to identify the protocol
+would contact a provider before the application makes a request.
 
 ### Named TCP services
 
@@ -868,6 +924,59 @@ workspaces supply the canonical URI for each binding and use the primary
 binding, or the sole binding, for the default chat action. Searching for
 another exact binding URI passes that binding to chat.
 
+**Problem.** A resource card can show a connected provider while its route
+is unavailable to the workspace that needs it. Users opened a chat Turn
+to check the current access and had to restate the target and source.
+
+**Decision.** Check access on a network resource uses the shared read-only
+placement decision for Home or an exact workspace binding. A covering site
+card checks the page entered in search. The result supplies the selected
+provider, the required approval, or the placement failure. With management
+access, a single approval opens the existing owner review. When several
+distinct endpoints are usable, the dialog requires an explicit address
+selection and passes its pinned offer to the same review. Changing the
+source clears the previous selection. Switching bindings or closing the
+dialog cancels its previous read. The
+endpoint uses the capabilities scope and returns review selectors only to
+administrators. It starts no model Turn, target probe, or transfer.
+
+**Alternatives considered.** Displaying online providers as usable would
+conflate connection status with reachability and the consumer's grants.
+Running a new probe would perform network activity during a read-only check.
+
+**Problem.** Adding a public web resource from its address used to require
+a chat turn even when the catalog already had the address and could open a review.
+
+**Decision.** Administrators can paste a public HTTP(S) address into the
+catalog search. A new origin offers a site review. An address with a path
+also offers an exact-page review. Each action opens the existing owner
+approval for the displayed address, the paired-network audience, and
+current and future providers that delegate public web access. Typing only
+filters the catalog. The server validates the review and the owner confirms
+it. An existing exact page or covering site appears in the search results.
+Open in Chat on the covering site passes the searched page to the normal
+composer. New drafts use the same approval records as chat.
+
+**Alternatives considered.** Routing every pasted URL through the model
+would repeat an exact selection the user already made. Treating a page
+URL as a site share without asking would expand the scope of that selection.
+
+**Problem.** A catalog entry showed where a web share could be used, but
+editing that audience required a new sharing request and could select a
+different provider set.
+
+**Decision.** Expand an approved page or site to review paired-node access,
+limit the scope to Home, or revoke the exact share. Each control opens the
+owner dialog with the reviewed page URL or site origin. The audience review
+edits access on the existing export grants and the exact saved delegation.
+The same operation is available in ordinary chat. A page search can surface
+its covering site, whose management actions use the site's origin. A
+revocation uses the same independent page and site scopes as registration.
+
+**Alternatives considered.** Re-sharing would renew provider selection for
+an audience edit. Binding the action to the search text could revoke the
+exact page when the owner selected its covering site.
+
 The same catalog includes recent paired-node directory and named service
 declarations in `resource_center.discovered`. These are displayed as
 discovered until the owner approves access. Other offers for an approved
@@ -994,42 +1103,139 @@ whether to request an approval or wait for an approved provider.
 **Decision.** A public URL query reports `network.state: approval_required`
 with `network.review_request` if the page has no share or its approved
 audience excludes the selected paired node. A site share covers its page
-URLs on the same origin. The new request covers one exact page and shows
-whether current and future paired nodes are included. The button in ordinary
+URLs on the same origin. A Home-only approval for the exact page gets an
+audience-change review using its saved providers and delegation scope.
+When only a covering Home-only site is approved, the exact-page review
+reuses its fixed providers and their expiry. It follows delegation only
+when the site already follows it. The page becomes an independent grant
+with its own audience and revocation. Fixed providers still need their
+site declaration and site reachability evidence. Any denial recorded for
+the exact page still applies. A missing share gets a new exact-page review.
+The review shows whether current and future paired nodes
+are included. The button in ordinary
 chat opens the existing owner review. It makes no draft until clicked and
 sends no request to the destination. The model can pass the same intent to
 `resource_change`. An admitted execution plan omits command arguments while
 its requested network route still needs approval. An approved but unavailable
 route reports `network_unavailable` without a review. An explicit export
-policy restriction or recorded denial on the consumer remains a refusal.
+policy restriction, node-specific allowlist excluding the consumer, or
+recorded denial on the consumer remains a refusal.
 
 **Alternatives considered.** Reopening approval for every unavailable route
 would create repeated reviews while a provider is offline. Proposing a whole
 site from an individual page query would enlarge the scope of that request.
 
+
+**Problem.** A paired command can require several pages from an origin
+already shared with Home. Independent page approvals make operators
+repeat the same scope decision as the command starts reading new paths.
+
+**Decision.** Placement and command refusal group two or more distinct
+requested pages when their missing audience can be inherited from the
+same Home-only site. The owner selects either the requested pages or
+the entire site in the conversation. The first choice follows the existing
+exact-page previews. The second uses `set_public_web_audience` on that
+canonical origin, retaining the site's existing provider policy and
+applying to current and future paired nodes. Both choices can join the
+other command prerequisites under one configuration revision. The scope
+choice creates no rows and sends no probes. Selecting the entire site
+updates its existing audience and uses one existing review receipt.
+A single requested page, separate origins, and a consumer denial use
+the existing per-page placement rules. For the fixture's two delegated
+pages, the compact service review array is 644 bytes with one scope choice
+and was 801 bytes with two individual reviews.
+
+**Alternatives considered.** Expanding the site automatically would make
+a request for two pages grant every path. Repeating the choice for each
+page would make the owner express an origin-wide decision several times.
+
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named HTTP or TCP service has an eligible route for the selected command node.
+
+**Problem.** Checking several command destinations independently repeated
+live pairing, device policy and provider manifest reads. Named HTTP admission
+could also read permissions from different configuration revisions within one
+command.
+
+**Decision.** Approved named HTTP services, requested public URLs and TCP
+dependencies requiring a preflight share the command's configuration
+snapshot, live provider view and reachability index. TCP keeps its own
+approved audience and requires the provider's TCP feature. Each route uses
+the declaration, delegation and reachability rules for its transport. The
+paired-node fixture dispatches a command using both an authorized public URL
+and a named TCP service from one candidate decision. URLs covered by the same
+site use one projection of its grant. Each service or URL still checks its own
+permissions and route evidence, and missing access keeps its existing review
+or refusal. The native paired-node fixture places two approved named HTTP
+services and a pending public page with one configuration read. The public
+site fixture checks two authorized URLs and two missing scopes with one node
+registry scan. Actual reads and later admissions recheck current
+authorization. Placement creates no durable rows and performs no outbound
+probes.
+
+**Alternatives considered.** Caching providers across commands would need
+invalidation for pairing, presence, device policy and grants. Treating a whole
+command as one destination would hide per-page policy and approval decisions.
 
 **Problem.** A command using an offered but unapproved named service got a
 permission error. The caller had to discover the offer and prepare a second
 request with the same service ID.
 
-**Decision.** Read-only placement and command admission can return a named
-service review for an unambiguous offer only when a current paired provider
-advertises usable reachability and supports the required transport. It uses
-the same `share_named_service` review as the resource catalog. The advice
-carries the logical address and the current command audience. The exact
-endpoint appears in the owner confirmation. A separate `placement.network`
-query for that address can return the same review. Commands with both
+**Decision.** Read-only placement and command admission choose among offers
+from current paired providers with usable reachability and support for the
+offer's transport. One remaining endpoint produces a `share_named_service`
+review even if another advertised endpoint is unavailable. The advice
+carries the logical address, current command audience and a digest for that
+endpoint. When several distinct endpoints are usable, owner-scoped placement
+and typed command refusals provide their canonical addresses and pinned
+requests in `offer_choices`. Ordinary chat shows one selector for each
+ambiguous service in the tool result. It requires an explicit selection and
+groups the selected requests with other pending approvals. Multiple providers
+for the same endpoint yield one choice. Opening the review rechecks the
+selected endpoint by digest, and owner confirmation displays the exact
+destination. A separate `placement.network` query can return the same review. Commands with both
 named service and public page dependencies return the pending reviews
 together before opening listeners or launching a command. Current grants,
 provider readiness and paired tool features are checked again on a later
 command attempt.
 
-**Alternatives considered.** Choosing among several endpoints could share
-a different service than the caller expected. Reopening a review for every
+The digest adds 82 bytes to a compact JSON request that pins a command offer.
+An individual draft may retain that request in its existing selector field.
+A combined draft stores the resolved endpoint in its existing intent.
+Ambiguous results project one endpoint string and pinned request per
+distinct usable destination. A paired TCP choice for the fixture service
+`multi-route` at `tcp://127.0.0.1:12345` occupies 233 bytes in compact JSON.
+The chooser creates a draft only after the owner selects an endpoint and
+opens the review.
+
+**Alternatives considered.** Choosing among several usable endpoints could
+share a different service than the caller expected. Reopening a review for every
 unavailable or audience-restricted grant would hide the actual refusal.
+
+**Problem.** A registered named service may be approved for Home while a
+command is placed on a paired node that has no access to it. Re-sharing
+the service could change its endpoint, providers, or other consumers.
+
+**Decision.** If current Home command grants identify one exact HTTP or TCP
+endpoint, a placement or command refusal may offer access for the requesting
+paired node. The Home checks the proposed grant against ordinary live placement
+in memory. An existing consumer policy denial, unavailable route, or ambiguous
+endpoint leaves the original refusal in place. The advice names the service
+and recipient and carries a digest of the reviewed grants. The owner review
+shows the retained endpoint and providers. Approval verifies the pairing,
+the reviewed grant and current placement again, then adds one consumer to
+the same eligible exports by the existing config revision check. Other
+audiences, expiration and data policy are preserved.
+
+The extension updates only the affected export rows. Adding `tcp-consumer`
+in the loopback fixture grows the compact JSON configuration by 15 bytes
+per affected export. The existing review record holds the digest and the
+preview. No new grant table, per-use row, or background probe is introduced.
+
+**Alternatives considered.** Extending the paired-network audience would
+grant unrelated nodes access. Resolving the service again from advertisements
+could let a different endpoint take the place of the reviewed grant.
 
 **Problem.** Public URLs in command service bindings used a separate
 refusal path. A preflight could discover a missing share only by checking
@@ -1038,10 +1244,12 @@ each URL again outside the command plan.
 **Decision.** The command preflight uses the shared public route check for
 every distinct URL in `placement.services`. Missing page or paired-audience
 approvals appear in `execution.service_reviews`, one intent per exact URL.
+An exact existing page's audience change can join the same combined review
+as a new page share or a workspace execution grant. The combined preview
+shows each scope and confirmation applies them at a single config revision.
 The response can include the workspace execution review alongside them.
-Ordinary chat shows the pending reviews together. The model can pass each
-intent to `resource_change`. The plan supplies `execution.run_command`
-after all prerequisites are satisfied. An unavailable provider, explicit
+Ordinary chat projects those prerequisites into a review action. The plan
+supplies `execution.run_command` after all prerequisites are satisfied. An unavailable provider, explicit
 denial, or failed toolchain check remains a refusal. Command admission and
 each read recheck current permissions before using a route.
 
@@ -1049,9 +1257,31 @@ When `run_command` is requested directly, the authenticated Home can send
 the same page reviews as a typed refusal before the command starts. Paired
 workspace commands and Home commands share the public route check. The Home
 service control returns these reviews before binding any command listeners.
-Ordinary chat opens the existing approval dialog from that refusal. The
-owner confirms each change before a later command attempt can use its route.
+Ordinary chat opens the existing approval dialog from that refusal.
 Plain refusal text and received command output carry no review authority.
+
+**Problem.** A task's workspace and network prerequisites could be known
+together while each required a separate review and configuration revision.
+
+**Decision.** A tool result with multiple verified access prerequisites offers
+one owner review. The review shows every work directory, exact page or
+service endpoint, and its requested audience. The draft route accepts
+`approve_command_access` with the prerequisite requests from planning or
+admission. It resolves them at one configuration revision. The owner must
+acknowledge any included grant that follows future delegated web providers.
+Confirmation runs each original grant check, then publishes the combined
+configuration through one replayable CAS. A failed check leaves every grant
+as it was. These drafts only grant command prerequisites. Ordinary chat
+offers them directly from the tool result.
+
+The paired-node regression checks three prerequisites with one draft record
+and one published configuration revision, including a lost apply receipt.
+Applying uses the existing pending configuration copy and command ID.
+
+**Alternatives considered.** Confirming separate drafts from one button could
+partially authorize a command after a late validation error. An atomic group
+can use the shared configuration authority because every included grant
+belongs to that authority.
 
 **Alternatives considered.** Asking the model to query each network target
 separately repeats placement and leaves earlier results tied to an older
@@ -1089,6 +1319,13 @@ require approval while another already met every requirement.
 IDs or binding addresses preserves caller preference. Home resolves the
 references once and checks each distinct logical binding against the same
 inventory, required toolchains, and current service and network access.
+The advice loads credential-bound node observations and egress ceilings
+with the workspace inventory, then uses that evidence for each candidate's
+web and TCP routes. Each candidate still checks its own access policy and
+live protocol support. The paired fixture selects Home when the first
+workspace cannot use a required Home-only page, with one node registry
+scan across both candidates. Command admission reads current authority
+before dispatch.
 It stops at the first fully admitted plan. If the requested alternatives
 only offer pending approvals, the first otherwise eligible plan keeps the
 existing review actions. Pass `workspace_candidates: "registered"` when
@@ -1131,7 +1368,45 @@ reports that reconciliation is needed.
 One change adds one owner-scoped control record. A pending apply stores
 one versioned configuration copy. Terminal states discard that copy and
 retain the intent, approval identity and final status. Status reads make
-no durable writes. External-service registration starts with unknown
+no durable writes.
+
+**Problem.** Reopening the approval in a tool result could create another
+draft after the owner already reviewed or confirmed the same access.
+
+**Decision.** A conversation review includes `review_origin` with
+`conversation_id`, `turn_id` and `round` as an idempotency key.
+The draft route keys the change record by owner, tenant and exact request
+as well. It reopens the saved preview or receipt across repeated clicks
+and restarts. The key conveys no authority over the resources or the Turn.
+When a configuration revision makes a draft stale, retry sends the same
+request with its outdated ID in `replace_review`. The replacement has
+a new ID and a new preview. The earlier confirmation stays
+bound to the earlier ID. Later opens follow the saved review chain,
+including a replacement that has already applied. Command admission still
+checks the current grants when the task runs.
+
+**Alternatives considered.** A browser-only record would lose the receipt
+on a different client. Updating the old draft in place could redirect a
+late confirmation to a preview the owner had never seen. The regression
+fixture uses one record for concurrent opens and one further record for
+an explicit replacement. No index row or field is added to the record.
+
+**Problem.** A task that needed approval could leave the owner to copy
+the approval reference back into the conversation and restate the task.
+
+**Decision.** An applied tool-round approval offers an editable follow-up
+in the ordinary composer of the originating conversation. It appends the
+saved review ID and tool-round reference to any text already in the composer.
+The owner sends the draft through ordinary chat. `resource_query` with only
+`review_id` reads the owner-scoped saved preview and settlement. The lookup
+makes no durable writes. The model checks current placement and grants before
+using the resource.
+
+**Alternatives considered.** Sending on approval would couple a resource
+grant to a new Turn. Depending on copied approval text would require the
+model to infer settlement without reading its storage authority.
+
+External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.
 

@@ -42,6 +42,13 @@ The connection exposes the configured environment and compute tool families.
 Writes require the binding's exact-argument approval callback. Connection
 shutdown drains any provider calls already in progress before cleanup.
 
+The standalone Linux `tofu-environments-mcp BINDING.json` executable binds
+Docker to an authenticated manager connection and explicit project. The
+operator approval command invokes the same tool dispatcher, with one approval
+for the supplied plan hash. The stdio transport uses the durable repository
+for planning and inspection. Its external writes still require an embedding
+with a gateway approval callback. See the [native Docker deployment](../packages/tofu-environments/README.md#native-docker-deployment).
+
 The Linux reference `docker::DockerProvider` drives the configured local
 daemon through the shared process worker. It creates the Dockerfile beside
 the verified context so the generated recipe does not change the approved
@@ -189,8 +196,10 @@ its hash against durable state. It consumes a one-use gateway approval receipt
 bound to tool name, call ID and exact arguments. Manual approval displays generic
 argument risk fields; existing Auto mode policy can authorize writes. The SDK's
 `authorize` callback is the equivalent boundary for trusted embeddings, and must
-be implemented by the caller's policy rather than unconditionally accepting
-untrusted requests.
+be implemented by the caller's policy. The Rust MCP adapter forwards the
+actual typed protocol request ID with the authenticated actor and validated
+arguments. Embeddings use `invoke_for_call` for provider writes. A binding without
+a call identity cannot consume an approval.
 
 Before each external write, a CAS claim persists its intent and deadline. A lost
 response or checkpoint never triggers automatic replay. Status waits for live

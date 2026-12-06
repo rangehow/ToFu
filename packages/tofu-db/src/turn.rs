@@ -278,6 +278,8 @@ pub struct SteerCommitRequest {
     /// The steered input's author record (`TurnSteerAuthor`), stored once with
     /// the record it belongs to; a replayed steer keeps the original.
     pub author: Option<Value>,
+    /// Server-authored receipt for a long nonhuman Router notice.
+    pub router_report_notice: Option<tofu_contracts::router_report_notice::SteerWitness>,
     pub updated_at_ms: u64,
     pub committed_at_ms: u64,
 }
@@ -619,6 +621,7 @@ pub struct PerceptionRecordRequest {
 #[derive(Clone, Debug)]
 pub struct EventRecordRequest {
     pub worker_claim: Option<crate::worker_job::PublicationClaim>,
+    pub steer_delivery: Option<tofu_contracts::turn_steer::Delivery>,
     pub model_continuation: Value,
     pub attempt_id: String,
     pub task_id: String,
@@ -6795,17 +6798,27 @@ pub(crate) fn steer_commit(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let block_id = format!("injection:user-steer:{}", request.command_id);
+    let block_prefix = if request.router_report_notice.is_some() {
+        tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX
+    } else {
+        tofu_contracts::turn_steer::BLOCK_PREFIX
+    };
+    let block_id = format!("{block_prefix}{}", request.command_id);
     if !records
         .iter()
         .any(|record| record.get("blockId").and_then(Value::as_str) == Some(block_id.as_str()))
     {
-        records.push(recovery_index::pending_steer_record(
+        let mut record = recovery_index::pending_steer_record(
             &request.command_id,
             &request.text,
             &request.images,
             request.author.as_ref(),
-        ));
+        );
+        if let Some(witness) = &request.router_report_notice {
+            record["blockId"] = json!(&block_id);
+            record[tofu_contracts::router_report_notice::STEER_WITNESS_FIELD] = serde_json::to_value(witness)?;
+        }
+        records.push(record);
     }
     next_projection.insert("_userSteerInjects".to_owned(), Value::Array(records));
     let projection_request = ProjectionUpdateRequest {
@@ -8490,6 +8503,7 @@ pub(crate) fn visible_sync(
                         transaction,
                         &EventRecordRequest {
                             worker_claim: request.worker_claim.clone(),
+                            steer_delivery: None,
                             model_continuation: Value::Null,
                             attempt_id: child_attempt_id.clone(),
                             task_id: String::new(),
@@ -8889,10 +8903,17 @@ fn stage_projection_update(
         .cloned()
         .ok_or_else(|| invalid_data("turn projection is malformed"))?;
 
-    let next_projection = serde_json::from_slice::<Value>(&request.projection_json)
+    let mut next_projection = serde_json::from_slice::<Value>(&request.projection_json)
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_input("turn projection must be an object"))?;
+
+    if mode == ProjectionUpdateMode::TypedSettledEdit {
+        tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(
+            &previous_projection,
+            &mut next_projection,
+        );
+    }
 
     if crate::model_continuation::model_projections_equal(&previous_projection, &next_projection) {
         let context_revision = model_context_revision(&document)?;
@@ -12269,8 +12290,11 @@ pub(crate) fn attempt_dispatch_worker(
         database, transaction, &loaded.document, &loaded.conversation_id, request,
     )?;
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
+    let actor = turn.document.get("actor").and_then(Value::as_str)
+        .ok_or_else(|| invalid_data("worker Turn actor is missing"))?;
+    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(actor);
     let job_payload = json!({
-        "contract": "tofu.conversation-attempt-job/v1",
+        "contract": job_contract,
         "conversationId": loaded.conversation_id,
         "turnId": loaded.document.get("turnId").and_then(Value::as_str)
             .ok_or_else(|| invalid_data("attempt Turn identity is malformed"))?,
@@ -12293,7 +12317,7 @@ pub(crate) fn attempt_dispatch_worker(
     }
     let digest_input = serde_json::to_vec(&json!({
         "tenantId": request.tenant_label,
-        "taskKind": "conversation-attempt",
+        "taskKind": job_kind,
         "payload": job_payload,
     }))
     .map_err(|_| invalid_data("conversation worker digest cannot be encoded"))?;
@@ -12333,7 +12357,7 @@ pub(crate) fn attempt_dispatch_worker(
             task_id: task_id.clone(),
             user_id: request.user_id,
             tenant_id: request.tenant_label.clone(),
-            task_kind: "conversation-attempt".to_owned(),
+            task_kind: job_kind.to_owned(),
             payload: job_payload,
             idempotency_key: task_id.clone(),
             request_digest,
@@ -14273,6 +14297,11 @@ pub(crate) fn attempt_create(
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt, source_config) =
         attempt_source(database, transaction, &public, current_revision)?;
+    if source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null())
+        || !request.config["externalRuntime"].is_null()
+    {
+        return Err(conflict("External-runtime Turns need a new interactive dispatch"));
+    }
     if let Some(scope) = tofu_contracts::coordinator_report::successor_scope(
         source_config.as_ref(),
         &request.config,
@@ -15758,6 +15787,22 @@ fn load_event_record_state_with_projection(
         return Ok(None);
     }
 
+    if request.steer_delivery.is_some() && (
+        request.worker_claim.is_none()
+        || request.terminal
+        || request.slim
+        || request.status != "running"
+        || attempt_status != "running"
+        || loaded_turn.document.get("status").and_then(Value::as_str) != Some("running")
+        || loaded_turn.document.get("laneId").and_then(Value::as_str) != Some("main")
+        || !attempt_flow_root.is_empty()
+        || stored_task_id != format!("conversation-attempt:{}", request.attempt_id)
+        || stored_task_id != request.task_id
+        || request.event_type != "projection_updated"
+        || request.task_event.as_ref().is_none_or(|event| event.event_type != "round_end")
+    ) {
+        return Err(conflict("Steer delivery requires its live main-lane Worker"));
+    }
     if attempt_flow_root.is_empty() {
         crate::worker_job::require_conversation_publication_claim(
             database,
@@ -15766,7 +15811,7 @@ fn load_event_record_state_with_projection(
             stored_task_id,
             request.worker_claim.as_ref(),
             request.terminal && !starts_effect,
-            !starts_effect,
+            !starts_effect && request.steer_delivery.is_none(),
         )?;
     }
 
@@ -15814,9 +15859,15 @@ fn event_record_with_projection(
             "Slim Turn events cannot carry a projection patch",
         ));
     }
-    let text_append = text_tail::classify(request);
-    let frame_candidate =
-        allow_frame_witness && text_append.is_none() && execution_frame::classify_patch(request);
+    let text_append = if request.steer_delivery.is_some() {
+        None
+    } else {
+        text_tail::classify(request)
+    };
+    let frame_candidate = allow_frame_witness
+        && request.steer_delivery.is_none()
+        && text_append.is_none()
+        && execution_frame::classify_patch(request);
     let _load_stage =
         crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TURN_EVENT_LOAD);
     let Some((loaded_attempt, mut loaded_turn)) = load_event_record_state_with_projection(
@@ -16086,7 +16137,11 @@ fn event_record_with_projection(
         &previous_projection,
         &mut next_projection,
     );
-    if preserved_guidance || preserved_steers {
+    if let Some(delivery) = &request.steer_delivery {
+        tofu_contracts::turn_steer::confirm_records(&previous_projection, &mut next_projection, delivery)
+            .map_err(conflict)?;
+    }
+    if preserved_guidance || preserved_steers || request.steer_delivery.is_some() {
         patched_projection_bytes = None;
         replay_patch = crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
@@ -16717,14 +16772,18 @@ fn publish_event_record(
                 .map_err(|_| invalid_data("carried task event response is malformed"))
         })
         .transpose()?;
-    encode_response(&json!({
+    let mut response = json!({
         "applied": true,
         "status": request.status,
         "projection_revision": next_revision,
         "task_event": task_event,
         "task_event_count": request.preceding_task_events.len() + usize::from(request.task_event.is_some()),
         "model_continuation_status": continuation_status
-    }))
+    });
+    if let Some(delivery) = &request.steer_delivery {
+        response["steer_delivery"] = json!(delivery);
+    }
+    encode_response(&response)
 }
 
 fn recovery_round_is_superseded(round: &Value) -> bool {

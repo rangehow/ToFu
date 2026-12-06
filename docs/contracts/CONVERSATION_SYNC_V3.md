@@ -621,7 +621,13 @@ unmetered spend cannot be authorized silently.
 saved configuration and tool receipts without a model call or write. Supported
 uncertain file publications use their existing domain inspector;
 unknown/background/delegated effects without complete proof refuse. This check
-cannot reconstruct missing provider usage. The proposed budget is finite and
+cannot reconstruct missing provider usage. The current Rust GET/HEAD reads the
+owned Turn and its selected Attempt from either storage authority, validates
+saved effect evidence, and returns a private, uncached blocked preview. Effects
+requiring additional reconciliation remain `operation_unconfirmed`. Once saved
+effects are clear, `configuration_unavailable` keeps the browser from submitting
+until exact saved-message sizing and confirmed dispatch are available in Rust.
+The proposed budget for a ready preview is finite and
 sized from the saved request: the preview rebuilds the ordinary model messages
 locally (no provider call, no budget spend) and rejects a source cap smaller than
 that input plus an output reserve as `budget_insufficient` instead of proposing
@@ -630,6 +636,9 @@ the exact preview budget and source projection revision. It creates an ordinary
 human/assistant pair with finite token/tool/time limits and a `usageRecovery`
 confirmation receipt. Source revision, idle lane, lane tail and pending-human
 fences commit in the existing `turn.create_pair` transaction on both stores.
+Public settled imports omit the server-owned confirmation field. A projection
+edit preserves any committed confirmation within its revision-checked transaction,
+even when the client omits it or submits a replacement.
 The old Turn/Attempt and unknown accounting are unchanged. Only user-facing
 preferences cross into the new config, including write-approval/readonly
 restrictions and the selected browser device; old checkpoint, wallet, Goal and
@@ -1872,6 +1881,14 @@ use the durable `planner` actor; an explicit compatible sidecar remains readable
 for imports and retries. Its `planId` is a content hash, and consumers never
 rediscover it from rendered HTML or a message index.
 
+Managed chat admits Plan Mode as a text-only planner Turn on the same owner
+and model route. The model request has an empty tool catalog. An unsolicited
+tool response fails the Turn before tool announcement or entry. Normal
+completion with a complete plan block stores the proposal for explicit
+acceptance. The Planner dispatch mode requires a storage authority that can
+queue a Planner job. Earlier residents service ordinary conversation jobs
+while Planner jobs stay queued for a compatible resident.
+
 `planExecution` is server-authored. Ordinary create/attempt/settled inputs
 cannot mint it, and a generic turn update may only preserve the exact sidecar
 already stored by the server. Settled imports may carry a self-consistent
@@ -1892,6 +1909,11 @@ do not select a live execution owner.
 `contextMode=fresh` projects only that handoff for model transcript history;
 normal system/workspace constraints are still composed. Fresh execution never
 deletes or rewrites durable conversation history.
+
+The native HTTP command accepts retained proposals in managed chat. SQLite and
+TofuDB check the source revision and lane tail in the transaction that creates
+the handoff and worker job. The resident renders the committed handoff into
+the model request using the shared Plan prompt.
 
 ## Replay and recovery
 
@@ -2181,6 +2203,15 @@ the walk visited 53,228 values and rebuilt 13,252 containers, 26-28 ms of CPU
 `tests/conversation/test_conversation_change_projection_work.py`.
 
 ### Settled-Turn projection reuse (not cached)
+
+A direct settled Turn read runs the same Rust legacy normalizer as snapshot
+and page reads when its fast normalization declines a historical projection.
+Saved activity timelines and stable segment block IDs travel together in the
+existing turn-read envelope.
+When a settled projection lacks usable segments, the normalizer assembles its
+saved rounds and terminal text, restores saved notes at their original anchors,
+and assigns stable IDs while reserving the sidecar IDs.
+
 
 **Problem:** every snapshot and history page re-derives the stable segments
 of each settled Turn it carries, although a settled Turn at one

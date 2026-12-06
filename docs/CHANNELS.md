@@ -275,6 +275,10 @@ in metadata (breaks verbatim forwarding).
 
 ### C5. Outbox: durable, ordered, exactly once or reconciled
 
+The SQLite HTTP session reads the owner's active outbox and channel audit
+indexes, hydrates their retained items and thread titles, and keeps each
+storage cursor in its original owner and index range.
+
 **Decision:** `channel_send(thread, text, reply_to?, idempotency_key, attachments?)` records an
 outbox item (ID derived from owner, thread and key) before any network effect;
 attachments follow C10.
@@ -1346,6 +1350,34 @@ the notification robot keeps posting the text.
   state, the original of a preview copy); original images show a thumbnail
   read through `GET /api/v4/channels/outbox/{id}/attachments/{index}`
   (owner-scoped, re-read and verified like a send).
+  The Rust route reads published PNG, JPEG and GIF originals through the artifact
+  store. It verifies the owner, conversation, MIME type, dimensions, and both
+  SHA-256 digests. It decodes every PNG frame, including a separate default
+  frame when present, and verifies baseline and progressive JPEG codestreams
+  through the end-of-image marker before returning the original bytes.
+  A queued local original with explicit project provenance can also be read
+  from a root still registered in one of that owner's folders, including a
+  non-primary root, or through an available coordination binding for that
+  exact project. The reader pins the root and file descriptors without
+  following links and checks registration again before returning the bytes.
+  For coordination-only roots, the binding revision and coordinator identity
+  must agree across both reads. The complete snapshot must match the queued
+  size and SHA-256.
+  GIF originals use the existing channel attachment byte limit. The
+  maintained `gif` decoder verifies all frames and their LZW end codes, and
+  requires the file trailer before the route returns the original bytes.
+  Worker originals resolve the recorded tool origin to the owner's current
+  project Coordinator, then use the assignment's recorded execution task and
+  registered checkout. The route rechecks the binding, assignment version and
+  workspace registration after reading the file. The saved checkout path,
+  size and SHA-256 must still match, and a discarded workspace is unavailable.
+  A plain single-root tool attachment uses the retained owned conversation and
+  Turn. Its root must match the conversation's current project and the owner's
+  current project registration. Both are checked again after reading.
+  Global Router originals use their owner's Router-home binding. An older
+  assignment can obtain its task ID from the exact owned Attempt when its Turn,
+  recipient and accepted dispatch grant all match. Missing evidence returns
+  `attachment_worker_unknown`.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,
 credentials and permissions the owner must provision, puts files behind URLs

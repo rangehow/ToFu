@@ -128,6 +128,8 @@ pub struct PreparedHumanGuidance<'a> {
 
 /// Serializes a live tool event through the owning Session and acknowledges
 /// only events committed to the same stream as its tool intent.
+pub(super) const FILE_WRITE_PREPARED: &str = "project_file_write_prepared";
+
 pub type ToolEventPublisher = std::sync::Arc<
     dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>> + Send + Sync,
 >;
@@ -139,6 +141,15 @@ pub struct WorkingFactInput {
 }
 
 pub trait ToolPort: Send + Sync {
+    /// Plan Mode rejects provider tool output before tool announcement or entry.
+    fn planner_text_only(&self) -> bool {
+        false
+    }
+
+    fn attended_tool_limit(&self) -> Option<u64> {
+        None
+    }
+
     fn select_working_fact_input(&self, _tokens: u64, _cancel: &CancelToken) -> Option<WorkingFactInput> {
         None
     }
@@ -256,6 +267,15 @@ pub trait DurableStore: Send + Sync {
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError>;
     /// Steers committed for this attempt and not yet consumed, in order.
     fn take_steers(&self) -> Result<Vec<Value>, StoreError>;
+    /// Resolve a nonhuman report's full body from its same-conversation notice.
+    fn read_router_report_steer(
+        &self,
+        _witness: &tofu_contracts::router_report_notice::SteerWitness,
+        _command: &str,
+        _preview: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
     /// Persist delivery against the original block identities after a verified
     /// provider return. The host owns the existing steer projection writer.
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError>;

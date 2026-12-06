@@ -126,7 +126,7 @@ pub(crate) async fn handle(
     }
 }
 
-fn empty_model_routing_document(revision: i64) -> Value {
+pub(super) fn empty_model_routing_document(revision: i64) -> Value {
     let mut doc = Map::new();
     doc.insert(
         "contract_version".to_owned(),
@@ -426,7 +426,7 @@ pub(crate) fn provider_bundle(document: &Map<String, Value>, provider_id: &str) 
     }))
 }
 
-fn model_routing_boundary(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
+pub(super) fn model_routing_boundary(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
@@ -603,6 +603,18 @@ async fn handle_conversation_diagnostic(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if routes.store.bound_sqlite_owner().is_some_and(|owner| {
+        u64::try_from(owner_id).ok() != Some(owner) || !tenant_id_str(principal).is_empty()
+    }) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "SQLite conversation diagnostics require the configured owner in the default tenant",
+            path,
+            request_id,
+        );
+    }
 
     const ALLOWED_QUERY: [&str; 6] = [
         "kind",

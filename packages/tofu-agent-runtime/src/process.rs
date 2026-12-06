@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
@@ -33,12 +33,17 @@ pub struct CancelHandle {
     next_id: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     jsonrpc: Option<String>,
+    lifetime_cancelled: Arc<AtomicBool>,
+    one_shot: bool,
 }
 
 impl CancelHandle {
     /// Wake the active request and signal the turn loop to send its native
     /// interrupt/cancel. Safe to call from a control request on another thread.
     pub fn request_cancel(&self) {
+        if self.one_shot {
+            self.lifetime_cancelled.store(true, Ordering::SeqCst);
+        }
         let _ = self.cancel_tx.try_send(Incoming::Cancelled);
         self.approvals.cancel_all();
         let mut pending = self
@@ -60,24 +65,61 @@ impl CancelHandle {
     /// concurrent control operations such as `turn/steer` while `run_turn`
     /// owns the turn loop on another thread.
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        self.request_with_deadline(method, params, None)
+    }
+
+    fn request_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value, RuntimeError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(RuntimeError::unavailable("agent_cli_closed"));
         }
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (sender, receiver) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id, sender);
-        write_message(
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.lifetime_cancelled.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Cancelled);
+            }
+            pending.insert(id, sender);
+        }
+        let result = write_message(
             &self.stdin,
             self.jsonrpc.as_deref(),
             serde_json::json!({"id": id, "method": method, "params": params}),
-        )?;
-        match receiver.recv() {
-            Ok(value) => value,
-            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        )
+        .and_then(|()| match deadline {
+            Some(deadline) => {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(value) => value,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Err(RuntimeError::unavailable("agent_cli_request_timeout"))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(RuntimeError::unavailable("agent_cli_closed"))
+                    }
+                }
+            }
+            None => receiver
+                .recv()
+                .unwrap_or_else(|_| Err(RuntimeError::unavailable("agent_cli_closed"))),
+        });
+        if result.is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
         }
+        result
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
@@ -129,9 +171,11 @@ pub struct JsonLineProcess {
     streaming: Arc<Mutex<Option<u64>>>,
     next_id: Arc<AtomicU64>,
     cancel_requested: AtomicBool,
+    lifetime_cancelled: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     approvals: Arc<ApprovalBroker>,
     reader: Option<JoinHandle<()>>,
+    streaming_writer: Mutex<Option<JoinHandle<()>>>,
     jsonrpc: Option<String>,
 }
 
@@ -208,9 +252,11 @@ impl JsonLineProcess {
             streaming,
             next_id: Arc::new(AtomicU64::new(0)),
             cancel_requested: AtomicBool::new(false),
+            lifetime_cancelled: Arc::new(AtomicBool::new(false)),
             closed,
             approvals,
             reader: Some(reader),
+            streaming_writer: Mutex::new(None),
             jsonrpc: version,
         })
     }
@@ -241,11 +287,32 @@ impl JsonLineProcess {
             next_id: Arc::clone(&self.next_id),
             closed: Arc::clone(&self.closed),
             jsonrpc: self.jsonrpc.clone(),
+            lifetime_cancelled: Arc::clone(&self.lifetime_cancelled),
+            one_shot: false,
+        }
+    }
+
+    /// Cancel a fresh runtime for the rest of its lifetime, including pre-prompt requests.
+    pub(crate) fn lifetime_cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            one_shot: true,
+            ..self.cancel_handle()
         }
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
         self.cancel_handle().request(method, params)
+    }
+
+    /// Limit the response wait and discard any late reply to the expired request.
+    pub fn request_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, RuntimeError> {
+        self.cancel_handle()
+            .request_with_deadline(method, params, Some(deadline))
     }
 
     /// One request whose intermediate notifications are delivered to the
@@ -255,6 +322,16 @@ impl JsonLineProcess {
         &self,
         method: &str,
         params: Value,
+        on_message: &mut dyn FnMut(Incoming),
+    ) -> Result<Value, RuntimeError> {
+        self.request_streaming_with_deadline(method, params, None, on_message)
+    }
+
+    pub(crate) fn request_streaming_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
         on_message: &mut dyn FnMut(Incoming),
     ) -> Result<Value, RuntimeError> {
         if !self.running() {
@@ -274,11 +351,22 @@ impl JsonLineProcess {
             *streaming = Some(id);
         }
         let result = (|| {
-            self.write_message(serde_json::json!({
+            if self.lifetime_cancelled.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Cancelled);
+            }
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
+            }
+            let frame = serde_json::json!({
                 "id": id, "method": method, "params": params
-            }))?;
+            });
+            if let Some(deadline) = deadline {
+                self.start_bounded_stream_write(id, frame, deadline)?;
+            } else {
+                self.write_message(frame)?;
+            }
             loop {
-                match self.next_message()? {
+                match self.next_message_with_deadline(deadline)? {
                     Incoming::Response {
                         id: response_id,
                         result,
@@ -300,18 +388,88 @@ impl JsonLineProcess {
         result
     }
 
+    fn start_bounded_stream_write(
+        &self,
+        id: u64,
+        frame: Value,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        let mut slot = self
+            .streaming_writer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.as_ref().is_some_and(|writer| !writer.is_finished()) {
+            return Err(RuntimeError::unavailable("agent_cli_input_busy"));
+        }
+        if let Some(previous) = slot.take() {
+            let _ = previous.join();
+        }
+        // A CLI can stop reading without closing stdin. Keep the caller in
+        // the deadline/cancellation-aware receive loop even while stdin is full.
+        let stdin = Arc::clone(&self.stdin);
+        let closed = Arc::clone(&self.closed);
+        let cancelled = Arc::clone(&self.lifetime_cancelled);
+        let version = self.jsonrpc.clone();
+        let events = self.cancel_tx.clone();
+        let writer = std::thread::Builder::new()
+            .name("tofu-agent-runtime-writer".into())
+            .spawn(move || {
+                if closed.load(Ordering::SeqCst)
+                    || cancelled.load(Ordering::SeqCst)
+                    || Instant::now() >= deadline
+                {
+                    return;
+                }
+                if let Err(error) = write_message(&stdin, version.as_deref(), frame) {
+                    let _ = events.try_send(Incoming::Response {
+                        id,
+                        result: Err(error),
+                    });
+                }
+            })
+            .map_err(|_| RuntimeError::unavailable("agent_cli_writer_failed"))?;
+        *slot = Some(writer);
+        Ok(())
+    }
+
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
         self.cancel_handle().notify(method, params)
     }
 
     pub fn next_message(&self) -> Result<Incoming, RuntimeError> {
+        self.next_message_with_deadline(None)
+    }
+
+    fn next_message_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Incoming, RuntimeError> {
+        if self.lifetime_cancelled.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Cancelled);
+        }
         if self.closed.load(Ordering::SeqCst) {
             return Err(RuntimeError::unavailable("agent_cli_closed"));
         }
-        match self.messages.recv() {
-            Ok(Incoming::Closed) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        let received = match deadline {
+            Some(deadline) if deadline <= Instant::now() => {
+                return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
+            }
+            Some(deadline) => self
+                .messages
+                .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            None => self
+                .messages
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        match received {
+            Ok(Incoming::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RuntimeError::unavailable("agent_cli_closed"))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(RuntimeError::unavailable("agent_cli_request_timeout"))
+            }
             Ok(message) => Ok(message),
-            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
         }
     }
 
@@ -332,6 +490,14 @@ impl JsonLineProcess {
         self.approvals.cancel_all();
         if let Some(mut child) = self.child.take() {
             terminate_group(&mut child);
+        }
+        if let Some(writer) = self
+            .streaming_writer
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = writer.join();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -572,7 +738,49 @@ fn read_bounded_line(
     Ok(Some(line))
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminate_group(child: &mut Child) {
+    let pid = child.id();
+    // Keep the leader unreaped until the last group signal so the OS cannot
+    // recycle the process group identity while descendants still own the pipes.
+    if child_exited_without_reaping(pid)
+        .is_err_and(|error| error.raw_os_error() == Some(libc::ECHILD))
+    {
+        return;
+    }
+    // SAFETY: the caller exclusively owns the child and its unreaped PID.
+    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
+        match child_exited_without_reaping(pid) {
+            Ok(true) => break,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
+            _ => std::thread::sleep(TERMINATE_POLL),
+        }
+    }
+    // SAFETY: the leader's PID is still reserved by the owned Child.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: waitid writes into initialized storage and WNOWAIT retains the exit record.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.si_signo != 0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn terminate_group(child: &mut Child) {
     let pid = child.id() as i32;
     unsafe {

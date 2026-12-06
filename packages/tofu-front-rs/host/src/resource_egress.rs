@@ -164,9 +164,7 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             send_web_stream(stream, routes.open_shared_public_page(owner, &page)).await;
         }
         Request::HttpService(id) => {
-            send_web_stream(stream, async {
-                routes.open_shared_http_service(owner, &id).await.map(PublicWebRead::from)
-            }).await;
+            send_web_stream(stream, routes.open_shared_http_service(owner, &id)).await;
         }
         Request::CommandTcp(ids) => {
             command_tcp::serve(stream, owner, routes, command_tcp::Bindings::LegacyTcp(ids)).await;
@@ -293,9 +291,9 @@ async fn send_resource_read(
 }
 
 
-async fn send_web_stream(
+async fn send_web_stream<R: serde::Serialize>(
     stream: tokio::net::UnixStream,
-    open: impl std::future::Future<Output = io::Result<PublicWebRead<crate::BoxBody>>>,
+    open: impl std::future::Future<Output = io::Result<PublicWebRead<crate::BoxBody, R>>>,
 ) {
     let (mut incoming, mut outgoing) = stream.into_split();
     let send = async {

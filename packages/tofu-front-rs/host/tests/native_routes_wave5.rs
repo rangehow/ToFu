@@ -150,6 +150,40 @@ impl ApiStoragePort for Wave5MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
+            "conversation.turn_usage"
+                if payload["conv_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("fixture-subscription-usage-")) =>
+            {
+                Ok(json!({
+                    "turns": [{"apiRounds": [{
+                        "providerId": "oauth_codex",
+                        "subscriptionProvider": "codex",
+                        "usageReceiptId": "fixture-shared-receipt",
+                        "usage": {"input_tokens": 10, "output_tokens": 7},
+                        "cost": {"costUsd": 0.125},
+                        "requestTimestampMs": 1000,
+                    }]}],
+                }))
+            }
+            "conversation.turn_usage" if payload["conv_id"] == "fixture-account-usage" => {
+                Ok(json!({"turns":[{"apiRounds":[
+                    {
+                        "providerId":"oauth_codex",
+                        "subscriptionProvider":"codex",
+                        "accountId":"oa_fixture",
+                        "usageReceiptId":"fixture-account-present",
+                        "usage":{"input_tokens":10,"output_tokens":6}
+                    },
+                    {
+                        "providerId":"oauth_codex",
+                        "subscriptionProvider":"codex",
+                        "accountId":"oa_removed",
+                        "usageReceiptId":"fixture-account-removed",
+                        "usage":{"input_tokens":3,"output_tokens":1}
+                    }
+                ]}]}))
+            }
             "conversation.turn_usage" => Ok(json!({"turns": []})),
             "conversation.list" => {
                 let guard = self.conversations.lock().unwrap();
@@ -1040,6 +1074,13 @@ impl MockValidator {
                 tenant_id: None,
             },
         );
+        let mut other_admin = tokens["tofu_admin_root"].clone();
+        other_admin.owner_user_id = Some(2);
+        other_admin.account_user_id = "usr_2".to_owned();
+        tokens.insert("tofu_admin_other".to_owned(), other_admin);
+        let mut tenant_admin = tokens["tofu_admin_root"].clone();
+        tenant_admin.tenant_id = Some("tenant_fixture".to_owned());
+        tokens.insert("tofu_admin_tenant".to_owned(), tenant_admin);
         Arc::new(Self { tokens })
     }
 }
@@ -1067,6 +1108,21 @@ impl Drop for TestServer {
 }
 
 async fn start_wave5_server(store: Arc<Wave5MockStore>) -> (TestServer, PathBuf, PathBuf) {
+    start_wave5_server_in_mode(store, AuthMode::Private).await
+}
+
+async fn start_wave5_server_in_mode(
+    store: Arc<Wave5MockStore>,
+    mode: AuthMode,
+) -> (TestServer, PathBuf, PathBuf) {
+    start_wave5_server_with_execution(store, mode, None).await
+}
+
+async fn start_wave5_server_with_execution(
+    store: Arc<Wave5MockStore>,
+    mode: AuthMode,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&upstream_hits);
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1093,20 +1149,23 @@ async fn start_wave5_server(store: Arc<Wave5MockStore>) -> (TestServer, PathBuf,
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&uploads_dir).unwrap();
 
-    let mode_provider = Arc::new(|| AuthModeState {
-        mode: AuthMode::Private,
+    let mode_provider = Arc::new(move || AuthModeState {
+        mode,
         since: 0.0,
         set_by: "env".to_owned(),
         source: "env",
     });
     let auth_gate = Arc::new(AuthGate::with_policy(
         MockValidator::standard(),
-        AuthMode::Private,
+        mode,
         false,
     ));
-    let routes = NativeRoutes::with_store(store)
+    let mut routes = NativeRoutes::with_store(store)
         .with_auth_mode_provider(mode_provider)
         .with_data_dir(&data_dir);
+    if let Some(execution) = execution {
+        routes = routes.with_task_execution(execution);
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1218,6 +1277,456 @@ async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
 const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
 const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
 const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
+
+#[tokio::test]
+async fn codex_device_login_publishes_only_the_owned_private_credential() {
+    use tofu_front_host::routes::execution::{CodexDeviceRequest, CodexRefreshFuture, TaskExecutionPort};
+
+    const TOKEN: &str =
+        "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
+    #[derive(Default)]
+    struct Provider(AtomicUsize, tokio::sync::Notify);
+    impl TaskExecutionPort for Provider {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            unreachable!("unexpected task request during device sign-in")
+        }
+
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            unreachable!("unexpected task cancellation during device sign-in")
+        }
+
+        fn codex_device_request(&self, owner: i64, request: CodexDeviceRequest) -> CodexRefreshFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let payload = match request {
+                    CodexDeviceRequest::Start => json!({
+                        "user_code":"device-code","device_auth_id":"private-device-id","interval":1,
+                    }),
+                    CodexDeviceRequest::Poll { device_auth_id, user_code } => {
+                        assert_eq!(device_auth_id, "private-device-id");
+                        assert_eq!(user_code, "device-code");
+                        self.1.notified().await;
+                        json!({"authorization_code":"fixture-code","code_verifier":"fixture-verifier"})
+                    }
+                    CodexDeviceRequest::Exchange { form } => {
+                        let fields = url::form_urlencoded::parse(&form).collect::<HashMap<_, _>>();
+                        assert_eq!(fields["redirect_uri"], "https://auth.openai.com/deviceauth/callback");
+                        assert_eq!(fields["grant_type"], "authorization_code");
+                        assert_eq!(fields["code"], "fixture-code");
+                        assert_eq!(fields["code_verifier"], "fixture-verifier");
+                        json!({"access_token":TOKEN,"id_token":TOKEN,"refresh_token":"fixture-refresh","expires_in":3600})
+                    }
+                };
+                Ok((http::StatusCode::OK, payload))
+            })
+        }
+    }
+    let provider = Arc::new(Provider::default());
+    let (server, data, _) = start_wave5_server_with_execution(
+        Wave5MockStore::new(), AuthMode::Open, Some(provider.clone()),
+    ).await;
+    let post_headers = [("Content-Type", "application/json"), ("Sec-Fetch-Site", "same-origin")];
+    let browser = [("Sec-Fetch-Site", "same-origin")];
+    let post_path = "/api/v4/oauth/device-login";
+    let read_path = "/api/v4/oauth/device-login?provider=codex";
+    let body = br#"{"provider":"codex"}"#;
+    let foreign = send_body(server.addr, "POST", post_path, &[post_headers[0], post_headers[1], AUTH2], body).await;
+    assert_eq!(foreign.status, 403);
+    let tenant = send_body(server.addr, "POST", post_path, &[
+        post_headers[0], post_headers[1], ("Authorization", "Bearer tofu_admin_tenant"),
+    ], body).await;
+    assert_eq!(tenant.status, 403);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    let started = send_body(server.addr, "POST", post_path, &post_headers, body).await;
+    assert_eq!(started.status, 200, "{}", started.text());
+    assert_eq!(started.json()["data"]["user_code"], "device-code");
+    assert_eq!(started.headers["cache-control"], "no-store");
+    assert!(!started.text().contains("private-device-id"));
+    let foreign = send_body(server.addr, "GET", read_path, &[browser[0], AUTH2], &[]).await;
+    assert_eq!(foreign.json()["data"]["status"], "idle");
+    let waiting = send_body(server.addr, "GET", read_path, &browser, &[]).await;
+    assert_eq!(waiting.json()["data"]["status"], "waiting_callback");
+    assert!(!waiting.text().contains("private-device-id"));
+    assert_eq!(waiting.headers["cache-control"], "no-store");
+    provider.1.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let status = send_body(server.addr, "GET", read_path, &browser, &[]).await;
+            if status.json()["data"]["status"] == "success" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("Codex device confirmation");
+    let path = data.join("config/oauth/codex.json");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["owner_user_id"], 1);
+    assert_eq!(stored["account_id"], "acct-test");
+    assert_eq!(stored["access_token"], TOKEN);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+    let status = send_body(server.addr, "GET", "/api/v4/oauth/status?provider=codex", &browser, &[]).await;
+    assert_eq!(status.json()["data"]["authenticated"], true);
+    assert!(!status.text().contains(TOKEN));
+    let logout = send_body(server.addr, "POST", "/api/oauth/logout", &post_headers, body).await;
+    assert_eq!(logout.status, 200, "{}", logout.text());
+    assert!(!path.exists());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oauth_status_projects_only_a_verified_owned_codex_record() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const ACCESS_TOKEN: &str =
+        "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _) = start_wave5_server(Arc::clone(&store)).await;
+    let oauth_dir = data_dir.join("config").join("oauth");
+    std::fs::create_dir_all(&oauth_dir).unwrap();
+    let token_file = oauth_dir.join("codex.json");
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut record = json!({
+        "account_id": "acct-test",
+        "email": "personal@example.invalid",
+        "access_token": ACCESS_TOKEN,
+        "expire": now + 1800,
+    });
+    file.write_all(record.to_string().as_bytes()).unwrap();
+    drop(file);
+    let path = "/api/v4/oauth/status?provider=codex";
+    let active = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(active.status, 200, "{}", active.text());
+    assert_eq!(active.json()["data"]["authenticated"], true);
+    assert_eq!(active.json()["data"]["logged_in"], true);
+    assert_eq!(active.json()["data"]["provider_ready"], false);
+    assert_eq!(active.json()["data"]["email"], "personal@example.invalid");
+    assert_eq!(
+        active.json()["data"]["expires_at"].as_f64(),
+        Some((now + 1800) as f64)
+    );
+    assert!(!active.text().contains(ACCESS_TOKEN));
+    let all = send(server.addr, "GET", "/api/v4/oauth/status", &[ADMIN]).await;
+    assert_eq!(all.json()["data"]["codex"], active.json()["data"]);
+
+    let cache_dir = data_dir.join("runtime-catalog-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join("antigravity_u1.json"),
+        json!({
+            "subscription": "antigravity",
+            "models": [
+                {"id": "fixture-model", "name": "Fixture model"},
+                {"id": "fixture-model", "name": "Duplicate"},
+                {"id": ""},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let directory_path = "/api/v4/oauth/subscriptions";
+    let codex_subscription = |directory: &Value| {
+        let codex = directory["data"]["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["provider"] == "codex")
+            .unwrap();
+        (
+            codex["connected"].as_bool().unwrap(),
+            codex["account_count"].as_u64().unwrap(),
+            codex["ready_account_count"].as_u64().unwrap(),
+        )
+    };
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await;
+    assert_eq!(directory.status, 200, "{}", directory.text());
+    assert_eq!(codex_subscription(&directory.json()), (true, 1, 1));
+    assert!(!directory.text().contains(ACCESS_TOKEN));
+    let cached_models = |directory: &Value| {
+        directory["data"]["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["provider"] == "antigravity")
+            .unwrap()["model_count"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(cached_models(&directory.json()), 0);
+    let inventory_path = "/api/v4/oauth/accounts?provider=codex";
+    let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
+    assert_eq!(inventory.status, 200, "{}", inventory.text());
+    assert_eq!(inventory.json()["data"]["accounts"], json!([]));
+    assert_eq!(inventory.json()["data"]["usage"]["source"], "local_record");
+
+    record["expire"] = json!(now - 1);
+    std::fs::write(&token_file, record.to_string()).unwrap();
+    let expired = send(server.addr, "GET", path, &[ADMIN]).await.json();
+    assert_eq!(expired["data"]["authenticated"], false);
+    assert_eq!(expired["data"]["access_token_expired"], true);
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    assert_eq!(codex_subscription(&directory), (true, 1, 0));
+
+    record["expire"] = json!(now + 1800);
+    record["owner_user_id"] = json!(2);
+    std::fs::write(&token_file, record.to_string()).unwrap();
+    let foreign = send(server.addr, "GET", path, &[ADMIN]).await.json();
+    assert_eq!(foreign["data"]["authenticated"], false);
+    assert!(foreign["data"]["email"].is_null());
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    assert_eq!(codex_subscription(&directory), (false, 0, 0));
+
+    record["owner_user_id"] = json!(1);
+    record["account_id"] = json!("wrong-account");
+    std::fs::write(&token_file, record.to_string()).unwrap();
+    let unproved = send(server.addr, "GET", path, &[ADMIN]).await.json();
+    assert_eq!(unproved["data"]["authenticated"], false);
+    assert!(unproved["data"]["email"].is_null());
+
+    let owned_account = json!({
+        "provider": "codex",
+        "method": "oauth",
+        "account_id": "oa_fixture",
+        "is_default": true,
+        "expires_at": now + 1800,
+        "secret_reference": "fixture-private-reference",
+    });
+    let cli_account = json!({
+        "provider": "antigravity",
+        "method": "local_cli",
+        "account_id": "oa_cli_fixture",
+        "is_default": true,
+        "expires_at": now + 1800,
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({
+            "revision": 9,
+            "document": {"subscription_accounts": [owned_account, cli_account]},
+        }),
+    );
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    assert_eq!(directory["data"]["revision"], 9);
+    assert_eq!(codex_subscription(&directory), (true, 1, 1));
+    assert_eq!(cached_models(&directory), 1);
+    let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
+    assert_eq!(inventory.status, 200, "{}", inventory.text());
+    let data = &inventory.json()["data"];
+    assert_eq!(data["revision"], 9);
+    assert_eq!(data["default_account_id"], "oa_fixture");
+    assert_eq!(data["accounts"][0]["status"], "authorized");
+    assert_eq!(data["usage"]["accounts"]["oa_fixture"]["requests"], 0);
+    assert!(!inventory.text().contains("fixture-private-reference"));
+    store.conversations.lock().unwrap().insert(
+        (1, "fixture-account-usage".to_owned()),
+        json!({"id": "fixture-account-usage", "updated_at": now}),
+    );
+    let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
+    assert_eq!(inventory.status, 200, "{}", inventory.text());
+    assert_eq!(inventory.json()["data"]["accounts"][0]["account_id"], "oa_fixture");
+    let data = inventory.json();
+    let usage = &data["data"]["usage"];
+    assert_eq!(usage["conversationsScanned"], 1);
+    assert_eq!(usage["accounts"]["oa_fixture"]["requests"], 1);
+    assert_eq!(usage["accounts"]["oa_fixture"]["tokens"], 16);
+    assert_eq!(usage["unknown"]["requests"], 1);
+    assert_eq!(usage["unknown"]["tokens"], 4);
+    assert!(usage["accounts"].get("oa_removed").is_none());
+    let tenant = send(
+        server.addr,
+        "GET",
+        inventory_path,
+        &[("Authorization", "Bearer tofu_admin_tenant")],
+    )
+    .await
+    .json();
+    assert_eq!(tenant["data"]["usage"]["status"], "unavailable");
+    assert!(tenant["data"]["usage"]["accounts"].is_null());
+    store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]
+        ["subscription_accounts"][0]["expires_at"] = json!(now - 1);
+    let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await.json();
+    assert_eq!(expired_inventory["data"]["accounts"][0]["status"], "needs_reauth");
+    let foreign_directory = send(
+        server.addr,
+        "GET",
+        directory_path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await
+    .json();
+    assert_eq!(codex_subscription(&foreign_directory), (false, 0, 0));
+    assert_eq!(cached_models(&foreign_directory), 0);
+    let foreign_inventory = send(
+        server.addr,
+        "GET",
+        inventory_path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await
+    .json();
+    assert_eq!(foreign_inventory["data"]["accounts"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oauth_plan_quotas_name_missing_readings_for_owned_accounts() {
+    let store = Wave5MockStore::new();
+    store.model_routing.lock().unwrap().insert(1, json!({
+        "revision":1,
+        "document":{
+            "provider_accesses":[
+                {"provider_id":"bailian_token_plan","provider_access_id":"token-plan"},
+                {"provider_id":"opencode_go","provider_access_id":"go-plan"}
+            ],
+            "credentials":[
+                {"provider_access_id":"token-plan","credential_id":"fixture-token","enabled":true},
+                {"provider_access_id":"go-plan","credential_id":"fixture-go","enabled":true}
+            ]
+        }
+    }));
+    let (server, _, _) = start_wave5_server(Arc::clone(&store)).await;
+    let path = "/api/v4/oauth/usage/quotas";
+    let answer = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let reply = answer.json();
+    let quotas = &reply["data"]["planQuotas"];
+    let bailian = &quotas["bailian_token_plan"];
+    assert_eq!(bailian["status"], "unavailable");
+    assert_eq!(bailian["reason"], "account_credential_required");
+    let id = tofu_oauth::accounts::account_id_for_credential("bailian_token_plan", "fixture-token");
+    assert_eq!(bailian["accounts"][id]["reason"], bailian["reason"]);
+    let go = &quotas["opencode_go"];
+    assert_eq!(go["status"], "unavailable");
+    assert_eq!(go["reason"], "credential_unavailable");
+    let foreign = send(
+        server.addr,
+        "GET",
+        path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await;
+    assert_eq!(foreign.status, 200, "{}", foreign.text());
+    assert_eq!(foreign.json()["data"]["planQuotas"], json!({}));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oauth_usage_deduplicates_owned_native_conversation_receipts() {
+    let store = Wave5MockStore::new();
+    {
+        let mut conversations = store.conversations.lock().unwrap();
+        for id in [
+            "fixture-subscription-usage-first",
+            "fixture-subscription-usage-second",
+        ] {
+            conversations.insert((1, id.to_owned()), json!({"id": id, "updated_at": 1000}));
+        }
+    }
+    let (server, data_dir, _) = start_wave5_server(Arc::clone(&store)).await;
+    let oauth = data_dir.join("config").join("oauth");
+    std::fs::create_dir_all(&oauth).unwrap();
+    std::fs::write(
+        oauth.join("codex.json"),
+        br#"{"access_token":"fixture-opaque"}"#,
+    )
+    .unwrap();
+    let path = "/api/v4/oauth/usage";
+    let reply = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    let data = &body["data"];
+    assert_eq!(data["conversationsScanned"], 2);
+    assert_eq!(data["providers"]["codex"]["requests"], 1);
+    assert_eq!(data["providers"]["codex"]["tokens"], 17);
+    assert_eq!(data["providers"]["codex"]["costUsd"], 0.125);
+    assert_eq!(data["source"], "local_record");
+    assert!(!reply.text().contains("fixture-opaque"));
+
+    let foreign = send(
+        server.addr,
+        "GET",
+        path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await;
+    assert_eq!(foreign.status, 200, "{}", foreign.text());
+    assert_eq!(foreign.json()["data"]["conversationsScanned"], 0);
+    assert_eq!(foreign.json()["data"]["providers"], json!({}));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oauth_host_configuration_does_not_change_other_admins_directory_reads() {
+    for (mode, auth) in [
+        (AuthMode::Private, ("Authorization", "Bearer tofu_admin_other")),
+        (AuthMode::Private, ("Authorization", "Bearer tofu_admin_tenant")),
+        (AuthMode::MultiUser, ADMIN),
+    ] {
+        let (server, data_dir, _) = start_wave5_server_in_mode(Wave5MockStore::new(), mode).await;
+        let oauth_dir = data_dir.join("config").join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        let fixture = br#"{"access_token":"fixture-token","email":"personal@example.invalid"}"#;
+        std::fs::write(oauth_dir.join("codex.json"), fixture).unwrap();
+        std::fs::write(data_dir.join("oauth_tokens.json"), fixture).unwrap();
+        for (path, field) in [
+            ("/api/v4/oauth/subscriptions", "subscriptions"),
+            ("/api/v4/oauth/accounts?provider=codex", "accounts"),
+            ("/api/v4/oauth/usage", "providers"),
+        ] {
+            let reply = send(server.addr, "GET", path, &[auth]).await;
+            assert_eq!(reply.status, 200, "{mode:?} {path}: {}", reply.text());
+            if field == "providers" && auth.1 == "Bearer tofu_admin_tenant" {
+                assert_eq!(
+                    reply.json()["data"],
+                    json!({"source":"local_record","status":"unavailable"})
+                );
+                continue;
+            }
+            assert!(
+                reply.json()["data"].get(field).is_some(),
+                "{mode:?} {path}: {}",
+                reply.text()
+            );
+            if field == "subscriptions" {
+                let directory = reply.json();
+                let codex = directory["data"][field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["provider"] == "codex")
+                    .unwrap();
+                assert_eq!(codex["connected"], false);
+            }
+        }
+        let status = send(server.addr, "GET", "/api/v4/oauth/status?provider=codex", &[auth]).await;
+        assert_eq!(status.status, 200, "{mode:?}: {}", status.text());
+        assert_eq!(status.json()["data"]["authenticated"], false);
+        assert!(status.json()["data"]["email"].is_null());
+        let reset = send_body(
+            server.addr,
+            "POST",
+            "/api/v4/oauth/reset-offer/consume",
+            &[auth, JSON_CT],
+            br#"{}"#,
+        )
+        .await;
+        assert_eq!(reset.status, 401, "{mode:?}: {}", reset.text());
+        assert_eq!(reset.json()["error"], "not_authenticated");
+        assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    }
+}
 const LIMITED: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
 const JSON_CT: (&str, &str) = ("Content-Type", "application/json");
 
@@ -2791,9 +3300,8 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
         (1, "conv_w5".to_owned(), "turn_a".to_owned(), 0),
         json!({"base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}),
     );
-    store.seed_record(
-        "task_results",
-        "task_flow_1",
+    store.task_results.lock().unwrap().insert(
+        (1, "task_flow_1".to_owned()),
         json!({
             "user_id": 1,
             "metadata": {
@@ -2801,7 +3309,6 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
                 "flowTrace": [{"step": "search", "ms": 42}],
             },
         }),
-        1,
     );
 
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;

@@ -1254,15 +1254,15 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
     let mut ctx_cfg = ContextBudgetConfig::new(conv_id, 1800, 200);
     ctx_cfg.max_inline_tool_chars = 3000;
 
+    let opening = "Keep the original reports for the audit.";
     let initial_messages = vec![
         Message::text(Role::System, "System prompt."),
-        Message::text(
-            Role::User,
-            format!("Older context: {}", "word ".repeat(350)),
-        ),
+        Message::text(Role::User, opening),
+        // Pressure comes from foldable reply history. The original owner
+        // request must still fit after L1 offloading and L2 adoption.
         Message::text(
             Role::Assistant,
-            format!("Older reply: {}", "fact ".repeat(350)),
+            format!("Older reply: {}", "fact ".repeat(690)),
         ),
         Message::text(Role::User, "Read big.txt now."),
     ];
@@ -1303,7 +1303,19 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
 
     assert_eq!(outcome.kind, TerminalKind::Done);
     assert!(outcome.terminal_committed);
-    assert_eq!(outcome.content, "Compacted and done.");
+    assert_eq!(
+        outcome.content,
+        "Compacted and done.",
+        "finish={:?}, provider requests={}",
+        outcome.finish_reason,
+        provider.seen_requests.lock().unwrap().len(),
+    );
+    let seen = provider.seen_requests.lock().unwrap();
+    assert_eq!(seen.iter().map(|request| request.allow_tools).collect::<Vec<_>>(), [true, false, true]);
+    assert!(seen[2].messages.iter().any(|message| {
+        message.content.contains("<retained_user_messages>") && message.content.contains(opening)
+    }));
+    drop(seen);
 
     // Verify `tool_compacted` was emitted and the full artifact is retrievable via `read_artifact`!
     let compacted_ev = outcome

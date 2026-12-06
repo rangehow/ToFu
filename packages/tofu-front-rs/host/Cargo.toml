@@ -50,12 +50,13 @@ tofu-channels-router = { path = "../../tofu-channels-router" }
 tofu-llm = { path = "../../tofu-llm" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-oauth = { path = "../../tofu-oauth" }
+tofu-agent-runtime = { path = "../../tofu-agent-runtime" }
 tofu-mcp-and-tooling = { path = "../../tofu-mcp-and-tooling" }
 tofu-core-lib = { path = "../../tofu-core-lib" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tempfile = "3"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "system"] }
 tofu-tasks-handlers = { path = "../../tofu-tasks-handlers" }
 tofu-memory = { path = "../../tofu-memory" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal", "process"] }

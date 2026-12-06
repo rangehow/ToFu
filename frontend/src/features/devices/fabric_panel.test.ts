@@ -322,6 +322,92 @@ it('finds reviewed network assets by address or provider and sends the logical a
   expect(ask.mock.calls.at(-1)?.[0].address).toBe('https://later.example/');
 });
 
+it('prepares an exact page or whole-site review from a pasted address only after an explicit choice', () => {
+  const center = sampleFabric().resource_center!;
+  const state = { query: '', expanded: new Set<string>() };
+  const review = vi.fn();
+  const ask = vi.fn();
+  const catalog = renderResourceCatalog(center, state, ask, review);
+  const input = catalog.querySelector<HTMLInputElement>('input[type=search]')!;
+  const search = (value: string) => {
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    return [...catalog.querySelectorAll<HTMLButtonElement>('.resource-catalog__web-review button')];
+  };
+  const [page, site] = search(' https://EU.example.test:443/Docs/start ');
+  expect(review).not.toHaveBeenCalled();
+  page!.click();
+  site!.click();
+  expect(review.mock.calls.map(([request]) => request)).toEqual([
+    { operation: 'share_public_page', endpoint: 'https://eu.example.test/Docs/start',
+      paired_nodes: true, follow_delegated_providers: true },
+    { operation: 'share_public_site', endpoint: 'https://eu.example.test/',
+      paired_nodes: true, follow_delegated_providers: true },
+  ]);
+  expect(search('https://eu.example.test')).toHaveLength(1);
+  for (const input of ['look up https://eu.example.test', 'https://user@eu.example.test/path',
+    'https://eu.example.test/?token=x', 'https://eu.example.test/#section', 'file:///etc/hosts']) {
+    expect(search(input)).toHaveLength(0);
+  }
+  expect(review).toHaveBeenCalledTimes(2);
+  expect(ask).not.toHaveBeenCalled();
+  expect(renderResourceCatalog(center, { ...state, query: 'https://eu.example.test' }, ask)
+    .querySelector('.resource-catalog__web-review')).toBeNull();
+});
+
+it('finds a covering site share and opens the exact searched page in chat', () => {
+  const center = sampleFabric().resource_center!;
+  center.network_resources = [{
+    id: 'public-site:https://docs.example.test/', name: 'Documentation', address: 'https://docs.example.test/',
+    kind: 'public_site', access: ['home_web_read', 'paired_web_read'], follows_delegation: true,
+  }];
+  const review = vi.fn();
+  const ask = vi.fn();
+  const check = vi.fn();
+  const path = 'https://docs.example.test/Guide/GettingStarted';
+  const catalog = renderResourceCatalog(center, { query: path, expanded: new Set() }, ask, review, undefined, check);
+  expect(catalog.querySelector('summary')?.textContent).toContain('Documentation');
+  expect(catalog.querySelector('.resource-catalog__web-review')).toBeNull();
+  catalog.querySelector<HTMLButtonElement>('button')!.click();
+  expect(ask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ address: path }));
+  const button = catalog.querySelector<HTMLButtonElement>('[data-focus-key^="check-resource-route:"]')!;
+  button.click();
+  expect(check).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ address: path }), button.dataset.focusKey);
+  expect(review).not.toHaveBeenCalled();
+});
+
+it('reviews the stored audience and revocation scope for a page and its covering site', () => {
+  const center = sampleFabric().resource_center!;
+  const site = 'https://docs.example.test/';
+  const page = site + 'Guide/GettingStarted';
+  center.network_resources = [
+    { id: 'site', name: 'Documentation', address: site, kind: 'public_site',
+      access: ['home_web_read'], follows_delegation: true },
+    { id: 'page', name: 'Getting Started', address: page, kind: 'public_page',
+      access: ['home_web_read', 'paired_web_read'], follows_delegation: false },
+  ];
+  const review = vi.fn();
+  const ask = vi.fn();
+  const state = { query: page, expanded: new Set<string>() };
+  const catalog = renderResourceCatalog(center, state, ask, review);
+  const action = (key: string) => catalog.querySelector<HTMLButtonElement>(`[data-focus-key="review-resource:${key}"]`)!;
+  expect(catalog.querySelector('.resource-catalog__web-review')).toBeNull();
+  expect(review).not.toHaveBeenCalled();
+  action('audience:network/public_site/site').click();
+  action('audience:network/public_page/page').click();
+  action('revoke:network/public_site/site').click();
+  action('revoke:network/public_page/page').click();
+  expect(review.mock.calls.map(([request]) => request)).toEqual([
+    { operation: 'set_public_web_audience', endpoint: site, scope: 'site', paired_nodes: true },
+    { operation: 'set_public_web_audience', endpoint: page, scope: 'page', paired_nodes: false },
+    { operation: 'revoke_public_site', endpoint: site },
+    { operation: 'revoke_public_page', endpoint: page },
+  ]);
+  expect(ask).not.toHaveBeenCalled();
+  expect(renderResourceCatalog(center, state, ask)
+    .querySelector('[data-focus-key^="review-resource:"]')).toBeNull();
+});
+
 it('opens discovery requests and existing workspace bindings in the same catalog', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => en })));
   try { await setLanguage('en'); } finally { vi.unstubAllGlobals(); }

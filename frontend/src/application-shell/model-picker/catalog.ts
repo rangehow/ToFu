@@ -21,7 +21,7 @@ export function projectExternalRuntimeCatalog(
       rows.push({
         model_id, display_name: m.name?.trim() || model_id,
         provider_id: `local_cli:${e.subscription}`, provider_name, brand,
-        external_runtime, capabilities: ['text', 'thinking'],
+        external_runtime, availability: e.availability, capabilities: ['text', 'thinking'],
       });
     }
   }

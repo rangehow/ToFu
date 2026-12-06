@@ -551,6 +551,40 @@ carries the value.
 
 Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_attended_and_continuation_turns`.
 
+## Daily Optimizer proposal history
+
+Settings reads saved proposals through `GET /api/v4/optimizer/proposals` and
+`GET /api/v4/optimizer/proposals/{id}` on SQLite and TofuDB. The list keeps the
+status filter and limit. Details include the latest saved action receipt, when
+present, with the recorded metrics. Reads use the signed owner and the selected
+storage tenant. SQLite binds them to its configured owner in the default tenant.
+
+GET `/api/v4/optimizer/evidence` reads the administrator's retained evidence
+from the selected Rust storage authority. Scheduler patterns use lifetime
+counters. Cost is the latest dated daily snapshot, and action history uses
+the most recent receipts available to the proposer. The response identifies
+which rolling-window signals have no native collection binding. Scheduler
+commands and saved action payloads stay outside the evidence response.
+
+`POST /api/v4/optimizer/run-now` requires an administrator and validates the
+requested window and dry-run mode. It returns `optimizer_execution_unavailable`
+until the Rust runtime can collect the evidence, run the proposer and record
+the action outcomes.
+Approval can replay a saved application with its matching, unreverted action
+receipt. An applied status with missing or reverted evidence yields
+`optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
+`optimizer_action_unavailable` until the native configuration executor can
+prove who owns the change and record its effect. Existing receipts do not bind
+the host config revision or establish whether the domain came from the user or
+from the Optimizer. The config-file lock and the database transaction
+protect different writes. A native action owner needs durable intent and
+recovery that tie the exact config delta to its receipt and proposal outcome.
+It also needs a resident search consumer for that committed delta. The
+Optimizer’s Rust evidence, proposal and summary helpers are pure functions.
+The native run still needs owner-scoped evidence collection, a metered
+proposer call and recovery for expired actions that the old runner handled
+before proposing new work, including in dry-run mode.
+
 ## Claude effort and prompt cache
 
 Anthropic's [effort](https://platform.claude.com/docs/en/build-with-claude/effort) and [thinking/cache](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-and-prompt-caching) contracts render resolved effort/thinking configuration into the prompt: changing effort changes the prefix, not necessarily deleting an entry. Message breakpoints miss; tool/system breakpoints may also miss. Omitted versus explicit default high is not an effort change. Keep effort stable when cache reuse matters.

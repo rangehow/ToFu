@@ -25,12 +25,12 @@ pub fn schema() -> Value {
             "workspace_candidates":WorkspaceCandidates::schema("With execute, find a runnable workspace. Omit workspace, workspace_id and path."),
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},
-            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to tofu://service addresses or public HTTP(S) URLs. For each execution.service_reviews item, use its review_request with resource_change to open the owner review."},
+            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to tofu://service addresses or public HTTP(S) URLs. Use each service review's review_request with resource_change. For offer_choices, ask which endpoint to review. For review_choices, ask whether to share the requested pages or the entire site with paired nodes."},
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
             "service_id":{"type":"string","description":"Optional registered dependency service."},
             "network":{
-                "description":"Find an approved shared route by public HTTP(S) URL or tofu://service address. Add workspace to check its current node instead of Home. If network.review_request is returned, use it with resource_change to open the owner review. Queries do not connect to the target.",
+                "description":"Find an approved shared route by public HTTP(S) URL or tofu://service address. Add workspace to check its current node instead of Home. Use network.review_request with resource_change when present. For network.offer_choices, let the user choose an endpoint before using that option's review_request. Queries do not connect to the target.",
                 "anyOf":[
                     {"type":"string"},
                     {"type":"object","description":"Look up an exact target from registered network observations.","properties":{
@@ -118,6 +118,11 @@ impl AdviceRequest {
     pub fn parse(input: &Value) -> Result<Self> {
         serde_json::from_value(input.clone())
             .map_err(|_| FabricError::invalid("Invalid resource placement requirements."))
+    }
+
+    pub fn has_shared_network_requirements(&self) -> bool {
+        matches!(self.network, Some(Network::Address(_)))
+            || self.services.as_ref().and_then(Value::as_object).is_some_and(|services| !services.is_empty())
     }
 
     pub fn take_workspace_alternatives(

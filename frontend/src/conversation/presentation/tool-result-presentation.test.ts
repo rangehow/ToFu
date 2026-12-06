@@ -1,5 +1,7 @@
 /** Edit failures expose retained evidence without guessing that a patch ran. */
 import { describe, expect, it, vi } from 'vitest';
+import { handleToolCardClick, mountToolResourceOfferFields } from '../ui/tool-cards';
+import { parseToolResourceReviewRequest } from './resource-review';
 import { createToolResultPresentation } from './tool-result-presentation';
 
 const { JSDOM } = await vi.importActual<{
@@ -122,13 +124,85 @@ it('opens a page review only for an exact shared-route authorization requirement
   }
 });
 
-it('shows each distinct workspace and service review from one preflight', () => {
+it('offers an audience change for an existing exact page without accepting a wider scope', () => {
+  const endpoint = 'https://example.com/assets/install';
+  const request = { operation: 'set_public_web_audience', endpoint, scope: 'page', paired_nodes: true };
+  const network = { state: 'approval_required', reason: 'paired_audience_missing', target: endpoint,
+    consumer: 'gpu-01', review_request: request };
+  const render = (network: unknown) => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence: 'authorized_resource_placement', network }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(render(network), document => {
+    expect(parseToolResourceReviewRequest(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || undefined))
+      .toEqual(request);
+  });
+  for (const invalid of [
+    { ...network, review_request: { ...request, scope: 'site' } },
+    { ...network, review_request: { ...request, paired_nodes: false } },
+    { ...network, reason: 'share_missing' },
+    { ...network, consumer: 'home' },
+    { ...network, target: 'https://example.com/other' },
+  ]) {
+    inspect(render(invalid), document => expect(document.querySelector(selector)).toBeNull());
+  }
+});
+
+it('uses the existing site providers for the exact paired page review', () => {
+  const endpoint = 'https://example.com/docs';
+  const request = { operation: 'share_public_page_from_site', endpoint, follow_delegated_providers: true };
+  const network = { state: 'approval_required', reason: 'paired_audience_missing', target: endpoint,
+    consumer: 'gpu-01', review_request: request };
+  const render = (network: unknown) => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence: 'authorized_resource_placement', network }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(render(network), document => {
+    const payload = document.querySelector(selector)?.getAttribute('data-tool-resource-review');
+    expect(parseToolResourceReviewRequest(payload || undefined)).toEqual(request);
+  });
+  for (const invalid of [
+    { ...network, consumer: 'home' },
+    { ...network, target: 'https://example.com/other' },
+    { ...network, review_request: { ...request, scope: 'site' } },
+  ]) {
+    inspect(render(invalid), document => expect(document.querySelector(selector)).toBeNull());
+  }
+});
+
+it('only opens a service-access review for its inspected recipient', () => {
+  const request = { operation: 'extend_named_service_access', service_id: 'tofu://service/reports',
+    consumer: 'gpu-01', grant: 'a'.repeat(64) };
+  const network = { state: 'approval_required', reason: 'consumer_access_missing',
+    consumer: request.consumer, target: request.service_id, review_request: request };
+  const render = (result: object) => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence: 'authorized_resource_placement', network: result }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(render(network), document => {
+    expect(JSON.parse(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || 'null')).toEqual(request);
+  });
+  inspect(render({ ...network, consumer: 'gpu-02' }), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+  inspect(render({ ...network, review_request: { ...request, grant: 'unknown' } }), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+});
+
+it('groups distinct workspace and service reviews into one approval from a preflight', () => {
   const workspaceRequest = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
   const pageReview = (target: string) => ({ state: 'approval_required', reason: 'share_missing', target,
     review_request: { operation: 'share_public_page', endpoint: target, follow_delegated_providers: true } });
   const first = pageReview('https://example.com/first');
-  const second = pageReview('https://example.com/second');
-  const serviceRequest = { operation: 'share_named_service', service_id: 'tofu://service/reports', paired_nodes: true };
+  const existing = 'https://example.com/existing';
+  const second = { state: 'approval_required', reason: 'paired_audience_missing', target: existing,
+    consumer: 'gpu-01', review_request: { operation: 'set_public_web_audience', endpoint: existing, scope: 'page', paired_nodes: true } };
+  const serviceRequest = { operation: 'share_named_service', service_id: 'tofu://service/reports',
+    paired_nodes: true, offer_digest: 'a'.repeat(64) };
   const named = { state: 'approval_required', reason: 'share_missing', consumer: 'gpu-01',
     target: serviceRequest.service_id, review_request: serviceRequest };
   const execution = { state: 'approval_required', code: 'workspace_execution_approval_required',
@@ -140,13 +214,25 @@ it('shows each distinct workspace and service review from one preflight', () => 
   inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
     expect(document.querySelector('details')?.open).toBe(false);
     const buttons = [...document.querySelectorAll(selector)];
-    expect(buttons).toHaveLength(4);
-    expect(buttons.map(button => JSON.parse(button.getAttribute('data-tool-resource-review') || 'null')))
-      .toEqual([workspaceRequest, second.review_request, first.review_request, serviceRequest]);
-    expect(document.querySelector('.ptool-artifact-request')?.textContent).toContain(first.target);
-    expect(buttons[1].closest('details')).toBeNull();
-    expect(buttons[1].getAttribute('aria-label')).toContain(second.target);
-    expect(buttons[3].getAttribute('aria-label')).toContain(serviceRequest.service_id);
+    expect(buttons).toHaveLength(1);
+    const changes = [workspaceRequest, second.review_request, first.review_request, serviceRequest];
+    expect(parseToolResourceReviewRequest(buttons[0].getAttribute('data-tool-resource-review') || undefined)).toEqual({
+      operation: 'approve_command_access',
+      changes,
+    });
+    expect(parseToolResourceReviewRequest(JSON.stringify({
+      operation: 'approve_command_access',
+      changes: [...changes, { operation: 'register_ssh', host: 'unreviewed.example' }],
+    }))).toBeNull();
+    expect(parseToolResourceReviewRequest(JSON.stringify({
+      operation: 'approve_command_access',
+      changes: [workspaceRequest, { ...serviceRequest, offer_digest: 'invalid' }],
+    }))).toBeNull();
+    const listed = document.querySelector('.ptool-artifact-request')?.textContent;
+    expect(listed).toContain(first.target);
+    expect(listed).toContain(existing);
+    expect(listed).toContain(serviceRequest.service_id);
+    expect(buttons[0].closest('summary')).not.toBeNull();
   });
   const runnable = { ...result, execution: { ...execution, run_command: { cwd: workspaceRequest.workspace } } };
   inspect(presentation.renderGenericResultHtml({ ...placement, toolContent: JSON.stringify(runnable) }, {}, header), document => {
@@ -463,4 +549,119 @@ describe('command admission and uncertain result summaries', () => {
       expect(document.querySelector('.ptool-result-body')?.textContent).toContain('result_revision 2814');
     });
   });
+});
+
+it('requires an endpoint choice in chat before opening one grouped approval', () => {
+  const workspace = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  const service = { operation: 'share_named_service', service_id: 'tofu://service/catalog', paired_nodes: true };
+  const choices = [
+    { endpoint: 'https://catalog.example/first', review_request: { ...service, offer_digest: 'a'.repeat(64) } },
+    { endpoint: 'tcp://catalog.example:9000', review_request: { ...service, offer_digest: 'b'.repeat(64) } },
+  ];
+  const item = { state: 'approval_required', reason: 'service_offer_choice_required', consumer: 'node-1',
+    target: service.service_id, offer_choices: choices };
+  const output = { evidence: 'authorized_resource_placement', execution: {
+    state: 'approval_required', code: 'workspace_execution_approval_required',
+    review_request: workspace, service_reviews: [item],
+  } };
+  const render = (result: unknown, toolName = 'resource_query') => presentation.renderGenericResultHtml({
+    toolName, status: 'done', roundNum: 4, _deferToolResultBody: true, toolContent: JSON.stringify(result),
+  }, {}, header);
+  const selector = '[data-tool-resource-offer-review]';
+  inspect('<article data-turn-id="turn">' + render(output) + '</article>', document => {
+    expect(document.querySelector('[data-tool-resource-review]')).toBeNull();
+    mountToolResourceOfferFields(document);
+    const select = document.querySelector<HTMLSelectElement>('select')!;
+    expect([...select.options].slice(1).map(option => option.text)).toEqual(choices.map(choice => choice.endpoint));
+    expect(select.value).toBe('');
+    const open = vi.fn().mockResolvedValue(undefined);
+    const button = document.querySelector<HTMLButtonElement>(selector)!;
+    button.addEventListener('click', event => handleToolCardClick(event, vi.fn(), open, 'conversation'));
+    button.click();
+    expect(open).not.toHaveBeenCalled();
+    select.selectedIndex = 2;
+    button.click();
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      operation: 'approve_command_access', changes: [workspace, choices[1].review_request],
+    }, expect.any(Function), { conversation_id: 'conversation', turn_id: 'turn', round: 4 });
+  });
+  inspect(render(output, 'run_command'), document => expect(document.querySelector(selector)).toBeNull());
+  const malformed = { ...item, offer_choices: [choices[0], { ...choices[1], review_request: service }] };
+  inspect(render({ evidence: output.evidence, network: malformed }), document =>
+    expect(document.querySelector(selector)).toBeNull());
+});
+
+it('offers pinned Home-only named HTTP reviews for reads and downloads', () => {
+  const service = 'tofu://service/catalog';
+  const request = { operation: 'share_named_service', service_id: service, offer_digest: 'a'.repeat(64) };
+  const review = { state: 'approval_required', reason: 'share_missing', consumer: 'home',
+    target: service, review_request: request };
+  const envelope = { code: 'web_read_approval_required', state: 'approval_required',
+    output: 'The service requires approval.', service_reviews: [review] };
+  const render = (toolName: string, result: unknown) => presentation.renderGenericResultHtml({
+    toolName, status: 'error', roundNum: 1, toolContent: JSON.stringify(result),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  for (const name of ['web_fetch', 'download_file']) {
+    inspect(render(name, envelope), document => {
+      expect(parseToolResourceReviewRequest(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || undefined))
+        .toEqual(request);
+    });
+  }
+  for (const item of [
+    { ...review, consumer: 'other', review_request: { ...request, paired_nodes: true } },
+    { ...review, review_request: { ...request, offer_digest: undefined } },
+  ]) {
+    inspect(render('web_fetch', { ...envelope, service_reviews: [item] }), document =>
+      expect(document.querySelector(selector)).toBeNull());
+  }
+});
+
+it('offers one explicit scope choice for several pages with the same approved site', () => {
+  const target = 'https://downloads.example/';
+  const pages = ['docs', 'asset'].map(path => ({
+    operation: 'share_public_page_from_site', endpoint: target + path, follow_delegated_providers: true,
+  }));
+  const site = { operation: 'set_public_web_audience', scope: 'site', endpoint: target, paired_nodes: true };
+  const workspace = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  const choice = { state: 'approval_required', reason: 'site_access_choice_required', consumer: 'node-1',
+    target, review_choices: { pages, site } };
+  const selector = '[data-tool-resource-offer-review]';
+  const render = (item: unknown, status = 'done') => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status, roundNum: 3, _deferToolResultBody: true, toolContent: JSON.stringify({
+      evidence: 'authorized_resource_placement',
+      network: { state: 'approval_required', reason: 'paired_audience_missing', consumer: 'node-1',
+        target: pages[0].endpoint, review_request: pages[0] },
+      execution: {
+        state: 'approval_required', code: 'workspace_execution_approval_required',
+        review_request: workspace, service_reviews: [item],
+      },
+    }),
+  }, {}, header);
+  for (const [selected, changes] of [[1, [workspace, ...pages]], [2, [workspace, site]]] as const) {
+    inspect(render(choice), document => {
+      mountToolResourceOfferFields(document);
+      const select = document.querySelector<HTMLSelectElement>('select')!;
+      expect([...select.options].slice(1).map(option => option.text)).toEqual([
+        'tool.shareRequestedPages', 'tool.shareEntireSite',
+      ]);
+      const open = vi.fn().mockResolvedValue(undefined);
+      const button = document.querySelector<HTMLButtonElement>(selector)!;
+      button.addEventListener('click', event => handleToolCardClick(event, vi.fn(), open));
+      button.click();
+      expect(open).not.toHaveBeenCalled();
+      select.selectedIndex = selected;
+      button.click();
+      expect(open).toHaveBeenCalledOnce();
+      expect(open.mock.calls[0][0]).toEqual({ operation: 'approve_command_access', changes });
+    });
+  }
+  const unrelated = { ...pages[1], endpoint: 'https://different.example/asset' };
+  for (const item of [
+    { ...choice, review_choices: { site, pages: [pages[0], unrelated] } },
+    { ...choice, review_choices: { site: { ...site, endpoint: 'https://different.example/' }, pages } },
+    { ...choice, review_choices: { site, pages: [pages[0], pages[0]] } },
+  ]) {
+    inspect(render(item), document => expect(document.querySelector(selector)).toBeNull());
+  }
 });

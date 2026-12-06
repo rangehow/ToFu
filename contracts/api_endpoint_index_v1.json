@@ -7282,6 +7282,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/optimizer/evidence",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the retained evidence available to the Daily Optimizer",
+      "tags": [
+        "optimizer"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_evidence"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/optimizer/proposals",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -11357,6 +11375,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/resources/network-route",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Check access to a shared network address from Home or a workspace",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "get_network_route"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/resources/observations",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -12729,6 +12765,456 @@
       "documented": true,
       "owner": "routes/api_v1/tools.py",
       "handler": "list_tools_v1"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/cash",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read available trading cash",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/cash",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set available trading cash",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/holdings",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained trading holdings and cash",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/holdings",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Add an owned holding to the trading book",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/trading/holdings/<holding_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Remove an owned book position",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/trading/holdings/<holding_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Edit an owned book position",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/trading/holdings/all",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Clear the selected portfolio holdings",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/market/history",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read historical daily prices from the market provider",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_provider_history.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/nav_history",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read archived trading market history",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replay-jobs",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List active historical replay jobs",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replay-jobs/<run_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the status of an owned replay job",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/replay-jobs/<run_id>/cancel",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Request cancellation of an owned replay job",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/replays",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Submit a scripted historical replay",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read historical trading replay status",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/benchmark",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Compare terminal historical replay with a retained index",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/days/<date>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read an accepted historical trading day",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/performance",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read terminal historical replay performance",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/search",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Search listed securities and open-end funds",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/coverage",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained simulation data coverage",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/journal/<session_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the retained trading simulation journal",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/search",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Search listed securities and open-end funds",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/session/<session_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read a retained trading simulation",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/sessions",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List retained trading simulations",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/strategies",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained trading strategies and performance",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/transactions",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained portfolio transactions",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_transactions.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",

@@ -3,8 +3,7 @@
 //! `lib/desktop/egress_preferences.py` + `lib/oauth/antigravity.py`):
 //! - `GET` / `HEAD` `/api/v4/oauth/egress-agent`
 //! - `POST` `/api/v4/oauth/egress-agent`
-//! - `GET` / `HEAD` `/api/v4/oauth/antigravity` (unsupported / missing_cli fast-path;
-//!   when `agy` CLI exists on PATH / `~/.local/bin`, falls through to Python ACP probe)
+//! - `GET` / `HEAD` `/api/v4/oauth/antigravity` probes the local ACP session.
 //!
 //! Dynamic fallthrough: whenever `routes.has_recent_desktop_poll()` is active
 //! (a desktop bridge polled within the last 30 seconds), `GET` and non-empty
@@ -13,69 +12,268 @@
 //! storage (`desktop.egress_agent.set`).
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth_mode::AuthMode;
 use crate::routes::{
-    optional_str, parse_json_body, random_hex, require_owner_id, v4_bad_request,
+    now_seconds, optional_str, parse_json_body, random_hex, require_owner_id, v4_bad_request,
     v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
     v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tofu_agent_runtime::{
+    acp::AcpRuntime, process::CancelHandle, RuntimeBinding, RuntimeError, TurnStatus,
+};
+use tofu_core_utils::antigravity::find_cli;
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
+// Settings handshake and logout request deadlines in docs/modules/auth_providers_billing.md.
+const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const ANTIGRAVITY_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const ANTIGRAVITY_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
+const ANTIGRAVITY_PERSONAL_LOGIN: &str = "oauth-personal";
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_LEGACY_STORE_BYTES: usize = 1024 * 1024;
 
-fn find_antigravity_cli() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(path_env) = std::env::var("PATH") {
-        for part in std::env::split_paths(&path_env) {
-            if part.is_absolute() {
-                dirs.push(part);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join(".local").join("bin"));
-        }
-    }
-    for dir in dirs {
-        let candidate = dir.join("agy");
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return Some(candidate);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+pub type AntigravityInstaller =
+    dyn Fn(u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync;
+
+pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("runtime-catalog-cache")
+        .join(format!("antigravity_u{PERSONAL_USER_ID}.json"))
 }
 
-fn auth_mode_is_open_or_private(routes: &NativeRoutes) -> bool {
-    let path = routes.config_dir().join("auth_mode.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        // Default mode when auth_mode.json is absent is `open`.
-        return true;
+pub(super) fn can_use_host_oauth_files(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+    ctx.owner_user_id == Some(PERSONAL_USER_ID)
+        && ctx.tenant_id.is_none()
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        )
+}
+
+pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+    cfg!(unix) && can_use_host_oauth_files(routes, ctx)
+}
+
+pub(super) async fn read_cached_antigravity_models(data_dir: &Path) -> Vec<Value> {
+    let cached = tokio::fs::read(antigravity_cache_path(data_dir))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("antigravity"));
+    cached
+        .as_ref()
+        .and_then(|entry| entry.get("models"))
+        .map(tofu_oauth::flow_manager::antigravity_normalize_models)
+        .unwrap_or_default()
+}
+
+/// Probe the resident capability off the HTTP event loop for catalog reads and Turn admission.
+pub(super) async fn antigravity_turn_ready(routes: &NativeRoutes) -> bool {
+    let Some(execution) = routes.task_execution().cloned() else {
+        return false;
     };
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) else {
-        return true;
+    tokio::task::spawn_blocking(move || execution.antigravity_turn_ready())
+        .await
+        .unwrap_or(false)
+}
+
+/// Project the existing personal CLI binding and its reconstructible catalog for the composer.
+pub(super) async fn antigravity_runtime_catalog(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+) -> Option<Value> {
+    let ctx =
+        principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))?;
+    let boundary = super::model_routing::model_routing_boundary(ctx.owner_user_id?, "");
+    let routing = routes.query("model_routing.get", boundary).await.ok()?;
+    tofu_core_utils::antigravity::verified_account(&routing)?;
+    let available = antigravity_turn_ready(routes).await;
+
+    let models = read_cached_antigravity_models(&routes.data_dir()).await;
+    Some(json!({
+        "runtime": "acp",
+        "subscription": "antigravity",
+        "label": "Antigravity (CLI)",
+        "brand": "antigravity",
+        "connected": true,
+        "availability": if available { "available" } else { "no_route" },
+        "refreshing": models.is_empty(),
+        "models": models,
+    }))
+}
+
+pub(super) enum AntigravityCliOperation {
+    Probe,
+    Logout,
+    Login,
+    Prompt(String),
+}
+
+#[derive(Default)]
+enum CliRequest {
+    #[default]
+    Waiting,
+    Running(CancelHandle),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct CancelCliOnDrop(Arc<Mutex<CliRequest>>);
+
+impl Drop for CancelCliOnDrop {
+    fn drop(&mut self) {
+        let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let CliRequest::Running(handle) = std::mem::replace(&mut *pending, CliRequest::Cancelled)
+        {
+            handle.request_cancel();
+        }
+    }
+}
+
+fn run_antigravity_cli_at(
+    executable: &Path,
+    data_dir: &Path,
+    operation: AntigravityCliOperation,
+    cancellable_request: Option<Arc<Mutex<CliRequest>>>,
+) -> Value {
+    let Some(executable) = executable.to_str() else {
+        return json!({"state":"unavailable"});
     };
-    matches!(
-        doc.get("mode").and_then(Value::as_str).unwrap_or("open"),
-        "open" | "private"
+    let Ok(workspace) = tempfile::tempdir() else {
+        return json!({"state":"unavailable"});
+    };
+    let Some(cwd) = workspace.path().to_str() else {
+        return json!({"state":"unavailable"});
+    };
+    let login = matches!(operation, AntigravityCliOperation::Login);
+    let mut options = std::collections::BTreeMap::new();
+    if login {
+        let desktop = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]
+            .into_iter()
+            .filter_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| (name.into(), json!(value)))
+            })
+            .collect::<Map<_, _>>();
+        options.insert("env".into(), Value::Object(desktop));
+    }
+    let Ok(runtime) = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "antigravity-settings-status".into(),
+        driver: "acp".into(),
+        environment_id: "local".into(),
+        executable: executable.into(),
+        cwd: cwd.into(),
+        model_provider: String::new(),
+        options,
+    }) else {
+        return json!({"state":"unavailable"});
+    };
+    let mut runtime = if let Some(request) = cancellable_request {
+        runtime.observe_cancellation(move |handle| {
+            let mut pending = request.lock().unwrap_or_else(|error| error.into_inner());
+            match *pending {
+                CliRequest::Cancelled => handle.request_cancel(),
+                _ => *pending = CliRequest::Running(handle),
+            }
+            Box::new(())
+        })
+    } else {
+        runtime
+    };
+    if matches!(operation, AntigravityCliOperation::Logout) {
+        return match runtime.logout(ANTIGRAVITY_ACP_CONNECT_TIMEOUT) {
+            Ok(()) => json!({"state":"login_required"}),
+            Err(_) => json!({"state":"unavailable"}),
+        };
+    }
+    if let AntigravityCliOperation::Prompt(text) = operation {
+        let now = Instant::now();
+        return match runtime.prompt_once(
+            text,
+            now + ANTIGRAVITY_ACP_CONNECT_TIMEOUT,
+            now + ANTIGRAVITY_PROMPT_TIMEOUT,
+        ) {
+            Ok((result, models))
+                if result.status == TurnStatus::Completed && !result.text.is_empty() =>
+            {
+                let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(models));
+                let mut status = json!({"state":"ready","text":result.text});
+                if !models.is_empty() {
+                    status["models"] = json!(models);
+                }
+                status
+            }
+            Err(RuntimeError::AuthRequired { .. }) => antigravity_sign_in_state(&runtime),
+            _ => json!({"state":"unavailable"}),
+        };
+    }
+    let probe = if login {
+        runtime.authenticate_and_probe(
+            ANTIGRAVITY_PERSONAL_LOGIN,
+            ANTIGRAVITY_ACP_CONNECT_TIMEOUT,
+            Instant::now() + ANTIGRAVITY_LOGIN_TIMEOUT,
+        )
+    } else {
+        runtime.probe_until(Instant::now() + ANTIGRAVITY_ACP_CONNECT_TIMEOUT)
+    };
+    if probe.state == "login_required" {
+        return antigravity_sign_in_state(&runtime);
+    }
+    let mut status = json!({"state":probe.state});
+    if status["state"] == "ready" {
+        let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(probe.models));
+        if !models.is_empty() {
+            if !login {
+                let path = antigravity_cache_path(data_dir);
+                let cache = json!({
+                    "runtime":"acp","subscription":"antigravity","updated_at":now_seconds() as u64,
+                    "models":models,
+                });
+                let _ = tofu_core_utils::json_store::replace_json_atomically(&path, &cache);
+            }
+            status["models"] = json!(models);
+        }
+    }
+    status
+}
+
+fn antigravity_sign_in_state(runtime: &AcpRuntime) -> Value {
+    let mut status = json!({"state":"login_required"});
+    if runtime.offers_agent_authentication(ANTIGRAVITY_PERSONAL_LOGIN) {
+        status["browser_login_available"] = json!(true);
+    }
+    status
+}
+
+pub(super) async fn run_antigravity_cli(
+    routes: &NativeRoutes,
+    operation: AntigravityCliOperation,
+) -> Value {
+    let data_dir = routes.data_dir().to_path_buf();
+    let cancel = matches!(
+        operation,
+        AntigravityCliOperation::Login | AntigravityCliOperation::Prompt(_)
     )
+    .then(CancelCliOnDrop::default);
+    let cancellable_request = cancel.as_ref().map(|cancel| Arc::clone(&cancel.0));
+    tokio::task::spawn_blocking(move || match find_cli() {
+        Some(executable) => {
+            run_antigravity_cli_at(&executable, &data_dir, operation, cancellable_request)
+        }
+        None => json!({"state": "missing_cli"}),
+    })
+    .await
+    .unwrap_or_else(|_| json!({"state":"unavailable"}))
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -127,11 +325,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let supported = ctx.owner_user_id == Some(PERSONAL_USER_ID)
-            && ctx.tenant_id.is_none()
-            && cfg!(unix)
-            && auth_mode_is_open_or_private(routes);
-        if !supported {
+        if !supports_antigravity(routes, ctx) {
             return Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -139,15 +333,9 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        if find_antigravity_cli().is_some() {
-            // `agy` is installed on this host: fall through to Python ACP handshake.
-            return None;
-        }
+        let status = run_antigravity_cli(routes, AntigravityCliOperation::Probe).await;
         return Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({"state": "missing_cli"}),
-            request_id,
+            method, headers, &status, request_id,
         ));
     }
 

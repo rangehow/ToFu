@@ -3,6 +3,17 @@
 The resident Swarm launch tools verify the storage owner before inspecting the
 Turn's model admission. Existing storage-only Swarm records remain readable
 and manageable through the owned tool context.
+
+The native resident streams its full executable SHA-256 before publishing
+readiness and returns that digest through `retained_source_fingerprint`.
+Hashing the 1.39 GB debug fixture previously took about 19 seconds before
+readiness and exceeded the 30-second fixture allowance under concurrent
+load. The resident uses the accelerated SHA-256 implementation already
+linked for TLS. Both implementations returned the same digest for the same
+fixture file, in 19.398 and 1.195 seconds respectively. Moving the work to
+the first control query would make that authenticated query wait for the
+hash. Readiness still follows completion of the full digest.
+
 `lib/tasks_pkg/` executes one model/tool attempt. It is an executor, not a conversation repository or browser transport. Explicit application tool delivery uses `lib/tasks_pkg/tool_delivery.py`: one verified successful sole-call round binds an application-owned durable verifier and exact model-supplied reply, closes the existing checkpoint, and reaches the ordinary terminal sink without another model request. It preserves the physical provider finish and usage; the port owns no durable store, acceptance, replay or model loop. Handler exceptions settle the tool round as an error and preserve the exception type and cause. Problem: unconditional schema correction advice misclassified environment failures. Decision: admission owns schema errors; the executor preserves the cause and uses the effect-recovery owner for typed runtime guidance (see contracts/TOOL_EFFECT_RECOVERY.md). Alternative: treating every ValueError as bad arguments also misclassifies authority failures. Verify with tests/tasks_pkg/test_handler_runtime_failure.py.
 
 Live file-change stamps in `commit_round/_derive.py` are best-effort presentation; settlement rebuilds from the authoritative journal. Unexpected registry misses and stamp failures emit WARNING with a short task identifier and bounded state/exception-type metadata, never file entries or exception text. A miss probes state afterward (not an atomic witness); terminal/aborted late callbacks stay DEBUG. Problem: DEBUG-only failures hid missing live cards. Decision: use the existing incident/coalescing pipeline without new per-task log state; warning on every late callback was rejected as routine lifecycle noise. Specs: `tests/tasks_pkg/test_commit_round_derive.py`.
@@ -215,6 +226,15 @@ the same Attempt records one `premature_close` failure and stops dispatching.
 Tests: `tests/agent_core/test_native_task_terminal.py`, `test_native_task_execution.py` and `tests/storage/test_native_task_terminal.py`. The storage tests use disposable authorities. Real native success, stream failure and cancellation must commit their matching task/Turn outcome; cancellation joins persistence before process admission returns to zero. These cases require `TOFU_NATIVE_TERMINAL_TEST_ARCHIVE` pointing to a verified archive. When testing a worktree test against the current application, use pytest importlib mode from the application root and set `TOFU_NATIVE_TERMINAL_TEST_APPLICATION_ROOT`; the test checks the imported execution owner. Native engine tests retain source identity verification and require `TOFUDB_BIN` to match that application source exactly.
 
 **Problem:** configured native text required a caller-written application projector, so the native entry did not supply ordinary live task/Turn delivery. **Decision:** `text_progress: true` selects `project_native_text` unless an explicit callback is supplied. It validates the owned live task, appends content or reasoning under the existing text lock, then publishes an ordinary delta through the public manager facade after releasing that lock. The native controller owns ordering and byte admission; producer acceptance does not imply durable Turn visibility. Existing coalescing may defer the projection until its next boundary, and the terminal writer joins delivery debt. Received paid text survives publication failure and an already-signaled Stop; reset generation is unchanged by deltas. **Alternatives considered:** a separate native queue or sequence ledger duplicates delivery authority; resetting each delta breaks generation semantics; holding the text lock during publication deadlocks snapshot consumers. No worker, buffer, persistent state or default execution selection is added. Verify default live events and terminal readback with the real native application test, plus ownership, failure and Stop unit cases.
+
+The scripted trading replay worker uses the same durable queue and claim
+heartbeat as the resident. The installed trading executable reads a job from
+the resident’s selected storage binding and revalidates the claim before
+each day. Its native replay transaction publishes each accepted daily
+receipt with its checkpoint. Recovery reopens the same scenario and visits
+the next unsettled day. The worker process keeps the optional trading
+engine outside the core executable. HTTP handlers admit and project the
+durable job, and storage protects lease ownership across resident restart.
 
 ## Selected native application checkpoints
 
@@ -587,6 +607,9 @@ Optional whole-output background translation and attended send-input translation
 No new scheduler, thread, cache or store is introduced. Completion releases the live caller and callbacks; durable specs retain the declared recovery receipt. First-wave ordinary specs add no per-child snapshot. Measurement on 2026-10-14: 32 follow-up assignments with the 17-tool browser catalog serialize 1,637,014 bytes total (51,156–51,157 bytes each), with 147 ms total binding time including imports; growth is linear in the captured catalog and follows existing session retention. Specs: `test_spawn_tool_authority.py`, `test_retained_assignment_authority.py`, `test_swarm_restart_continue.py`, and the real `test_swarm_browser_tools.py` loop.
 
 Background swarm sessions schedule dependency-ready children on demand and retain their owned results. Local pools, semaphores, wave/result quotas and process-wide permit queues do not refuse or serialize execution. The launch worker value controls idle thread reuse; the session target retires only terminal memory backed by durable truth, never productive work. Cancellation mirrors and FIFO child event delivery have no shared capacity gate, while publication fences and real delivery failures remain authoritative. Retry and inherited consumption budgets retain their existing owners. See [RESOURCE_CONTROL.md](../RESOURCE_CONTROL.md#demand-driven-child-execution). One swarm wait via unified `poll` blocks at most `POLL_WAIT_CAP_S` (1500 s, reaper-clamped; the latched legacy `await_agents` keeps 60 seconds) and yields early to pending turn input or Stop without cancelling the session; a plain timeout's note says agents keep running and the call may be repeated, and with no live or durable swarm session it errors immediately, pointing at `poll(wait_s)` for background-command waits. A repeated logically identical all/any wait that previously timed out and has observed no new terminal agent returns its no-progress receipt immediately; any completion delta rearms one real wait. No-ID waits are consumptive: a result returned by await/get-result, injected from the background inbox, or restored with durable `delivered` evidence enters a session-local ledger bounded by completed result IDs and cannot satisfy later `mode=any` calls again. Explicit IDs and `get_agent_result` remain replayable for deliberate rereads; with the `swarm_run_id` that `<swarm-update>` and the launch handle carry, `get_agent_result` also rereads runs that ended, were evicted by TTL or were replaced by a later wave, from durable run records ([AGENT_LIFECYCLE.md](../AGENT_LIFECYCLE.md#swarm-results-outlive-their-session)).
+
+The native dependency recovery tests hold the prerequisite provider reply
+until the fixture finishes the planned resident and authority restart.
 
 The await response is self-describing about scope, so a narrow `ids=[...]` wait can never be mistaken for the whole swarm state. Alongside `completed`/`still_running` (which describe ONLY the awaited ids) it echoes the awaited id set (`awaited_ids`), names any other in-flight agents NOT covered by this wait (`also_running`, empty when the wait spans every running agent), and carries a compact whole-swarm roster (`swarm_status`: every known agent id + live `running`/`completed` status). A plain wall-clock timeout's note names both the awaited ids and the out-of-wait running agents.
 

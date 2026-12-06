@@ -7,13 +7,13 @@ use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceSelector};
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
     capability::{capability, WORKSPACE_EXEC},
-    changes::{ChangeIntent, PublicWebReview},
-    network::http_service,
+    changes::{ChangeIntent, NamedServiceAccess, NamedServiceOffer, PublicWebReview},
+    network::{http_service, public_page::PublicWebScope},
     Inventory,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{fmt, io};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -165,29 +165,97 @@ impl fmt::Display for WorkspaceExecutionApproval {
 
 impl std::error::Error for WorkspaceExecutionApproval {}
 
-/// A review names a logical service. The owner dialog resolves its exact
-/// destination through the existing named-service draft authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedServiceChoice {
+    endpoint: String,
+    digest: String,
+}
+
+/// A review names the logical service and pins an exact destination through
+/// its digest. Several ready destinations require an explicit owner choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedServiceReview {
     service_id: crate::ServiceId,
     consumer: crate::NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<NamedServiceChoice>,
 }
 
 impl NamedServiceReview {
     pub fn new(service_id: crate::ServiceId, consumer: crate::NodeId) -> Self {
-        Self { service_id, consumer }
+        Self { service_id, consumer, grant: None, offer_digest: None, choices: Vec::new() }
+    }
+
+    pub fn for_offer(service_id: crate::ServiceId, consumer: crate::NodeId, offer_digest: String) -> Self {
+        Self { offer_digest: Some(offer_digest), ..Self::new(service_id, consumer) }
+    }
+
+    pub fn for_choices(service_id: crate::ServiceId, consumer: crate::NodeId, offers: Vec<NamedServiceOffer>) -> Self {
+        Self {
+            choices: offers.into_iter().map(|offer| NamedServiceChoice {
+                endpoint: offer.endpoint().to_owned(),
+                digest: offer.digest,
+            }).collect(),
+            ..Self::new(service_id, consumer)
+        }
+    }
+
+    pub fn extend_access(plan: &NamedServiceAccess) -> Self {
+        Self {
+            service_id: plan.service_id().clone(),
+            consumer: plan.request.consumer.clone(),
+            grant: Some(plan.request.grant.clone()),
+            offer_digest: None,
+            choices: Vec::new(),
+        }
     }
 
     pub fn service_id(&self) -> &crate::ServiceId { &self.service_id }
 
-    pub fn for_home(&self) -> bool { self.consumer.as_str() == "home" }
+    pub fn for_home(&self) -> bool { self.consumer.as_str() == "home" && self.grant.is_none() }
 
     pub fn advice(&self) -> Value {
         let address = http_service::address(&self.service_id);
+        if let Some(grant) = &self.grant {
+            return json!({
+                "state": "approval_required",
+                "reason": "consumer_access_missing",
+                "consumer": self.consumer,
+                "target": address,
+                "review_request": {
+                    "operation": "extend_named_service_access",
+                    "service_id": address, "consumer": self.consumer, "grant": grant,
+                },
+                "next_action": "Use resource_change with review_request to review access for this paired node.",
+            });
+        }
         let mut request = json!({"operation": "share_named_service", "service_id": address});
+        if let Some(offer_digest) = &self.offer_digest {
+            request["offer_digest"] = json!(offer_digest);
+        }
         if self.consumer.as_str() != "home" {
             request["paired_nodes"] = json!(true);
+        }
+        if !self.choices.is_empty() {
+            let choices: Vec<_> = self.choices.iter().map(|choice| {
+                let mut request = request.clone();
+                request["offer_digest"] = json!(choice.digest);
+                json!({ "endpoint": choice.endpoint, "review_request": request })
+            }).collect();
+            return json!({
+                "state": "approval_required",
+                "reason": "service_offer_choice_required",
+                "consumer": self.consumer,
+                "target": address,
+                "offer_choices": choices,
+                "next_action": "Ask the user to select an endpoint. Open the owner review with the selected offer's review_request.",
+            });
         }
         json!({
             "state": "approval_required",
@@ -225,6 +293,50 @@ impl From<PublicWebReview> for CommandServiceReview {
 pub struct CommandServiceReviews(pub Vec<CommandServiceReview>);
 
 impl CommandServiceReviews {
+    /// Keep an existing site and its requested pages as one explicit scope
+    /// choice when a paired command needs several pages from that site.
+    pub fn advice(reviews: &[CommandServiceReview]) -> Vec<Value> {
+        let mut sites = BTreeMap::<_, Vec<_>>::new();
+        for (index, review) in reviews.iter().enumerate() {
+            if let CommandServiceReview::PublicWeb(page) = review {
+                if let Some(site) = page.paired_site_candidate() {
+                    sites.entry(site).or_default().push((index, page));
+                }
+            }
+        }
+
+        let mut choices = BTreeMap::new();
+        for ((consumer, site), pages) in sites {
+            let distinct_pages: BTreeSet<_> = pages.iter().map(|(_, review)| review.target()).collect();
+            if distinct_pages.len() < 2 {
+                continue;
+            }
+            let first = pages[0].0;
+            let mut seen = BTreeSet::new();
+            let requests: Vec<_> = pages.into_iter().filter_map(|(index, review)| {
+                choices.insert(index, None);
+                seen.insert(review.target()).then(|| review.intent())
+            }).collect();
+            choices.insert(first, Some(json!({
+                "state": "approval_required",
+                "reason": "site_access_choice_required",
+                "consumer": consumer,
+                "target": site,
+                "review_choices": {
+                    "pages": requests,
+                    "site": ChangeIntent::SetPublicWebAudience {
+                        endpoint: site.clone(), scope: PublicWebScope::Site, paired_nodes: true,
+                    },
+                },
+                "next_action": "Ask the user to choose the requested pages or the entire site. Review that scope with resource_change.",
+            })));
+        }
+
+        reviews.iter().enumerate().filter_map(|(index, review)| {
+            choices.remove(&index).unwrap_or_else(|| Some(review.advice()))
+        }).collect()
+    }
+
     fn message(reviews: &[CommandServiceReview]) -> &'static str {
         if !reviews.is_empty() && reviews.iter().all(|review| matches!(review, CommandServiceReview::PublicWeb(_))) {
             "Public webpage sharing requires approval before the command can start."
@@ -244,7 +356,7 @@ impl CommandServiceReviews {
         }));
         if !self.0.is_empty() {
             decision["state"] = json!("approval_required");
-            decision["service_reviews"] = json!(self.0.iter().map(CommandServiceReview::advice).collect::<Vec<_>>());
+            decision["service_reviews"] = json!(Self::advice(&self.0));
         }
         decision
     }
@@ -336,6 +448,36 @@ mod tests {
             .available
             .remove(&capability(WORKSPACE_EXEC));
         assert!(WorkspaceExecutionApproval::missing_grant(&inventory, &writable, 1.0).is_none());
+    }
+
+    #[test]
+    fn paired_site_choice_keeps_other_consumers_and_origins_out() {
+        use crate::network::public_page::PublicPage;
+
+        let home = crate::NodeId::parse("home").unwrap();
+        let worker = crate::NodeId::parse("worker").unwrap();
+        let standby = crate::NodeId::parse("standby").unwrap();
+        let review = |url, consumer| CommandServiceReview::PublicWeb(PublicWebReview::page_from_site(
+            &PublicPage::parse(url).unwrap(), &home, consumer, false,
+        ));
+        let first = review("https://web.example/first", &worker);
+        let second = review("https://web.example/second", &worker);
+        let other_port = review("https://web.example:8443/first", &worker);
+        let other_consumer = review("https://web.example/third", &standby);
+        let separate = CommandServiceReviews::advice(&[first.clone(), other_port.clone(), other_consumer.clone()]);
+        assert_eq!(separate, vec![first.advice(), other_port.advice(), other_consumer.advice()]);
+
+        let combined = CommandServiceReviews::advice(&[first.clone(), other_port.clone(), second.clone(), other_consumer.clone()]);
+        assert_eq!(combined.len(), 3);
+        assert_eq!(combined[0]["reason"], "site_access_choice_required");
+        assert_eq!(combined[0]["review_choices"]["site"], json!({
+            "operation":"set_public_web_audience", "endpoint":"https://web.example/", "scope":"site", "paired_nodes":true,
+        }));
+        assert_eq!(combined[0]["review_choices"]["pages"], json!([
+            first.advice()["review_request"], second.advice()["review_request"],
+        ]));
+        assert_eq!(combined[1], other_port.advice());
+        assert_eq!(combined[2], other_consumer.advice());
     }
 
     #[test]

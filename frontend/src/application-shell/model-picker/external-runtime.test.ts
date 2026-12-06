@@ -17,6 +17,7 @@ describe('external runtime model picker projection', () => {
     label: 'Antigravity (CLI)',
     brand: 'antigravity',
     connected: true,
+    availability: 'available',
     refreshing: false,
     models: [
       { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
@@ -38,6 +39,14 @@ describe('external runtime model picker projection', () => {
       capabilities: ['text', 'thinking'],
     });
     expect(rows[0].routing_v2).toBeFalsy();
+  });
+
+  it('keeps the server execution refusal on bound external models', () => {
+    const rows = projectExternalRuntimeCatalog([
+      { ...antigravityEntry, availability: 'no_route' },
+    ]);
+    expect(rows).toHaveLength(2);
+    expect(rows.every(row => row.availability === 'no_route')).toBe(true);
   });
 
   it('distinguishes external runtime models from API models sharing an ID', () => {
@@ -126,6 +135,14 @@ describe('external runtime model picker projection', () => {
     expect(selected).toHaveLength(1);
     expect(selected[0].model_id).toBe('claude-opus-5-5-high');
     expect(selected[0].external_runtime).toEqual({ runtime: 'acp', subscription: 'antigravity' });
+
+    picker.populate(projectExternalRuntimeCatalog([{ ...antigravityEntry, availability: 'no_route' }]));
+    const unavailable = list.querySelector<HTMLElement>('.preset-dropdown-item')!;
+    const button = unavailable.querySelector<HTMLButtonElement>('button.ps-dd-model-choice')!;
+    expect(button.disabled).toBe(true);
+    unavailable.click();
+    document.getElementById('presetDropdownSearchInput')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(selected).toHaveLength(1);
     picker.destroy();
   });
 });

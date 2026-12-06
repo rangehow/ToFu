@@ -4,10 +4,10 @@ import { createAlert, createButton, createDialog, createSpinner } from '../../ui
 import { el } from './dom';
 import { colabSpecLabel } from './colab';
 import type { DevicesStore } from './live';
-import type { ResourceChange, ResourceChangeRequest } from './model';
+import type { ResourceChange, ResourceChangeDraftRequest } from './model';
 
 export async function prepareResourceChange(
-  store: DevicesStore, request: ResourceChangeRequest,
+  store: DevicesStore, request: ResourceChangeDraftRequest,
 ): Promise<ResourceChange> {
   const create = store.client.createResourceChange;
   if (!create) throw new Error(t('devicesPage.resources.unavailable'));
@@ -27,9 +27,15 @@ const settlementLabel = {
   colab_failed: 'devicesPage.colab.failed',
 } as const;
 
+interface ConversationReviewActions {
+  replaceReview: (id: string) => Promise<ResourceChange>;
+  draftFollowup?: (review: ResourceChange) => () => void;
+}
+
 export function openResourceChange(
   store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
   initial?: ResourceChange,
+  actions?: ConversationReviewActions,
 ): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
@@ -50,19 +56,18 @@ export function openResourceChange(
       return;
     }
     const { intent } = current.preview;
-    if (intent.operation === 'enable_workspace_execution' || current.workspace_execution_review) {
-      const review = current.workspace_execution_review;
-      if (!review) {
-        body.append(createAlert({ variant: 'error', title: t('devicesPage.change.reconcile') }).el);
-        return;
+    if (intent.operation === 'approve_command_access') {
+      for (const item of intent.changes) {
+        const description = renderAccessDetails(item);
+        if (description == null) return;
+        body.append(el('p', 'devices-muted', description));
       }
-      body.append(el('h3', '', t('devicesPage.tierLong.exec')));
-      renderFacts([
-        [t('devicesPage.drawer.colDevice'), current.preview.node_name ?? review.node_id],
-        [t('devicesPage.fabric.sshRootPath'), review.path],
-        ...review.addresses.map((address): [string, string] => [t('devicesPage.change.workspaceBinding'), address]),
-      ]);
-      renderApproval(current, t('devicesPage.change.workspaceExecutionReview'));
+      renderApproval(current);
+      return;
+    }
+    const access = renderAccessDetails(current);
+    if (access !== undefined) {
+      if (access !== null) renderApproval(current, access);
       return;
     }
     if (intent.operation === 'register_workspace') {
@@ -77,18 +82,6 @@ export function openResourceChange(
       renderApproval(current, intent.workspace_exec ? `${access} ${t('devicesPage.tierLong.exec')}` : access);
       return;
     }
-    if (intent.operation === 'share_public_page' || intent.operation === 'revoke_public_page') {
-      const sharing = intent.operation === 'share_public_page';
-      body.append(el('h3', '', t(sharing ? 'devicesPage.change.sharePublicPage' : 'devicesPage.change.revokePublicPage')));
-      renderFacts([[t('devicesPage.change.publicPageUrl'), intent.endpoint]]);
-      const summary = t(sharing
-        ? intent.follow_delegated_providers
-          ? 'devicesPage.change.followDelegatedPageReview'
-          : 'devicesPage.change.sharePublicPageReview'
-        : 'devicesPage.change.revokePublicPageReview');
-      renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
-      return;
-    }
     if (intent.operation === 'share_public_site' || intent.operation === 'revoke_public_site') {
       const sharing = intent.operation === 'share_public_site';
       body.append(el('h3', '', t(sharing ? 'devicesPage.change.sharePublicSite' : 'devicesPage.change.revokePublicSite')));
@@ -99,32 +92,6 @@ export function openResourceChange(
           : 'devicesPage.change.sharePublicSiteReview'
         : 'devicesPage.change.revokePublicSiteReview');
       renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
-      return;
-    }
-    if (intent.operation === 'share_http_service' || intent.operation === 'revoke_http_service') {
-      const sharing = intent.operation === 'share_http_service';
-      body.append(el('h3', '', t(sharing ? 'devicesPage.change.shareHttpService' : 'devicesPage.change.revokeHttpService')));
-      const rows: [string, string][] = [[t('devicesPage.change.httpServiceAddress'), current.preview.address ?? intent.service_id]];
-      if (sharing) rows.push([t('devicesPage.change.serviceUrl'), intent.endpoint]);
-      renderFacts(rows);
-      const summary = t(sharing ? 'devicesPage.change.shareHttpServiceReview' : 'devicesPage.change.revokeHttpServiceReview');
-      renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
-      return;
-    }
-    if (intent.operation === 'share_tcp_service' || intent.operation === 'revoke_tcp_service') {
-      const sharing = intent.operation === 'share_tcp_service';
-      body.append(el('h3', '', t(sharing ? 'devicesPage.change.shareTcpService' : 'devicesPage.change.revokeTcpService')));
-      const rows: [string, string][] = [[t('devicesPage.change.httpServiceAddress'), current.preview.address ?? intent.service_id]];
-      if (sharing) rows.push([t('devicesPage.change.serviceUrl'), intent.endpoint]);
-      renderFacts(rows);
-      if (sharing) {
-        const scope = [];
-        if (intent.audience !== 'home_commands') scope.push(t('devicesPage.change.shareTcpServiceReview'));
-        if (intent.audience && intent.audience !== 'paired_nodes') scope.push(t('devicesPage.change.shareTcpHomeReview'));
-        renderApproval(current, scope.join(' '));
-      } else {
-        renderApproval(current, t('devicesPage.change.revokeTcpServiceReview'));
-      }
       return;
     }
     if (intent.operation === 'prepare_colab') {
@@ -145,6 +112,10 @@ export function openResourceChange(
     }
     if (intent.operation === 'deploy_oci_service') {
       renderOciService(current);
+      return;
+    }
+    if (intent.operation !== 'register_ssh' && intent.operation !== 'register_service') {
+      body.append(createAlert({ variant: 'error', title: t('devicesPage.change.reconcile') }).el);
       return;
     }
     body.append(el('h3', '', intent.operation === 'register_ssh'
@@ -309,6 +280,84 @@ export function openResourceChange(
     renderApproval(change, t('devicesPage.change.ociReview'));
   }
 
+  function renderAccessDetails(change: Pick<ResourceChange, 'preview' | 'workspace_execution_review'>): string | null | undefined {
+    const { intent } = change.preview;
+    if (intent.operation === 'enable_workspace_execution' || change.workspace_execution_review) {
+      const review = change.workspace_execution_review;
+      if (!review) {
+        body.append(createAlert({ variant: 'error', title: t('devicesPage.change.reconcile') }).el);
+        return null;
+      }
+      body.append(el('h3', '', t('devicesPage.tierLong.exec')));
+      renderFacts([
+        [t('devicesPage.drawer.colDevice'), change.preview.node_name ?? review.node_id],
+        [t('devicesPage.fabric.sshRootPath'), review.path],
+        ...review.addresses.map((address): [string, string] => [t('devicesPage.change.workspaceBinding'), address]),
+      ]);
+      return t('devicesPage.change.workspaceExecutionReview');
+    }
+    if (intent.operation === 'share_public_page' || intent.operation === 'revoke_public_page') {
+      const sharing = intent.operation === 'share_public_page';
+      body.append(el('h3', '', t(sharing ? 'devicesPage.change.sharePublicPage' : 'devicesPage.change.revokePublicPage')));
+      renderFacts([[t('devicesPage.change.publicPageUrl'), intent.endpoint]]);
+      const summary = t(sharing
+        ? intent.follow_delegated_providers
+          ? 'devicesPage.change.followDelegatedPageReview'
+          : 'devicesPage.change.sharePublicPageReview'
+        : 'devicesPage.change.revokePublicPageReview');
+      return sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary;
+    }
+    if (intent.operation === 'share_public_page_from_site') {
+      body.append(el('h3', '', t('devicesPage.change.sharePublicPage')));
+      const rows: [string, string][] = [[t('devicesPage.change.publicPageUrl'), intent.endpoint]];
+      if (change.preview.site) rows.push([t('devicesPage.change.publicSiteUrl'), change.preview.site]);
+      renderFacts(rows);
+      const summary = t(intent.follow_delegated_providers
+        ? 'devicesPage.change.followDelegatedPageFromSiteReview'
+        : 'devicesPage.change.sharePublicPageFromSiteReview');
+      return `${summary} ${t('devicesPage.change.shareWithPairedNodes')}`;
+    }
+    if (intent.operation === 'set_public_web_audience') {
+      body.append(el('h3', '', t(intent.paired_nodes ? 'devicesPage.change.allowPairedWeb' : 'devicesPage.change.limitWebToHome')));
+      renderFacts([[t(intent.scope === 'site' ? 'devicesPage.change.publicSiteUrl' : 'devicesPage.change.publicPageUrl'), intent.endpoint]]);
+      return t(intent.paired_nodes ? 'devicesPage.change.shareWithPairedNodes' : 'devicesPage.change.limitWebToHomeReview');
+    }
+    if (intent.operation === 'extend_named_service_access') {
+      body.append(el('h3', '', t('devicesPage.change.extendNamedServiceAccess')));
+      renderFacts([
+        [t('devicesPage.change.httpServiceAddress'), change.preview.address ?? intent.service_id],
+        [t('devicesPage.change.serviceUrl'), intent.endpoint],
+        [t('devicesPage.change.serviceRecipient'), intent.consumer],
+        [t('devicesPage.change.serviceProviders'), intent.providers.join(', ')],
+      ]);
+      return t('devicesPage.change.extendNamedServiceAccessReview');
+    }
+    if (intent.operation === 'share_http_service' || intent.operation === 'revoke_http_service') {
+      const sharing = intent.operation === 'share_http_service';
+      body.append(el('h3', '', t(sharing ? 'devicesPage.change.shareHttpService' : 'devicesPage.change.revokeHttpService')));
+      const rows: [string, string][] = [[t('devicesPage.change.httpServiceAddress'), change.preview.address ?? intent.service_id]];
+      if (sharing) rows.push([t('devicesPage.change.serviceUrl'), intent.endpoint]);
+      renderFacts(rows);
+      const summary = t(sharing ? 'devicesPage.change.shareHttpServiceReview' : 'devicesPage.change.revokeHttpServiceReview');
+      return sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary;
+    }
+    if (intent.operation === 'share_tcp_service' || intent.operation === 'revoke_tcp_service') {
+      const sharing = intent.operation === 'share_tcp_service';
+      body.append(el('h3', '', t(sharing ? 'devicesPage.change.shareTcpService' : 'devicesPage.change.revokeTcpService')));
+      const rows: [string, string][] = [[t('devicesPage.change.httpServiceAddress'), change.preview.address ?? intent.service_id]];
+      if (sharing) rows.push([t('devicesPage.change.serviceUrl'), intent.endpoint]);
+      renderFacts(rows);
+      if (sharing) {
+        const scope = [];
+        if (intent.audience !== 'home_commands') scope.push(t('devicesPage.change.shareTcpServiceReview'));
+        if (intent.audience && intent.audience !== 'paired_nodes') scope.push(t('devicesPage.change.shareTcpHomeReview'));
+        return scope.join(' ');
+      }
+      return t('devicesPage.change.revokeTcpServiceReview');
+    }
+    return undefined;
+  }
+
   function renderFacts(rows: readonly [string, string][]): void {
     const facts = el('dl', 'devices-drawer__facts');
     for (const [label, value] of rows) {
@@ -319,12 +368,37 @@ export function openResourceChange(
     body.append(facts);
   }
 
-  function renderApproval(change: ResourceChange, description: string): void {
+  function renderApproval(change: ResourceChange, description?: string): void {
     const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
     status.setAttribute('role', 'status');
     body.append(status);
+    if (change.state === 'applied' && actions?.draftFollowup) {
+      const draft = actions.draftFollowup;
+      body.append(createButton({
+        label: t('devicesPage.change.draftFollowup'), variant: 'primary', disabled: busy,
+        onClick: () => {
+          if (disposed || busy || current !== change) return;
+          try {
+            const focus = draft(change);
+            dialog.close();
+            focus();
+          } catch (failure) {
+            error = failure instanceof Error ? failure.message : String(failure);
+            render();
+          }
+        },
+      }));
+      return;
+    }
+    if (change.state === 'revision_changed' && actions) {
+      body.append(createButton({
+        label: t('devicesPage.retry'), variant: 'primary', disabled: busy,
+        onClick: () => void refreshReview(change.id),
+      }));
+      return;
+    }
     if (change.state !== 'awaiting_confirmation' && change.state !== 'model_endpoint_reviewed' && change.state !== 'applying') return;
-    body.append(el('p', 'devices-muted', description));
+    if (description) body.append(el('p', 'devices-muted', description));
     if (change.can_confirm && store.client.confirmResourceChange) {
       body.append(createButton({
         label: t(change.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),
@@ -392,24 +466,42 @@ export function openResourceChange(
     render();
   }
 
+  async function refreshReview(previousId: string): Promise<void> {
+    if (busy || !actions || current?.id !== previousId) return;
+    busy = true;
+    error = '';
+    render();
+    try {
+      const replacement = await actions.replaceReview(previousId);
+      if (!disposed) current = replacement;
+    } catch (failure) {
+      if (!disposed) error = failure instanceof Error ? failure.message : String(failure);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   async function confirm(): Promise<void> {
-    if (busy || !store.client.confirmResourceChange) return;
+    if (busy || !store.client.confirmResourceChange || !current) return;
+    const reviewedId = current.id;
     busy = true;
     error = '';
     render();
     try {
       const intent = current?.preview.intent;
-      const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site')
-        && intent.follow_delegated_providers;
+      const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site'
+        || intent?.operation === 'share_public_page_from_site'
+        || intent?.operation === 'approve_command_access') && intent.follow_delegated_providers;
       current = await (followsDelegation
-        ? store.client.confirmResourceChange(id, true)
-        : store.client.confirmResourceChange(id));
+        ? store.client.confirmResourceChange(reviewedId, true)
+        : store.client.confirmResourceChange(reviewedId));
       if (current.state === 'applied') void store.refresh();
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
       if (current && (current.preview.intent.operation === 'prepare_colab' || isModelMove(current)) && store.client.resourceChange) {
-        try { current = await store.client.resourceChange(id, controller.signal); } catch { /* Keep the last confirmed status. */ }
+        try { current = await store.client.resourceChange(reviewedId, controller.signal); } catch { /* Keep the last confirmed status. */ }
       }
     } finally {
       busy = false;

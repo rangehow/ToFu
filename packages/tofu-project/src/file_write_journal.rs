@@ -1,0 +1,264 @@
+//! Durable project write intents and immutable modification records for local replacements.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rustix::fs::{
+    flock, linkat, mkdirat, open, openat, statat, unlinkat, AtFlags, Dir, FlockOperation, Mode,
+    OFlags,
+};
+use rustix::io::Errno;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::modifications_cmd_core::{jl_next_key, mc_validate_records, md5_hex};
+use crate::undo_intents_core::{blake2b_256_hex, wi_validate_record, wi_validate_relative_path};
+
+/// Existing project-write history bounds each regular-file image to 512 KiB.
+pub const MAX_IMAGE_BYTES: usize = 512 * 1024;
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+const READ_FILE: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+#[derive(Clone, Copy)]
+pub struct Replacement<'a> {
+    pub change_id: &'a str,
+    pub root: &'a str,
+    pub root_identity: [u64; 2],
+    pub path: &'a str,
+    pub conversation: &'a str,
+    pub task: &'a str,
+    pub previous: &'a [u8],
+    pub content: &'a [u8],
+}
+
+impl<'a> Replacement<'a> {
+    pub fn reference(&self) -> Value {
+        json!({
+            "kind":"project_file_write","changeId":self.change_id,
+            "basePath":self.root,"path":self.path,"taskId":self.task,
+            "rootIdentity":self.root_identity,
+            "postDigest":blake2b_256_hex(self.content),"postBytes":self.content.len(),
+        })
+    }
+
+    pub fn lock(self, data_root: &Path) -> io::Result<LockedReplacement<'a>> {
+        wi_validate_relative_path(&json!(self.path)).map_err(io::Error::other)?;
+        if self.previous.len() > MAX_IMAGE_BYTES || self.content.len() > MAX_IMAGE_BYTES {
+            return Err(invalid("File exceeds the project history byte limit"));
+        }
+        if self.change_id.len() != 32
+            || !self
+                .change_id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(invalid("Invalid project change identity"));
+        }
+        let (session, lock) = lock_history_path(data_root, self.root, self.path, true)?;
+        let intents = child_directory(&session, "write-intents-v1")?;
+        let records = child_directory(&session, "records")?;
+        let intent_name = format!("{}.json", self.change_id);
+        let suffix = format!("-{}", intent_name);
+        let mut rows = Dir::read_from(&records)?;
+        while let Some(row) = rows.read() {
+            if row?.file_name().to_bytes().ends_with(suffix.as_bytes()) {
+                return Err(invalid(
+                    "The project write operation already has a committed record",
+                ));
+            }
+        }
+        let mut rows = Dir::read_from(&intents)?;
+        while let Some(row) = rows.read() {
+            let row = row?;
+            let name = row.file_name();
+            if !name.to_bytes().ends_with(b".json") {
+                continue;
+            }
+            let entry = match openat(&intents, name, READ_FILE, Mode::empty()) {
+                Ok(file) => File::from(file),
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !entry.metadata()?.is_file() {
+                return Err(invalid("Project write intent is not a regular file"));
+            }
+            let intent: Value = serde_json::from_reader(entry.take((MAX_IMAGE_BYTES * 2) as u64))
+                .map_err(io::Error::other)?;
+            wi_validate_record(&intent).map_err(io::Error::other)?;
+            if intent["path"] == self.path || intent["changeId"] == self.change_id {
+                return Err(invalid(
+                    "The project path already has an unresolved write intent",
+                ));
+            }
+        }
+        Ok(LockedReplacement {
+            replacement: self,
+            lock,
+            intents,
+            records,
+            intent_name,
+        })
+    }
+}
+
+pub struct LockedReplacement<'a> {
+    replacement: Replacement<'a>,
+    lock: File,
+    intents: File,
+    records: File,
+    intent_name: String,
+}
+
+impl LockedReplacement<'_> {
+    pub fn prepare(&self, stage_name: &str, staged_identity: [u64; 2]) -> io::Result<()> {
+        let write = &self.replacement;
+        let intent = json!({
+            "version":1,"state":"prepared","changeId":write.change_id,
+            "basePath":write.root,"rootPath":write.root,"path":write.path,
+            "stageName":stage_name,"rootIdentity":write.root_identity,"stagedIdentity":staged_identity,
+            "original":STANDARD.encode(write.previous),"postBytes":write.content.len(),
+            "postDigest":blake2b_256_hex(write.content),"convId":write.conversation,"taskId":write.task,
+        });
+        wi_validate_record(&intent).map_err(io::Error::other)?;
+        publish_json(&self.intents, &self.intent_name, write.change_id, &intent)
+    }
+
+    pub fn commit(mut self) -> io::Result<()> {
+        let write = &self.replacement;
+        let mut lock_state = Vec::new();
+        (&mut self.lock)
+            .take(1 << 16)
+            .read_to_end(&mut lock_state)?;
+        let lock_state = serde_json::from_slice(&lock_state).unwrap_or(Value::Null);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let next = jl_next_key(
+            &lock_state,
+            i64::try_from(now.as_nanos()).map_err(io::Error::other)?,
+        );
+        self.lock.seek(SeekFrom::Start(0))?;
+        self.lock.set_len(0)?;
+        serde_json::to_writer(&mut self.lock, &next["state"])?;
+        let key = next["key"]
+            .as_str()
+            .ok_or_else(|| invalid("Invalid project journal key"))?;
+        let record = json!({
+            "type":"write_file","path":write.path,"basePath":write.root,"changeId":write.change_id,
+            "journalKey":key,"timestamp":now.as_secs_f64(),"convId":write.conversation,
+            "taskId":write.task,"existed":true,"action":"written",
+            "originalContent":STANDARD.encode(write.previous),"originalContentB64":true,
+            "postImage":{"kind":"content","bytes":write.content.len(),"digest":blake2b_256_hex(write.content),"root":write.root_identity},
+        });
+        mc_validate_records(std::slice::from_ref(&record)).map_err(io::Error::other)?;
+        let name = format!("{key}-{}.json", write.change_id);
+        publish_json(&self.records, &name, write.change_id, &record)?;
+        unlinkat(&self.intents, self.intent_name.as_str(), AtFlags::empty())?;
+        self.intents.sync_all()
+    }
+}
+
+pub(super) fn lock_history_path(
+    data_root: &Path,
+    workspace: &str,
+    path: &str,
+    create: bool,
+) -> io::Result<(File, File)> {
+    let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
+    let sessions = history_directory(&root, "project_sessions", create)?;
+    let id = md5_hex(workspace.as_bytes());
+    let session = history_directory(&sessions, &id[..12], create)?;
+    let locks = history_directory(&session, "file-locks", create)?;
+    let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
+    let lock = File::from(openat(
+        &locks,
+        name,
+        OFlags::RDWR
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NONBLOCK
+            | if create {
+                OFlags::CREATE
+            } else {
+                OFlags::empty()
+            },
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    if !lock.metadata()?.is_file() {
+        return Err(invalid("Project file history lock is not a regular file"));
+    }
+    flock(
+        &lock,
+        if create {
+            FlockOperation::LockExclusive
+        } else {
+            FlockOperation::NonBlockingLockExclusive
+        },
+    )?;
+    Ok((session, lock))
+}
+
+pub(super) fn history_directory(parent: &File, name: &str, create: bool) -> io::Result<File> {
+    if create {
+        child_directory(parent, name)
+    } else {
+        Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
+    }
+}
+
+fn child_directory(parent: &File, name: &str) -> io::Result<File> {
+    match mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) => parent.sync_all()?,
+        Err(Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
+}
+
+pub(super) fn publish_json(
+    directory: &File,
+    name: &str,
+    change_id: &str,
+    value: &Value,
+) -> io::Result<()> {
+    let temporary = format!(".record-{change_id}.tmp");
+    if statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+        return Err(invalid("The file history entry already exists"));
+    }
+    let mut file = File::from(openat(
+        directory,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = (|| {
+        serde_json::to_writer(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        linkat(
+            directory,
+            temporary.as_str(),
+            directory,
+            name,
+            AtFlags::empty(),
+        )?;
+        directory.sync_all()
+    })();
+    let removed = unlinkat(directory, temporary.as_str(), AtFlags::empty());
+    result?;
+    removed?;
+    directory.sync_all()
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

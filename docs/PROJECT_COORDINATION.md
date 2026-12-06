@@ -1772,7 +1772,10 @@ baseline commit by `Tofu Integration`, a matching index, and the managed
 repository settings. Tofu creates `AGENTS.md` exclusively when the folder has
 no existing root guide (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`, `COPILOT.md`).
 It preserves user files. For a plain folder it builds Git metadata in a private
-staging directory and exclusively installs `.git`.
+staging directory and exclusively installs `.git`. The preparation lock is explicitly
+released when the operation exits, including cancellation and failed publication.
+Closing the preparation's descriptor alone can leave the OS lock held through
+a duplicate in a concurrently spawned Git process.
 
 For an unborn repository, Tofu keeps the existing Git directory, branch, object
 format, user configuration and ignore rules. The native publication journal
@@ -3119,6 +3122,57 @@ the armed row, the tick and the turn command for the Global Router and a
 project Coordinator: an idle one gets a notice Turn whose executor starts, a
 busy one a durable steer that its next round boundary hands to the model
 (liveness evidence 2026-11-10).
+
+#### Native Coordinator board writes
+
+The bound resident's `update_task_progress` reads the current board, applies
+exact-title changes, and requires a complete observed board before replacement.
+The selected native authority verifies the owned main Attempt, live Worker
+lease, binding revision and head version inside the same transaction. It writes
+the board and task history together, including the previous binding's last
+committed history delta if a rebind replaces the head. A repeated command
+receipt and a verified no-op create no new board revision.
+
+A native board write atomically arms its earliest unwoken deadline on the owned
+scheduler row and the durable Worker calendar. The resident verifies the live
+binding and current commitment before creating a proactive virtual-user Turn
+for the same owner. The Turn and its wake receipt commit together. The notice
+uses an owner-bound system identity with no tools or delegation rights. A busy
+lane defers this delivery to the next scheduler minute. Busy steers and open
+request continuation still await native delivery support.
+
+At startup, the resident adopts enabled legacy deadline rows for its storage
+owner. Both authorities verify the historical scheduler identity and current
+Coordinator binding, then reserve native work from the current board and
+disable the legacy row in the same transaction. Recovery preserves the
+retained schedule's earliest execution time and its row history. A changed
+binding or malformed schedule stays untouched. Restarting the legacy calendar
+alongside the native Worker could deliver the same commitment twice, so a
+retained row transfers to the existing Worker path before it can wake the lead.
+The current board's wake receipt still decides which commitments need delivery.
+
+The dispatch CAS accepts a due witness for a proposed commitment continuation.
+It checks the current Coordinator binding, the exact board version and each
+open, due, unwoken title and due time. It also checks that the cited source
+assignment still carries the proposal's delegation and original authorization
+source, with its grant active and its request unsettled. If a promise is
+re-dated or its source settles while the proposal is being prepared, the
+authority declines the CAS before changing the request or its indexes.
+Rechecking only the Turn or binding would miss a concurrent board edit.
+This witness provides a precondition for a future continuation producer,
+which must check the selected authority's `ownerScopedCoordinatorDueWitness`
+capability. Native request approval and Coordinator birth still need their own
+admission checks.
+
+A new assignment blocker requires the assignment evidence reader.
+Each owned binding and due minute retains one scheduler row and one
+Worker record. A representative reservation for `/fixture/project` with the
+37-character Coordinator identifier encodes as 228 JSON bytes, excluding the
+existing Worker envelope and indexes. Terminal records use the existing Worker
+retention behavior. A retained board without indexed task
+identities stays readable and awaits transcript-based history restoration before
+editing. Coordinator `todo_write` and the tool-round checklist projection still
+use their existing Rust runtime paths.
 
 ### Task history (owner request 2026-11-11)
 
@@ -4730,6 +4784,14 @@ state machine of its own.
   `question:<conversationId>:<guidanceId>`, `board:<projectPath>`,
   `alarm:<signalId>`). Frames carry identifiers only, never a tool call, title
   or transcript text; content stays on the existing GETs.
+
+The native Office snapshot derives board facts from current owned Coordinator
+bindings. The board head and its history commit before the storage authority
+signals the existing conversation watch. Office refreshes subscribed owners
+with one feed sequence shared by report and board facts. If a board read fails,
+the feed retains its last board facts and reports unavailable board coverage
+while report facts continue independently.
+
 - **Ordering and resume.**
   - `seq` rises by one per frame within a `streamId` (process boot plus the
     owner's baseline generation). A parked baseline keeps its `streamId`.

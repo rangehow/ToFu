@@ -2,15 +2,39 @@ use super::{make_principal, new_temp_dir, Wave7MockStore};
 use bytes::Bytes;
 use http::{header::CONTENT_TYPE, HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
-use std::sync::Arc;
+use serde_json::{json, Map, Value};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tofu_front_host::{resource_egress, routes::NativeRoutes};
+use tofu_front_host::{resource_egress, routes::{ApiStoragePort, NativeRoutes, RouteStorageError}};
 use tofu_resource_fabric::network::public_page::{
-    PublicPage, PublicWebScope, PublicWebShare, PEER_PAGE_PATH, STREAM_COMMAND, STREAM_FEATURE,
+    PublicPage, PublicWebRead, PublicWebScope, PublicWebShare, PEER_PAGE_PATH, STREAM_COMMAND, STREAM_FEATURE,
     STREAM_MEDIA_TYPE,
 };
 use tofu_resource_fabric::network::relay_socket;
+
+struct NodeListReads {
+    store: Arc<Wave7MockStore>,
+    count: AtomicUsize,
+    config_reads: AtomicUsize,
+}
+
+impl ApiStoragePort for NodeListReads {
+    fn query(&self, operation: &str, payload: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+        if operation == "record.list" && payload["namespace"] == "desktop.node.v1" {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+        if operation == "record.get" && payload["namespace"] == tofu_resource_fabric::registered::CONFIG_NAMESPACE {
+            self.config_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.store.query(operation, payload)
+    }
+
+    fn command(
+        &self, operation: &str, payload: &Map<String, Value>, command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        self.store.command(operation, payload, command_id)
+    }
+}
 
 #[tokio::test]
 async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
@@ -631,7 +655,7 @@ async fn approved_site_adopts_a_later_delegated_provider() {
 async fn exercise_download(named: bool, delegated: bool, follows_delegation: bool) {
     use super::tcp_forward::{fixture_change, workspace_command, workspace_placement};
     use tofu_resource_fabric::workspace_execution::WorkspaceExecReply;
-    use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
+    use tofu_resource_fabric::{network::http_service::{address, HttpService, PROTOCOL_MEDIA_TYPE}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -652,7 +676,6 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let proxy_bytes = bytes.clone();
     let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    use std::sync::atomic::Ordering;
     let origin_heads = heads.clone();
     let origin_gets = gets.clone();
     let origin = tokio::spawn(async move {
@@ -691,7 +714,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
                 proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
                 downloads += 1;
-                if downloads == 2 + 2 * usize::from(follows_delegation) + usize::from(named) { break; }
+                if downloads == 2 + 2 * usize::from(follows_delegation || named) { break; }
             }
         }
     });
@@ -724,7 +747,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
-    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(directory.0.join("data"));
+    let node_reads = Arc::new(NodeListReads {
+        store: store.clone(), count: AtomicUsize::new(0), config_reads: AtomicUsize::new(0),
+    });
+    let routes = NativeRoutes::with_store(node_reads.clone()).with_data_dir(directory.0.join("data"));
     let _relay = resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
         pid == std::process::id()
     }).unwrap();
@@ -737,6 +763,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }).unwrap().with_auth(Arc::new(AuthGate::with_policy(
         Arc::new(TestValidator { tokens: HashMap::from([
             ("owner-token".into(), principal("owner", &["admin"])),
+            ("route-viewer-token".into(), principal("route-viewer", &["capabilities"])),
             ("file-provider-token".into(), principal("provider-key", &["agents:bridge"])),
             ("file-consumer-token".into(), principal("consumer-key", &["agents:bridge"])),
             ("file-replacement-token".into(), principal("replacement-key", &["agents:bridge"])),
@@ -816,6 +843,11 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         ("Accept", STREAM_MEDIA_TYPE),
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
+    let protocol_headers = [peer_headers[0], peer_headers[1], ("Accept", PROTOCOL_MEDIA_TYPE)];
+    if named {
+        let (status, _, protocol) = send_raw(address, "POST", PEER_PAGE_PATH, &protocol_headers, peer_request.as_bytes()).await;
+        assert_eq!((status, protocol), (200, Value::Null));
+    }
     if follows_delegation {
         let query = json!({"network":public_file});
         let missing = workspace_placement(&directory.0, query.clone()).await.unwrap();
@@ -835,6 +867,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let unavailable = workspace_placement(&directory.0, query).await.unwrap_err();
         assert_eq!(unavailable.code, "network_unavailable");
         assert!(unavailable.message.contains("approved"));
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", public_file).finish();
+        let route = format!("/api/v4/resources/network-route?{query}");
+        let (status, _, failure) = send_raw(address, "GET", &route, &admin, b"").await;
+        assert_eq!(status, 409, "{failure}");
+        assert!(failure["detail"].as_str().unwrap_or_default().contains("approved"));
+
         assert_eq!(heads.load(Ordering::SeqCst), 0);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":public_file})).await;
@@ -855,14 +894,33 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(send_raw(address, "POST", reviews, &admin, wrong_offer.to_string().as_bytes()).await.0, 400);
 
         use tofu_resource_fabric::{
+            changes::{named_service_offer_digest, ChangeIntent},
             command_services::CommandServices,
             workspace_execution::CommandServiceReviews,
         };
         let plan = workspace_placement(&directory.0, json!({"network": url})).await.unwrap();
         let network = &plan["network"];
         assert_eq!(network["state"], "approval_required");
-        assert_eq!(network["review_request"], json!({"operation":"share_named_service","service_id":url}));
+        let offer_digest = named_service_offer_digest(&ChangeIntent::ShareHttpService {
+            service_id: id.clone(), endpoint: service.endpoint().to_owned(), paired_nodes: false,
+        }).unwrap();
+        assert_eq!(network["review_request"], json!({
+            "operation":"share_named_service","service_id":url,"offer_digest":offer_digest
+        }));
         assert!(!network.to_string().contains(service.endpoint()));
+        let route_query = format!("/api/v4/resources/network-route?{}", url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", &url).finish());
+        let (status, _, response) = send_raw(address, "GET", &route_query, &admin, b"").await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["data"]["network"], *network);
+        assert_eq!(response["data"]["evidence"], "authorized_resource_placement");
+        let (status, _, viewer) = send_raw(address, "GET", &route_query,
+            &[("Authorization", "Bearer route-viewer-token")], b"").await;
+        assert_eq!(status, 200, "{viewer}");
+        assert_eq!(viewer["data"]["network"]["state"], "approval_required");
+        assert!(viewer["data"]["network"].get("review_request").is_none());
+        assert_eq!(send_raw(address, "GET", &route_query, &[], b"").await.0, 401);
+        assert_eq!(send_raw(address, "GET", &format!("{route_query}&network=extra"), &admin, b"").await.0, 400);
         let home_data = directory.0.clone();
         let service_address = url.clone();
         let admission = tokio::task::spawn_blocking(move || {
@@ -874,6 +932,16 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             error.get_ref().unwrap().downcast_ref::<CommandServiceReviews>().unwrap().refusal()
         }).await.unwrap();
         assert_eq!(admission["service_reviews"], json!([network]));
+        let home_data = directory.0.clone();
+        let read_id = id.clone();
+        let read_review = tokio::task::spawn_blocking(move || {
+            let stream = relay_socket::connect(&home_data, Duration::from_secs(5)).unwrap();
+            let reply = relay_socket::request_http_service_with_review(stream, 1, &read_id).unwrap();
+            let PublicWebRead::ApprovalRequired { review } = reply
+                else { panic!("Home opened an unapproved named HTTP stream"); };
+            review.advice()
+        }).await.unwrap();
+        assert_eq!(read_review, *network);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
         assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.change.v1"));
 
@@ -929,7 +997,6 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
     }
     if follows_delegation {
-        use tofu_resource_fabric::network::public_page::PublicWebRead;
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
             {"target":format!("public-site:{site}"), "paired_nodes":true}
@@ -968,7 +1035,31 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(gets.load(Ordering::SeqCst), 0);
     }
 
+    let consumer_config = directory.0.join("consumer.json");
+    std::fs::write(&consumer_config, json!({
+        "agent_id":"file-consumer",
+        "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"file-consumer-token"}]
+    }).to_string()).unwrap();
+    let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
+    drop(closed_proxy);
+    let mut web_forward = if named {
+        let spoof = json!({"node_id":"file-provider", "url":url}).to_string();
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &protocol_headers, spoof.as_bytes()).await.0, 403);
+        let counts = (heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst));
+        let forward = start_web_forward(&binary, &consumer_config, &url, &unavailable_proxy).await;
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), counts);
+        assert_ne!(forward.2, "/");
+        assert_eq!(read_forwarded_web(forward.1, "/").await, (404, Vec::new()));
+        Some(forward)
+    } else {
+        None
+    };
+
     let mut replacement = None;
+    let scoped_id = ServiceId::parse("files-scoped").unwrap();
+    let scoped_service = HttpService::parse(&scoped_id, replacement_service.endpoint()).unwrap();
+    let scoped_address = tofu_resource_fabric::network::http_service::address(&scoped_id);
     let replacement_root = directory.0.join("replacement-workspace");
     if named {
         std::fs::create_dir(&replacement_root).unwrap();
@@ -978,6 +1069,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "share_roots":[{"name":"files","path":replacement_root,"filesystem_id":"replacement-files"}],
             "resource_fabric":{"exported_services":[{
                 "service_id":id, "target":replacement_service.target(),
+                "protocol":"http", "bridge_kind":"service_relay"
+            }, {
+                "service_id":scoped_id, "target":scoped_service.target(),
                 "protocol":"http", "bridge_kind":"service_relay"
             }]}
         }).to_string()).unwrap();
@@ -1025,8 +1119,56 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"file-replacement",
             "provider":"file-replacement", "target":url, "protocol":"http"}));
         assert!(!advice.to_string().contains(&proxy_url));
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("network", &url)
+            .append_pair("workspace", "Replacement downloads")
+            .finish();
+        let request = format!("/api/v4/resources/network-route?{query}");
+        let (status, headers, checked) = send_raw(address, "GET", &request, &admin, b"").await;
+        assert_eq!(status, 200, "{checked}");
+        assert_eq!(checked["data"]["network"], advice["network"]);
+        assert_eq!(headers.get("cache-control").map(String::as_str), Some("no-store"));
         assert_eq!(gets.load(Ordering::SeqCst), 0);
-        let result = workspace_command(&directory.0, &named_inputs, r#"
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
+        fixture_change(address, &admin, json!({
+            "operation":"share_named_service", "service_id":scoped_address
+        })).await;
+        let scoped_inputs = json!({
+            "workspace":"Replacement downloads", "services":{"DOWNLOAD_URL":scoped_address}
+        });
+        let mut scoped_plan = scoped_inputs.clone();
+        scoped_plan["execute"] = true.into();
+        let pending = workspace_placement(&directory.0, scoped_plan).await.unwrap();
+        let review = &pending["execution"]["service_reviews"][0];
+        assert_eq!(review["consumer"], "file-replacement");
+        assert_eq!(review["review_request"]["operation"], "extend_named_service_access");
+        assert!(!review.to_string().contains(scoped_service.endpoint()));
+        let draft = fixture_change(address, &admin, review["review_request"].clone()).await;
+        assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], scoped_service.endpoint());
+        let other_peer = json!({"node_id":"file-consumer", "url":scoped_address}).to_string();
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, other_peer.as_bytes()).await.0, 404);
+        let mut batch = scoped_inputs.clone();
+        batch["services"]["REFERENCE_URL"] = json!(url);
+        let mut plan_input = batch.clone();
+        plan_input["execute"] = true.into();
+        let traffic = (heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst));
+        let before = node_reads.config_reads.load(Ordering::SeqCst);
+        let plan = workspace_placement(&directory.0, plan_input.clone()).await.unwrap();
+        assert_eq!(node_reads.config_reads.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(plan["execution"]["run_command"]["services"], batch["services"]);
+        let webpage = "https://downloads.example/docs";
+        plan_input["services"]["PUBLIC_URL"] = json!(webpage);
+        let before = node_reads.config_reads.load(Ordering::SeqCst);
+        let pending = workspace_placement(&directory.0, plan_input).await.unwrap();
+        assert_eq!(node_reads.config_reads.load(Ordering::SeqCst) - before, 1);
+        let reviews = pending["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["target"], webpage);
+        assert!(pending["execution"].get("run_command").is_none());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), traffic);
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
+        let result = workspace_command(&directory.0, &batch, r#"
+            test -n "$REFERENCE_URL" || exit 3
             if curl --noproxy '*' --fail --silent -o ignored.bin "${DOWNLOAD_URL}/other"; then exit 2; fi
             curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" &&
                 printf '%s' "$DOWNLOAD_URL"
@@ -1041,38 +1183,21 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(tokio::net::TcpStream::connect(local).await.is_err());
     }
 
-    let consumer_config = directory.0.join("consumer.json");
-    std::fs::write(&consumer_config, json!({
-        "agent_id":"file-consumer",
-        "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"file-consumer-token"}]
-    }).to_string()).unwrap();
-    let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
-    drop(closed_proxy);
     let output = Command::new(&binary).args(["fetch", &url])
         .env("TOFU_DESKTOP_CONFIG", &consumer_config)
         .env("http_proxy", &unavailable_proxy).env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output().await.unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.stdout, bytes);
-    let mut web_forward = if follows_delegation {
-        let mut child = Command::new(&binary).args(["forward", site])
-            .env("TOFU_DESKTOP_CONFIG", &consumer_config)
-            .env("http_proxy", &unavailable_proxy).env("no_proxy", "127.0.0.1")
-            .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
-        let mut url = String::new();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut url)).await.unwrap().unwrap();
-        let loopback = url.trim().strip_prefix("http://").unwrap().strip_suffix('/').unwrap()
-            .parse::<std::net::SocketAddr>().unwrap();
-        assert!(loopback.ip().is_loopback());
-        let (status, body) = read_forwarded_public_file(loopback).await;
+    if follows_delegation {
+        web_forward = Some(start_web_forward(&binary, &consumer_config, site, &unavailable_proxy).await);
+    }
+    if let Some((_, loopback, path)) = &web_forward {
+        let path = if named { path } else { "/data.bin" };
+        let (status, body) = read_forwarded_web(*loopback, path).await;
         assert_eq!(status, 200);
         assert_eq!(body, bytes);
-        Some((child, loopback))
-    } else {
-        None
-    };
+    }
     let home_data = directory.0.clone();
     let (length, from_home) = tokio::task::spawn_blocking(move || {
         use std::io::Read;
@@ -1121,13 +1246,19 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "network":home_only, "workspace":"Resource downloads", "execute":true,
         })).await.unwrap();
         assert_eq!(preview["network"]["reason"], "paired_audience_missing");
-        assert_eq!(preview["network"]["review_request"], json!({"operation":"share_public_page",
-            "endpoint":home_only, "paired_nodes":true, "follow_delegated_providers":true}));
+        let audience_request = json!({"operation":"set_public_web_audience",
+            "endpoint":home_only, "scope":"page", "paired_nodes":true});
+        assert_eq!(preview["network"]["review_request"], audience_request);
         assert!(preview["execution"].get("run_command").is_none());
-        let other_page = "https://another-outlet.example/file";
+        let other_page = "https://home-only.example/assets";
+        let another_shared_page = format!("{site}another.bin");
         let dependencies = json!({"workspace":"Resource downloads", "execute":true,
-            "services":{"FILE_URL":home_only, "COPY_URL":home_only, "OTHER_URL":other_page}});
+            "services":{"FILE_URL":home_only, "COPY_URL":home_only, "OTHER_URL":other_page,
+                "DOWNLOAD_URL":public_file, "ANOTHER_URL":another_shared_page}});
+        let before = node_reads.count.load(Ordering::SeqCst);
+        let origin_reads = (heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst));
         let preview = workspace_placement(&directory.0, dependencies.clone()).await.unwrap();
+        assert_eq!(node_reads.count.load(Ordering::SeqCst) - before, 1);
         assert_eq!(preview["execution"]["state"], "approval_required");
         assert!(preview["execution"].get("run_command").is_none());
         let routes = preview["execution"]["service_reviews"].as_array().unwrap();
@@ -1136,20 +1267,122 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(routes[0]["reason"], "share_missing");
         assert_eq!(routes[1]["target"], home_only);
         assert_eq!(routes[1]["reason"], "paired_audience_missing");
+        assert_eq!(routes[1]["review_request"], audience_request);
         assert!(routes.iter().all(|route| route["review_request"]["paired_nodes"] == true));
+
+        std::fs::create_dir_all(directory.0.join("data")).unwrap();
+        let home_root = directory.0.join("home-downloads");
+        std::fs::create_dir(&home_root).unwrap();
+        fixture_change(address, &admin, json!({
+            "operation":"register_workspace","name":"Home downloads","workspace_root":home_root,
+            "workspace_write":true,"workspace_exec":true
+        })).await;
+        let before = node_reads.count.load(Ordering::SeqCst);
+        let alternative = workspace_placement(&directory.0, json!({
+            "workspace_candidates":["Resource downloads","Home downloads"], "execute":true,
+            "services":{"HOME_URL":home_only,"DOWNLOAD_URL":public_file}
+        })).await.unwrap();
+        assert_eq!(node_reads.count.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(alternative["execution"]["node"], "home");
+        assert_eq!(alternative["execution"]["run_command"]["services"]["HOME_URL"], home_only);
+
         let refused = workspace_command(&directory.0, &dependencies, "touch unexpected-execution").await;
         let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused else {
             panic!("The command should ask for the same page reviews as placement.");
         };
         assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *routes);
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
         assert!(!provider_root.join("unexpected-execution").exists());
+        let combined = json!({"operation":"approve_command_access",
+            "review_origin":{"conversation_id":"downloads","turn_id":"requirements","round":0},
+            "changes":[routes[0]["review_request"], routes[1]["review_request"]]});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, combined.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["changes"][1]["preview"]["intent"], audience_request);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, br#"{"follow_delegated_providers":true}"#).await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+        assert_eq!(receipt["data"]["revision"].as_i64(), draft["data"]["base_revision"].as_i64().map(|rev| rev + 1));
+        let plan = workspace_placement(&directory.0, dependencies).await.unwrap();
+        assert!(plan["execution"]["run_command"].is_object());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":home_only})).await;
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":other_page})).await;
         let mut plan_input = inputs.clone();
+        plan_input["services"]["ANOTHER_URL"] = json!(another_shared_page);
         plan_input["execute"] = true.into();
-        let plan = workspace_placement(&directory.0, plan_input).await.unwrap();
+        let plan = workspace_placement(&directory.0, plan_input.clone()).await.unwrap();
         assert_eq!(plan["execution"]["node"], "file-provider");
-        assert_eq!(plan["execution"]["run_command"]["services"], inputs["services"]);
-        let result = workspace_command(&directory.0, &inputs,
+        assert_eq!(plan["execution"]["run_command"]["services"], plan_input["services"]);
+        fixture_change(address, &admin, json!({"operation":"set_public_web_audience",
+            "scope":"site", "endpoint":site, "paired_nodes":false})).await;
+        plan_input["services"]["OTHER_URL"] = json!(other_page);
+        let pending_site = workspace_placement(&directory.0, plan_input.clone()).await.unwrap();
+        let pending_reviews = pending_site["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(pending_reviews.len(), 2);
+        let choice = pending_reviews.iter().find(|item| item["reason"] == "site_access_choice_required").unwrap();
+        let other_review = pending_reviews.iter().find(|item| item["target"] == other_page).unwrap();
+        assert_eq!(choice["reason"], "site_access_choice_required");
+        assert_eq!(choice["target"], site);
+        assert_eq!(choice["consumer"], "file-provider");
+        let page_requests = choice["review_choices"]["pages"].as_array().unwrap();
+        assert_eq!(page_requests.len(), 2);
+        for endpoint in [public_file, another_shared_page.as_str()] {
+            assert!(page_requests.iter().any(|request| request == &json!({
+                "operation":"share_public_page_from_site", "endpoint":endpoint, "follow_delegated_providers":true,
+            })));
+        }
+        let site_request = &choice["review_choices"]["site"];
+        assert_eq!(site_request, &json!({
+            "operation":"set_public_web_audience", "scope":"site", "endpoint":site, "paired_nodes":true,
+        }));
+        assert!(pending_site["execution"].get("run_command").is_none());
+        let refused = workspace_command(&directory.0, &plan_input, "touch unapproved-site-ran").await;
+        let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused
+            else { panic!("The command entered before the owner chose a scope."); };
+        let refusal = tofu_resource_fabric::workspace_execution::CommandServiceReviews(service_reviews).refusal();
+        assert_eq!(refusal["service_reviews"].as_array().unwrap(), pending_reviews);
+        assert!(!provider_root.join("unapproved-site-ran").exists());
+
+        let ready_site = json!({"operation":"approve_command_access","changes":[
+            site_request, other_review["review_request"],
+        ]});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, ready_site.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["changes"][0]["preview"]["intent"], *site_request);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, approval).await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["revision"].as_i64(), draft["data"]["base_revision"].as_i64().map(|rev| rev + 1));
+        let now_runnable = workspace_placement(&directory.0, plan_input).await.unwrap();
+        assert!(now_runnable["execution"]["run_command"].is_object());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":other_page})).await;
+        fixture_change(address, &admin, json!({"operation":"set_public_web_audience",
+            "scope":"site", "endpoint":site, "paired_nodes":false})).await;
+        let mut exact_input = inputs.clone();
+        exact_input["execute"] = true.into();
+        let exact_plan = workspace_placement(&directory.0, exact_input.clone()).await.unwrap();
+        let request = &exact_plan["execution"]["service_reviews"][0]["review_request"];
+        assert_eq!(request, &json!({"operation":"share_public_page_from_site", "endpoint":public_file,
+            "follow_delegated_providers":true}));
+        assert!(exact_plan["execution"].get("run_command").is_none());
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["site"], site);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        assert_eq!(send_raw(address, "POST", &confirm, &admin, b"{}").await.0, 400);
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, approval).await;
+        assert_eq!(status, 200, "{receipt}");
+        let mut sibling = exact_input.clone();
+        sibling["services"]["DOWNLOAD_URL"] = json!(another_shared_page);
+        let pending = workspace_placement(&directory.0, sibling).await.unwrap();
+        assert_eq!(pending["execution"]["service_reviews"][0]["target"], another_shared_page);
+        assert!(pending["execution"].get("run_command").is_none());
+        let exact_plan = workspace_placement(&directory.0, exact_input).await.unwrap();
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
+        let result = workspace_command(&directory.0, &exact_plan["execution"]["run_command"],
             r#"curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" && printf '%s' "$DOWNLOAD_URL""#).await;
         let WorkspaceExecReply::Finished { node, output, .. } = result else {
             panic!("Could not read the shared file in its serving workspace: {result:?}");
@@ -1159,6 +1392,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(std::fs::read(provider_root.join("shared.bin")).unwrap(), bytes);
         let port = output.stdout.strip_prefix("http://").unwrap().split('/').next().unwrap();
         assert!(tokio::net::TcpStream::connect(port).await.is_err());
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":public_file})).await;
         let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
         let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
         let candidates = shared["providers"].as_array().unwrap();
@@ -1184,9 +1418,20 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        let (mut child, loopback, path) = web_forward.take().unwrap();
+        assert_eq!(read_forwarded_web(loopback, &path).await, (404, Vec::new()));
+        child.kill().await.unwrap();
+        let mut revoked_input = named_inputs.clone();
+        revoked_input["execute"] = true.into();
+        let revoked = workspace_placement(&directory.0, revoked_input).await.unwrap();
+        let reviews = revoked["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["target"], url);
+        assert_eq!(reviews[0]["consumer"], "file-replacement");
+        assert!(revoked["execution"].get("run_command").is_none());
         let refused = workspace_command(&directory.0, &named_inputs, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None, service_reviews }
-            if detail.contains("is not approved for commands") && service_reviews.is_empty()));
+        assert!(matches!(&refused, WorkspaceExecReply::Refused { approval: None, service_reviews, .. }
+            if service_reviews.len() == 1 && service_reviews[0].advice() == reviews[0]), "{refused:?}");
         assert!(!replacement_root.join("unexpected-execution").exists());
     }
     if follows_delegation {
@@ -1206,8 +1451,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(matches!(refused, WorkspaceExecReply::Refused { approval: None, service_reviews, .. }
             if service_reviews.len() == 1 && service_reviews[0].advice() == revoked["network"]));
         assert!(!provider_root.join("unexpected-execution").exists());
-        let (mut child, loopback) = web_forward.take().unwrap();
-        let (status, body) = read_forwarded_public_file(loopback).await;
+        let (mut child, loopback, _) = web_forward.take().unwrap();
+        let (status, body) = read_forwarded_web(loopback, "/data.bin").await;
         assert_eq!(status, 404);
         assert!(body.is_empty());
         child.kill().await.unwrap();
@@ -1221,14 +1466,35 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     server.await.unwrap();
 }
 
-async fn read_forwarded_public_file(loopback: std::net::SocketAddr) -> (u16, Vec<u8>) {
+async fn start_web_forward(
+    binary: &std::ffi::OsStr,
+    config: &std::path::Path,
+    target: &str,
+    proxy: &str,
+) -> (tokio::process::Child, std::net::SocketAddr, String) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = tokio::process::Command::new(binary).args(["forward", target])
+        .env("TOFU_DESKTOP_CONFIG", config)
+        .env("http_proxy", proxy).env("no_proxy", "127.0.0.1")
+        .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let mut url = String::new();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut url)).await.unwrap().unwrap();
+    let (authority, path) = url.trim().strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let loopback: std::net::SocketAddr = authority.parse().unwrap();
+    assert!(loopback.ip().is_loopback());
+    (child, loopback, format!("/{path}"))
+}
+
+async fn read_forwarded_web(loopback: std::net::SocketAddr, path: &str) -> (u16, Vec<u8>) {
     use http_body_util::{BodyExt, Empty};
     let socket = tokio::net::TcpStream::connect(loopback).await.unwrap();
     let (mut client, connection) = hyper::client::conn::http1::handshake(
         hyper_util::rt::TokioIo::new(socket),
     ).await.unwrap();
     let connection = tokio::spawn(connection);
-    let request = http::Request::get("/data.bin")
+    let request = http::Request::get(path)
         .header(http::header::HOST, loopback.to_string())
         .header(http::header::AUTHORIZATION, "Bearer loopback-only")
         .header(http::header::COOKIE, "local=value")
@@ -1238,4 +1504,143 @@ async fn read_forwarded_public_file(loopback: std::net::SocketAddr) -> (u16, Vec
     let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
     connection.await.unwrap().unwrap();
     (status, bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn web_audience_review_reuses_an_offline_provider_and_fences_old_reviews() {
+    use super::resource_change_request;
+    use tofu_resource_fabric::{changes, registered::CONFIG_NAMESPACE, NodeId};
+
+    const REVIEWS: &str = "/api/v4/resources/changes";
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let mut admin = make_principal(1, "owner", &["admin"], false);
+    admin.tenant_id = None;
+    let home = NodeId::parse("home").unwrap();
+    let provider = NodeId::parse("offline").unwrap();
+    let url = "https://pages.example/";
+    let site = PublicWebShare::parse(url, PublicWebScope::Site).unwrap();
+    let page = PublicWebShare::parse(url, PublicWebScope::Page).unwrap();
+    let config = changes::share_public_web(Map::new(), &site, &home, [provider.clone()], false).unwrap();
+    let config = changes::share_public_web(config, &page, &home, [provider], false).unwrap();
+    let key = (CONFIG_NAMESPACE.into(), "1".into());
+    store.records.lock().unwrap().extend([
+        (key.clone(), (Value::Object(config.clone()), 1)),
+        (("desktop.node.v1".into(), "1:offline".into()), (json!({
+            "version":1, "owner":1, "nodeId":"offline", "name":"Offline", "credentialId":"offline-key", "state":"active",
+        }), 1)),
+    ]);
+    let request = |paired_nodes| json!({"operation":"set_public_web_audience", "scope":"site",
+        "endpoint":"https://pages.example/an/article", "paired_nodes":paired_nodes});
+    let (status, draft) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request(true)).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], url);
+    assert_eq!(draft["data"]["preview"]["intent"]["paired_nodes"], true);
+    assert_eq!(store.records.lock().unwrap()[&key].1, 1);
+    let (_, stale) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request(false)).await;
+    let confirm = |draft: &Value| format!("{REVIEWS}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm(&draft), &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+    let mut expected = Value::Object(config.clone());
+    expected["network_exports"][0].as_object_mut().unwrap().remove("allowed_consumers");
+    {
+        let records = store.records.lock().unwrap();
+        assert_eq!(records[&key].1, 2);
+        assert_eq!(records[&key].0["network_exports"], expected["network_exports"]);
+    }
+    let (_, receipt) = resource_change_request(&routes, Method::POST, &confirm(&stale), &admin, json!({})).await;
+    assert_eq!(receipt["data"]["state"], "revision_changed");
+    let (_, current) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request(false)).await;
+    let (_, receipt) = resource_change_request(&routes, Method::POST, &confirm(&current), &admin, json!({})).await;
+    assert_eq!(receipt["data"]["state"], "applied");
+    let records = store.records.lock().unwrap();
+    assert_eq!(records[&key].1, 3);
+    assert_eq!(records[&key].0["network_exports"], config["network_exports"]);
+}
+
+#[tokio::test]
+async fn tool_round_reopens_the_same_record_and_refreshes_stale_reviews_explicitly() {
+    use super::resource_change_request;
+    use tofu_resource_fabric::{changes::NAMESPACE, registered::CONFIG_NAMESPACE};
+
+    const REVIEWS: &str = "/api/v4/resources/changes";
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let mut admin = make_principal(1, "admin", &["admin"], false);
+    admin.tenant_id = None;
+    let request = json!({
+        "operation": "approve_command_access",
+        "review_origin": {"conversation_id":"reports", "turn_id":"assistant-test", "round":4},
+        "changes": [
+            {"operation":"share_public_page", "endpoint":"https://example.test/one", "follow_delegated_providers":true},
+            {"operation":"share_public_page", "endpoint":"https://example.test/two", "follow_delegated_providers":true}
+        ]
+    });
+    let (left, right) = tokio::join!(
+        resource_change_request(&routes, Method::POST, REVIEWS, &admin, request.clone()),
+        resource_change_request(&routes, Method::POST, REVIEWS, &admin, request.clone()),
+    );
+    assert!(matches!((left.0, right.0), (StatusCode::CREATED, StatusCode::OK) | (StatusCode::OK, StatusCode::CREATED)));
+    assert_eq!(left.1["data"], right.1["data"]);
+    let first = left.1["data"]["id"].as_str().unwrap();
+    let first_confirm = format!("{REVIEWS}/{first}/confirm");
+    let draft_count = || {
+        store.records.lock().unwrap().keys().filter(|(namespace, _)| namespace == NAMESPACE).count()
+    };
+    assert_eq!(draft_count(), 1);
+
+    // Advance the configuration while the original review is still open.
+    let (_, ordinary) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, json!({
+        "operation":"register_service", "name":"Metrics", "endpoint":"https://metrics.example.test/api"
+    })).await;
+    let ordinary_confirm = format!("{REVIEWS}/{}/confirm", ordinary["data"]["id"].as_str().unwrap());
+    assert_eq!(resource_change_request(&routes, Method::POST, &ordinary_confirm, &admin, json!({})).await.0, StatusCode::OK);
+    let approve = json!({"follow_delegated_providers":true});
+    let (_, stale) = resource_change_request(&routes, Method::POST, &first_confirm, &admin, approve.clone()).await;
+    assert_eq!(stale["data"]["state"], "revision_changed");
+    let (_, reopened) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request.clone()).await;
+    assert_eq!(reopened["data"], stale["data"]);
+    assert_eq!(draft_count(), 2);
+
+    let mut different = request.clone();
+    different["changes"][0]["endpoint"] = json!("https://example.test/another");
+    different["replace_review"] = json!(first);
+    assert_eq!(resource_change_request(&routes, Method::POST, REVIEWS, &admin, different.clone()).await.0, StatusCode::BAD_REQUEST);
+    different.as_object_mut().unwrap().remove("replace_review");
+    let (status, separate) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, different).await;
+    assert_eq!(status, StatusCode::CREATED, "{separate}");
+    assert_ne!(separate["data"]["id"], first);
+
+    let mut replace = request.clone();
+    replace["replace_review"] = json!(first);
+    let (status, draft) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, replace.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let next = draft["data"]["id"].as_str().unwrap();
+    assert_ne!(first, next);
+    assert_eq!(draft["data"]["base_revision"], 1);
+    let (_, original) = resource_change_request(&routes, Method::POST, &first_confirm, &admin, approve.clone()).await;
+    assert_eq!(original["data"]["state"], "revision_changed");
+    let confirm = format!("{REVIEWS}/{next}/confirm");
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    let (status, _) = resource_change_request(&routes, Method::POST, &confirm, &admin, approve).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let restarted = NativeRoutes::with_store(store.clone());
+    let (_, pending) = resource_change_request(&restarted, Method::POST, REVIEWS, &admin, request.clone()).await;
+    assert_eq!(pending["data"]["id"], next);
+    assert_eq!(pending["data"]["state"], "applying");
+    let (status, applied) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied");
+    assert_eq!(applied["data"]["revision"], 2);
+
+    for body in [request, replace] {
+        let (status, receipt) = resource_change_request(&restarted, Method::POST, REVIEWS, &admin, body).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["data"], applied["data"]);
+    }
+    assert_eq!(draft_count(), 4);
+    assert_eq!(store.records.lock().unwrap()[&(CONFIG_NAMESPACE.into(), "1".into())].1, 2);
 }

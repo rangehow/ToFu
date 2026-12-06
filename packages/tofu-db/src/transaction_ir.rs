@@ -1240,6 +1240,10 @@ pub enum TransactionIrStep {
         project: String,
         assignment: Value,
     },
+    VerifyCoordinatorDueWitness {
+        proposal: tofu_contracts::coordinator_deadline::ProposedWake,
+        observed_at_ms: u64,
+    },
     ProjectDispatchCutover {
         project: String,
         committed_at_ms: u64,
@@ -1319,6 +1323,21 @@ pub enum TransactionIrStep {
     },
     Timer {
         request: crate::timer::Request,
+        slot: usize,
+    },
+    CoordinatorDeadline {
+        delivery: tofu_contracts::coordinator_deadline::Delivery,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    RecoverCoordinatorDeadline {
+        request: tofu_contracts::coordinator_deadline::Recovery,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    CoordinatorBoard {
+        write: tofu_contracts::coordinator_board::Write,
+        updated_at_ms: u64,
         slot: usize,
     },
     CoordinatorReport {
@@ -2553,6 +2572,17 @@ impl TransactionIr {
                     literal_bytes = literal_bytes.checked_add(encoded.len())
                         .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
+                TransactionIrStep::VerifyCoordinatorDueWitness { proposal, observed_at_ms } => {
+                    if !proposal.witness.valid()
+                        || proposal.witness.scope.owner != self.owner_user_id
+                        || *observed_at_ms == 0
+                        || !self.operation_kind.mutates_state()
+                    {
+                        return Err(invalid_input("Invalid Coordinator continuation due witness"));
+                    }
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(proposal)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
                 TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
                     let initialized = initialized_slots.get_or_insert(*slot);
                     if *initialized || project.trim().is_empty() || project.contains('\0')
@@ -2748,6 +2778,36 @@ impl TransactionIr {
                         .ok_or_else(|| {
                             invalid_input("Transaction IR literal byte count overflow")
                         })?;
+                }
+                TransactionIrStep::CoordinatorDeadline { delivery, updated_at_ms, slot } => {
+                    if !delivery.valid() || delivery.user_id != self.owner_user_id
+                        || *updated_at_ms == 0 || *initialized_slots.get_or_insert(*slot)
+                    {
+                        return Err(invalid_input("Invalid Coordinator deadline Transaction IR"));
+                    }
+                    *initialized_slots.get_or_insert(*slot) = true;
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(delivery)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::RecoverCoordinatorDeadline { request, updated_at_ms, slot } => {
+                    if !request.valid() || request.user_id != self.owner_user_id
+                        || *updated_at_ms == 0 || *initialized_slots.get_or_insert(*slot)
+                    {
+                        return Err(invalid_input("Invalid retained Coordinator deadline Transaction IR"));
+                    }
+                    *initialized_slots.get_or_insert(*slot) = true;
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(request)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
+                    if !write.valid() || write.scope.owner != self.owner_user_id
+                        || *updated_at_ms == 0 || *initialized_slots.get_or_insert(*slot)
+                    {
+                        return Err(invalid_input("Invalid Coordinator board Transaction IR"));
+                    }
+                    *initialized_slots.get_or_insert(*slot) = true;
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(write)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
                     if !report.valid() || report.scope.owner != self.owner_user_id
@@ -6133,7 +6193,7 @@ impl TransactionIr {
                         || matches!(step, TransactionIrStep::Swarm { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Scheduler { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Timer { request, .. } if request.mutates_state())
-                        || matches!(step, TransactionIrStep::CoordinatorReport { .. })
+                        || matches!(step, TransactionIrStep::CoordinatorReport { .. } | TransactionIrStep::CoordinatorBoard { .. } | TransactionIrStep::CoordinatorDeadline { .. } | TransactionIrStep::RecoverCoordinatorDeadline { .. })
                         || matches!(step, TransactionIrStep::RouterReportNotice { .. })
                         || matches!(step, TransactionIrStep::Paper { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::PaperLibrary { request, .. } if request.mutates_state())
@@ -6788,6 +6848,9 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::Scheduler { .. }
                 | TransactionIrStep::Timer { .. }
                 | TransactionIrStep::CoordinatorReport { .. }
+                | TransactionIrStep::CoordinatorBoard { .. }
+                | TransactionIrStep::CoordinatorDeadline { .. }
+                | TransactionIrStep::RecoverCoordinatorDeadline { .. }
                 | TransactionIrStep::RouterReportNotice { .. }
                 | TransactionIrStep::Optimizer { .. }
                 | TransactionIrStep::PaperPodcast { .. }
@@ -6997,6 +7060,21 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::Timer { request, slot } => {
                 slots[*slot] = Some(crate::timer::execute(database, &mut transaction, request)?);
+            }
+            TransactionIrStep::CoordinatorDeadline { delivery, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::coordinator_deadline::deliver(
+                    database, &mut transaction, delivery, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::RecoverCoordinatorDeadline { request, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::coordinator_deadline::recover(
+                    database, &mut transaction, request, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::coordinator_board::commit(
+                    database, &mut transaction, write, *updated_at_ms,
+                )?));
             }
             TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::coordinator_report_publication::publish(
@@ -7320,6 +7398,10 @@ fn prepare_transaction_ir_mode(
                         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
+                        (tofu_contracts::coordinator_board::CAPABILITY): 1,
+                        (tofu_contracts::coordinator_deadline::CAPABILITY): 1,
+                        (tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY): 1,
+                        (tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY): 1,
                         (tofu_contracts::router_report_notice::CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,
@@ -9103,6 +9185,11 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
                 crate::turn::project_birth::verify_linked_rework(database, &mut transaction, project, assignment)?;
+            }
+            TransactionIrStep::VerifyCoordinatorDueWitness { proposal, observed_at_ms } => {
+                crate::coordinator_deadline::require_due_witness(
+                    database, &mut transaction, proposal, *observed_at_ms,
+                )?;
             }
             TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::project_dispatch_cutover::advance(

@@ -1,17 +1,68 @@
-//! Commit the passive Router notice and settle its exact Worker together.
+//! Commit the Router notice and settle its exact Worker together.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::coordinator_report::ReportScope;
-use tofu_contracts::router_report_notice::{Delivery, Reservation, JOB_KIND};
+use tofu_contracts::router_report_notice::{Delivery, Reservation, SteerWitness, JOB_KIND};
 
 use crate::error::{fail, OpResult, StorageError};
-use crate::ops::worker_jobs::{claimed_job, complete_job, worker_job_enqueue_owned};
+use crate::ops::worker_jobs::{claimed_job, complete_job, has_live_router_attempt_job, worker_job_enqueue_owned};
 use crate::payload::Payload;
 use crate::session::Session;
 
 fn digest(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+fn steer_running_router(
+    session: &Session<'_>,
+    owner: i64,
+    reservation: &Reservation,
+    command: &str,
+    text: &str,
+) -> OpResult<Option<Value>> {
+    let conversation = &reservation.destination.coordinator_id;
+    let open = session.fetch_all(
+        &format!(
+            "SELECT t.turn_id, a.attempt_id, a.task_id FROM storage_conversation_turns AS t \
+             JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id \
+             WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id='main' \
+             AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} LIMIT 2",
+            super::core::FINISHED_ATTEMPT_SQL,
+        ),
+        &crate::params![
+            conversation, owner,
+            super::core::WORKER_TERMINAL_STATES[0],
+            super::core::WORKER_TERMINAL_STATES[1],
+            super::core::WORKER_TERMINAL_STATES[2],
+        ],
+    )?;
+    let [open] = open.as_slice() else { return Ok(None) };
+    let turn = open.text("turn_id");
+    let attempt = open.text("attempt_id");
+    let task = open.text("task_id");
+    if task != format!("conversation-attempt:{attempt}") {
+        return Ok(None);
+    }
+    let Some((config, _, mode)) =
+        super::current_main_attempt(session, owner, conversation, &turn, &attempt, &task)?
+    else {
+        return Ok(None);
+    };
+    if mode != "conversation_executor"
+        || !reservation.matches_running_router(&config)
+        || !has_live_router_attempt_job(session, owner, &task, conversation, &turn, &attempt)?
+    {
+        return Ok(None);
+    }
+    let payload = json!({
+        "user_id":owner,"conversation_id":conversation,"attempt_id":attempt,
+        "command_id":command,"text":text,
+    });
+    let payload = payload.as_object().expect("Router report steer payload");
+    let witness = SteerWitness::for_text(&reservation.source, text, digest);
+    let result = super::write::turn_steer_commit_with_report(session, payload, witness.as_ref())?;
+    super::capture(session, "turn.steer.commit", payload, result).map(Some)
 }
 
 pub(super) fn reserve(session: &Session<'_>, scope: &ReportScope, report_turn: &str, config: &Value) -> OpResult<()> {
@@ -84,10 +135,22 @@ pub(super) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
             let Some(projection) = reservation.notice_projection(&source) else {
                 return fail("database_integrity", "Stored report does not match the Router reservation");
             };
-            notice = Some(super::append_settled_with_change(session, json!({
+            let mut appended = super::append_settled_with_change(session, json!({
                 "user_id":owner, "conversation_id":reservation.destination.coordinator_id, "command_id":request.task_id,
                 "turn_id":request.task_id, "actor":"human", "kind":"router_report_notice", "projection":projection,
-            }).as_object().expect("Router notice append payload"))?);
+            }).as_object().expect("Router notice append payload"))?;
+            let text = projection["content"].as_str()
+                .ok_or_else(|| StorageError::protocol("Router notice content is missing"))?;
+            if let Some(mut steered) =
+                steer_running_router(session, owner, &reservation, &request.task_id, text)?
+            {
+                let events = appended["events"].as_array_mut()
+                    .ok_or_else(|| StorageError::protocol("Router notice produced no sync event"))?;
+                let next = steered["events"].as_array_mut()
+                    .ok_or_else(|| StorageError::protocol("Router steer produced no sync event"))?;
+                events.append(next);
+            }
+            notice = Some(appended);
             json!({"outcome":"delivered","turnId":request.task_id})
         }
     } else {

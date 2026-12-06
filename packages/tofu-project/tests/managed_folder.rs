@@ -224,9 +224,11 @@ fn cancellation_and_concurrent_git_initialization_preserve_the_project() {
         fs::write(root.join(".git/owner"), b"other initializer").unwrap();
         Ok(())
     });
-    assert!(concurrent.is_err());
+    let error = concurrent.expect_err("another Git initializer owns the destination");
     assert_eq!(
-        fs::read(root.join(".git/owner")).unwrap(),
+        fs::read(root.join(".git/owner")).unwrap_or_else(|read| {
+            panic!("competing initializer marker missing after {error:?}: {read}")
+        }),
         b"other initializer"
     );
     assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"keep me\n");

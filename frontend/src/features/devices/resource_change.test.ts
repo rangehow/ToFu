@@ -67,6 +67,32 @@ it('shows the logical address, exact HTTP endpoint and paired audience before ap
   }
 });
 
+it.each([
+  ['site', true, 'devicesPage.change.publicSiteUrl', 'devicesPage.change.shareWithPairedNodes'],
+  ['page', false, 'devicesPage.change.publicPageUrl', 'devicesPage.change.limitWebToHomeReview'],
+] as const)('shows the exact %s and selected audience before approval', async (scope, paired, label, summary) => {
+  const endpoint = scope === 'site' ? 'https://docs.example.test/' : 'https://docs.example.test/guide';
+  const draft: ResourceChange = {
+    id: 'rch-' + 'a'.repeat(32), state: 'awaiting_confirmation', base_revision: 3,
+    revision: null, can_confirm: true,
+    preview: { intent: { operation: 'set_public_web_audience', scope, endpoint, paired_nodes: paired } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 4 });
+  const store = { client: { confirmResourceChange: confirm }, refresh: vi.fn() } as unknown as DevicesStore;
+  const close = openResourceChange(store, draft.id, vi.fn(), undefined, draft);
+  try {
+    const dialog = document.querySelector('dialog[open]')!;
+    expect(dialog.textContent).toContain(t(label));
+    expect(dialog.textContent).toContain(endpoint);
+    expect(dialog.textContent).toContain(t(summary));
+    expect(confirm).not.toHaveBeenCalled();
+    [...dialog.querySelectorAll('button')].find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id));
+  } finally {
+    close();
+  }
+});
+
 it('shows both providers and the stable address before switching a paired service', async () => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
@@ -340,14 +366,20 @@ it.each([
   ['share_public_site', 'devicesPage.change.sharePublicSiteReview', false],
   ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview', false],
   ['share_public_site', 'devicesPage.change.followDelegatedSiteReview', true],
+  ['share_public_page_from_site', 'devicesPage.change.sharePublicPageFromSiteReview', false],
+  ['share_public_page_from_site', 'devicesPage.change.followDelegatedPageFromSiteReview', true],
 ] as const)('shows the public web scope for %s before approval', async (operation, description, followsDelegation) => {
-  const endpoint = operation.endsWith('_site') ? 'https://pages.example.test/' : 'https://pages.example.test/article';
+  const site = 'https://pages.example.test/';
+  const endpoint = operation === 'share_public_site' || operation === 'revoke_public_site' ? site : `${site}article`;
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: operation === 'share_public_site'
       ? { operation, endpoint, paired_nodes: true, follow_delegated_providers: followsDelegation }
-      : { operation, endpoint } },
+      : operation === 'share_public_page_from_site'
+        ? { operation, endpoint, follow_delegated_providers: followsDelegation }
+        : { operation, endpoint },
+    ...(operation === 'share_public_page_from_site' ? { site } : {}) },
   };
   const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
   const store = { client: { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm }, refresh: vi.fn() };
@@ -357,7 +389,12 @@ it.each([
     await vi.waitFor(() => expect(dialog?.textContent).toContain(endpoint));
     expect(dialog?.textContent).toContain(t(description));
     const peerScope = t('devicesPage.change.shareWithPairedNodes');
-    if (operation === 'share_public_site') expect(dialog?.textContent).toContain(peerScope);
+    if (operation === 'share_public_page_from_site') {
+      expect([...dialog!.querySelectorAll('dd')].map(node => node.textContent)).toContain(site);
+    }
+    if (operation === 'share_public_site' || operation === 'share_public_page_from_site') {
+      expect(dialog?.textContent).toContain(peerScope);
+    }
     else expect(dialog?.textContent).not.toContain(peerScope);
     expect(confirm).not.toHaveBeenCalled();
     const button = [...dialog!.querySelectorAll('button')]
@@ -365,6 +402,89 @@ it.each([
     button?.click();
     const expectedArguments = followsDelegation ? [draft.id, true] : [draft.id];
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(...expectedArguments));
+  } finally {
+    close();
+  }
+});
+
+it('shows each approved scope and confirms a grouped review once', async () => {
+  const binding = 'tofu://workspace/reports/files/';
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'approve_command_access', follow_delegated_providers: true,
+      changes: [
+        {
+          preview: { intent: { operation: 'enable_workspace_execution', workspace: binding } },
+          workspace_execution_review: { node_id: 'worker', path: '/srv/reports', addresses: [binding] },
+        },
+        { preview: { intent: { operation: 'share_public_page', endpoint: 'https://example.test/report',
+          paired_nodes: true, follow_delegated_providers: true } } },
+        { preview: { intent: { operation: 'set_public_web_audience', endpoint: 'https://example.test/data',
+          scope: 'page', paired_nodes: true } } },
+        { preview: { address: 'tofu://service/metrics', intent: {
+          operation: 'extend_named_service_access', service_id: 'metrics',
+          consumer: 'worker', endpoint: 'tcp://metrics.internal:5432', providers: ['provider'],
+        } } },
+      ],
+    } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain(binding));
+    expect(document.body.textContent).toContain('/srv/reports');
+    expect(document.body.textContent).toContain('https://example.test/report');
+    expect(document.body.textContent).toContain('https://example.test/data');
+    expect(document.body.textContent).toContain(t('devicesPage.change.followDelegatedPageReview'));
+    expect(document.body.textContent).toContain(t('devicesPage.change.shareWithPairedNodes'));
+    expect(document.body.textContent).toContain('tcp://metrics.internal:5432');
+    expect(confirm).not.toHaveBeenCalled();
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+      .filter(node => node.textContent === t('devicesPage.wizard.confirm'));
+    expect(buttons).toHaveLength(1);
+    buttons[0].click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id, true));
+  } finally {
+    close();
+  }
+});
+
+it('shows a replacement preview and confirms its new ID only on a separate click', async () => {
+  const intent = { operation: 'share_public_page', endpoint: 'https://example.test/report' } as const;
+  const stale: ResourceChange = {
+    id: 'rch-' + 'a'.repeat(32), state: 'revision_changed', base_revision: 3, revision: 4,
+    preview: { intent }, can_confirm: true,
+  };
+  const replacement: ResourceChange = {
+    ...stale, id: 'rch-' + 'b'.repeat(32), state: 'awaiting_confirmation', base_revision: 4, revision: null,
+    preview: { intent: { ...intent, endpoint: 'https://example.test/updated-report' } },
+  };
+  const refreshDraft = vi.fn().mockResolvedValue(replacement);
+  const confirm = vi.fn().mockResolvedValue({ ...replacement, state: 'applied', revision: 5 });
+  const client = { confirmResourceChange: confirm };
+  const focusDraft = vi.fn(() => expect(document.querySelector('dialog[open]')).toBeNull());
+  const draftFollowup = vi.fn(() => focusDraft);
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, stale.id,
+    vi.fn(), undefined, stale, { replaceReview: refreshDraft, draftFollowup });
+  const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+    .find(node => node.textContent === label);
+  try {
+    expect(button(t('devicesPage.wizard.confirm'))).toBeUndefined();
+    expect(button(t('devicesPage.change.draftFollowup'))).toBeUndefined();
+    button(t('devicesPage.retry'))?.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://example.test/updated-report'));
+    expect(refreshDraft).toHaveBeenCalledExactlyOnceWith(stale.id);
+    expect(confirm).not.toHaveBeenCalled();
+    button(t('devicesPage.wizard.confirm'))?.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(replacement.id));
+    await vi.waitFor(() => expect(button(t('devicesPage.change.draftFollowup'))).toBeDefined());
+    expect(draftFollowup).not.toHaveBeenCalled();
+    button(t('devicesPage.change.draftFollowup'))?.click();
+    expect(draftFollowup).toHaveBeenCalledExactlyOnceWith({ ...replacement, state: 'applied', revision: 5 });
+    expect(focusDraft).toHaveBeenCalledOnce();
   } finally {
     close();
   }

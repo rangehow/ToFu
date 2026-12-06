@@ -18,11 +18,13 @@ ordinary Stop. A settled deadline is a budget failure with
 the terminal projection sets `usageComplete: false` and retains any previously
 confirmed totals.
 
-A fresh attended main Attempt with only a tool-call limit has a native
-single-file `read_file` path. The resident counts admitted reads across model
-rounds and checks the entire offered batch before entering any effects. This
+When a fresh attended main Attempt can use a model, its tool-call limit caps
+the native single-file `read_file` path. The resident counts admitted reads
+across model rounds and checks each batch before entering any effects. This
 mode disables speculative tool execution, rejects batched reads and nested
 execution, and durably records completed reads and pre-entry refusals.
+The same Attempt can carry a deadline, which still stops the current model
+stream and prevents entry if the deadline has already passed.
 An expired Worker claim retires the bounded source without admitting an
 automatic successor. An accepted continuation from that exact source also
 requires a renewed authority before execution because its previous budget

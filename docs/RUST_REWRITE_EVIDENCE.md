@@ -28,7 +28,7 @@ policy.
 ## Route coverage
 
 `packages/tofu-front-rs/host` is the current `/api/v4` owner.
-`tests/native_routes_wave7.rs::audit_endpoint_coverage_inventory` walks
+`packages/tofu-front-rs/host/tests/native_routes_wave7.rs::audit_endpoint_coverage_inventory` walks
 `contracts/api_endpoint_index_v1.json` and asserts every documented v4 endpoint
 answers natively: `native==total_v4` (currently `739/739`, 306 reads and 433
 writes), `claimed_none=0`, `unmigrated=0`. Live-runtime-only actions return a

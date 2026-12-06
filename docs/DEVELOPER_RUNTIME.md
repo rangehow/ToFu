@@ -8,14 +8,12 @@ The full backend API is documented in
 
 ## Start with a configured sidecar
 
-```bash
 pip install tofu-agent
 tofu-agent serve
 ```
 
 Open `http://127.0.0.1:15001/setup`, configure model access, and save. Then:
 
-```bash
 curl http://127.0.0.1:15001/api/v1/agent/run \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: first-run' \
@@ -30,7 +28,6 @@ before choosing between the lightweight runtime and the durable application.
 
 ## Product boundary
 
-```text
 Python caller ── tofu_agent.AgentRuntime ─┐
                                          ├─ transient TaskRuntime
 HTTP caller ── tofu-agent sidecar ────────┘          │
@@ -62,14 +59,13 @@ An eager storage import here otherwise disables the optional repair index after
 a swallowed import failure; treating that failure as an allowed wheel import
 would conceal the broken repair path.
 
-**Ingress affinity initialization — Problem:** ordinary embedded and worker task creation imported Quart solely to discover that no request existed. **Decision:** `manager/_registry.py` queries request affinity when Quart is already loaded. Web requests retain clipped direct keys and reconnectability; background tasks retain conversation-store inheritance and durable birth metadata. Explicit principal/owner validation still precedes every task. **Alternatives considered:** importing the framework on every first task taxes storage-free composition; skipping affinity for all transient tasks loses real request routing metadata. Verify `tests/tasks_pkg/test_task_ingress_affinity.py` and `benchmarks/task_affinity_measure.py`; first-task clocks exclude common imports, and loaded-web/long-residency checks remain separate boundaries.
+**Ingress affinity initialization — Problem:** ordinary embedded and worker task creation imported Quart solely to discover that no request existed. **Decision:** `manager/_registry.py` queries request affinity when Quart is already loaded. Web requests retain clipped direct keys and reconnectability; background tasks retain conversation-store inheritance and durable birth metadata. Explicit principal/owner validation still precedes every task. **Alternatives considered:** importing the framework on every first task taxes storage-free composition; skipping affinity for all transient tasks loses real request routing metadata. Verify the owning crate's test suite and `benchmarks/`; first-task clocks exclude common imports, and loaded-web/long-residency checks remain separate boundaries.
 
 ## Python composition
 
 For the shortest embedded call, configure `TOFU_AGENT_MODEL_ROUTING` with the
 complete JSON [v2 access envelope](#model-routing-ownership), then run:
 
-```python
 from tofu_agent import AgentRuntime, ModelRoutingConfig
 
 access = ModelRoutingConfig.from_env(required=True)
@@ -80,7 +76,6 @@ print(result.content)
 
 For explicit execution handles, event cursors and trusted native composition:
 
-```python
 from tofu_agent import AgentRuntime, ModelRoutingConfig, NativeAgentConfiguration
 access = ModelRoutingConfig.from_mapping(model_routing_envelope)
 with AgentRuntime.local(model_routing=access) as runtime:
@@ -114,7 +109,6 @@ stream artifact and either a pinned grammar bundle (0.7+) or a reviewed external
 with an existing routing `access`, the application's already-issued
 `launch_policy`, and an admitted project:
 
-```python
 from tofu_agent import AgentRuntime, NativeRepositoryConfiguration
 repository = NativeRepositoryConfiguration.from_launch_policy(
     # Omit grammar_directory to select the installed pinned bundle.
@@ -183,8 +177,8 @@ This is deadline plumbing, **not mandatory finalization or task verification**.
 Exit 0 from a shell command does not certify a deliverable or suppress later
 reads. No time is reserved from observed round duration. The contracts do not
 supply a bounded artifact-write plus applicable-verifier operation, so no safe
-mandatory reserve can currently be derived. See [deadline-only evaluation and
-missing finalization contract](HARNESS_DEADLINE.md).
+mandatory reserve can currently be derived. See deadline-only evaluation and
+missing finalization contract.
 
 `--tools` is always forwarded as a tag list.
 
@@ -195,7 +189,7 @@ missing finalization contract](HARNESS_DEADLINE.md).
 - An unknown tag refuses (CLI exit 2, HTTP 400) instead of being dropped.
 - `--tool-specs` maps to the registry's `toolSpecAllowlist`. For example, the
   out-of-band repair session exposes only `project,read_files,background,todo`.
-  Specs: `tests/tofu_agent/test_tool_selection_least_privilege.py` and
+  Specs: the owning crate's test suite and
   `test_run_timeout_contract.py`.
 
 The result optionally carries `stream_state` and `stream_diagnostics`: at most 16 recent per-request parser receipts with trace/round, provider finish and DONE observations, malformed-frame count, transport bytes, SSE events and output character/tool counts. These are not summed usage flags and contain no request bodies, credentials or provider text. They distinguish a positively terminated empty response from a cut/malformed stream; missing historical receipts cannot prove which upstream component caused a previous empty response. ATIF uses explicit current-run transcript provenance; legacy input-only snapshots rebuild current native tool receipts after the human request boundary, so historical tools neither suppress nor duplicate this run.
@@ -277,7 +271,6 @@ owns one process default aggregate; it is not the full app's owner repository.
 
 A minimal managed-default request is:
 
-```http
 POST /api/v1/agent/run
 Authorization: Bearer <TOFU_AGENT_TOKEN>
 Idempotency-Key: <stable caller key>
@@ -313,7 +306,7 @@ terminal limit of 16: all 1,000 identities remain while live, then pruning keeps
 16 after completion. Python `tracemalloc` observed 1,563,062 versus 63,148 retained
 bytes for this index/fixture, excluding real task state and process RSS. Verify
 TTL/count pressure, conflict handling, cancellation and failed-admission retry
-with `tests/server/test_headless_agent_server.py`.
+with the owning crate's test suite.
 
 ### Authentication
 
@@ -373,7 +366,7 @@ because nothing it starts may outlive the response. See [No saved conversation](
 
 `AgentRuntime(remote_principal=True)` is the default for the constructor and
 `AgentRuntime.local`: each run is an agent-run request, so
-`lib/project_mod/abs_path_guard.py` confines absolute file reads/writes to the
+`packages/tofu-project/` confines absolute file reads/writes to the
 registered roots and `run_command` applies the remote-caller environment
 (`HOME`/`TMPDIR` inside the workspace, delete/move shims, workspace delete
 containment). `tofu-agent serve` keeps that default because HTTP callers are
@@ -397,7 +390,7 @@ flipping the SDK default would silently unconfine embedders that serve others.
 | Install a Python tool package | [`tofu.tools` entry points](contracts/TOOL_PLUGINS.md): installed descriptors plus request-level plugin selection. |
 | Connect an external service | MCP through the runtime's existing tool discovery and execution gateway. |
 | Add reusable task instructions | [Skills](modules/skills.md), with bodies loaded when selected. |
-| Observe tool or compaction lifecycle inside the application | [`tool_hooks.py`](../lib/tasks_pkg/tool_hooks.py): programmatic application hooks, not a project-script loader. |
+| Observe tool or compaction lifecycle inside the application | `tool_hooks.py`: programmatic application hooks, not a project-script loader. |
 
 Tool declarations, authority, execution and result handling stay with their
 existing owners. Context changes use the [registered context composer](CONTEXT_INJECTIONS.md).
@@ -433,15 +426,14 @@ missing/invalid-component fallback; no runtime compiler or download is added.
 工具结果的 capture/composition 只依赖可随 wheel 分发的纯 Python 契约投影，
 不得在导入时依赖完整应用的 `lib.storage` 或 checkout 的 `contracts/`。
 `contracts/tool_result_query_v1.json` 是唯一源；生成器
-`scripts/gen_tool_result_query_contract.py` 产出 `lib/tool_results/tool_result_query_generated.py`，
-由发行成员门禁和 `tests/tools/test_result_contract_distribution.py` 校验。
+`scripts/` 产出 lib/tool_results/tool_result_query_generated.py，
+由发行成员门禁和 the owning crate's test suite 校验。
 持久化才进入 owner-scoped storage 边界；轻量运行时的小结果无需存储服务。
 
 ## Model-routing ownership
 
 The standalone runtime accepts one complete access envelope:
 
-```json
 {
   "model_routing": {
     "contract_version": "tofu.model-routing/v2",
@@ -583,20 +575,14 @@ the key to avoid secret churn on a later save.
 
 Minimum gates for a public runtime change are:
 
-```bash
-pytest -q tests/agent_core/test_agent_provider_setup.py tests/tasks_pkg/test_public_agent_runtime.py \
-  tests/server/test_headless_agent_server.py
-pytest -q tests/tasks_pkg/test_inprocess_facade.py tests/sdk/test_sdk_sse_parser.py
-npm run build --prefix clients/typescript
-uvx --from build --with 'setuptools==80.10.2' --with 'wheel==0.48.0' \
-  pyproject-build --no-isolation
-python3 scripts/check_developer_runtime_artifacts.py dist/tofu_agent-*.whl
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Build from a clean checkout or an isolated setuptools `build_base`; an old
 `build/lib` can leak previously packaged application modules despite current
 package exclusions. Validate the actual artifact before installation or release.
-Stream-terminal changes also run `tests/evaluations/test_harness_stream_end_to_end.py`:
+Stream-terminal changes also run the owning crate's test suite:
 loopback HTTP recovery and exhaustion must preserve each completed tool receipt.
 
 Packaged domain readers retain the same `contracts/<name>.json` or YAML
@@ -610,12 +596,12 @@ build time. Alternatives: handwritten fallbacks duplicate wire authority;
 patching each eager import leaves later optional domains with the same defect.
 Schemas are loaded by their owning domains, not by the packaging layer.
 
-`tests/tofu_agent/test_tofu_agent_run_installed.py` builds the wheel from the
+the owning crate's test suite builds the wheel from the
 working tree with an isolated setuptools `build_base`, extracts it as the only
 application path beside the test interpreter's installed dependencies, and runs
 the declared `tofu-agent` console entry point under `-S` outside the checkout.
 A scripted loopback provider requests one `run_command` round and then answers.
-`tests/tofu_agent/test_headless_protocol_file_parity.py` separately runs the
+the owning crate's test suite separately runs the
 checkout CLI against Chat Completions and Responses loopback fixtures with the
 same read-only three-line text file. Fragmented JSON arguments preserve a path
 with Unicode, spaces and quotes; the next request must retain the matching call
@@ -629,12 +615,12 @@ Never verify an installed artifact with the checkout on `PYTHONPATH`; that path,
 the editable-install finder and the working directory all restore excluded
 packages. Every change to a shipped module also runs the same round from the
 checkout behind the wheel's import boundary,
-`tests/tofu_agent/test_tofu_agent_storage_free_run.py`, which needs no build
+the owning crate's test suite, which needs no build
 ([testing strategy](TESTING_STRATEGY.md), "Agent wheel boundary guard"). Problem: the wheel excludes `lib.storage` and `frontend/`, yet
 `tofu-agent run` imported storage-hosted pure helpers and the frontend UI
 language manifest at import time and died before its first model request.
 Decision: helpers that storage-free runs share with storage owners live outside
-`lib/storage` (`lib.task_replay.persistence_projection`,
+`packages/tofu-storage-client/` (`lib.task_replay.persistence_projection`,
 `lib.agent_core.storage_event_policy`, `lib.agent_core.storage_errors`, the
 in-call wait port `lib.agent_core.storage_waits`, the command-value encoder
 `lib.agent_core.storage_json` that sizes pre-compaction archives, and the round
@@ -643,7 +629,7 @@ Brain settlement through `ConversationStore.flush_file_signals`; modules a run i
 `StorageError` from `lib.agent_core.storage_errors`, never `lib.storage.errors`.
 This includes `lib.oauth.account_dispatch`: ordinary API-key attempts enter its
 account scope too, without loading storage or changing credential selection.
-`tests/oauth/test_account_dispatch_storage_free.py` verifies that scope in a
+the owning crate's test suite verifies that scope in a
 fresh storage-denying process and checks the storage adapter's exact exception
 class identity. Project Brain resolves its storage client on use; storage-free runs skip
 Coordinator presence; title generation reads the manifest only while building
@@ -691,9 +677,8 @@ unrelated durable owner table.
 For repeatable independent baseline/candidate checks, build each wheel with an
 isolated setuptools build/egg-info root, then run with the test interpreter:
 
-```sh
-PYTHONPATH=$PWD .venv/bin/python3 scripts/check_agent_wheel_run.py /absolute/baseline.whl --output /new/evidence/baseline
-PYTHONPATH=$PWD .venv/bin/python3 scripts/check_agent_wheel_run.py /absolute/candidate.whl --output /new/evidence/candidate
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Each invocation installs just that wheel (`uv pip --target --no-deps --offline`),
@@ -823,8 +808,8 @@ returned through the assistant `_responses_items` sidecar. Bounded provider erro
 remain readable through provider_error; returned failure cannot be treated as done.
 Unknown mandatory output/item types fail explicitly.
 
-Verify `scripts/gen_rust_responses_oracle.py --check`, execution-contract generation
-and `tests/responses.rs` plus provider/SSE/text neighbors. Native compiled routes
+Verify `scripts/ --check`, execution-contract generation
+and the owning crate's test suite plus provider/SSE/text neighbors. Native compiled routes
 admit core Chat/Anthropic/Responses through explicit protocol composition.
 Replay capture alone never grants
 execution authority for program, hosted tools or native multi-agent items.
@@ -877,7 +862,7 @@ Unported audio/video/non-schema-format/discovery/compaction and OAuth refuse exp
 For direct Rust composition, call `HttpProvider::with_anthropic(Budget)` before
 execution; direct transport callers supply an already-authorized Messages body
 to `execute_anthropic_with_text`. The same HTTP owner joins required text work.
-Verify `tests/anthropic_request.rs`, the real TCP agent test, native-route tests
+Verify the owning crate's test suite, the real TCP agent test, native-route tests
 and the `anthropic_gateway` application test with a verified archive. Production
 execution selection is unchanged; this explicit path is not a fallback route.
 
@@ -893,7 +878,7 @@ Malformed tool JSON at terminal/EOF and unrepresentable usage fail closed.
 Verify the Python-derived oracle with `scripts/gen_rust_anthropic_oracle.py
 --check` and `cargo test -p tofu-runtime --test anthropic`. Measure the isolated
 kernel by building `--release --example anthropic_stream_cost` and passing that
-binary to `benchmarks/anthropic_stream_measure.py --native-probe PATH`.
+binary to `benchmarks/ --native-probe PATH`.
 The routed native CLI supports explicit Chat, Anthropic and core Responses compositions.
 The Anthropic request adapter currently supports text/images, client tools, signed
 thinking and complete replay carriers; unsupported media/policy refuses before
@@ -908,7 +893,7 @@ can pass `round_source=None`. Older frames require an explicit factual fallback
 source. Missing/negative/boolean identity refuses before application tool parsing.
 The field is additive in stdio v1 for existing standalone host callbacks.
 Verify multi-round registered application execution with the `gateway_rounds`
-case in `tests/storage/test_native_task_terminal.py`; tool records must retain
+case in the owning crate's test suite; tool records must retain
 `llmRound` 0/1 independently of repeated provider IDs and tool ordinal numbering.
 
 ## Native registered application tools
@@ -925,8 +910,8 @@ remain existing application owners; do not construct a direct-handler adapter.
 Exact current approval receipts are reused without a duplicate human prompt;
 current admission/hooks still run. Tool rows appear on actual callback entry;
 one bounded response queue releases on consumption/close. Rich results need admission. Verify
-with `tests/tasks_pkg/test_native_gateway.py` and the `gateway_write` case in
-`tests/storage/test_native_task_terminal.py` using a verified native archive and
+with the owning crate's test suite and the `gateway_write` case in
+the owning crate's test suite using a verified native archive and
 disposable authority. Exact ROOT wire comparison still gates default selection.
 
 ## Native tool parallelism
@@ -973,7 +958,7 @@ application/approval/terminal suites against the matching built archive.
 
 ## Native non-read host tools
 
-`NativeProcessClient.run(..., approval_policy=...)` requires explicit `approval_control` receipt/payload bounds for non-read tools. The async `ApprovalPolicy.decide(ApprovalRequest)` returns a canonical receipt authority or `denied`; it consumes the existing human/auto/delegated policy, never guesses from a tool name. Detached argument/caller accessors cannot rewrite the proof. The request stop event and remaining deadline govern owned waiters; all work must quiesce before the returned future finishes. ToolRequest exposes a consumed `call_id`, caller and stop event. The admitted callback must enter the existing tool gateway and preserve its permission, ownership, hooks and result policies. `run_native_route` and `run_native_task` forward this policy explicitly. A failed host tool sends `tool_result.failed=true` rather than stranding its native waiter; the host preserves the original error and drains native failure before releasing admission. The host opts into `tool_result_join`; use a newly built matching archive. Source-only approval tests and `tests/support/native_approval_probe.py` verify exact consumption and real scratch-only effects. Process loss still needs application effect reconciliation; approval does not authorize a replay.
+`NativeProcessClient.run(..., approval_policy=...)` requires explicit `approval_control` receipt/payload bounds for non-read tools. The async `ApprovalPolicy.decide(ApprovalRequest)` returns a canonical receipt authority or `denied`; it consumes the existing human/auto/delegated policy, never guesses from a tool name. Detached argument/caller accessors cannot rewrite the proof. The request stop event and remaining deadline govern owned waiters; all work must quiesce before the returned future finishes. ToolRequest exposes a consumed `call_id`, caller and stop event. The admitted callback must enter the existing tool gateway and preserve its permission, ownership, hooks and result policies. `run_native_route` and `run_native_task` forward this policy explicitly. A failed host tool sends `tool_result.failed=true` rather than stranding its native waiter; the host preserves the original error and drains native failure before releasing admission. The host opts into `tool_result_join`; use a newly built matching archive. Source-only approval tests and the owning crate's test suite verify exact consumption and real scratch-only effects. Process loss still needs application effect reconciliation; approval does not authorize a replay.
 
 ## Native text progress
 
@@ -985,7 +970,7 @@ application/approval/terminal suites against the matching built archive.
 
 ## Optional native stdio local token admission
 
-Configure token_admission only when trusted composition has selected the local tiktoken tier. Its canonical definition supplies encoding, output field, input/text/tool-JSON/depth bounds, actor/attempt/identity bounds and CPU worker stack bytes. Optional total_tokens is finite (zero denies); omission is unbounded. The configured model string is bound exactly. The native driver derives tools from its compiled catalog, counts frozen messages/tools and writes the lease output cap into the actual HTTP request. It never silently chooses a vocabulary, changes the production backend or substitutes zero on counter failure. This port inherits local text/framing/image estimates; it does not claim exact server billing or replace the existing multi-tier counter policy. Missing usage remains unknown. The scoped CLI counter worker keeps cancel observation live and joins before returning; caller-supplied bounds must include encoder/stack demand. Verify current Python token fixtures, both encodings, actual stdio HTTP cap and second-round refusal, cold cancel with zero HTTP, and the real archive host probe. `scripts/check_rust_token_ingress.py` needs pinned Python tiktoken 0.14.0 and already fetched Cargo assets; it verifies canonical vocabulary hashes and makes no vocabulary network request. Version-bound license overlays supplement notices omitted from upstream crate packages in standalone archives. Production resolver/model routing, shared persistent native process ownership, model-specific non-tiktoken counters and durable account adapters remain pending.
+Configure token_admission only when trusted composition has selected the local tiktoken tier. Its canonical definition supplies encoding, output field, input/text/tool-JSON/depth bounds, actor/attempt/identity bounds and CPU worker stack bytes. Optional total_tokens is finite (zero denies); omission is unbounded. The configured model string is bound exactly. The native driver derives tools from its compiled catalog, counts frozen messages/tools and writes the lease output cap into the actual HTTP request. It never silently chooses a vocabulary, changes the production backend or substitutes zero on counter failure. This port inherits local text/framing/image estimates; it does not claim exact server billing or replace the existing multi-tier counter policy. Missing usage remains unknown. The scoped CLI counter worker keeps cancel observation live and joins before returning; caller-supplied bounds must include encoder/stack demand. Verify current Python token fixtures, both encodings, actual stdio HTTP cap and second-round refusal, cold cancel with zero HTTP, and the real archive host probe. `scripts/` needs pinned Python tiktoken 0.14.0 and already fetched Cargo assets; it verifies canonical vocabulary hashes and makes no vocabulary network request. Version-bound license overlays supplement notices omitted from upstream crate packages in standalone archives. Production resolver/model routing, shared persistent native process ownership, model-specific non-tiktoken counters and durable account adapters remain pending.
 
 ## Native counted stdio shared account
 
@@ -1047,11 +1032,11 @@ above; pricing recovery and production default promotion remain pending.
 
 ## Native counted HTTP composition
 
-Rust embeddings may wrap HttpProvider with `with_account`, supplying an explicit Account, owner/task binding, InputCounter and OutputField. InputCounter counts model input from the immutable borrowed messages and template/tool catalog; no default count or tokenizer is invented. The declared output field must carry a positive integer and the other supported output field must be absent. The lease cap is written into the actual HTTP body without modifying the frozen template. The native account shares the tree cap, honors trusted actor-local slices, restores model totals/ordinals once and preserves unknown usage across requests. A native observer is an acknowledged lifecycle port: failure/panic cannot certify settlement or start a follow-up request. It does not replace billing, route policy, child-membership durability or terminal persistence. Do not also reserve the same token account through a host RoundPolicy. Separate wallet or routing authorities remain explicit composition concerns. Stdio explicitly selects the native counted provider through token_admission; registered model counters and shared application account/pricing adapters remain required before production cutover. Verify `scripts/check_rust_model_account.py`, native model_account tests and real TCP output-cap/follow-up refusal. The current source gate executes unchanged canonical account/lease bodies with their canonical validator/usage functions, without importing app/pricing side effects or contacting a model.
+Rust embeddings may wrap HttpProvider with `with_account`, supplying an explicit Account, owner/task binding, InputCounter and OutputField. InputCounter counts model input from the immutable borrowed messages and template/tool catalog; no default count or tokenizer is invented. The declared output field must carry a positive integer and the other supported output field must be absent. The lease cap is written into the actual HTTP body without modifying the frozen template. The native account shares the tree cap, honors trusted actor-local slices, restores model totals/ordinals once and preserves unknown usage across requests. A native observer is an acknowledged lifecycle port: failure/panic cannot certify settlement or start a follow-up request. It does not replace billing, route policy, child-membership durability or terminal persistence. Do not also reserve the same token account through a host RoundPolicy. Separate wallet or routing authorities remain explicit composition concerns. Stdio explicitly selects the native counted provider through token_admission; registered model counters and shared application account/pricing adapters remain required before production cutover. Verify `scripts/`, native model_account tests and real TCP output-cap/follow-up refusal. The current source gate executes unchanged canonical account/lease bodies with their canonical validator/usage functions, without importing app/pricing side effects or contacting a model.
 
 ## Native usage evidence for round policies
 
-Returned RoundSettlement evidence includes raw `usage` and an additive `usage_observation` object: `tokens` is the observed lower bound, `complete` records whether both provider counters and required cache evidence are known, and `error` identifies unsupported numeric representation. An empty usage object reports zero lower bound with complete=False; this is not evidence of free work. Overflow and unsupported non-ASCII numeric text report tokens=None, complete=False and an explicit error. Other malformed fields follow the canonical cleaning rules. Native counters support u64; pricing/money remains with the cost authority. Raw usage is preserved, including incomplete and mixed vendor fields. A policy must not refund unknown usage or substitute history_messages for token counts. Verify `scripts/check_rust_usage_oracle.py`, native usage tests and the archive probe's OpenAI-inclusive/Anthropic-residual fixture rounds before changing this boundary. This evidence port does not yet supply sealed input-token admission.
+Returned RoundSettlement evidence includes raw `usage` and an additive `usage_observation` object: `tokens` is the observed lower bound, `complete` records whether both provider counters and required cache evidence are known, and `error` identifies unsupported numeric representation. An empty usage object reports zero lower bound with complete=False; this is not evidence of free work. Overflow and unsupported non-ASCII numeric text report tokens=None, complete=False and an explicit error. Other malformed fields follow the canonical cleaning rules. Native counters support u64; pricing/money remains with the cost authority. Raw usage is preserved, including incomplete and mixed vendor fields. A policy must not refund unknown usage or substitute history_messages for token counts. Verify `scripts/`, native usage tests and the archive probe's OpenAI-inclusive/Anthropic-residual fixture rounds before changing this boundary. This evidence port does not yet supply sealed input-token admission.
 
 ## Native terminal persistence composition
 
@@ -1114,9 +1099,9 @@ belongs to `tofu_runtime::checkpoint_writer`; application recovery enters throug
 the [checkpoint host policy](#native-checkpoint-host-policy). Availability of
 these ports does not itself select the application's executor or storage backend.
 The executable recovery contracts are the
-[ROOT process-loss tests](../tests/tasks_pkg/test_native_root_recovery.py),
-[SQL storage boundaries](../tests/storage_authority_sql/test_native_checkpoint_storage.py)
-and [public SQL service recovery](../tests/tasks_pkg/test_native_sql_production_recovery.py).
+ROOT process-loss tests,
+SQL storage boundaries
+and public SQL service recovery.
 
 ## Native checkpoint C ABI and standalone SDK
 
@@ -1126,7 +1111,7 @@ tofudb_embed_checkpoint_supported negotiates the compiled native-runtime-checkpo
 feature (standard builds include it; --no-default-features omits it); tofudb_embed_checkpoint_execute carries create/load/begin/pending/complete/seal/
 release/forget under native_checkpoint_control_v1. It reuses the existing embedded
 request envelope, owned worker queue, panic containment and watchdog. Ordinary
-storage execute cannot enter checkpoint control. Problem: checkpoint control was coupled to one storage backend. Decision: `tofu-runtime::checkpoint_control` owns bounded admission and volatile capabilities through an explicit authenticated runtime port and authority document ceiling; the TofuDB stack adapter retains its existing authority and joined lifecycle. Alternatives: duplicating control in Python would split journal semantics; wrapping all control in a SQL transaction could publish capabilities before a failed commit. Each authority must acknowledge durable writes before returning leases. The registry adds one document-ceiling word and no worker or store. The private `checkpoint-storage-abi` feature now binds that owner to selected SQLite/PostgreSQL atomic bytes through `lib/storage_authority_sql/native_checkpoint.py`, with explicit tenant/owner, pinned sealed code, per-call deadlines and joined callbacks. `lib/native_binary/__init__.py` supplies the common dependency-free code verifier; agent-facing imports retain the same exception and function identities. Problem: a Python journal or one outer SQL transaction would split transitions or acknowledge before COMMIT. Decision: Rust retains leases; each private SQL CAS commits before returning, exact identity/version checks serialize competing writers, and Keep does not read snapshots. Alternatives: public record access bypasses authority; SQL retries after unknown delivery can duplicate effects. Header/snapshot rows use reserved SQL-specific envelopes, with no implicit TofuDB import. The adapter remains experimental: accepted Turn handoff now locks the actual attempts and Turn, calls the shared Rust lineage/retirement validator inside one SQL transaction, retires the source and creates the target before publishing its lease. ABI version 3 retains the pure single-handoff validator and adds a distinct synchronous Goal transaction entry; neither enters a runtime handle. Problem: a preflight-only check can race worker entry, source reacquisition or supersession. Decision: lock attempt rows before the Turn, then both private checkpoint keys; recheck exact versions, accepted ancestry and pending writer death before any write. Alternatives: Python policy duplicates authority; publishing a lease before COMMIT admits unknown effects. Completed and paid-pending transfer, original invoice retention, rollback and lost acknowledgements are covered by `system_native_sql_checkpoint_lineage_20261016.json`. Whole-Goal claim and consumption now run shared Rust authority inside one joined SQL transaction. A transaction-local callback uses only its entered Session; SQLite never submits a writer job from its writer thread. Rust validates the complete actor set, protected preparations, original debt and fresh parent reservation, then SQL commits all private headers/snapshots, ledger changes and account/event cuts before leases publish. Every inner refusal rolls back; lost commit acknowledgement publishes no capability. Logical outbox/replay uses the existing publisher with ordered transaction proofs and passive target fences; see `system_native_sql_checkpoint_outbox_20261016.json`. Explicit application availability is now owned by the lazy SQL service, described below. `system_native_goal_sql_transaction_20261016.json` records selected-backend checks and resource observations; it grants no performance/default admission. See `system_native_sql_checkpoint_store_20261016.json`. Problem: duplicating process-death evidence for that adapter could weaken takeover fences. Decision: `tofu_runtime::checkpoint_writer` owns the existing Linux boot/PID-namespace/start-tick capture and pidfd proof; TofuDB borrows it directly. Alternatives: per-backend copies drift; wall-clock expiry or missing procfs rows cannot prove death. Shared writer proof retains live/foreign/PID-reuse/SIGKILL checks and selected native integration evidence, without granting SQL availability. Actual shared-owner checks retain source pins, failure corrections and 32-cycle resource observations: close restored thread/fd counts while the loaded debug library remained resident; this is not performance admission. Problem: a private SQL controller cannot serve the application journal without transport, package and lifetime ownership. Decision: generated `application` policy in `native_checkpoint_storage_abi_v1.json` defines `TOFU_STORAGE_NATIVE_CHECKPOINT`, a bounded JSON launch document with exact fields `format`, `library_path`, `sha256`, `binary_bytes`, `tenant_id`, `owner_user_id`, `document_bytes`, `identity_bytes`; format is `tofu.sql-native-checkpoint/v1`. Build with `scripts/build_native_runtime.py --output DIR --checkpoint-storage` (combine `--flow` for Goal); install the declared image with `--check ARCHIVE --install-checkpoint-library ABSOLUTE_PATH --archive-sha256 PIN --application-version VERSION`. Installation verifies the immutable archive and publishes exclusively; the SQL process accepts the installed image pin without importing the execution graph. One explicit scope owns a lazy sealed ABI-3 controller, joined before selected outbox/backend close. The application supplies the same document/identity limits to `NativeGoalRecoveryConfiguration` and its actor checkpoint factory; a larger executor frame ceiling does not override storage admission. Disabled/read-only configurations load no native code. Capability negotiation returns a process UUID; shared client admission binds each control to it, carries explicit owner and absolute deadline, and makes one transport attempt without receipts, retries or stale-binding refresh. All required symbols must exist before availability succeeds. Alternatives rejected: importing archive/execution adapters into Sidecar, allocating one runtime per request, and reusing generic command retries after uncertain commit. `system_native_sql_checkpoint_application_20261016.json` records archive, public recovery, fault and resource checks; this explicit capability grants no default/performance admission. Capability IDs are allocated
+storage execute cannot enter checkpoint control. Problem: checkpoint control was coupled to one storage backend. Decision: `tofu-runtime::checkpoint_control` owns bounded admission and volatile capabilities through an explicit authenticated runtime port and authority document ceiling; the TofuDB stack adapter retains its existing authority and joined lifecycle. Alternatives: duplicating control in Python would split journal semantics; wrapping all control in a SQL transaction could publish capabilities before a failed commit. Each authority must acknowledge durable writes before returning leases. The registry adds one document-ceiling word and no worker or store. The private `checkpoint-storage-abi` feature now binds that owner to selected SQLite/PostgreSQL atomic bytes through `packages/tofu-sql-authority/`, with explicit tenant/owner, pinned sealed code, per-call deadlines and joined callbacks. lib/native_binary/__init__.py supplies the common dependency-free code verifier; agent-facing imports retain the same exception and function identities. Problem: a Python journal or one outer SQL transaction would split transitions or acknowledge before COMMIT. Decision: Rust retains leases; each private SQL CAS commits before returning, exact identity/version checks serialize competing writers, and Keep does not read snapshots. Alternatives: public record access bypasses authority; SQL retries after unknown delivery can duplicate effects. Header/snapshot rows use reserved SQL-specific envelopes, with no implicit TofuDB import. The adapter remains experimental: accepted Turn handoff now locks the actual attempts and Turn, calls the shared Rust lineage/retirement validator inside one SQL transaction, retires the source and creates the target before publishing its lease. ABI version 3 retains the pure single-handoff validator and adds a distinct synchronous Goal transaction entry; neither enters a runtime handle. Problem: a preflight-only check can race worker entry, source reacquisition or supersession. Decision: lock attempt rows before the Turn, then both private checkpoint keys; recheck exact versions, accepted ancestry and pending writer death before any write. Alternatives: Python policy duplicates authority; publishing a lease before COMMIT admits unknown effects. Completed and paid-pending transfer, original invoice retention, rollback and lost acknowledgements are covered by `system_native_sql_checkpoint_lineage_20261016.json`. Whole-Goal claim and consumption now run shared Rust authority inside one joined SQL transaction. A transaction-local callback uses only its entered Session; SQLite never submits a writer job from its writer thread. Rust validates the complete actor set, protected preparations, original debt and fresh parent reservation, then SQL commits all private headers/snapshots, ledger changes and account/event cuts before leases publish. Every inner refusal rolls back; lost commit acknowledgement publishes no capability. Logical outbox/replay uses the existing publisher with ordered transaction proofs and passive target fences; see `system_native_sql_checkpoint_outbox_20261016.json`. Explicit application availability is now owned by the lazy SQL service, described below. `system_native_goal_sql_transaction_20261016.json` records selected-backend checks and resource observations; it grants no performance/default admission. See `system_native_sql_checkpoint_store_20261016.json`. Problem: duplicating process-death evidence for that adapter could weaken takeover fences. Decision: `tofu_runtime::checkpoint_writer` owns the existing Linux boot/PID-namespace/start-tick capture and pidfd proof; TofuDB borrows it directly. Alternatives: per-backend copies drift; wall-clock expiry or missing procfs rows cannot prove death. Shared writer proof retains live/foreign/PID-reuse/SIGKILL checks and selected native integration evidence, without granting SQL availability. Actual shared-owner checks retain source pins, failure corrections and 32-cycle resource observations: close restored thread/fd counts while the loaded debug library remained resident; this is not performance admission. Problem: a private SQL controller cannot serve the application journal without transport, package and lifetime ownership. Decision: generated `application` policy in `native_checkpoint_storage_abi_v1.json` defines `TOFU_STORAGE_NATIVE_CHECKPOINT`, a bounded JSON launch document with exact fields `format`, `library_path`, `sha256`, `binary_bytes`, `tenant_id`, `owner_user_id`, `document_bytes`, `identity_bytes`; format is `tofu.sql-native-checkpoint/v1`. Build with `scripts/ --output DIR --checkpoint-storage` (combine `--flow` for Goal); install the declared image with `--check ARCHIVE --install-checkpoint-library ABSOLUTE_PATH --archive-sha256 PIN --application-version VERSION`. Installation verifies the immutable archive and publishes exclusively; the SQL process accepts the installed image pin without importing the execution graph. One explicit scope owns a lazy sealed ABI-3 controller, joined before selected outbox/backend close. The application supplies the same document/identity limits to `NativeGoalRecoveryConfiguration` and its actor checkpoint factory; a larger executor frame ceiling does not override storage admission. Disabled/read-only configurations load no native code. Capability negotiation returns a process UUID; shared client admission binds each control to it, carries explicit owner and absolute deadline, and makes one transport attempt without receipts, retries or stale-binding refresh. All required symbols must exist before availability succeeds. Alternatives rejected: importing archive/execution adapters into Sidecar, allocating one runtime per request, and reusing generic command retries after uncertain commit. `system_native_sql_checkpoint_application_20261016.json` records archive, public recovery, fault and resource checks; this explicit capability grants no default/performance admission. Capability IDs are allocated
 monotonically within one live handle; the lazy registry retains only live leases
 and response bounds, not snapshots, receipts or durable task state.
 
@@ -1232,7 +1217,7 @@ The adapter is fail-fast at its declared admission bound. It validates and seals
 
 ## Pinned native archive client
 
-`lib/agent_core/native_binary.py` owns regular-file ELF admission, exact digest verification and sealing. `native_process` re-exports the same error types and helper names. Problem: pure installed-library admission imported the full task client and its dataclass construction. Decision: share the existing sealing implementation below that client; installed HTML bindings import this small owner directly and archive inspection only on the archive path. Alternatives: duplicating seal logic risks divergent fault behavior; eager task-client import adds unrelated first-use work. FIFO refusal, path replacement, byte bounds and failure descriptor cleanup retain their original tests.
+`packages/tofu-agent-core/` owns regular-file ELF admission, exact digest verification and sealing. `native_process` re-exports the same error types and helper names. Problem: pure installed-library admission imported the full task client and its dataclass construction. Decision: share the existing sealing implementation below that client; installed HTML bindings import this small owner directly and archive inspection only on the archive path. Alternatives: duplicating seal logic risks divergent fault behavior; eager task-client import adds unrelated first-use work. FIFO refusal, path replacement, byte bounds and failure descriptor cleanup retain their original tests.
 
 **Problem:** every host manually verified/extracted an archive and then reopened its binary, adding install-tree lifetime and duplicate inspection work. **Decision:** NativeProcessClient.from_archive(archive=absolute_path, sha256=trusted compressed_archive_digest, application_version=expected_version, principal=..., budget=...) creates a lazy client over the same joined acquisition/image owner. It snapshots bounded compressed bytes privately, checks the supplied pin before parsing, streams member digests and the executable into a sealed image, validates member inventory/version/protocol/target and runs the existing build/session/tool self checks against those exact bytes. Only bounded metadata survives inspection; no member tree is extracted. Acquisition happens after normal configuration admission. Concurrent runs share one image; close joins acquisition/runs before reclaiming it. An archive removed/replaced after acquisition cannot change later executed bytes. Checksums do not authenticate a publisher: the caller supplies a trusted release pin and version; no download, update or default selection occurs.
 
@@ -1241,7 +1226,7 @@ The generated artifact contract owns member/unpacked/metadata bounds. Tar extend
 ## Standalone native archive
 
 Using Python 3.12 for build tooling,
-`python scripts/build_native_runtime.py --output OUTPUT_DIRECTORY` builds the
+`python scripts/ --output OUTPUT_DIRECTORY` builds the
 locked native GNU/Linux host target and creates
 `tofu-native-VERSION-TARGET.tar.gz`. The archive contains the executable, exact
 lockfile, runtime/stdio contracts, license files and a SHA-256 member manifest;
@@ -1306,7 +1291,6 @@ and `readOnlyPaths` selects read-only references. The `project` shorthand maps t
 `projectPath`. Pass these per invocation, derived from the host's own editor,
 checkout, mount or request authorization—not a process-wide current project.
 
-```python
 request = AgentRequest(
     messages=[{"role": "user", "content": "Review the changes"}],
     config={"projectPath": "/mounted/application",
@@ -1487,7 +1471,7 @@ cancellation/ownership application lifespan tests. `system_native_host_close_202
 
 Problem: recovery lost unknown provider usage and admitted another request. Decision: persist optional usageComplete and restore false before model admission, retaining paid lower bounds even without a token cap. Alternatives: zeroing unknown consumption or trusting request config lose authority; live uncapped semantics remain unchanged. Verify system_native_unknown_usage_20261011.json. Public Stop withdraws cancelled presentation frames while the terminal writer commits settled evidence; Continue appends paid rows after the retained prefix without repricing it. Problem: cumulative fee rows were charged again under a fresh executor id. Decision: native producers stamp taskId; native wallet settlement validates the whole token/quote prefix but folds credits only for fresh rows owned by this executor, in one pass without a prefix copy. Legacy invoice rows may acquire missing taskId only from read_accepted_resume_lineage: explicit owned reads verify the transaction-issued _resumeSource, exact current task/attempt/Turn and distinct terminal source before a detached, fully validated prefix replaces live fields. Caller config grants no lineage; missing/same/foreign, superseded or changed provenance refuses before provider entry and retains native billing authority. Alternatives: charging the visible cumulative total duplicates old fees; discarding old rows loses allowance and audit evidence; repricing changes prior debt. Verify system_native_resume_wallet_20261012.json. Checkpoint-resume creation rematerializes retained tool blocks before pending publication, preserving strict readers. Evidence: system_native_public_continuation_20261011.json. Binding precedes Attempt/task publication inside the existing rollback boundary; global default selection remains unqualified. Problem: manual invocation did not wire ordinary HTTP tasks or settle their issued request resources. Decision: borrow the application runtime and existing session/account owners at the shared boundaries. Alternatives: per-task loops/pools, raw request backend fields and success-before-resource-settlement create competing authority. Verify system_native_application_entry_20261011.json.
 
-NativePreparedInvocation is the explicit synchronous worker port for a prepared durable root task. Supply the application host/serving loop, principal, selection/repository, transport/resource profile, callback executor and policies, then bind it internally as task._nativePreparedInvocation. The root owner keeps preparation and common teardown; the native task owns terminal projection and commit, so Python's loop/post-loop tail is skipped after handoff. Native terminal settles the existing ExecutionSession resources before persistence; failed invariants persist failure and reject the successful candidate, without repeated release. This is not a user configuration field or automatic default. Application native_root assembles this port; counted execution prepares the canonical shared account after ROOT config/resume preparation. Use a distinct callback pool when the worker pool has a fixed thread count. Native terminal failure never triggers whole-turn replay; successful history carries the current-run marker. Real root-entry checks cover three protocols, success/failure/owner Stop and durable tool/history outcomes. `benchmarks/native_agent_root_measure.py` owns warm/cold/CPU/exact-work evidence. Problem: PID sums duplicate vfork address spaces; running kcmp comparisons can race. Decision: `native_root_memory.py` uses separate disposable workers, pidfd-owned pauses, all-thread stop checks and kernel VM identity before RSS/PSS reads. Raw sums remain; denial cannot qualify. Alternative: live heuristic dedup is unproven. Source: [kcmp](https://man7.org/linux/man-pages/man2/kcmp.2.html). Default/recovery and whole-project admission remain pending.
+NativePreparedInvocation is the explicit synchronous worker port for a prepared durable root task. Supply the application host/serving loop, principal, selection/repository, transport/resource profile, callback executor and policies, then bind it internally as task._nativePreparedInvocation. The root owner keeps preparation and common teardown; the native task owns terminal projection and commit, so Python's loop/post-loop tail is skipped after handoff. Native terminal settles the existing ExecutionSession resources before persistence; failed invariants persist failure and reject the successful candidate, without repeated release. This is not a user configuration field or automatic default. Application native_root assembles this port; counted execution prepares the canonical shared account after ROOT config/resume preparation. Use a distinct callback pool when the worker pool has a fixed thread count. Native terminal failure never triggers whole-turn replay; successful history carries the current-run marker. Real root-entry checks cover three protocols, success/failure/owner Stop and durable tool/history outcomes. `benchmarks/` owns warm/cold/CPU/exact-work evidence. Problem: PID sums duplicate vfork address spaces; running kcmp comparisons can race. Decision: `native_root_memory.py` uses separate disposable workers, pidfd-owned pauses, all-thread stop checks and kernel VM identity before RSS/PSS reads. Raw sums remain; denial cannot qualify. Alternative: live heuristic dedup is unproven. Source: [kcmp](https://man7.org/linux/man-pages/man2/kcmp.2.html). Default/recovery and whole-project admission remain pending.
 
 Explicit retain_execution_history adds execution (admitted messages and raw
 verified-round usage) to error/aborted terminal events. Prepared application
@@ -1540,7 +1524,7 @@ owned by host shutdown. Tests cover stale kill in both states and current kill.
 **Problem:** host admission repeatedly enters Python batch executors although the exact count-only Rust encoder already exists. **Decision:** optional `token-count-abi` exports version/open/batch/close over the canonical `contracts/native_token_count_abi_v1.json` contract. Monotonic non-reused handles own lazy encoders; close withdraws new lookup and joins accepted calls before release. UTF-8 text/output spans are caller-owned and live until synchronous return. Batch counts publish only after all input and computation succeeds. Empty input does not initialize vocabulary. No task, price, account, permission, store, prompt cache or worker pool is created. **Alternatives rejected:** raw Box pointers permit stale use/free races; process-global encoder caches hide lifetime; per-call subprocesses repeat initialization and transport costs. The feature stays off by default. Archive packaging, verified Python binding, resource measurements and whole-application performance admission remain pending. The loaded-encoder teardown test proves registry removal and loss of the last encoder reference after close; allocator RSS return is not implied. Actual debug C ABI tests compare 4,004 counts against Python tiktoken across both encodings, including four concurrent callers, malformed UTF-8 and stale-handle refusal. These are correctness checks, not release performance admission.
 
 Reproduce the explicit library check with
-`python3 scripts/check_native_token_count_abi.py --library /absolute/path/libtofu_runtime.so`
+`python3 scripts/ --library /absolute/path/libtofu_runtime.so`
 (after building with `cargo build -p tofu-runtime --lib --features token-count-abi`).
 The checker loads trusted local executable code; archive identity verification
 remains the packaging owner's responsibility. Graph control uses the separate [Native Flow contract](NATIVE_FLOW_CONTROL.md).

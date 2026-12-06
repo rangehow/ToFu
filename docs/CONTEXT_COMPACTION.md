@@ -56,7 +56,7 @@ The manual engine passes its captured store, explicit owner and loaded projectio
 before archive or model work. Only `None` admits preparation; a nonempty reason
 refuses it, missing support returns `turn_protocol_unsupported`, and malformed
 decisions or failed reads stop without rewriting history. The default adapter
-uses `lib/conversations/compaction_policy.py` with its own client and rechecks
+uses `packages/tofu-turn-lifecycle/` with its own client and rechecks
 before `turn.compact`. A successful preflight never authorizes a later commit by
 itself. Alternative stores implement this port and their own commit-time policy.
 
@@ -177,10 +177,10 @@ A legacy arbitrary coordinator ID moved out of its original project without
 report provenance has no complete reverse-reference index and is classified as
 ordinary; this is an unresolved identification gap.
 
-Executable specifications: `tests/tasks_pkg/test_coordinator_context_lifecycle.py`
+Executable specifications: the owning crate's test suite
 (real SQLite and native authorities: scheduling leaves every canonical snapshot
 unchanged, idempotent and owner-scoped markers),
-`tests/compaction/test_scheduled_working_view_compaction.py` (pipeline
+the owning crate's test suite (pipeline
 application, inheritance, publication and retirement) and the manual engine and
 route tests.
 
@@ -289,9 +289,8 @@ summarizing in the route (needs a second adoption path, as above); re-reading
 the marker before every model call (one storage read per round for a rare
 request, where the post-commit hint costs nothing without one).
 
-Executable specifications: `tests/compaction/test_scheduled_working_view_compaction.py`
-(wake, claim and cancel ordering), `tests/tasks_pkg/test_manual_compaction_route.py`,
-`tests/tasks_pkg/test_manual_compaction_engine.py` and the context-meter and
+Executable specifications: the owning crate's test suite
+(wake, claim and cancel ordering), the owning crate's test suite and the context-meter and
 scheduled-compaction Vitest specifications.
 
 ### Summary coverage and recall
@@ -315,12 +314,12 @@ ordinal omits only the cursor. Child invocations, transient runtimes and
 unidentified rows carry no coverage. The line precedes the summary, so
 prior-receipt carry-forward (which starts at the first summary heading) never
 copies a stale range. Reading the current conversation is the recall tool's
-contract (`lib/conv_ref/`).
+contract (lib/conv_ref/).
 
 **Alternatives rejected:** metadata only (providers never see private fields);
 copying covered text into the carrier (defeats compaction); timestamps as the
 cursor (get_conversation pages by message number). Specs:
-`tests/compaction/test_summary_coverage.py`.
+the owning crate's test suite.
 
 ### Auxiliary summaries under dispatch grants
 
@@ -360,10 +359,10 @@ another grant's account); refusing summaries for a Coordinator Turn without a
 request account (every such Turn over its window stopped before its first model
 round); opening a request account for synthetic input (it authorizes no work).
 
-Executable specifications: `tests/tasks_pkg/test_coordinator_context_lifecycle.py`
+Executable specifications: the owning crate's test suite
 (real isolated semantic storage, exact source/Attempt/report/grant/budget snapshots)
-and `tests/tasks_pkg/test_coordinator_summary_accounting.py` plus
-`tests/tasks_pkg/test_consult_summary_accounting.py` (real grant/account observers
+and the owning crate's test suite plus
+the owning crate's test suite (real grant/account observers
 with simulated provider transport, exhaustion and unknown usage).
 
 ### Continuation checkpoints
@@ -392,8 +391,7 @@ the root Turn, so a root-frontier checkpoint would replay every phase again as t
 uncovered suffix. Routers never run visible multi-Turn flows: dispatch grants
 force `autopilot`/`activeFlow` off, and swarm auto-continue Turns already publish.
 The compaction resume witness (`compaction_resume_witness`) applies the same
-consumed/unverified rule. Specs: `tests/tasks_pkg/test_steered_checkpoint_publication.py`,
-`tests/compaction/test_continue_working_context.py`.
+consumed/unverified rule. Specs: the owning crate's test suite.
 
 **Clean finishes on a tool round — Problem:** an idle Coordinator wait
 (`finish_after_idle_coordinator_wait`, live 2026-11-18) and an accepted
@@ -412,7 +410,7 @@ real final message (the cost the idle end removes); setting the loop's
 terminal assistant message as explicit delivery does (adds a second round-end
 event for the same round); publishing the view ending on the tool row (every
 restore validates an assistant terminal). Spec:
-`tests/tasks_pkg/test_idle_wait_checkpoint_publication.py`.
+the owning crate's test suite.
 
 **Interrupted Turns resume their exact working view — Problem:** Continue after a
 Stop or process restart rebuilt the model view from Turn transcripts. Cold
@@ -475,7 +473,7 @@ checkpoint not saved: <reason>`. **Rejected:** keeping receipts in the view
 (the model never saw them as calls), a separate drain-time save path for
 self-restarts (the same boundary rule must govern every interruption).
 Specs: `test_suspended_working_view.py::test_turn_that_restarted_the_server_through_execute_tools_resumes_its_view`,
-`test_refused_checkpoint_names_its_reason`, `tests/tasks_pkg/test_delegated_receipt_replay.py`.
+`test_refused_checkpoint_names_its_reason`, the owning crate's test suite.
 **Which Turn broke a history proof.** A proof is one digest, so the same
 incident's fallback restore refused `history_changed` with no way to name the
 Turn that moved. Each checkpoint now also carries `historyHeaders`: the
@@ -488,7 +486,7 @@ It logs `first_changed=unrecorded` for a checkpoint older than this record,
 and `first_changed=none` when only the unrecorded publisher revision can differ.
 The record is diagnostic: if it would make the checkpoint invalid or
 over-budget, the checkpoint is published without it. Spec:
-`tests/tasks_pkg/test_history_changed_diagnosis.py`. **Rejected:** a per-Turn
+the owning crate's test suite. **Rejected:** a per-Turn
 proof chain in storage (a protocol change on both authorities, for a
 diagnosis). The helper lists up to the storage
 limit (1000, also prune's `keep` bound) and takes the tail; reversing the storage
@@ -500,9 +498,8 @@ are display-only and clipped); re-running all turn-start providers and hiding
 the notes (the wire would still drift and memories would be re-selected);
 updating one checkpoint in place (it falls out of the newest-candidate window
 that restore scans); a retention knob or TTL (design principle 5). Specs:
-`tests/compaction/test_suspended_working_view.py` (including SQLite and native
-restart), `tests/tasks_pkg/test_resume_view_context.py`,
-`tests/model_routing/test_model_continuation_policy.py`.
+the owning crate's test suite (including SQLite and native
+restart), the owning crate's test suite.
 
 **Policy drift — Problem:** any witnessed policy drift discarded the checkpoint and
 rebuilt every Turn, and even a route switch rebuilt whenever the checkpoint held
@@ -530,8 +527,7 @@ reasoning either); an allowlist of authority fields (a new witnessed field would
 silently become portable; default deny instead); keeping full signed views on
 every effort change (signatures and caches are route-bound; only the same-model
 Opus effort witness keeps them). Specs:
-`tests/model_routing/test_model_continuation_policy.py`,
-`tests/project_mod/test_coordinator_replay_policy.py`.
+the owning crate's test suite.
 
 **Media across effort drift — Problem:** on 2026-11-18 the tofu lead drained
 itself for a restart and stored its checkpoint, but the restart continuation
@@ -555,7 +551,7 @@ the continuation producer (a real effort change is still drift, and media must
 survive it either way); keeping media across a model change (another model may
 lack vision or project the attachment under different budgets). Specs:
 `test_drained_lead_checkpoint_with_media_restores_after_restart_effort_drift`
-and its neighbours in `tests/model_routing/test_model_continuation_policy.py`.
+and its neighbours in the owning crate's test suite.
 
 **Dispatch Turns inherit the conversation's effort — Problem:** on 2026-11-18 the
 Global Router's Coordinator conversation was configured `thinkingDepth=medium`,
@@ -581,7 +577,7 @@ drift as cache-neutral (the provider re-renders the prefix and signed thinking
 is bound to its request controls); re-issuing grants when the owner changes
 effort (grants are immutable authority, and the effort is not authority).
 Specs: `test_dispatch_turns_inherit_the_conversations_configured_effort` and its
-neighbours in `tests/project_mod/test_coordinator_replay_policy.py`.
+neighbours in the owning crate's test suite.
 
 **Equivalent witness spellings — Problem:** producers spell one effective policy
 differently. The browser composer states an empty system prompt, `append` mode,
@@ -660,8 +656,8 @@ unknown native execution, server tools and opaque compaction still refuse.
 This is task/tool continuity, not cryptographic reasoning continuity between
 providers. Chat's exact signed gateway representation remains a separate
 contract. Summary/compaction is not an escape hatch for unrepresentable live
-execution state. Specs: `tests/conversation/test_completed_turn_reasoning.py`
-and `tests/llm/test_failed_turn_responses_portability.py`.
+execution state. Specs: the owning crate's test suite
+and the owning crate's test suite.
 
 L1 receives an API-form working projection and replaces only cold tool/image bulk; it performs no conversation read, projection update or change notification.
 **Cloud idle L1 (owner decision 2026-11-05).** After six hours without model
@@ -698,13 +694,13 @@ successful adoption. Superseded summaries and unmarked summary-looking tool
 text remain eligible for ordinary compaction. Alternatives rejected: protecting
 by tool name or text alone accepts orphaned/quoted content; protecting every
 past summary retains redundant state indefinitely. Specs:
-`tests/compaction/test_l1_summary_preservation.py`, `test_compaction_handoff.py`.
+the owning crate's test suite, `test_compaction_handoff.py`.
 Completed ordinary chat turns publish this bounded view through the owner-scoped durable continuation repository. The next turn validates it and transforms only uncovered Turns; restarts/cache eviction do not resurrect summarized history. Missing/invalid checkpoints rebuild unchanged Turns and pass fresh admission.
 **Continuation boundary:** display updates previously invalidated summaries, while shared eligibility wrongly blocked completed Continue publication. Decision: semantic proof v2 preserves typed content/tool/Attempt/policy/media fences; Continue proves its input baseline, retains fresh suffixes, and publishes only verified complete model content. Rejected: weaker witnesses, history deletion or higher thresholds. Old proofs rebuild once with explicit reasons. Details: `contracts/model_context_v1.schema.json` and [storage operations](STORAGE_OPERATIONS.md#model-context-semantic-version).
 **History length:** a lane keeps publishing and restoring checkpoints for any number of Turns. Both authorities stream the v2 proof digest over every header and materialize only the uncovered suffix; proof counts are plain counters and only legacy per-Turn witness lists keep a count bound. Rejected: raising the former 10,000-Turn ceiling. Details: [long-horizon context reads](TOFUDB_CONTEXT_READ.md#streamed-proof-walks-without-a-turn-ceiling).
 Ordinary `excludeLast` excludes the empty output target, not continuation itself: validate that boundary. Actual resume payloads and nonempty resume targets cannot blindly restore a completed prefix; fresh execution boundaries and changed historical witnesses also refuse restoration.
 
-**Ingress-policy continuity — Problem:** Continue/resume could exit prefix admission before pinning its policy, then publish a checkpoint hashed from runtime-normalized configuration. An unchanged next request rejected that checkpoint and rebuilt already-folded history. **Decision:** pin strict, portable and supported effort witnesses with the input history baseline before resume exclusions; successful, verified completion publishes those original witnesses. Real policy/project/permission changes still reject reuse. A validated-prefix refusal that requires a full-history reread preserves and logs its original reason (for example `policy_changed`), not the internal `replay_disabled` fallback status. **Rejected:** increasing compaction thresholds, equating absent policy with false, or bypassing owner/history/media fences. Specs: `tests/model_routing/test_model_continuation_policy.py`, `test_model_context_read.py`.
+**Ingress-policy continuity — Problem:** Continue/resume could exit prefix admission before pinning its policy, then publish a checkpoint hashed from runtime-normalized configuration. An unchanged next request rejected that checkpoint and rebuilt already-folded history. **Decision:** pin strict, portable and supported effort witnesses with the input history baseline before resume exclusions; successful, verified completion publishes those original witnesses. Real policy/project/permission changes still reject reuse. A validated-prefix refusal that requires a full-history reread preserves and logs its original reason (for example `policy_changed`), not the internal `replay_disabled` fallback status. **Rejected:** increasing compaction thresholds, equating absent policy with false, or bypassing owner/history/media fences. Specs: the owning crate's test suite, `test_model_context_read.py`.
 L1 indexes diagnostic/pairing/newest-unconsumed positions once per pass; input-bounded references expire on return. Reverse selection, occurrence IDs and consumption stay intact. Previews inspect at most 121 characters for two-line/120-character output.
 `tool_compacted` stays durable-before-visible without tool-row mutations; DEBUG success logs and content-free aggregates report emitted/failed counts and monotonic durations.
 Pipeline timings distinguish L1, L2 (checks/provider/persistence), recomposition (including analytics) and advanced work. `done` means normal return, not adoption. L1 total includes indexing/counting beyond event time; timing creates no authority.
@@ -714,12 +710,12 @@ Summary formatting counts once; centre-first `O(n log n)` elision uses constant-
 L1/advanced prefix reads, L2 admission/cooldowns, reactive invalidation, summary affinity and usage, archive creation/retention and prior-receipt lookup share this key. Real compaction and canonical call-level usage/receipts remain enabled. Children do not re-pin the parent's durable objective from generated summaries.
 No new ledger, store or worker is introduced. Child success and fatal/cancel handlers drain summary costs through `_settlement.py` before terminal delivery; the drain is idempotent and retains call-level costs. Provider token/cache writes and final cache cleanup use the same owner key; teardown releases only the owning child's cache and cooldown entries (see the lifecycle contract below).
 Storage remains the existing `ConversationStore` authority. A task-scoped key is **not** a durable conversation ID: child invocation integration must supply an owner-authorized task archive scope through that repository boundary, not create a synthetic conversation or fall back to the parent's archives. The default conversation-only adapter alone is insufficient for child receipt durability.
-`tests/tasks_pkg/test_child_compaction_ownership.py` specifies sibling/root isolation, canonical costs, cooldowns and create/read/prune scope parity with isolated fakes. Final recovery reuses that scope; metadata failure never falls back to parent archives. These specs cover usage settlement, not real Sidecar scope or provider cache cleanup.
+the owning crate's test suite specifies sibling/root isolation, canonical costs, cooldowns and create/read/prune scope parity with isolated fakes. Final recovery reuses that scope; metadata failure never falls back to parent archives. These specs cover usage settlement, not real Sidecar scope or provider cache cleanup.
 ### Assistant phase and task continuity
 The default operating prompt interprets action requests as scoped execution, preserves authorization from the conversation, and carries the original task through status questions and compaction. It asks for essential missing input or new authorization after completing independent authorized preparation. Explanation-only requests, tool permissions and destructive-action boundaries remain explicit. The prompt is still composer-owned and cache-stable.
 Single-agent Responses assistant messages retain each original `commentary` / `final_answer` phase and message boundary in the existing `_responses_items` sidecar, shared by live, tool-round and durable history reconstruction. Adjacent assistant rows carrying native state are not merged. Every Responses route can replay these messages; model-specific opaque-item feature gates are unchanged.
 Replay requires matching current canonical prose, so redaction, hooks and compaction cannot resurrect stale captured text. User messages never gain a phase. Native multi-agent messages retain their separate attribution policy.
-This reconstructible sidecar adds no store or worker. Capture is bounded to 64 messages, 64 content parts per message and 256 KiB of UTF-8 text per response; overflow or unsupported message shapes omit phase replay while retaining the ordinary transcript text. Existing continuation/Turn storage bounds and lifecycles still apply. Regression and budget evidence lives in `tests/llm/test_responses_message_phase.py`; terminal handling is specified in [TURN_SETTLEMENT.md](contracts/TURN_SETTLEMENT.md).
+This reconstructible sidecar adds no store or worker. Capture is bounded to 64 messages, 64 content parts per message and 256 KiB of UTF-8 text per response; overflow or unsupported message shapes omit phase replay while retaining the ordinary transcript text. Existing continuation/Turn storage bounds and lifecycles still apply. Regression and budget evidence lives in the owning crate's test suite; terminal handling is specified in [TURN_SETTLEMENT.md](contracts/TURN_SETTLEMENT.md).
 ### Authoritative checklist restoration
 `context_composer/checklist.py` owns the model projection of the task's accepted
 checklist state. It is required execution data, not optional todo guidance: it
@@ -743,7 +739,7 @@ A complete current recovery carrier or paired direct/gateway accepted todo resul
 Only stale owned recovery sections are withdrawn, and only by a projection that rewrites them anyway: L2, reactive, head-truncation and source-plan candidates, plus L1/advanced compaction beyond the previous request's protected sent prefix (all of it when they ignore that prefix). Messages a provider request already carried stay byte-identical; a superseded carrier there remains history, like an older todo receipt, and the newest evidence still decides restoration. Live composition, round appends and dispatch admission only append. Dialogue/results/audit history stay intact. New carriers are standalone; mixed legacy cleanup is copy-on-write.
 L1/advanced/L2/reactive compaction carries state before budget/adoption checks; rejected candidates cannot mutate live messages/task/notes. Truncation counts and protects required state, or leaves overflow for refusal.
 **Problem:** update-driven recovery duplicates visible progress. **Decision:** restore only missing state, at most one current carrier; preserve accepted items verbatim and label the separate explanation field's origin.
-**Rejected:** per-round throttles and append-only recovery still duplicate state; hiding cards hides bad input. Specs: `tests/goals/test_checklist_context.py`.
+**Rejected:** per-round throttles and append-only recovery still duplicate state; hiding cards hides bad input. Specs: the owning crate's test suite.
 **Problem (2026-11-06):** live reconciliation (L1 every round, composition, round appends, dispatch admission) removed a superseded carrier from history the provider had already cached. On the Coordinator (`coordinator-1a39…`, R47 to R48) that rewrote api-form message 613 of 644: the next request read 13,920 tokens and wrote 608,412 ($3.15 instead of about $0.26). **Decision:** withdrawal belongs to prefix rewrites only (above); the protected count is the cache-tracking sent prefix L1 and advanced compaction already honor. **Alternatives rejected:** a tail retraction notice (adds tokens and contradicts nothing the newer receipt does not already supersede); keeping in-place withdrawal for small carriers (any in-place byte inside the cached prefix re-bills everything after it). Specs: `test_todo_update_after_recovery_keeps_every_sent_byte`, `test_prefix_rewrites_still_withdraw_the_stale_carrier`.
 
 At a task boundary, a policy-compatible completed model checkpoint supplies
@@ -770,7 +766,7 @@ improved by 8.9–9.8×; the 8,192-message case went from 31.20 to 3.50 ms. Dire
 reads improved from 2.06 to 1.77 ms at that size. Traced retained allocations were
 about 403 KiB for the gateway case versus 322 KiB previously, and 272 bytes for
 direct reads versus 322 KiB. These are local component measurements, not live
-request latency. Specs: `tests/goals/test_checklist_evidence_memo.py` cover reuse,
+request latency. Specs: the owning crate's test suite cover reuse,
 in-place changes, partial batches, duplicate IDs, failure atomicity and candidate
 isolation alongside the restoration suite.
 
@@ -819,7 +815,7 @@ reacquires them through ordinary project guidance. Alternatives rejected:
 eagerly mutating the live prefix before summary success; summarizing L1 previews
 instead of original execution evidence; retaining every historically acquired
 rule forever; and changing cache thresholds to compensate for these boundaries.
-Specifications: `tests/compaction/test_compaction_joint_projection.py` and the
+Specifications: the owning crate's test suite and the
 project-guidance delivery/retirement tests.
 
 Frozen-request measurement (47 messages, original 109,921 local estimated
@@ -878,11 +874,11 @@ would exhaust the plan now defers instead of refusing. Priced input keeps the
 full path, including an unpriced resource summary route; forced, hard-window
 and dispatch-guard attempts never consult the probe. Alternatives rejected:
 per-task route memoization (input size and credential health vary by round;
-the cost is routing-document normalization owned by `lib/model_routing`), a
+the cost is routing-document normalization owned by `packages/tofu-model-routing/`), a
 candidate-free retry floor for unpriced declines (changes later attempt
 timing) and a bounded turn diff kept in the plan (its first section is
 unbounded and owned by `commit_round`). Spec:
-`tests/compaction/test_l2_unverified_pricing_deferral.py`.
+the owning crate's test suite.
 
 **Summary request ownership.** Problem: evidence formatting, routing authority,
 credential cleanup, transport completion and usage accounting shared one large
@@ -922,7 +918,7 @@ byte-identical path. Alternatives rejected: eliding old human text violates
 the verbatim-evidence rule; head deletion is refused for live tasks; a fixed
 pass or chunk count is a tuning knob; a map-reduce of independent chunk
 summaries loses the ordering a rolling receipt keeps. Spec:
-`tests/compaction/test_summary_input_window.py`.
+the owning crate's test suite.
 
 **Problem:** a long archive exceeded native ordinary literal limits; adopting a summary after failed archival left Continue rebuilding cold history and hid the compaction marker. Startup compaction also lacked a zero-tool-prefix witness. **Decision:** native archive bodies use their declared 64 MiB blob budget and a compact, digest-bound outbox; ordinary literals keep the 8 MiB budget. For a Turn-bound task, the accepted post view and receipt commit before model-view adoption. Create/update failure retains the original input, emits an explicit failed compaction fact without an archive link, and stops provider dispatch. The pending compacting phase stays visible before an archive exists. An empty tool prefix is a valid startup witness. A suspended task saves its bounded working view through the same owner-scoped archive repository, including delivered background context and exact tool receipts (see "Interrupted Turns resume their exact working view"). This checkpoint retains the original audit snapshot, makes no model call, emits no fictitious compaction, and follows the existing archive retention limit. Owner, Turn, history, policy, media and complete tool-prefix checks still fence restoration; changed or unproved input rebuilds rather than weakening those fences. Current logical-Turn loaded Skill batches remain verbatim through L1/L2; older Turns remain eligible for normal compaction. **Alternatives rejected:** raising all native literal limits broadens unrelated operations; adopting unsaved summaries breaks recovery; hiding pending or failed work makes repeated summarization invisible; relying on a tool-count watermark alone loses late background evidence. Specs: `test_continue_working_context.py`, the cross-backend large archive/restart producer test, and `test_visual_continue_compaction.py`.
 
@@ -1010,10 +1006,8 @@ keeps its owner's single terminal receipt and original unchanged token/message
 counts rather than inventing a zero-sized source. Alternatives rejected: parsing
 provider bodies, treating every failure object as credential authority, adopting
 text before cleanup and fabricating failure snapshots. Specifications:
-`tests/compaction/test_summary_failure_diagnostics.py`,
-`tests/compaction/test_summary_cleanup_exception_context.py`,
-`tests/compaction/test_summary_route_cleanup_owner.py` and
-`tests/compaction/test_compaction_archive_failures.py`. These facts add no summary
+the owning crate's test suite and
+the owning crate's test suite. These facts add no summary
 rate-limit ceiling or timeout; the shared dispatch policy below remains unchanged.
 
 Usage is recorded even for rejected/failed attempts. Receipts distinguish generation
@@ -1026,12 +1020,11 @@ Decision: priced calls and validated stored rows carry the count emitted by
 `lib.cost.compute_cost`; a stored count must equal the engine's share of that call's
 usage, and rows priced before 1-hour rates existed carry none and stay valid evidence.
 Rejected: deriving the share from receipt usage (no TTL breakdown) or repricing stored
-rows. Spec: `tests/compaction/test_summary_cost_economics.py`.
+rows. Spec: the owning crate's test suite.
 Logs expose identity, reasoning length and first-text latency, never reasoning content.
 **Rejected.** A 60/120-second deadline, clipping, pricing-as-capacity or destructive
 live recovery improves apparent latency at the expense of state. Executable specs:
-`tests/tasks_pkg/test_live_summary_budget.py`, `tests/tasks_pkg/test_transient_summary_budget.py`,
-`tests/compaction/test_summary_completion_policy.py`.
+the owning crate's test suite.
 
 **Waitable summary dispatch.** Problem: the summary caller imposed a two-response
 429 budget on the common dispatcher. A temporary TPM limit or gateway outage
@@ -1049,7 +1042,7 @@ joined credential cleanup still govern adoption. Alternatives rejected: increasi
 the arbitrary attempt count merely postpones the same failure; reselection during
 a quoted rewrite changes the authorized spending; ignoring the exception or
 installing an incomplete summary invents success. Specs:
-`tests/compaction/test_summary_upstream_recovery.py` exercises real dispatch and
+the owning crate's test suite exercises real dispatch and
 slot recovery across repeated 429/503 responses, source preservation, exact quote
 identity, accounting, accepted compaction receipts and Stop during provider cooldown.
 
@@ -1075,7 +1068,7 @@ hints never grant or reject a route. Recovery usage is priced from the actual
 selected slot's issued Offering card at observed usage, not an estimate for the
 parent group or a model-table substitute. Missing exact pricing stays unknown.
 Specs:
-`tests/compaction/test_summary_route_preparation.py`.
+the owning crate's test suite.
 
 ### Credential-outage robustness and authentic failed-attempt settlement
 **Problem.** When the owning subscription's shared credential cannot be read
@@ -1143,11 +1136,9 @@ payload defect still refuses rotation.
 encodes); blanket rotation of every `LocalRequestPreparationError` (replays local
 payload bugs across the pool); settling every failed attempt (double-counts the
 reactive path's own receipts). Executable specs:
-`tests/compaction/test_compaction_failed_settlement.py`,
-`tests/compaction/test_summary_credential_rotation.py`,
-`tests/compaction/test_summary_credential_resilience.py` (real compiler, mint,
+the owning crate's test suite (real compiler, mint,
 transport observer, compactor and ROOT refusal boundaries), and
-`tests/compaction/test_summary_failure_projection.py`.
+the owning crate's test suite.
 
 ### Recoverable admission refusal (2026-11-27)
 **Problem.** A conversation whose durable raw transcript had crossed 1.55M
@@ -1184,9 +1175,8 @@ and contradicts the "source survives a failed summary" invariant); classifying
 every `internal` error retryable (replays real defects); a compaction-specific
 retry loop (duplicates the bounded whole-turn owner); requalifying another
 model for a payload verdict (the same unchanged body fails identically).
-Specs: `tests/tasks_pkg/test_prompt_admission_summary_defer.py`,
-`tests/error_envelope/test_error_envelope_internal_classification.py` and
-`tests/llm/test_learned_request_repair.py`.
+Specs: the owning crate's test suite and
+the owning crate's test suite.
 
 **Utility settlement ownership — Problem:** successful and no-progress utility
 recovery duplicated archive updates and completion events, making usage, scope
@@ -1199,7 +1189,7 @@ event-publication failures retain their independent best-effort behavior.
 **Alternative rejected:** routing cancellation or model-summary adoption through
 that utility helper would conflate their distinct persistence and failure
 contracts. Executable specs: `test_compaction_fallback_dispatch_attribution.py`
-and `test_compaction_handoff.py` under `tests/compaction/`.
+and `test_compaction_handoff.py` under the owning crate's test suite.
 
 **Auxiliary teardown ownership.** `ExitStack` consumes a failed callback, so
 one failed physical detach could otherwise leave a credential-bearing slot
@@ -1212,7 +1202,7 @@ explicit and uncallable, not an unbounded retry. Rejected alternatives: replayin
 model work, changing global credential health, or swallowing release failures.
 This control assumes physical release can fail before disposal commits; remove
 it when the shared disposer guarantees atomic release or owns equivalent bounded
-joining. `tests/compaction/test_summary_route_cleanup_owner.py` covers transient
+joining. the owning crate's test suite covers transient
 and persistent detach failure, success, outage, fatal exit and Stop.
 
 Opaque reasoning is never locally tokenized as if ciphertext length were model
@@ -1245,15 +1235,14 @@ Assistant tool-call turns omit empty `content` (`''`, JSON `null`, `[]`,
 whitespace-only) at `_strip_empty_text_blocks` and again in cache Phase 0.5.
 Present vs absent `content` is canonical-invisible but byte-divergent, so it
 rewrites the GLM/Anthropic prefix cache every round. Specs:
-`tests/llm_sanitize/test_empty_text_block_wire.py`,
-`tests/cache/test_cache_content_wrap_invariance.py`.
+the owning crate's test suite.
 
 Structured plain text separators are not phantom empty content: the shared
 `llm_sanitize.text_blocks` authority folds exact spaces/newlines/tabs into a
 compatible neighbor before strict-provider emission, without moving bytes
 across cache/signature/opaque/multimodal boundaries. All-blank content still
 heals/omits as above; ordinary single-string reports remain unchanged. Specs:
-`tests/llm_sanitize/test_structured_text_whitespace.py`. Alternatives rejected:
+the owning crate's test suite. Alternatives rejected:
 keeping standalone blanks restores HTTP 400s; guessing spaces in saved messages
 rewrites evidence and identifiers. `swarm_messages_v1.json` requires readable
 authored prose, while message storage/injection preserve exact submitted text.
@@ -1267,7 +1256,7 @@ durable reference exists. Text lanes never serialize a screenshot envelope:
 `__screenshot__` dict to its text fallback plus the same durable reference,
 so raw base64 can no longer spill into paged artifacts.
 ### Historical evidence, live requests and execution continuity
-`compaction/_history.py` owns human-source classification and historical user carriers. A provider's `role=user` alone does not prove a human request: runtime meta blocks, virtual-user directives and ordinary inbox notifications are not human steering; explicit operator/human steering remains eligible. The opening request survives as **historical evidence**, not as the default current ask. Earlier selected requests from the folded region use one bounded policy across repeated compactions: newest-first under 4,096 estimated tokens and eight messages, then chronological rendering, with the opener separately protected. Historical users in protected execution shells have a separate preservation allowance; the receipt's retained-user count includes both regions. Full request accounting includes every carrier and its wrapper. Selected strings retain full text and boundary whitespace, including distinct equal-text occurrences; multimodal content blocks remain intact. Unselected originals remain in the transcript/pre-compaction archive. Request-local carriers use producer-owned `_retainedUserHistory` metadata for reselection and visible `<retained_user_messages>` attribution for providers that strip private fields. The version remains private metadata, not prompt prose. Legacy trusted carriers remain readable; pasted user XML never proves producer identity. Adjacent trusted carriers coalesce into one historical region without crossing human/execution boundaries or deduplicating equal text. One full explanation appears in the first carrier of the rebuilt projection; other carriers retain balanced tags and per-entry historical labels, not another copy of the long guidance. Surviving assistant/tool rows remain in causal order. Emergency image stripping also updates request-local typed history; rebuilding cannot restore stripped payloads (`tests/compaction/test_compaction_history_image_recovery.py`). The explanation marks history as non-live, later human steering as controlling, and existing scoped authorization as preserved without new approvals. Automatic L2 and manual `/compact` select one chronological complete tool-round suffix **across user turns**, not a fresh allowance per assistant. The count is a maximum under the preservation-token budget; enclosing user/assistant shells are charged too. The newest complete real execution batch survives even when it exceeds that budget. Synthetic receipts cannot displace real execution; incomplete rounds are not relabelled complete. Emergency whole-message removal protects the latest human and real batch; oversized irreducible carriers cause admission refusal. Single-result byte recovery may shorten reconstructible execution text with an explicit elision marker, never the required handoff. The receipt is fallible working state: objective, constraints, verified work, current state, blockers and next steps. Its **Objective** is model-authored from verbatim human evidence; summary-input elision removes non-human prose, not human text. A missing/blank Objective stays unresolved, never falls back to the opening request. Continue/no-ask instructions retain their scope, later stops or replacements win, and assistant proposals cannot become approval gates. The advisory autopilot pin is updated only from an accepted receipt. Manual compaction freezes its read set before summary generation, reconciles unchanged folded prefixes with concurrent tails, and suppresses repinning if the accepted human read set changed. This is not a new authorization store. **Ruled Out / Dead Ends** retains verified negative conclusions with proof and retry boundaries; pending steps cannot re-propose them without superseding evidence. If all routes are ruled out, report the blocker. The newest typed handoff, complete adjacent legacy `context_compact` pair, or manual summary is carried forward under a bounded budget; chronology, not format, chooses it. Automatic L2 also supplies the latest completed assistant wrap-up from the full source. `_layer2/_summary_evidence.py` supplies adjacent occurrence-local tool observations: every occurrence in the selected source, under the one summary-input budget, with 4 KiB per-row previews. There is no independent newest-message/call/row prefilter. Parsing caps at 32,768 characters; non-text/encoded bodies are omitted, previews use bounded head/tail samples, and oversized identities are omitted whole. All wrappers/observations enter the existing summary-input budget; human text is never silently elided. Calls express intent, missing/partial results cannot prove completion, and omitted observations are not verified negative evidence. The prior narrative occupies one slot and its verified continuity packet is extracted separately, preventing recursive copies. Every summary receives the source-derived continuity state described below. The opt-in `evidenceLedger` flag only controls extra raw-result archival, never summary quality or retention policy. All are fallible evidence; newer execution wins. Specs: `tests/compaction/test_compaction_summary_evidence.py`. No new store, worker or I/O. Without a recognized live receipt, load only the newest owner-scoped archive summary metadata, never the archived transcript. Text-only route switches retain compacted state and its private provenance if non-route policy matches; v2 `modelRef`, preferred provider and routing are route identity. Manual compaction keeps selected human Turns/identities, never fabricated users. Reload groups consecutive users before the summary into one historical carrier; recent exchanges remain ordinary dialogue. CAS/archives use raw Turn space, never indices from expanded model messages. The receipt targets 800–1,600 tokens with an advisory 2,200-token size budget; reconstructible `data/tool-results` paths never become durable working files. Tofu adopts summary-last placement, not Codex `compact.rs`'s full rewrite: execution tail, typed provenance, immutable Turns and append-only context survive.
+`compaction/_history.py` owns human-source classification and historical user carriers. A provider's `role=user` alone does not prove a human request: runtime meta blocks, virtual-user directives and ordinary inbox notifications are not human steering; explicit operator/human steering remains eligible. The opening request survives as **historical evidence**, not as the default current ask. Earlier selected requests from the folded region use one bounded policy across repeated compactions: newest-first under 4,096 estimated tokens and eight messages, then chronological rendering, with the opener separately protected. Historical users in protected execution shells have a separate preservation allowance; the receipt's retained-user count includes both regions. Full request accounting includes every carrier and its wrapper. Selected strings retain full text and boundary whitespace, including distinct equal-text occurrences; multimodal content blocks remain intact. Unselected originals remain in the transcript/pre-compaction archive. Request-local carriers use producer-owned `_retainedUserHistory` metadata for reselection and visible `<retained_user_messages>` attribution for providers that strip private fields. The version remains private metadata, not prompt prose. Legacy trusted carriers remain readable; pasted user XML never proves producer identity. Adjacent trusted carriers coalesce into one historical region without crossing human/execution boundaries or deduplicating equal text. One full explanation appears in the first carrier of the rebuilt projection; other carriers retain balanced tags and per-entry historical labels, not another copy of the long guidance. Surviving assistant/tool rows remain in causal order. Emergency image stripping also updates request-local typed history; rebuilding cannot restore stripped payloads (the owning crate's test suite). The explanation marks history as non-live, later human steering as controlling, and existing scoped authorization as preserved without new approvals. Automatic L2 and manual `/compact` select one chronological complete tool-round suffix **across user turns**, not a fresh allowance per assistant. The count is a maximum under the preservation-token budget; enclosing user/assistant shells are charged too. The newest complete real execution batch survives even when it exceeds that budget. Synthetic receipts cannot displace real execution; incomplete rounds are not relabelled complete. Emergency whole-message removal protects the latest human and real batch; oversized irreducible carriers cause admission refusal. Single-result byte recovery may shorten reconstructible execution text with an explicit elision marker, never the required handoff. The receipt is fallible working state: objective, constraints, verified work, current state, blockers and next steps. Its **Objective** is model-authored from verbatim human evidence; summary-input elision removes non-human prose, not human text. A missing/blank Objective stays unresolved, never falls back to the opening request. Continue/no-ask instructions retain their scope, later stops or replacements win, and assistant proposals cannot become approval gates. The advisory autopilot pin is updated only from an accepted receipt. Manual compaction freezes its read set before summary generation, reconciles unchanged folded prefixes with concurrent tails, and suppresses repinning if the accepted human read set changed. This is not a new authorization store. **Ruled Out / Dead Ends** retains verified negative conclusions with proof and retry boundaries; pending steps cannot re-propose them without superseding evidence. If all routes are ruled out, report the blocker. The newest typed handoff, complete adjacent legacy `context_compact` pair, or manual summary is carried forward under a bounded budget; chronology, not format, chooses it. Automatic L2 also supplies the latest completed assistant wrap-up from the full source. `_layer2/_summary_evidence.py` supplies adjacent occurrence-local tool observations: every occurrence in the selected source, under the one summary-input budget, with 4 KiB per-row previews. There is no independent newest-message/call/row prefilter. Parsing caps at 32,768 characters; non-text/encoded bodies are omitted, previews use bounded head/tail samples, and oversized identities are omitted whole. All wrappers/observations enter the existing summary-input budget; human text is never silently elided. Calls express intent, missing/partial results cannot prove completion, and omitted observations are not verified negative evidence. The prior narrative occupies one slot and its verified continuity packet is extracted separately, preventing recursive copies. Every summary receives the source-derived continuity state described below. The opt-in `evidenceLedger` flag only controls extra raw-result archival, never summary quality or retention policy. All are fallible evidence; newer execution wins. Specs: the owning crate's test suite. No new store, worker or I/O. Without a recognized live receipt, load only the newest owner-scoped archive summary metadata, never the archived transcript. Text-only route switches retain compacted state and its private provenance if non-route policy matches; v2 `modelRef`, preferred provider and routing are route identity. Manual compaction keeps selected human Turns/identities, never fabricated users. Reload groups consecutive users before the summary into one historical carrier; recent exchanges remain ordinary dialogue. CAS/archives use raw Turn space, never indices from expanded model messages. The receipt targets 800–1,600 tokens with an advisory 2,200-token size budget; reconstructible `data/tool-results` paths never become durable working files. Tofu adopts summary-last placement, not Codex `compact.rs`'s full rewrite: execution tail, typed provenance, immutable Turns and append-only context survive.
 ### Source-derived continuation across repeated folds
 
 **Problem:** model prose could omit completed checks and pending work, and an
@@ -1350,7 +1339,7 @@ created window and leaves contradictory instructions. The existing snapshot
 owner removes only proven obsolete sections, preserving current siblings,
 human text and ambiguous/unavailable replacements. Ordinary uncompressed rounds
 keep their append-only cache behavior. Verify the complete L1 → L2 → composer →
-final-admission/provider chain in `tests/compaction/test_compaction_chain.py`.
+final-admission/provider chain in the owning crate's test suite.
 Its next-action evidence checks and wire-byte measurements are deterministic
 contracts, not evidence of real-model task completion or latency improvement.
 
@@ -1365,7 +1354,7 @@ hide growth (silently loses unclosed evidence).
 folds, outcome supersession, malformed/tampered/cross-owner state, exact budgeting,
 manual rebuild, and the floor fold (planner, summary input, contract and carried
 count). Provider, cancellation, archive/resume and manual CAS suites
-cover the production boundaries. `benchmarks/compaction_continuity.py` replays
+cover the production boundaries. `benchmarks/` replays
 frozen real archive inputs and captured summaries; it measures evidence retention
 and packet size, not live model behavior or avoided task rounds.
 
@@ -1409,7 +1398,7 @@ blocks adoption/fallback; existing pre-archives close as cancelled without a
 post snapshot or accepted summary. Already-adopted receipts remain historical.
 Pipeline/hooks/steps check Stop before starting later work; composer acquisition
 checks again before adoption. Cancellation is cooperative, not rollback of earlier
-accepted changes (`tests/compaction/test_compaction_cancellation_boundaries.py`).
+accepted changes (the owning crate's test suite).
 
 Old complete pairs/manual summaries remain readable; automatic compaction invents no tool execution. Archive `continuation.format=context_handoff`, `phase` and
 `placement` record the model boundary; `roundNum`/event locates the operation in the UI timeline. These fields are not task or authorization authority. Provider
@@ -1435,7 +1424,6 @@ Copy/download share this projection and distinguish unavailable (`null`) from em
 The [archive API](contracts/API_CONTRACT.md) explicitly labels this capture boundary;
 legacy missing snapshots are not reconstructed from current messages.
 
-```text
 request-local messages → L2 / final recovery result → saved postMessages → drawer
                                                 ↘ runtime recomposition
                                                   → admission → provider body
@@ -1444,8 +1432,8 @@ Automatic/recovery snapshots use working-message space. Manual `/compact`
 snapshots use the accepted durable-Turn projection (including its assistant
 summary marker), not a fabricated automatic tool pair. Native `system` and
 `developer` rows are kept outside local lossy-summary input, including
-interleaved rows; manual retention and cold rebuilding preserve explicit policies and original durable Turn order (`tests/compaction/test_compaction_policy_reload.py`).
-`tests/server/test_visual_compaction_viewer.py` exercises the built lazy drawer
+interleaved rows; manual retention and cold rebuilding preserve explicit policies and original durable Turn order (the owning crate's test suite).
+the owning crate's test suite exercises the built lazy drawer
 against local HTTP routes with synthetic owner-scoped archives; no provider calls or live-conversation mutation.
 The trusted composer-owned `platform_static` now occupies a dedicated native
 system prefix, preserved by local L2. Dynamic user-role carriers are separate:
@@ -1499,7 +1487,7 @@ later injections can change the request (`docs/contracts/EVENTS.md`, activity
 timeline projection). Failed admission emits no successful final-size event. The
 receipt's own list omitted both, so conversation `mw10w4j3ghfsbk` showed 82%
 where the next request was billed 49% smaller. Specs:
-`tests/compaction/test_compaction_request_size.py`.
+the owning crate's test suite.
 Compaction counts/reduction are archive/event metadata only; newly rendered
 model summaries contain no self-referential token-statistics paragraph.
 Economic preflight and adoption reserve the estimated bytes-as-tokens of
@@ -1507,7 +1495,7 @@ removed managed carriers, so later restoration is not sold as permanent savings.
 This no-I/O reserve can overcount old versions; it is not an exact prediction of
 changed future provider blocks. The receipt exposes `restoredContextReserveTokens`
 and `candidateMeasurementScope=compaction_result_plus_restore_reserve`.
-Specs: `tests/compaction/test_compaction_context_boundaries.py`.
+Specs: the owning crate's test suite.
 
 Cache economics may defer an optional rewrite, never mandatory input admission
 or hard-window recovery. Historical `lastTurnCacheRead` is display metadata,
@@ -1540,7 +1528,7 @@ an unrecorded summarizer renders no invented name, only an honest tooltip.
 Summarization uses a separately prepared, bounded request: the
 main context's threshold does not imply that the summarizer received that entire
 context or reached its own route limit. UI specs: `activity-block.test.ts` and
-`tests/visual/test_visual_compaction_trigger_wording.py`.
+the owning crate's test suite.
 A compaction that a resumed attempt did not reuse keeps its row, duration,
 token flow and snapshot, but reads `superseded` ("Context compaction discarded
 on resume" / "上下文已收束 · 续跑时作废") with muted, struck-through counts and
@@ -1548,7 +1536,7 @@ its cause in the visible detail; the resume report that decides this is
 described in [contracts/EVENTS.md](contracts/EVENTS.md).
 The local token authority reuses exact-ish counts above 4 KiB, or above 512 characters when a caller proves reuse. Full repeated requests batch all short text plus unique cold misses once, while stable large-prefix digest hits skip BPE work. Encoding/length/SHA-256 keys retain no prompt text; capacity is launch-probed with a 4,096-entry ceiling. General short text bypasses hashing; changed content or encoding is recounted. Provider-reported counts use a separate launch-probed LRU keyed by owner and serving model (128 fallback, 4,096 distributed, 8,192 hard ceiling); each entry retains only the content-free request ledger (about 40 bytes per message). Content identity is checked on every use, so counts never expire by age; capacity and memory-pressure eviction fall through to the measured cold bound, and replacement is atomic.
 
-Child invocations use `compaction_owner_key(task)` for provider-usage cache writes and native-compaction invalidation; parent `convId` is authorization lineage, never the child's cache key. The common settlement helper folds paid summary calls into `usage` and `apiRounds` before child/root terminal branching (and is shared by failure/cancellation). Drained costs are retained on the task until projection succeeds, so a cleanup fault cannot silently discard them. Child teardown independently releases token-cache and summary-cooldown entries, including after `KeyboardInterrupt`, without clearing parent or sibling state. Completed children retain no global usage/cache/cooldown scope; durable archive retention remains the storage owner's separate lifecycle. Specs: `tests/tasks_pkg/test_child_compaction_lifecycle.py`.
+Child invocations use `compaction_owner_key(task)` for provider-usage cache writes and native-compaction invalidation; parent `convId` is authorization lineage, never the child's cache key. The common settlement helper folds paid summary calls into `usage` and `apiRounds` before child/root terminal branching (and is shared by failure/cancellation). Drained costs are retained on the task until projection succeeds, so a cleanup fault cannot silently discard them. Child teardown independently releases token-cache and summary-cooldown entries, including after `KeyboardInterrupt`, without clearing parent or sibling state. Completed children retain no global usage/cache/cooldown scope; durable archive retention remains the storage owner's separate lifecycle. Specs: the owning crate's test suite.
 
 L2's request gate counts tools; its message-only estimate retains retry/archive/analytics contracts. Final post-injection admission treats that canonical complete-request count as its total exactly once and passes it call-locally to the body clamp; v2 schema/message fields only decompose it. Missing or invalid evidence rescans. Mutation invalidates reuse; current-task cache evidence wins after two misses.
 
@@ -1575,7 +1563,7 @@ Pre-compaction archives remain exact audit snapshots; one over the archive messa
 
 Model-projection display rules are owned by
 [`model_context_v1.schema.json`](../contracts/model_context_v1.schema.json);
-`scripts/gen_model_context_projection.py` generates Python/Rust exclusions.
+`scripts/` generates Python/Rust exclusions.
 Problem: handwritten rules missed the real translation writer's overlay fields.
 Decision: exclude only declared projection and text/thinking segment roots;
 real-producer CAS tests check preserved model revisions/continuations alongside

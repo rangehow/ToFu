@@ -153,8 +153,8 @@ SQLite 对照也必须有共享 node 表、branch head、CAS、增量查询和�
 
 ## 当前实验实现
 
-[执行图原型](../benchmarks/harness_graph/README.md) 已接入真实原生 AuthorityDatabase；
-[SQLite 参考适配器](../benchmarks/harness_sqlite_reference.rs) 在同一 Rust 程序中执行
+执行图原型 已接入真实原生 AuthorityDatabase；
+SQLite 参考适配器 在同一 Rust 程序中执行
 完全相同的图协议。续读使用持久化 witness 验证 token，读取新增节点并校验祖先。
 该算法的逻辑访问数是 `delta + 3`，每次访问仍支付后端索引成本；fork 是固定 4 次读、
 3 次写，并非物理 CPU 或 I/O 的无条件常数成本。当前片段是不可变文本，尚未接入
@@ -220,9 +220,9 @@ SQLite 列采用现有 SQL context 算法；其 54.117/1.218≈44.43 倍差异�
 
 基线源指纹 `734262b89f53330c0fe7a0555b5e0ee980da9a903b5816587ebb10023bcdc3a0`；
 最终组合候选 `e2e9f48287e1f19ea7fa447bbf2102ddccdb5548876fca75ff5ff03d9523a289`。
-复现入口是 `benchmarks/tofudb_context_progression.py`；原始进程数据、完整验证、
+复现入口是 `benchmarks/`；原始进程数据、完整验证、
 同库关闭/重开与首次认证成本见运行机器的
-`data/benchmarks/tofudb-harness-runtime-20261019/progression-final/`。
+`data/benchmarks/`。
 `run_progression_matrix.py` 保存本轮的交替调度与起止身份校验，`before/`、`after-final/`
 保存最终比较的冻结构建；原 `after/` 保留前一矩阵构建。这里的最终 `close_ns`
 包含 fixture 清理；纯同库关闭单列在
@@ -342,7 +342,7 @@ live 空间，也不是全部可回收量。五个 namespace 的 **433,539** 行
 哪些通用事务历史仍是恢复必需、哪些证据可以共享，避免图历史和引擎历史重复保留。
 这会涉及持久格式、回收和恢复协议，尚未实现；不能以删除必需证据换取漂亮的空间数值。
 
-原始证据在运行机器的 `data/benchmarks/tofudb-harness-database-20261019/graph-346/`，
+原始证据在运行机器的 `data/benchmarks/`，
 包含逐进程输出、建库/扩展/重开/关闭、每个 leg 的中位数、源文件哈希与反例。
 源码组合为图提交 `44be4bc4f` 加 SQLite 适配器提交 `8697500ea`；单独检出前一个
 提交不足以构建 SQLite 参考。合并后的仓库包含二者，精确测量身份以 manifest 为准。
@@ -370,7 +370,7 @@ N=1k/100k、B=32、D=32 的 16 个正式进程全部正常退出，24 组 exact 
 没有重复 B=256 或 D=256；前一轮的反例仍然有效，不能把这两点扩写成全面胜利。
 
 构建、动态库与 oracle 证据位于运行机器的
-`data/benchmarks/tofudb-harness-database-20261019/sqlite-3534-reference/`；
+`data/benchmarks/`；
 正式矩阵位于同父目录的 `graph-3534/`。
 
 ## 可借鉴的一手研究
@@ -400,7 +400,7 @@ N=1k/100k、B=32、D=32 的 16 个正式进程全部正常退出，24 组 exact 
 | `RealVfs` 单次 `fsync` 屏障 | `packages/tofu-db/src/vfs.rs` | 通过 `requires_double_sync_barrier()` 区分真实文件系统（单次同步屏障）与 `DeterministicVfs`（保留双屏障故障注入模型），`EncryptingVfs` 透传底层能力；所有 `DropSync` 断电认证回归继续全绿。 |
 | `Condvar` 准入唤醒 | `packages/tofu-db/src/server.rs`、`authority_admission.rs` | 以 generation-checked `Condvar::wait_timeout` 替换 1 ms 轮询睡眠，在释放 authority 互斥锁后立即唤醒等待中的前台与后台请求。 |
 | 生产级 O(1) 可写 COW 分支 | `packages/tofu-db/src/entity_branch.rs` | 在现有不可变内容寻址 B+Tree 页上零破坏性格式变更实现 `BranchScope` 多租户 O(1) 可写 COW 分支（保留命名空间 `__tofu_branches_v1__` 存储元数据），提供 CAS generation 防 ABA 提交、跳过相同 `BlockId` 子树的结构 Diff、三路结构 Merge（`AbortOnConflict` / `SourceWins` / `DestinationWins`），并将 `base_root` / `head_root` 接入离线/在线 GC、备份与校验可达性图。 |
-| 认证链伴随产物补齐 | `scripts/engine_certification/checkout_tasks.py`、`gate.py` | 补齐 `tofu-sql-authority` 与 `tofu-agent-core-cli` 的自动构建、指纹缓存与发布打包，并由 `tests/deploy/test_engine_certification_checkout_tasks.py` 锁定回归。 |
+| 认证链伴随产物补齐 | `scripts/`、`gate.py` | 补齐 `tofu-sql-authority` 与 `tofu-agent-core-cli` 的自动构建、指纹缓存与发布打包，并由 the owning crate's test suite 锁定回归。 |
 
 ### 2. 三层独立纯 Rust 栈与生态 SDK
 
@@ -410,7 +410,7 @@ N=1k/100k、B=32、D=32 的 16 个正式进程全部正常退出，24 组 exact 
 - **事务混合索引 — [`packages/tofu-harness-index`](../packages/tofu-harness-index/README.md)**：完全构建在有序 COW-KV 之上的 Unicode NFKC / 零词典 CJK / 代码符号感知 Okapi BM25（8 字节 posting 内联 `doc_token_len` 并延迟解码最终 top-k `DocMeta` JSON，兼容旧 4 字节 posting）+ 纯 Rust HNSW 稠密向量 ANN（确定性 `BLAKE3(doc_id)` 层级选择，`<= 256` 向量精确扫描快路径）+ RRF 融合索引。因所有索引与图邻接表均驻留于同一 COW B+Tree，分支分叉即 O(1) 隔离记忆索引，并与执行状态同事务原子提交或三路合并。
 - **独立 Harness 数据库 — [`packages/tofu-harness-db`](../packages/tofu-harness-db/README.md)**：面向 Agent 执行生命周期的一体化数据库，提供不可变 BLAKE3 链式执行 DAG、O(1) 可写分支与结构 Diff / 三路语义 Merge、认证 O(delta) 上下文续读（`ContextCursor` 校验失败或历史压缩/编辑时 fail-closed 自动完整重建）、原子 `ExecutionFrame` 提交与 `command_id` 幂等工具副作用账本（`Intent → Completed / Failed`）、零返工崩溃前沿恢复（`recover_frontier` 复用已完成步与工具结果并标记未决调用为 `OutcomeUnknown`）、Checkpoint O(1) 时间旅行分叉、内容寻址制品库，以及纯 Rust `tokio + hyper` HTTP/JSON/SSE 服务、CLI 与 C-ABI（`include/tofu_harness_db.h`）。
 - **多语言 SDK**：
-  - [`packages/tofu-harness-py`](../packages/tofu-harness-py/README.md)：纯 Rust PyO3 `abi3-py310` 原生扩展（全阻塞路径通过 `py.detach` 释放 GIL）、`AsyncHarnessDB` 并发异步封装，以及开箱即用的 LangGraph `TofuHarnessSaver` 与 Agent SDK `TofuAgentSession` 适配器。
+  - packages/tofu-harness-py：纯 Rust PyO3 `abi3-py310` 原生扩展（全阻塞路径通过 `py.detach` 释放 GIL）、`AsyncHarnessDB` 并发异步封装，以及开箱即用的 LangGraph `TofuHarnessSaver` 与 Agent SDK `TofuAgentSession` 适配器。
   - [`packages/tofu-harness-ts`](../packages/tofu-harness-ts/README.md)：零运行时依赖 `@tofu/harness-db` TypeScript/Node.js（20+/22+）SDK，提供完整类型契约、托管子进程启动、作用域隔离 SSE 事件订阅与真实 Rust 服务集成测试。
 
 ### 3. 严格实测摘要与诚实负例

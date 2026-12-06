@@ -812,7 +812,9 @@ async fn handle_settings(
             request_id,
         ));
     }
-    if parsed.get("visual_enrichment") == Some(&Value::Bool(true)) {
+    if parsed.get("visual_enrichment") == Some(&Value::Bool(true))
+        && routes.knowledge_enrichment_wake(owner).is_none()
+    {
         return Some(v4_problem_with_code(
             method,
             StatusCode::NOT_IMPLEMENTED,

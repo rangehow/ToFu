@@ -4,8 +4,8 @@ Authority record for the evidence behind the paper-writing pipeline's style
 rules: `evaluations/paper_style_corpus/` (corpus, extraction, annotation,
 analysis, distillation, validation), the generated
 `lib/longform/documents/style_rules.json` (loaded by
-`lib/longform/documents/rules.py::rules_for`) and the shared measurements in
-`lib/longform/documents/style_metrics.py`. The pipeline itself is owned by
+`packages/tofu-research/::rules_for`) and the shared measurements in
+`packages/tofu-research/`. The pipeline itself is owned by
 [DOCUMENT_PIPELINE.md](DOCUMENT_PIPELINE.md); this document only justifies the
 `paper.style.*` rules and the per-type skeletons.
 
@@ -240,7 +240,7 @@ by a blind reader.
    from the same venue-year (OpenReview poster/plain accepts, ACL Anthology
    main volumes, CVF/PMLR proceedings) and, where an OpenReview pool exists, a
    rejected control (the HF parquet mirror of OpenReview that
-   `evaluations/paper_review_calibration/` already downloads). Full text only
+   `evaluations/` already downloads). Full text only
    from arXiv or the ACL Anthology; licence per row (arXiv licence from
    DataCite). PDFs, extracted text and annotations stay under the gitignored
    `data/paper-style-corpus/`; only the manifest, statistics, candidates and
@@ -317,7 +317,7 @@ rejected papers in this corpus.
 shipped configuration, `validation_drafts.json`) and `validate.py
 separation --split test --repeats 3` → `report.py` (rewrites the block
 below). The pre-registered held-out A/B runs `validate.py heldout-freeze`
-(units and hashes, before registration), then `validate.py heldout`. `tests/longform/test_style_rules_evidence.py` refuses a rule that
+(units and hashes, before registration), then `validate.py heldout`. the owning crate's test suite refuses a rule that
 does not cite a supported finding, a testable rule that lost its A/B, a rule
 or outline set whose ablation showed harm, or a ban on calibrated hedging.
 

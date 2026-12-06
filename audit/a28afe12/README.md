@@ -20,7 +20,7 @@
 
 ### F1 — 终态报告与 drain 并发时，内部停止可丢失终态
 
-**合成复现，失败；旧缺陷是否新引入未动态比较。** 已从 fake poller 获得 `needs_login`，但 fake store 在条件求值前阻塞该报告；未改变 owner 或 binding，执行 drain，释放报告并 join 后，`status` 仍为 `starting`、`_unstored_terminal` 已清空；下一 hosting lifecycle 的同绑定 reconcile 返回 `started`。详见 [`watchdog/probe.py`](watchdog/probe.py) 用例 04 和 [`watchdog/replay-tmpdir.log`](watchdog/replay-tmpdir.log)。
+**合成复现，失败；旧缺陷是否新引入未动态比较。** 已从 fake poller 获得 `needs_login`，但 fake store 在条件求值前阻塞该报告；未改变 owner 或 binding，执行 drain，释放报告并 join 后，`status` 仍为 `starting`、`_unstored_terminal` 已清空；下一 hosting lifecycle 的同绑定 reconcile 返回 `started`。详见 `watchdog/probe.py` 用例 04 和 [`watchdog/replay-tmpdir.log`](watchdog/replay-tmpdir.log)。
 
 原因线索：`lib/channels/bots/session.py:314-318` 的条件包含 `not _stop_requested`，`:320-338` 却把被条件拒绝、实际未写的 `_status` 调用当成成功，并清除 pending。这不等同于 owner 禁用或更换 binding。该测试没有进程崩溃；也没有证明真实平台发生了错误。建议区分内部 stop 与明确的 owner 新决策，在确认已提交或已不再适用之前保留终态证据。
 

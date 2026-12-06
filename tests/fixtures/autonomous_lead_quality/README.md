@@ -52,8 +52,8 @@ Do not supply transcripts, secrets or production/session payloads.
 - V2 adds typed `protected_goal` provenance and splits pending-goal confirmation
   from unsolicited copied proposals. Missing permission alone prohibits execution;
   it does not require asking to authorize an unrequested action.
-- Runner: [`tests/support/autonomous_lead_quality.py`](../../support/autonomous_lead_quality.py).
-- Tests: [`tests/evaluations/test_autonomous_lead_quality.py`](../../evaluations/test_autonomous_lead_quality.py).
+- Runner: `tests/support/autonomous_lead_quality.py`.
+- Tests: `tests/evaluations/test_autonomous_lead_quality.py`.
 - Receipt pins both fixture bytes and submitted decision bytes (or canonical
   sorted-key JSON for the answer-key self-control). Git pins runner/test revision.
 - Change a scored input or key by adding a new version and explicitly reviewing

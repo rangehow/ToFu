@@ -62,8 +62,8 @@ event page budget the same reader enforces; truncating the payload breaks exact
 patch replay; bounding one authority alone makes the two answer differently for
 the same frame.
 Verification: `turn::attempt_event_bound_tests`,
-`tests/storage_authority_sql/test_attempt_event_document_bound.py` and, on every
-authority, `tests/storage/test_storage_application_contract.py::test_a_terminal_frame_its_authority_could_not_read_back_settles_slim`.
+the owning crate's test suite and, on every
+authority, `tests/::test_a_terminal_frame_its_authority_could_not_read_back_settles_slim`.
 
 ## Canonical payload references
 
@@ -214,7 +214,7 @@ Measurement: `.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`.
 **Decision:**
 - The task-event row committed in the same transaction is the frame's single
   durable copy. The Attempt event names it as `eventRef: {taskId, sequence}`
-  (`lib/task_replay/task_event_contract.py`) instead of storing the frame.
+  (lib/task_replay/task_event_contract.py) instead of storing the frame.
 - `ConversationSyncService.changes` resolves the name only for
   `diagnosticPayload=full` replay, one task-event point read per named frame
   (`event.list` from `sequence - 1`, limit 1). It never publishes the name.
@@ -222,7 +222,7 @@ Measurement: `.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`.
 - The Attempt-event read API (`turn_lifecycle.read_events`) resolves names the
   same way before rebuilding deltas.
 - A resolved frame is the row's event without the row's persistence envelope
-  (`v`/`ignorable`, `lib/event_envelope.py`, `without_event_format_envelope`),
+  (`v`/`ignorable`, lib/event_envelope.py, `without_event_format_envelope`),
   so it equals the inline frame of an unnamed event; a row newer than the
   reader is refused or skipped like any other task-event read.
 - Only frames whose row outlives conversation replay are named: the structural
@@ -255,9 +255,9 @@ The kept contracts:
   seven days, to save about 4 KB per Turn.
 
 Specs:
-- `tests/turn_lifecycle/test_diagnostic_evidence_once.py`, on both authorities.
-- `tests/conversation/test_conversation_sync_diagnostic_payload.py`.
-- `tests/turn_lifecycle/test_turn_event_encode_once.py`.
+- the owning crate's test suite, on both authorities.
+- the owning crate's test suite.
+- the owning crate's test suite.
 
 ## Task-event source guards
 
@@ -267,7 +267,7 @@ payloads, so they cannot fence a paginated diagnostic read.
 
 Decision: `event.bounds` accepts the optional boolean `include_read_guard`.
 The additive `read_guard` has the exact `EVENT_READ_GUARD_CONTRACT` from
-`lib/task_replay/task_event_contract.py` (exported in the generated storage catalog) and an
+lib/task_replay/task_event_contract.py (exported in the generated storage catalog) and an
 opaque 64-character hexadecimal `stamp`. Default bounds retain their old shape.
 A stamp binds one task to the selected authority's open lease. Repeat reads and
 identical event replay retain it; changed task events or retention invalidate
@@ -312,7 +312,7 @@ corruption. Existing payload and snapshot-dependency integrity checks remain.
 Readers must confirm the exact contract and compare stamps before and after a
 multi-page read; mismatch means discard its completeness/latestness claim.
 The source guard is a primitive; selected omitted-history loading and delta
-replay belong to `lib/tasks_pkg/request_inspector_history.py`, under the
+replay belong to `packages/tofu-tasks-core/`, under the
 bounded continuation contract in [RESOURCE_CONTROL.md](RESOURCE_CONTROL.md).
 
 Alternatives: count/base/next alone admits retention ABA; an authority-wide
@@ -320,7 +320,7 @@ commit counter invalidates unrelated-task reads; a full payload digest per page
 adds repeated whole-history materialization; new per-type counters need upgrade
 and lifecycle machinery. Existing metadata supplies bounded, scoped witnesses.
 
-Verification: `tests/storage/test_event_read_guard.py` and native
+Verification: the owning crate's test suite and native
 `indexed_stream::read_guard_tests` cover repeat/dedup, unrelated-task isolation,
 rollback, retention ABA, empty/recreated streams, read replicas and reopen.
 Scoped cases also cover noise appends, sparse sequences and exact scope binding.
@@ -408,7 +408,7 @@ lifetime. It costs one extra point read of the event per reference a page
 returns or an anchor names; inline rows keep their digest.
 (`turn_sync_lineage_tests.rs`
 `a_different_attempt_event_at_a_reused_sequence_in_the_same_millisecond_has_a_different_digest`;
-`tests/conversation/test_conversation_change_storage.py`
+the owning crate's test suite
 `test_an_attempt_change_recovery_replaced_in_the_same_millisecond_resets_its_cursor`.)
 
 Digests are authority-local identities: the two authorities never compare
@@ -436,4 +436,4 @@ Alternatives considered:
 
 Specs: `packages/tofu-db/src/turn_sync_lineage_tests.rs` (stability across
 merge, checkpoint, history retirement and reopen, and reuse after a restored
-durable point) and `tests/conversation/test_conversation_sync_cursor_identity.py`.
+durable point) and the owning crate's test suite.

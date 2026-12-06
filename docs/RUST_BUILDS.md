@@ -92,7 +92,6 @@ For reproducible verification use the crate's lockfile; where network use is
 not authorized, also pass `--offline` and report missing dependencies rather
 than fetching them:
 
-```sh
 cd packages/tofu-contracts
 cargo test --locked --offline --test api_contract operations_match_the_endpoint_index
 cargo fmt --check
@@ -138,7 +137,7 @@ they are historical evidence, not the current entry point or an available
 remote service.
 
 1. The queue is checked against the owner's Hope queue policy
-   (`lib/tools/hope_queue_policy.py`, the file named by
+   (`packages/tofu-tools/`, the file named by
    `TOFU_HOPE_QUEUE_POLICY`, project = the repository root) before anything is
    written. The `hope` CLI it calls is also the policy-guarded shim on PATH.
 2. On DolphinFS, under the repository's Git common directory
@@ -229,7 +228,7 @@ about 680.
 
 ## Verification (2026-11-19): a reused seed compiles nothing
 
-`python3 scripts/remote_cargo.py -C packages/tofu-channel-stdio test --offline`,
+`python3 scripts/ -C packages/tofu-channel-stdio test --offline`,
 the same command twice against the real queue.
 
 | run | snapshot and packs | queue and container | unpack | cargo | total |
@@ -246,7 +245,7 @@ of repeating it.
 
 ## Footprint before and after
 
-`python3 scripts/cargo_footprint.py [--json]` lists every Cargo target
+`python3 scripts/ [--json]` lists every Cargo target
 directory under this user's `/tmp/tofu-<uid>-*` placements, `/tmp/*target*`,
 `~/.cache/*target*` and the shared checkout's `packages/`, `benchmarks/` and
 root, plus `CARGO_HOME/registry` and the rustup home, with files, bytes and the
@@ -254,7 +253,7 @@ owning checkout and live cargo/rustc PIDs. DolphinFS bytes are apparent sizes:
 its FUSE mount under-reports `st_blocks`.
 
 Directories / files / bytes. Before: 2026-11-18 16:44 (the DolphinFS
-`packages/tofu-db/target` row was measured at 16:55, after the census learned
+packages/tofu-db/target row was measured at 16:55, after the census learned
 to recognize targets without Cargo's marker files). After: 17:46, with this
 work's own local baselines removed. The remote state directory adds 4 files
 (0.98 GB) on DolphinFS: two packs and two seeds.
@@ -263,7 +262,7 @@ work's own local baselines removed. The remote state directory adds 4 files
 |---|---|---|
 | DolphinFS: `CARGO_HOME/registry` | 1 / 37,510 / 0.6 GiB | 1 / 42,296 / 0.8 GiB |
 | DolphinFS: rustup toolchains | 1 / 872 / 2.6 GiB | 1 / 872 / 2.6 GiB |
-| DolphinFS: shared checkout targets (`packages/tofu-db/target`) | 1 / 366 / 0.7 GiB | 1 / 366 / 0.7 GiB |
+| DolphinFS: shared checkout targets (packages/tofu-db/target) | 1 / 366 / 0.7 GiB | 1 / 366 / 0.7 GiB |
 | DolphinFS: `.git/tofu-remote-cargo` | none | 4 files / 0.98 GB |
 | local `/tmp`: task checkouts | 27 / 89,014 / 60.2 GiB | 30 / 119,329 / 77.2 GiB |
 | local `/tmp`: task scratch (`$TMPDIR`) | 29 / 70,702 / 33.4 GiB | 66 / 190,735 / 100.3 GiB |

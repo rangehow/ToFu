@@ -5,7 +5,7 @@ latency even for reconstructible indexes. The project file index historically
 used the sessions directory inside that checkout. Placing the database authority
 or unfinished task files on a disposable local disk would change durability.
 
-**Decision.** Reuse `serverctl_pkg/local_placement.py` for automatic file-index
+**Decision.** Reuse `packages/tofu-manager/` for automatic file-index
 and native search-index placement. `TOFU_INDEX_FASTPATH=auto` is the default.
 Only a network/userspace source (or an unclassified source measured above
 50 microseconds) and a local target with at least a 3x median metadata win
@@ -111,7 +111,7 @@ fails with `ENOSPC`, and the free count is below the engine's own
 16,777-inode search-volume reserve, so projection writes pause as well.
 
 **Decision.** The projection reuses the census and headroom rules of an
-automatic native front (`lib/storage_authority_sql/native_fastpath_auto.py`);
+automatic native front (`packages/tofu-sql-authority/`);
 no new threshold or setting is introduced.
 
 - A new local copy is admitted only with room for the measured data-volume
@@ -201,7 +201,7 @@ repeats the live search within the original deadline and bypasses that root's
 cache for 60 seconds. Validation uses eight physical I/O groups through the
 existing project demand executor, with joined lifetime; no hardware-derived
 worker/task cap is introduced. The grouping is defined once in
-`lib/observability.map_in_io_groups`, which memory listing also uses. All normal partial, timeout, paging, count and
+lib/observability.map_in_io_groups, which memory listing also uses. All normal partial, timeout, paging, count and
 remainder evidence remain with the search owner. Only filename fields are
 rewritten; matched user content is never rewritten.
 

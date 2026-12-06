@@ -1,6 +1,6 @@
 # Project command snapshots and undo
 
-The historical runtime owners were `lib/project_mod/run_command.py` (change observations),
+The historical runtime owners were `packages/tofu-project/` (change observations),
 `snapshot_content.py` (bounded pre-images), `modifications.py` (history and undo
 receipts), and `undo_filesystem.py` (anchored mutations and post-image evidence).
 The persisted `postImage` field follows
@@ -260,7 +260,7 @@ Decision: refusals are typed data; faults are typed server errors.
   per-file row (file history unavailable, a restore crash) raises
   `modifications.FileHistoryFault`, a `RuntimeError` whose message is fixed,
   disclosable text.
-- The conversation gateway (`lib/conversation_sync/runtime.py`) translates
+- The conversation gateway (`packages/tofu-conversation-sync/`) translates
   only typed refusals to `BadRequest`. A fault row, an untyped `ok: false`
   result, or any other engine exception (an unreadable journal, a busy
   session lock) becomes a `FileHistoryFault`. The file command records its
@@ -274,8 +274,7 @@ an authored reason from an exception string. Raising refusals from the engine
 would turn the v1 project routes' refusal receipts into 500s and drop
 partial-undo receipts. Redacting every reason would hide user-actionable
 answers such as a file changed after the turn. Verify with
-`tests/conversation/test_conversation_file_change_undo_outcome.py`,
-`tests/conversation/test_conversation_file_change_fault_boundary.py` (SQLite
+the owning crate's test suite (SQLite
 Sidecar, real route) and the redo-scope and undo-resolution suites.
 
 ## Undo index and immutable contents
@@ -352,7 +351,7 @@ reclaiming a removed row's pack can never take another commit's content.
 **Portable journal locks — Problem:** `journal_locks.py` and
 `undo_payloads.py` imported `fcntl` at module level, so `lib.desktop_agent`
 and the packaged Windows server child could not import (`fcntl` is POSIX-only).
-**Decision:** both take every lock through `lib/project_mod/file_lock.py`
+**Decision:** both take every lock through `packages/tofu-project/`
 (`lock(descriptor, shared=, blocking=)`, `unlock`): `flock` on POSIX,
 `LockFileEx`/`UnlockFileEx` via `ctypes` on Windows, each imported lazily for
 the running platform. A busy non-blocking lock raises `BlockingIOError` on
@@ -406,7 +405,7 @@ which orders one file's pre-images across processes; its project-wide
 `tracked.json` read-modify-write now takes `json_store.locked_path` so two
 processes staging different files cannot lose an entry.
 
-Measurement (`benchmarks/project_journal_records.py`, 1,000 commits from four
+Measurement (`benchmarks/`, 1,000 commits from four
 threads to distinct files of one journal, folds disabled; fresh processes, base
 tree = project admission with append log): two runs each
 (after this change vs before), medians of per-commit wall time.
@@ -446,7 +445,7 @@ Completion diagnostics use `get_task_modification_paths`: exact task/optional co
 Moving capture after release or reusing truncated diagnostics for asynchronous presentation was rejected: it loses capture timing or complete/legacy-attributed file changes. Tests: `test_task_modification_paths.py` and `test_project_write_recovery_crashes.py`.
 
 Alternatives rejected: deleting history loses undo; raising the old content cache retains hundreds of MB unnecessarily; one payload file/fsync per record slows migration; unconfirmed background writes weaken acknowledgement. Packing uses the existing history cache byte budget or one required value, with no idle worker or retained payload cache.
-Verification: `tests/project_mod/test_project_undo_payloads.py`, journal
+Verification: the owning crate's test suite, journal
 failure/recovery, identity, concurrent writers and undo evidence suites.
 
 ## History reads take no journal admission
@@ -495,8 +494,7 @@ the reader convoy; after, no commit waits on reader admission (slowest 1.09 s)
 and reads rose from 2.0 to 3.7 per second. The after-median of 0.93 s is GIL
 contention from four concurrent full parses, a stress rate far above
 production once run cards stopped reading. Executable specs:
-`tests/project_mod/test_project_journal_read_admission.py`,
-`tests/tasks_pkg/test_run_command_file_changes_meta.py` and the
+the owning crate's test suite and the
 recovery-before-listing cases in `test_project_write_recovery_crashes.py`.
 
 **Oversized history verdict.** Problem: a history whose decoded rows exceed the
@@ -549,7 +547,7 @@ full read. Alternatives rejected: skipping the generation bump (lets a reader
 publish over a newer commit, which
 `test_reader_never_publishes_its_snapshot_over_a_newer_commit` forbids); a
 reader lock (reads take no lock by owner decision).
-Measurement of both changes (`benchmarks/project_journal_write_read.py`, a copy
+Measurement of both changes (`benchmarks/`, a copy
 of the live journal with 17,629 rows and a 15 MB index on this host's FUSE
 mount, 4 threads with different conversations each making 10 `write_file`
 calls followed by the settlement metadata read, fresh alternating processes,
@@ -631,12 +629,7 @@ directory scan of about 0.1 s; it found no unreferenced pack. Verify
 
 ## Verification
 
-Executable contracts include `tests/tasks_pkg/test_run_command_scoped_snapshot.py`,
-`tests/tasks_pkg/test_run_command_snapshot_bounds.py`, `tests/tasks_pkg/test_run_command_snapshot_content.py`,
-`tests/tasks_pkg/test_run_command_snapshot_path_races.py`,
-`tests/tasks_pkg/test_run_command_undo_evidence.py`, `tests/project_mod/test_project_undo_journal_receipts.py`,
-`tests/project_mod/test_project_modification_durability.py`, `tests/project_mod/test_project_undo_path_boundary.py`,
-and `tests/project_mod/test_project_undo_postimage.py`. Keep real filesystem substitutions,
+Executable contracts include the owning crate's test suite. Keep real filesystem substitutions,
 FIFO races, disk-failure injection, same-size/coarse-mtime external edits,
 concurrent append, reverse-order restoration and allocation measurements.
 
@@ -671,7 +664,7 @@ for a batch that will publish, then publish one transition per physical file
 unrelated code; rollback after an external writer races us can destroy user work;
 a second patch writer would duplicate authority, freshness and undo owners.
 Verify `test_edit_file_atomic_preflight.py`, `test_project_dispatch_scope.py`,
-`test_project_edit_demand.py` and `tests/tools/test_edit_result_meta.py`.
+`test_project_edit_demand.py` and the owning crate's test suite.
 
 ## Direct-write journal failure
 
@@ -685,7 +678,7 @@ be retried automatically. No rollback overwrites a concurrent user edit.
 
 Tracked direct writes now persist a bounded intent before replacing the file.
 The intent remains until the undo journal confirms the same stable `changeId`.
-`lib/project_mod/write_recovery.py` reconciles intents when a project is opened,
+`packages/tofu-project/` reconciles intents when a project is opened,
 its modifications are read, undo is requested, or another tracked write starts;
 only intents whose file lock is free (no live writer) are reconciled.
 Task/root lookup also recognizes pending intent attribution. Shell commands

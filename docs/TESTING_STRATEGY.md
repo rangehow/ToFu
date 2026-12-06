@@ -7,7 +7,7 @@ current command inventory is the `Makefile`; the current test layout is
 focused verification path.
 
 The Python test suite was retired on 2026-12-04. Any surviving text that names
-`pytest`, `tests/conftest.py`, pytest markers, xdist or a Python fixture is
+`the test suite`, the owning crate's test suite, the test suite markers, xdist or a Python fixture is
 historical unless `git ls-files` lists the exact path. Detailed pre-cutover
 test-design notes remain in Git history; this document keeps only the rules that
 still govern the Rust and browser suites.

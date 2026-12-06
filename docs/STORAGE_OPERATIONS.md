@@ -72,7 +72,7 @@ also verifies unique claim identities at one shared clock tick.
 
 The worker claim is request-scoped evidence against the existing job, not a new
 receipt, lease ledger or retained Turn field. The cross-authority specification
-`tests/storage/test_conversation_worker_publication.py` compares the complete job
+the owning crate's test suite compares the complete job
 before and after start, progress and terminal Turn publication: zero job-document
 changes, while the ordinary Turn/replay writes still occur. Refused commands and
 a refused batch suffix leave the complete conversation snapshot and task-event
@@ -92,7 +92,7 @@ settles without executing model/tools; it adds no cancellation queue or ledger.
 Do not purge these pending jobs as transport debris. Unconfirmed domain recovery
 must remain visible rather than being converted into successful completion.
 
-`tests/conversation/test_durable_attempt_execution.py` drives real storage,
+the owning crate's test suite drives real storage,
 ordinary task registration, the physical worker envelope, event delivery and
 terminal persistence with a controlled provider outcome. It tests Stop with
 pending evidence, missing-local-task Stop, pre-execution cancellation, unknown
@@ -192,7 +192,7 @@ Alternatives rejected: reducing the durable event destroys inspection evidence;
 filtering only after the RPC still makes the Web process decode the full body;
 substituting metadata into the replay cache silently corrupts detail reads.
 
-`benchmarks/request_inspector_projection.py` uses disposable existing comparison
+`benchmarks/` uses disposable existing comparison
 authorities, valid producer delta snapshots, an independent authored-fold oracle,
 and ABBA ordering (five complete reads/folds per leg). A 32-round, 65,536-character
 per-round fixture returns 3,019,488 JSON bytes in full versus 9,572 projected
@@ -201,9 +201,8 @@ projected. A native **debug build**, through the production application client,
 measured 262.042/257.002 ms versus 57.617/57.349 ms. These are component results,
 not production browser RTT or cross-engine rankings. Every leg preserves the
 exact list and subsequent full replay. Regenerate/check shared constants with
-`python3 scripts/gen_request_inspector_projection.py --check`; verify
-`tests/diagnostics/test_request_inspector_projection.py`,
-`tests/storage/test_request_inspector_projection.py`, and native
+`python3 scripts/ --check`; verify
+the owning crate's test suite, and native
 `request_inspector_projection`/`indexed_stream` tests.
 
 ## Resident native lifecycle
@@ -309,7 +308,7 @@ Verification:
 - `maintenance::tests::a_full_volume_defers_a_round_unless_the_authority_needs_reopening`.
 - `server::tests::a_full_volume_answers_a_retryable_unavailable_naming_storage_full`.
 - `daemon::tests::a_failed_serve_names_its_verdict_for_the_supervisor`.
-- `tests/storage/test_storage_startup_verdict.py::test_a_full_volume_start_is_a_refusal_rechecked_instead_of_a_crash`.
+- `tests/::test_a_full_volume_start_is_a_refusal_rechecked_instead_of_a_crash`.
 
 ## Loose shards past a per-directory entry cap
 
@@ -410,7 +409,7 @@ Verification:
   `destination_policy_makes_overflow_leaf_names_durable_before_trusting_presence`.
 - `verify::tests::verify_and_salvage_cover_overflowed_blocks`.
 - `build_info_tests::build_info_lists_every_block_store_feature_this_engine_reads`
-  and `scripts/gen_storage_v2_contract.py --check`.
+  and `scripts/ --check`.
 
 ## A slow WAL sync during a background publication
 
@@ -533,7 +532,7 @@ a deterministic refusal (0e261df19 fixed re-attachment only; the host's own
 relaunch still refused). A descriptor held since admission is no substitute:
 on the BeeGFS FUSE volume holding the checkout, reading a renamed-over file
 through its open descriptor fails with ENOENT (measured 2026-10-27; the local
-xfs `/tmp` keeps it readable). Decision: `lib/storage/admitted_engine.py`.
+xfs `/tmp` keeps it readable). Decision: `packages/tofu-storage-client/`.
 A supervisor that may launch stages the selected artifact once into
 `$TMPDIR/tofu-admitted-engines-<uid>/<sha256>/tofu-db` (directory 0700, file
 0500, ownership checked), checks the pin against exactly those staged bytes,
@@ -579,10 +578,10 @@ deployment's `build.json` (`source_sha256`, `source_head`, `binary_sha256`,
 `library_sha256`, `storage_contract_sha256`, `certification`). The record is
 optional provenance — a source checkout has none and publishes only the
 transport — but it makes "which engine build serves" answerable from the
-readiness surface instead of only by `scripts/check_tofudb_engine_drift.py`.
+readiness surface instead of only by `scripts/`.
 `status()` still performs no I/O: the record is read at admission (after the
 content pin and source checks) and cached in memory. Verify
-`tests/storage/test_storage_engine_identity.py`.
+the owning crate's test suite.
 
 **Deterministic start refusals.** Problem: an identical refusal was retried
 after 0.1-1.6 s and fed the restart breaker as crash pressure. Decision:
@@ -629,7 +628,7 @@ thread, call and file. A `kernel-blocked` engine that never resumes is a data
 volume that stopped serving; no Tofu restart can recover it before the volume
 answers.
 
-Fault injection: `scripts/load_resilience_harness.py` drives one isolated
+Fault injection: `scripts/` drives one isolated
 authority (own data root, lease, port and pinned engine; nice 10 inside a small
 CPU island) through scripted Turns with real `run_command` tool calls while an
 `LD_PRELOAD` shim (`tests/fixtures/load_resilience/stallshim.c`) freezes the
@@ -659,11 +658,11 @@ Measured after the storage and resident-host ladders: one 26 MB copy left by
 exited test hosts, collected at the next admission. A host or application
 restart is what activates the changed lifecycle code: the manager replaces the
 resident host because its configuration identity covers the storage
-lifecycle modules. Verification: `tests/storage/test_storage_admitted_engine.py`,
+lifecycle modules. Verification: the owning crate's test suite,
 `test_storage_start_refusal.py`, `test_storage_supervisor_liveness.py`,
 `test_storage_monitor_alignment.py`,
 `test_storage_supervisor_restart_identity.py` (real engine: rename deployment,
-then SIGKILL) and `tests/server/test_native_storage_service.py` (resident
+then SIGKILL) and the owning crate's test suite (resident
 host and attached application: deployment, engine SIGKILL, admitted-engine
 relaunch and re-attachment).
 
@@ -675,7 +674,7 @@ channel outbox) runs on the same storage. Only the logs recorded the liveness
 kill (06:13:21) and the latched restart breaker (06:13:39). It was the third
 such outage in about 24 hours.
 
-Decision: `serverctl_pkg/oob_alert.py` is a watcher process outside the
+Decision: `packages/tofu-manager/` is a watcher process outside the
 application. It imports no storage client and never signals, restarts or
 writes a Tofu process or Tofu data. Once a minute (`PROBE_INTERVAL_S`) it:
 
@@ -695,9 +694,9 @@ writes a Tofu process or Tofu data. Once a minute (`PROBE_INTERVAL_S`) it:
   emitting formats, so an echoed command never matches:
   - `CRITICAL Storage restart circuit breaker tripped:` and
     `WARNING Storage runtime remains degraded (fenced):`
-    (`lib/storage/runtime.py`);
+    (`packages/tofu-storage-client/`);
   - `CRITICAL Storage sidecar pid=N failed N consecutive liveness probes`
-    (`lib/storage/supervisor.py`);
+    (`packages/tofu-storage-client/`);
   - `ERROR [server_manager] worker recovery paused after N failures`
     (`server_manager.py`).
 
@@ -894,23 +893,8 @@ session's claim stays `oob-<id>.claim`.
 - `alert.lock` and `trip-alert.json`: the last breaker-trip notification,
   shared with the `notify` child.
 
-```sh
-D=/tmp/tofu-oob-alert-$(id -u); PY=<tofu>/.venv/bin/python3
-$PY -I $D/oob_alert.py --state-dir $D status   # exit 0 running, 3 not running
-$PY -I $D/oob_alert.py --state-dir $D stop     # SIGTERM to its own verified PID
-# start, or restart after a container restart:
-install -m 0600 <tofu>/serverctl_pkg/oob_alert.py $D/oob_alert.py
-cd / && nice -n 10 $PY -I $D/oob_alert.py --state-dir $D start
-# start detaches the watcher (own session, output in watcher.out) and returns
-# only after the watcher logged watcher_started: it prints the pid and source
-# sha256, or exits 1 with the reason (e.g. another watcher holds the lock).
-# Never judge a start by a fixed sleep: interpreter start-up on the network
-# venv takes seconds.
-# dry runs: scratch state, nothing is sent
-$PY -I $D/oob_alert.py simulate
-$PY -I $D/oob_alert.py --state-dir $D once --inject breaker --fail-writes
-# can the enabled path send now? mints a robot token, posts nothing
-$PY -I $D/oob_alert.py --state-dir $D preflight
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Limits:
@@ -923,7 +907,7 @@ Limits:
 - Delivery needs the open platform to be reachable and the robot to be a
   member of the group.
 
-Verification: `tests/server/test_oob_alert.py`. It covers the scenarios on a
+Verification: the owning crate's test suite. It covers the scenarios on a
 simulated clock, the real line formats, the robot against a fake open
 platform, vault parity, a subprocess that proves the storage client is never
 imported, and the real run/status/stop lifecycle.
@@ -1108,7 +1092,7 @@ durable user state, R = reconstructible derived data, G = garbage or expired.
 | source authority payload segments (DolphinFS) | 4,089 segments, 58.2 GB files, 57.7 GB payload | +1.8 GiB in 19 min net; 2.4-3.3 GiB/h of new segment files | at most 9.2 GB D, at least 48.5 GB G | whole-catalog segment reclamation |
 | source authority loose blocks | about 625 files, 209 garbage (268 MB) | - | D/G | unchanged loose collector |
 | source authority WAL, retained history | 15-24 MB active, 64 segments | bounded | D | unchanged rotation and retirement |
-| search projection, serving namespace (local disk) | 151.7 GiB (migration inventory) -> 181 GiB (01:47) -> 205.6 GiB (04:53) -> 230.2 GiB (`scripts/resource_inventory.py --record`, 08:00), 4,293 segment files, 12,751 loose | +7.7-7.9 GiB/h net (about 185-190 GiB/day); 15 GiB/h of new segments, 30-55 GiB/h while rebuilding | R; 99.99% kept live only by 22,234 retained history segments | history retirement + whole-catalog reclamation |
+| search projection, serving namespace (local disk) | 151.7 GiB (migration inventory) -> 181 GiB (01:47) -> 205.6 GiB (04:53) -> 230.2 GiB (`scripts/ --record`, 08:00), 4,293 segment files, 12,751 loose | +7.7-7.9 GiB/h net (about 185-190 GiB/day); 15 GiB/h of new segments, 30-55 GiB/h while rebuilding | R; 99.99% kept live only by 22,234 retained history segments | history retirement + whole-catalog reclamation |
 | search projection, other namespaces under the same host base | 13 directories, 46 GiB, no engine holding them | 13 in about 6 h | R/G | owner marker; reclaimed once the owner authority is gone |
 | SQL sidecar database | none: the native backend is selected | - | - | - |
 | uploads | 1.5 KB (attachments live in TofuDB blobs) | - | D | - |
@@ -1190,7 +1174,7 @@ reopen, retire and two collector epochs), and
 ### Foreground cost of reclamation
 
 Measured 2026-11-16 on one 77-CPU host with the production-shaped harness
-(`scripts/tofudb_load_test.py --reuse-seed --scales 1,5 --duration 300`, one
+(`scripts/ --reuse-seed --scales 1,5 --duration 300`, one
 shared seed, root on local XFS), alternating the base engine (A, shared branch
 `6433ddefb`) and this release (B) in twelve legs. Engine-side cost does not
 grow. At 5x, per leg pair, B wrote the same or fewer bytes per change (A/B
@@ -1206,7 +1190,6 @@ falling below its 68 events/s target (57 and 48 events/s), in both variants.
 A client-latency verdict therefore needs a quiet volume; rerun on a dedicated
 host from each variant's checkout with that checkout's certified engine:
 
-```sh
 python3 scripts/tofudb_load_test.py --root <non-tmpfs dir>/<leg> --engine <certified tofu-db> \
     --reuse-seed --scales 1,5 --duration 300 --run-id <leg>   # legs A B A B, same seed copy
 ```
@@ -1239,7 +1222,7 @@ that have not launched since markers exist) and explicitly configured bases
 are never touched. The 13 unmarked namespaces found on 11-15 (46 GiB) predate
 the marker; the filesystem-artifacts cleanup removed them once no process held
 their `LOCK` (rebuild on demand covers a stopped owner), and markers keep the
-next ones from accumulating. Verification: `tests/storage/test_search_projection_capacity.py`
+next ones from accumulating. Verification: the owning crate's test suite
 (`test_copies_whose_authority_is_gone_are_reclaimed_and_live_ones_kept`,
 `test_an_interrupted_orphan_removal_resumes_from_its_marker`,
 `test_a_launch_marks_its_namespace_beside_the_index_leaf`).
@@ -1308,7 +1291,7 @@ every confirmed loose victim goes during the scan that confirms it and a
 consolidation plan always fits one segment
 ([Loose victims go with their shard](TOFUDB_ONLINE_GC.md#loose-victims-go-with-their-shard-2026-11-08)).
 Measure a change's growth with the load harness's per-phase `growth` section
-(`scripts/tofudb_load_test.py`: GC, history-retention, promotion and packer
+(`scripts/`: GC, history-retention, promotion and packer
 counters beside `write_bytes_per_change`) and live with the same census on two
 or three shards plus `retainedHistorySegments` and `total_reclaimed_blocks`.
 
@@ -1342,7 +1325,7 @@ first minutes after a deploy. After that, roll back like this:
    `data/tofudb-authority`. The converter takes the authority's `LOCK` lease and
    fails with `another tofu-db process owns the data directory` while a daemon on
    this host holds it.
-2. Use the deployed binary, `packages/tofu-db/target/certified/tofu-db` (its
+2. Use the deployed binary, packages/tofu-db/target/certified/tofu-db (its
    `--build-info` `source_sha256` is the deployed engine), before preparing the
    older revision replaces it. Call it `NEW`; an older binary cannot open the
    store to convert it.
@@ -1479,8 +1462,8 @@ integer/float distinctions. Terminal witnesses include semantic revision and
 Attempt identity so edit/revert and Continue cannot resurrect an obsolete
 completed prefix. Page/header/continuation byte limits and ownership/CAS,
 current-attempt, settlement, cancellation and replay fences are unchanged.
-The behavioral/measurement lane is `tests/tofudb/test_context_semantic_revision.py`
-plus `tests/compaction/test_dispatch_context_recovery.py`; semantic authority and
+The behavioral/measurement lane is the owning crate's test suite
+plus the owning crate's test suite; semantic authority and
 recovery rationale live in [context compaction](CONTEXT_COMPACTION.md).
 Restore and publication eligibility are separate: validated Continue may publish
 only when its final model message exactly represents delivered content.
@@ -1574,7 +1557,7 @@ Preparation reports actual stages through the existing admin approval GET's boun
 
 Source drift has bounded automatic recovery: up to three preparation attempts share the existing lock and 1,200-second total budget (including queue time), with a two-second pause between attempts. Only observed prepublication source changes are retried; each attempt reads the current identity and retains artifact, library, disposable semantic-probe and pin validation. The `retrying` phase and a request-scoped `recovering` flag explain that recovery is automatic and the current server is still running; the flag survives subsequent native stages so a slower poll cannot miss the recovery explanation.
 
-Continued source churn refuses before shutdown and asks users to finish the update or edits before choosing Restart again, not to clear caches or compile manually. The English/Chinese failure screen confirms Tofu remains usable and directs users to copy/report the diagnostic if no update is in progress or retrying fails. Configuration drift, genuine build/validation failures and cancellation fail closed; publication is never replayed with old pins. No new worker, persistent retry record or cache is introduced: temporary candidates are removed and the existing source snapshot/build cache is reused. Tests: `tests/server/test_native_engine_update.py` covers convergence, bounded churn, the shared clock, cancellation, immutable configuration and publication boundaries. See [runtime rationale](modules/infra_runtime.md).
+Continued source churn refuses before shutdown and asks users to finish the update or edits before choosing Restart again, not to clear caches or compile manually. The English/Chinese failure screen confirms Tofu remains usable and directs users to copy/report the diagnostic if no update is in progress or retrying fails. Configuration drift, genuine build/validation failures and cancellation fail closed; publication is never replayed with old pins. No new worker, persistent retry record or cache is introduced: temporary candidates are removed and the existing source snapshot/build cache is reused. Tests: the owning crate's test suite covers convergence, bounded churn, the shared clock, cancellation, immutable configuration and publication boundaries. See [runtime rationale](modules/infra_runtime.md).
 
 Measured on the same 63-CPU host: a cold optimized build took 90.9s versus 528.5s for the preceding full-LTO build (different concurrent load, not a fixed SLA); unchanged build 0.785s; disposable engine/library validation 2.974s. Incremental intermediates live in the existing host Cargo cache, retain reconstructible state only and follow Cargo session reclamation.
 
@@ -1600,12 +1583,11 @@ retries without adding ledger rows or paid checks. Default watchers have 120
 polls; explicitly unlimited watchers retain durable audit rows and can grow.
 No extra resident thread, cache or storage backend is introduced. SQL/native
 admission both accept code-only definitions; native zero poll budgets remain zero.
-Executable checks live in `tests/scheduler/test_timer_readiness_reliability.py`,
-`tests/storage/test_storage_authority_sql_contract.py`, and native semantic timer tests.
+Executable checks live in the owning crate's test suite, and native semantic timer tests.
 
 Execution event metadata retains the producer's epoch-anchored monotonic
 timestamp before asynchronous observation. This adds 30 serialized bytes per
-delta in `benchmarks/execution_clock.py` (Python 3.12.13; 100,000 events × five
+delta in `benchmarks/` (Python 3.12.13; 100,000 events × five
 samples, 503.7 ns median including event copying); structural boundaries also
 carry the task's fixed clock identity and origin. Existing event/replay byte
 budgets count those fields. No new resident worker, queue or durable entity is
@@ -1739,7 +1721,7 @@ accumulation repeatedly scan/retain growing catalogs and lose stable key seeks.
 
 Problem: whole-file source hashing retained large tokenizer or contract buffers during native preparation and verification. Decision: the Python fingerprint owner streams each retained input with reads bounded to 1 MiB, preserving the existing v2 path/length/exact-byte protocol and compiled build identity. It reads only the descriptor's original byte length plus an EOF witness; truncation, growth or changed size/mtime/ctime refuses that fingerprint. Manifest parsing retains its child timeout, failure isolation and operation-local memo. Alternatives rejected: whole-file buffers tie memory to the largest retained input; cross-call digest caches can hide edits; substituting per-file digests would break the compiled identity protocol. This is preparation memory behavior, not workload performance admission. See the `system_native_provenance_streaming_20261016.json` for exact-output diagnostics, retained adverse component timing and mutation-failure checks.
 
-Native engine updates are prepared before lifecycle shutdown. The preparation process has one 1,200-second total deadline (1,230-second caller ceiling), a 600-second maximum lock wait, 8 MiB subprocess logs, and bounded HTTPS downloads. Work uses the remaining total time after lock acquisition; compilation retains 30 seconds for identity, semantic probes and publication. A shorter caller deadline always wins. Problem: independent 600-second work/compiler caps discarded unused queue time and timed out healthy compilation. Decision: share the fixed total clock, not extend it. Alternatives rejected: increasing the total timeout blindly or renewing a full work budget after a contested lock would weaken bounds. Source compilation uses an owned input snapshot and the smaller of launch-probed effective CPUs and available GiB of memory as its worker count (minimum one; explicit Cargo worker overrides remain). One reconstructible `target/update-build` cache is reused; staging sources/downloads and logs are released on every outcome. The existing deployment owner retains rollback binaries and updates content pins. Candidate semantic probes use disposable authorities with live connection locators cleared. In a local debug validation, hashing the source took 37 ms and the three semantic probes completed in 3.5 s; these are preparation measurements, not production latency claims. Compiler/process groups are terminated and reaped on deadline or cancellation. A failed preparation does not stop a live worker or change backend selection. Source attestation uses SHA-256 over `tofu-db-source-v2\0` followed by sorted logical UTF-8 path keys, NUL, an unsigned 64-bit little-endian byte length, and exact file bytes. The root key prefix is always `tofu-db/`; dependency prefixes are the normalized Cargo-relative snapshot locations. Inputs include each transitive path crate's manifest, existing lockfile/build script, `src/**/*.rs` and `.cargo` files, including optional, target, build and dev dependencies. Existing explicit package include selection is retained (for publishable crates): literal included files plus Cargo manifests/lockfiles replace the default source selection; `.cargo` configuration remains included. This selection is not a complete Cargo glob implementation. Project-root `include_str!`/`include_bytes!` inputs are declared once in the engine manifest's `package.metadata.tofu.external-inputs` list. Both fingerprint owners hash their exact bytes under `@external/` keys. Preparation mirrors them at the same relative depth, preserving unchanged mtimes; its private ledger prunes only previously copied inputs. Missing files, traversal, symlinks and unowned target collisions fail preparation. New external compile references must join this list. Problem: crate-only snapshots omitted runtime schema and version inputs. Decision: declare the shared external closure in Cargo metadata; keep Cargo's crate selection unchanged. Alternatives: copying all contracts needlessly invalidates builds; parsing Rust macros cannot reliably cover generated paths. Verification: the identity/update/preparation neighbors passed 84 checks; the final identity suite passed 10 checks including maintained literal coverage, real Rust relocation/edit builds and unowned-target preservation. A fresh owned snapshot compiled the complete binary and embedded-mimalloc library offline in 46.56 seconds; compiled identity matched the maintained source fingerprint. No running application or storage backend was changed. Malformed manifests and logical path collisions fail preparation. Rust `packages/tofu-db/build.rs` and Python `serverctl_pkg/native_engine.py` share this contract; `tests/server/test_native_engine_identity.py` compiles the real build script and checks relocation, configuration and transitive edits.
+Native engine updates are prepared before lifecycle shutdown. The preparation process has one 1,200-second total deadline (1,230-second caller ceiling), a 600-second maximum lock wait, 8 MiB subprocess logs, and bounded HTTPS downloads. Work uses the remaining total time after lock acquisition; compilation retains 30 seconds for identity, semantic probes and publication. A shorter caller deadline always wins. Problem: independent 600-second work/compiler caps discarded unused queue time and timed out healthy compilation. Decision: share the fixed total clock, not extend it. Alternatives rejected: increasing the total timeout blindly or renewing a full work budget after a contested lock would weaken bounds. Source compilation uses an owned input snapshot and the smaller of launch-probed effective CPUs and available GiB of memory as its worker count (minimum one; explicit Cargo worker overrides remain). One reconstructible `target/update-build` cache is reused; staging sources/downloads and logs are released on every outcome. The existing deployment owner retains rollback binaries and updates content pins. Candidate semantic probes use disposable authorities with live connection locators cleared. In a local debug validation, hashing the source took 37 ms and the three semantic probes completed in 3.5 s; these are preparation measurements, not production latency claims. Compiler/process groups are terminated and reaped on deadline or cancellation. A failed preparation does not stop a live worker or change backend selection. Source attestation uses SHA-256 over `tofu-db-source-v2\0` followed by sorted logical UTF-8 path keys, NUL, an unsigned 64-bit little-endian byte length, and exact file bytes. The root key prefix is always `tofu-db/`; dependency prefixes are the normalized Cargo-relative snapshot locations. Inputs include each transitive path crate's manifest, existing lockfile/build script, `src/**/*.rs` and `.cargo` files, including optional, target, build and dev dependencies. Existing explicit package include selection is retained (for publishable crates): literal included files plus Cargo manifests/lockfiles replace the default source selection; `.cargo` configuration remains included. This selection is not a complete Cargo glob implementation. Project-root `include_str!`/`include_bytes!` inputs are declared once in the engine manifest's `package.metadata.tofu.external-inputs` list. Both fingerprint owners hash their exact bytes under `@external/` keys. Preparation mirrors them at the same relative depth, preserving unchanged mtimes; its private ledger prunes only previously copied inputs. Missing files, traversal, symlinks and unowned target collisions fail preparation. New external compile references must join this list. Problem: crate-only snapshots omitted runtime schema and version inputs. Decision: declare the shared external closure in Cargo metadata; keep Cargo's crate selection unchanged. Alternatives: copying all contracts needlessly invalidates builds; parsing Rust macros cannot reliably cover generated paths. Verification: the identity/update/preparation neighbors passed 84 checks; the final identity suite passed 10 checks including maintained literal coverage, real Rust relocation/edit builds and unowned-target preservation. A fresh owned snapshot compiled the complete binary and embedded-mimalloc library offline in 46.56 seconds; compiled identity matched the maintained source fingerprint. No running application or storage backend was changed. Malformed manifests and logical path collisions fail preparation. Rust `packages/tofu-db/build.rs` and Python `packages/tofu-manager/` share this contract; the owning crate's test suite compiles the real build script and checks relocation, configuration and transitive edits.
 
 Deployment pin synchronization uses the canonical `tofu_dotenv` reader and
 atomic updater, including whitespace, quoted values, a leading BOM and repeated
@@ -1766,7 +1748,7 @@ Problem: lifecycle preparation publishes managed artifacts and synchronizes `.en
 
 Private snapshots/compiler targets are removed on success or failure; certified binary/library, content pins and provenance remain in the new output directory. Failed runs may leave their new output directory; retry with a fresh path. Source identity, library compatibility, disposable semantic probes and post-probe source rechecking remain mandatory; publication reuses the deployment owner with `no_env_sync=True`. Normal lifecycle preparation is unchanged. Alternatives rejected: bypassing freshness or borrowing a live deployment to avoid compilation.
 
-Run `TOFU_TEST_TOFUDB_BIN=/tmp/tofu-native-test-artifacts/tofu-db python3 -m pytest tests/server/test_native_engine_isolated.py -q` to select an explicit source-certified test artifact. Pytest never builds implicitly: it validates source identity before project imports and replaces inherited binary/content-pin values only in its process; embedded transport also requires the paired library. The same artifact is the default `TOFUDB_DIFFERENTIAL_BIN`, so differential daemon fixtures (for example the swarm `native-*` lanes) execute it instead of cargo-building the checkout in-tree, which on a network filesystem outlasts the pytest timeout; an explicit `TOFUDB_DIFFERENTIAL_BIN` stays authoritative. Alternative rejected: a second opt-in for differential fixtures, which let one session silently compile a different engine than the certified one it selected. Source identity covers every crate input, including `packages/tofu-db/.cargo/`, so prepare a new artifact after any engine-source commit or edit. Existing per-worker disposable storage roots remain authoritative. Unit regressions mock compilation and semantic probes, not source identity or publication. Without that selection the shared app fixtures inherit the deployment's backend and engine; when that engine was not built from the checkout under test they skip with this remedy or the SQLite lane instead of erroring at setup (`docs/TESTING_STRATEGY.md`, "Live-app fixture prerequisites").
+Run `TOFU_TEST_TOFUDB_BIN=/tmp/tofu-native-test-artifacts/tofu-db python3 -m the test suite tests/ -q` to select an explicit source-certified test artifact. Pytest never builds implicitly: it validates source identity before project imports and replaces inherited binary/content-pin values only in its process; embedded transport also requires the paired library. The same artifact is the default `TOFUDB_DIFFERENTIAL_BIN`, so differential daemon fixtures (for example the swarm `native-*` lanes) execute it instead of cargo-building the checkout in-tree, which on a network filesystem outlasts the the test suite timeout; an explicit `TOFUDB_DIFFERENTIAL_BIN` stays authoritative. Alternative rejected: a second opt-in for differential fixtures, which let one session silently compile a different engine than the certified one it selected. Source identity covers every crate input, including packages/tofu-db/.cargo/, so prepare a new artifact after any engine-source commit or edit. Existing per-worker disposable storage roots remain authoritative. Unit regressions mock compilation and semantic probes, not source identity or publication. Without that selection the shared app fixtures inherit the deployment's backend and engine; when that engine was not built from the checkout under test they skip with this remedy or the SQLite lane instead of erroring at setup (`docs/TESTING_STRATEGY.md`, "Live-app fixture prerequisites").
 
 Problem: root-only compiled identity omitted runtime/vendor edits, while
 physical-path closure hashing changed when `tofu-db` became `update-source`.
@@ -1790,13 +1772,13 @@ it as evidence. A collective workflow
 row is added only after all known commands finish and publish; startup and the
 existing maintenance tick rebuild missed wakes without a new worker or timer.
 
-Background receipt removal. Problem: a closed Worker Turn's late receipt was attached to that Turn as round-0 evidence, but its queue row was never removed, so every later Turn of the conversation listed it again (2026-11-12, receipt `b15df8be`); the settlement only fenced this process's inbox. Decision: `turn.projection.update` accepts `background_command_retirement` (`{block_id, deliveries, disposition: "settled_as_evidence"}`). It removes those rows in the same commit as the evidence block and names them in `removedQueueIds` on the result and on the `turn.patch` change, as the provider-consumption ACK does on its Turn event. Both use one validator: the next projection holds exactly one block naming exactly these deliveries; each present row is the owner's unbound receipt of the same command; missing rows are replay-safe; a present mismatched or protected row fails the whole commit. Retirement also needs a non-empty batch and a round-0 block. Removal keeps positions contiguous and rebuilds the per-kind summaries and append metadata from the conversation's whole order range: O(queue rows) reads plus O(renumbered rows) writes, shared with the ACK. These plain writes commit as one overlay delta while they fit its room: measured by bisection with the spec's rows (small single-line receipts), a 266-row queue (265 renumbered rows) stays on the overlay path and a 267-row queue does not; larger rows reach the room sooner, since the room is bytes, not rows. Past that room the commit takes the exact legacy tree path, which today drains the overlay under the authority mutex: still one atomic commit, never a structural range retirement. An authority that predates the member ignores it: the evidence attaches and the rows stay, and the application reads a result without `removedQueueIds` as not retired. Alternatives rejected: a separate removal command after the attachment (a crash between them strands the row again); acknowledging the rows as consumed (no model consumed them); a process-local inbox fence (it dropped the rebuilt twin of a resumable Turn and never reached storage); an O(deliveries) removal now (it needs gap-tolerant positions or a per-kind oldest index for both ACK and retirement, the planned follow-up, which matters more for the ACK because it runs on every consumption). Specs: native `semantic_executor_tests.rs` (`turn_projection_retirement_*`, `a_refused_retirement_*`, `a_retirement_renumbers_a_long_queue_*`, `every_turn_projection_retirement_commit_fault_*`, `a_fully_missing_replay_*`, `an_absent_listed_row_is_a_witness_*`) and `tests/background/test_background_receipt_retirement.py` on every authority.
+Background receipt removal. Problem: a closed Worker Turn's late receipt was attached to that Turn as round-0 evidence, but its queue row was never removed, so every later Turn of the conversation listed it again (2026-11-12, receipt `b15df8be`); the settlement only fenced this process's inbox. Decision: `turn.projection.update` accepts `background_command_retirement` (`{block_id, deliveries, disposition: "settled_as_evidence"}`). It removes those rows in the same commit as the evidence block and names them in `removedQueueIds` on the result and on the `turn.patch` change, as the provider-consumption ACK does on its Turn event. Both use one validator: the next projection holds exactly one block naming exactly these deliveries; each present row is the owner's unbound receipt of the same command; missing rows are replay-safe; a present mismatched or protected row fails the whole commit. Retirement also needs a non-empty batch and a round-0 block. Removal keeps positions contiguous and rebuilds the per-kind summaries and append metadata from the conversation's whole order range: O(queue rows) reads plus O(renumbered rows) writes, shared with the ACK. These plain writes commit as one overlay delta while they fit its room: measured by bisection with the spec's rows (small single-line receipts), a 266-row queue (265 renumbered rows) stays on the overlay path and a 267-row queue does not; larger rows reach the room sooner, since the room is bytes, not rows. Past that room the commit takes the exact legacy tree path, which today drains the overlay under the authority mutex: still one atomic commit, never a structural range retirement. An authority that predates the member ignores it: the evidence attaches and the rows stay, and the application reads a result without `removedQueueIds` as not retired. Alternatives rejected: a separate removal command after the attachment (a crash between them strands the row again); acknowledging the rows as consumed (no model consumed them); a process-local inbox fence (it dropped the rebuilt twin of a resumable Turn and never reached storage); an O(deliveries) removal now (it needs gap-tolerant positions or a per-kind oldest index for both ACK and retirement, the planned follow-up, which matters more for the ACK because it runs on every consumption). Specs: native `semantic_executor_tests.rs` (`turn_projection_retirement_*`, `a_refused_retirement_*`, `a_retirement_renumbers_a_long_queue_*`, `every_turn_projection_retirement_commit_fault_*`, `a_fully_missing_replay_*`, `an_absent_listed_row_is_a_witness_*`) and the owning crate's test suite on every authority.
 
 The complete JSON-safe request freezes before the first enqueue: owner, conversation, command identity, message, timestamp and configuration. The bounded command registry retains it for maintenance retries; explicit POSIX background commands fsync `delivery.json` in their existing record directory before enqueue, then delete it only after acknowledgement. Restart recovery loads the identical envelope. Foreground handoffs retain their process-local recovery limit. Freezing only the command ID fails when a lost ACK is retried with changed configuration or time; reusing just the result is insufficient. Completion configuration retains execution preferences/policy and excludes the previous attempt's `checkpoint*`, prefill, content prefix, exclusion and private buffers. Problem: legacy frozen envelopes copied multi-MiB checkpoints into a 1 MiB native queue core. Decision: replay the original first; only a permanent size/protocol refusal permits a deterministic config projection under the same queue/command identity. The original `delivery.json`, result, owner and timestamp are never overwritten; authority fingerprint conflicts fail closed. Transient failures/lost ACKs continue replaying identical original bytes. Alternatives rejected: minting a new identity duplicates completion; discarding the original or truncating results destroys evidence. Maintenance retries claim one publisher per result, back off from 2 seconds to 5 minutes and start no further publication after a one-second tick budget; an already-started storage call retains its ordinary deadline. Failed controls/records remain available for later recovery. Once the queue ACK arrives, frozen retry bytes are released from completed-history memory; the ordinary delivered/headless result retention policy remains.
 
-Launch configuration survives restart. Problem: `delivery.json` exists only after a first publication attempt, so a result that the restart sweep recovers (finished while the server was down, or reattached and finished later) has no frozen configuration. Published empty, its collective wake runs on the server default model without the launching turn's project: the project tools leave the wire while the transcript still uses them, and every command that turn launches inherits the empty configuration. Decision: `record.json` stores the JSON-safe completion configuration at launch and restart delivery publishes with it; an existing `delivery.json` still wins. Records written before this change carry none and still publish an empty configuration. Alternatives rejected: re-resolving the conversation's saved settings at wake loses per-turn overrides and adds a settings dependency to the registry; freezing the whole envelope at launch is impossible because the result does not exist yet. Spec: `tests/background/test_background_recovery_envelope.py::test_restart_recovered_completion_wakes_with_the_launch_config`.
+Launch configuration survives restart. Problem: `delivery.json` exists only after a first publication attempt, so a result that the restart sweep recovers (finished while the server was down, or reattached and finished later) has no frozen configuration. Published empty, its collective wake runs on the server default model without the launching turn's project: the project tools leave the wire while the transcript still uses them, and every command that turn launches inherits the empty configuration. Decision: `record.json` stores the JSON-safe completion configuration at launch and restart delivery publishes with it; an existing `delivery.json` still wins. Records written before this change carry none and still publish an empty configuration. Alternatives rejected: re-resolving the conversation's saved settings at wake loses per-turn overrides and adds a settings dependency to the registry; freezing the whole envelope at launch is impossible because the result does not exist yet. Spec: `tests/::test_restart_recovered_completion_wakes_with_the_launch_config`.
 
-Permanent versus retryable publication failure. Problem: both backends refuse `queue.enqueue` with `database_not_found` unless the owner's active conversation exists. A completion addressed to a headless request label (`/api/v1/chat/completions` mints `api-…` for inline-message tasks), a never-persisted session label or a deleted conversation was retried forever: an ERROR with traceback every five minutes, a record that every restart resurrected, and a batch fence that never cleared. Decision: the registry (`lib/tasks_pkg/background_commands.py` `deliver_completion`) classifies every publication. A refusal is owner-absent only when the owner-scoped `conversation.get` also returns null (`lib/background_command_delivery.py` `owner_absence`); an unanswered read, a present owner, storage unavailability, timeouts and lost ACKs stay `failed` and keep the backoff above. Owner absence becomes final only when no live flow can still create the conversation: the launching task is no longer live and `OWNER_CREATION_GRACE_S` (600 s, a fixed deadline) has passed since that was first observed, because a launcher may persist its conversation after its task returns (Feishu runs `run_task_sync` first, then `create_turn_pair(allowCreate)`). A record recovered after restart is final at once, since its launcher and creation flows ended with the old process; overlapping recovery sweeps skip, so one sweep owns a record. Settlement happens once per result: `delivery_status=undeliverable`, one WARNING with the reason, frozen bytes released and the record directory removed exactly like a delivered or headless result, so neither maintenance nor restart retries it and the conversation batch fence treats it as settled. Headless request tasks no longer reach this path: they are created without a saved conversation and start no deferred work ([Headless API](contracts/HEADLESS_API.md)). The result itself stays pollable under the ordinary completed-history retention; after a restart `poll` answers from the conversation's durable receipt or the unsettled record ([Run continuity](RUN_CONTINUITY.md#a-background-handle-outlives-its-process-only-through-its-durable-receipt)). Trash counts as absent: delete already discards queued receipts and restore never revives runtime work (`contracts/conversation_lifecycle_v1.yaml`). Alternatives rejected: treating every `database_not_found` as final drops completions whose owner is created just after the refusal or after the launching task returns; parking until the conversation appears needs a creation hook across owners and keeps never-created labels forever; a durable undeliverable tombstone or retained record has no reader or retention owner; a retry-count or age limit alone would also discard deliveries during long storage outages. Specs: `tests/background/test_background_undeliverable_completion.py`.
+Permanent versus retryable publication failure. Problem: both backends refuse `queue.enqueue` with `database_not_found` unless the owner's active conversation exists. A completion addressed to a headless request label (`/api/v1/chat/completions` mints `api-…` for inline-message tasks), a never-persisted session label or a deleted conversation was retried forever: an ERROR with traceback every five minutes, a record that every restart resurrected, and a batch fence that never cleared. Decision: the registry (`packages/tofu-tasks-core/` `deliver_completion`) classifies every publication. A refusal is owner-absent only when the owner-scoped `conversation.get` also returns null (lib/background_command_delivery.py `owner_absence`); an unanswered read, a present owner, storage unavailability, timeouts and lost ACKs stay `failed` and keep the backoff above. Owner absence becomes final only when no live flow can still create the conversation: the launching task is no longer live and `OWNER_CREATION_GRACE_S` (600 s, a fixed deadline) has passed since that was first observed, because a launcher may persist its conversation after its task returns (Feishu runs `run_task_sync` first, then `create_turn_pair(allowCreate)`). A record recovered after restart is final at once, since its launcher and creation flows ended with the old process; overlapping recovery sweeps skip, so one sweep owns a record. Settlement happens once per result: `delivery_status=undeliverable`, one WARNING with the reason, frozen bytes released and the record directory removed exactly like a delivered or headless result, so neither maintenance nor restart retries it and the conversation batch fence treats it as settled. Headless request tasks no longer reach this path: they are created without a saved conversation and start no deferred work ([Headless API](contracts/HEADLESS_API.md)). The result itself stays pollable under the ordinary completed-history retention; after a restart `poll` answers from the conversation's durable receipt or the unsettled record ([Run continuity](RUN_CONTINUITY.md#a-background-handle-outlives-its-process-only-through-its-durable-receipt)). Trash counts as absent: delete already discards queued receipts and restore never revives runtime work (`contracts/conversation_lifecycle_v1.yaml`). Alternatives rejected: treating every `database_not_found` as final drops completions whose owner is created just after the refusal or after the launching task returns; parking until the conversation appears needs a creation hook across owners and keeps never-created labels forever; a durable undeliverable tombstone or retained record has no reader or retention owner; a retry-count or age limit alone would also discard deliveries during long storage outages. Specs: the owning crate's test suite.
 
 
 `queue.list` retains legacy array modes. Background application reads use
@@ -2007,7 +1989,7 @@ Verification: `online_backup::automatic_epoch_tests`
 `disabling_the_backup_task_stops_the_running_epoch_and_the_next_reuses_its_blocks`,
 `a_disabled_reclaim_task_holds_every_collector_epoch_doorbells_included` and
 the held, resume, doorbell and owner-scoping specifications beside them), and
-`tests/scheduler/test_scheduler_storage_reclaim.py` (registration on native
+the owning crate's test suite (registration on native
 storage only; the run's request and record).
 
 ### Native online backup
@@ -2193,7 +2175,6 @@ restore, prune) and `backup_copy.rs` (graph copy).
   live store. Run it from the source checkout, using a matching already-built
   engine; preparing/building/deploying one is not part of this procedure.
 
-  ```sh
   manifest=/absolute/preserved/cut.manifest
   receipt=/absolute/preserved/independent-receipt.json
   backup=/absolute/offline-backup-copy
@@ -2218,7 +2199,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   keys; separately stored attachments require their own custody and validation.
   Neither the helper nor manifest custody proves recovery of the actual epoch,
   the latest acknowledged write frontier, or production disaster recovery.
-  `tests/tofudb/test_restore_selectors.py` covers both framings, missing/conflicting
+  the owning crate's test suite covers both framings, missing/conflicting
   evidence and shell refusal; `test_exact_backup_restore.py` follows both receipt
   paths on a synthetic older cut and retains default/latest and prune refusal.
   The standalone [offline handoff consistency fixture](../tests/fixtures/offline_handoff/README.md)
@@ -2228,7 +2209,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   release gate; its positive case cannot establish backup availability or rollback.
 
   **Synthetic chat/attachment closure gap (0.19.3 compatibility only).** The
-  current `tests/tofudb/test_exact_backup_restore.py` seeds two different generic
+  current the owning crate's test suite seeds two different generic
   record keys with the same value. It does not produce chat attachments or compare
   an earlier acknowledged item's bytes with a newer valid replacement of that
   same item. The frozen `a28b2b7bf4cc28b981720fbf36e535ea7034fc5c` restore also
@@ -2240,7 +2221,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   backed by Knowledge original-file publication. The ordinary read-only
   `lib.knowledge.store.verify_portable_original` checks a regular, no-link original
   against exact size and SHA-256; producer metadata supplies its media `kind`.
-  `tests/conversation/test_portable_chat_restore.py` already distinguishes absent,
+  the owning crate's test suite already distinguishes absent,
   same-size wrong and symlink bytes from an exact verified original. These are
   file-backed selected-chat import tests, not native backup restore evidence.
   SQLite metadata alone cannot exercise original-file publication, and no
@@ -2289,7 +2270,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   engine builds itself, which already say what failed.
 
 Measurements (2026-11-09, DolphinFS to DolphinFS on a shared host at load
-15-37, the production-shaped authority of `scripts/tofudb_load_test.py`:
+15-37, the production-shaped authority of `scripts/`:
 1,177 conversations; engine 78e16dec75). The deployed engine's online epoch
 copied 72,681 blocks in 600 s (121 blocks/s) and published nothing. The
 closed-store epoch copied a whole generation, 380,533 blocks (827 MB), in
@@ -2403,7 +2384,7 @@ opens the store as a plain block store without a payload catalog, so a
 rollback could not restore packed generations); a tuned or adaptive copy
 concurrency (no-knob principle).
 
-`scripts/tofudb_perf_compare.py` creates disposable synthetic authorities under
+`scripts/` creates disposable synthetic authorities under
 separate owned parents; native default backups remain inside each parent in
 daemon and embedded modes. Shutdown removes these test artifacts only. Verify
 an acknowledged `system.backup`, distinct live authorities, a sibling that
@@ -2439,7 +2420,7 @@ read-only engine open and a tree-plus-overlay walk duplicate recovery and
 merge logic the reported root must match; skipping the merge reports a root
 that omits committed deltas.
 
-SQL deployments use `scripts/storagectl.py` for preflight, status, baseline, backup, restore, handoff, and integrity checks. Classic SQLite backup is page-wise. When the measured-local fastpath is active, backup instead asks the sole checkpoint owner for a deadline-bounded stable shadow generation: acknowledged commits at the checkpoint become one standalone database image, same-filesystem targets pin it with a hard link (on same-directory-link filesystems such as BeeGFS, by linking beside the source and atomically renaming the second name across directories), and a separately mounted target receives one sequential copy. Commits accepted during that image copy remain in the next WAL/backup. Both paths remain capacity-checked, fully integrity-verified, checksummed, fsynced, and atomically published; checksum reads release their scanned page cache best-effort. PostgreSQL backup/PITR is requested through the deployment platform. The distributed scheduler neither registers nor executes the legacy application-managed database backup tasks. Online and offline SQLite backup paths share one artifact policy: a job manifest identifies each temporary copy, expired artifacts are reclaimed only after their recorded process is dead, and publication retains two verified recovery points by default. `TOFU_STORAGE_SQLITE_BACKUP_RETENTION`, `TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS`, and `TOFU_STORAGE_SQLITE_BACKUP_RESERVE_BYTES` may tune those bounded personal-mode budgets. Before allocating a temporary copy, admission also requires the estimated copy plus retained same-volume verified backups and deep-clean rollbacks to fit `TOFU_STORAGE_RECOVERY_COPY_BUDGET_MIB`. The personal default is half of the launch-probed data-volume capacity, clamped to 4..512 GiB; an unknown probe falls back to 64 GiB, distributed mode defaults to 1 TiB, and an explicit override remains hard-capped at 8 TiB. A backup directory mounted on a different device owns a separate footprint and does not charge local rollback points. Successful backup results expose retained, projected, limit, and same-volume rollback bytes. Budget refusal creates or deletes nothing; the operator can use an independent backup volume or an explicit bounded override. One Sidecar accepts at most one full backup at a time; a concurrent request receives a retryable `database_busy` result.
+SQL deployments use `scripts/` for preflight, status, baseline, backup, restore, handoff, and integrity checks. Classic SQLite backup is page-wise. When the measured-local fastpath is active, backup instead asks the sole checkpoint owner for a deadline-bounded stable shadow generation: acknowledged commits at the checkpoint become one standalone database image, same-filesystem targets pin it with a hard link (on same-directory-link filesystems such as BeeGFS, by linking beside the source and atomically renaming the second name across directories), and a separately mounted target receives one sequential copy. Commits accepted during that image copy remain in the next WAL/backup. Both paths remain capacity-checked, fully integrity-verified, checksummed, fsynced, and atomically published; checksum reads release their scanned page cache best-effort. PostgreSQL backup/PITR is requested through the deployment platform. The distributed scheduler neither registers nor executes the legacy application-managed database backup tasks. Online and offline SQLite backup paths share one artifact policy: a job manifest identifies each temporary copy, expired artifacts are reclaimed only after their recorded process is dead, and publication retains two verified recovery points by default. `TOFU_STORAGE_SQLITE_BACKUP_RETENTION`, `TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS`, and `TOFU_STORAGE_SQLITE_BACKUP_RESERVE_BYTES` may tune those bounded personal-mode budgets. Before allocating a temporary copy, admission also requires the estimated copy plus retained same-volume verified backups and deep-clean rollbacks to fit `TOFU_STORAGE_RECOVERY_COPY_BUDGET_MIB`. The personal default is half of the launch-probed data-volume capacity, clamped to 4..512 GiB; an unknown probe falls back to 64 GiB, distributed mode defaults to 1 TiB, and an explicit override remains hard-capped at 8 TiB. A backup directory mounted on a different device owns a separate footprint and does not charge local rollback points. Successful backup results expose retained, projected, limit, and same-volume rollback bytes. Budget refusal creates or deletes nothing; the operator can use an independent backup volume or an explicit bounded override. One Sidecar accepts at most one full backup at a time; a concurrent request receives a retryable `database_busy` result.
 
 Fastpath may refresh a verified recovery point when the pre-publication peak
 exceeds that copy budget but the post-rotation set fits. This exception is
@@ -2684,12 +2665,12 @@ at least 1 GiB whose lifecycle belongs to migration/cutover owner sign-off;
 those operator-managed files receive no automatic deletion command. Removing the
 last local rollback is never automatic: after observing the replacement
 healthy, stop Tofu and run
-`python3 scripts/storage_deep_clean.py --retire-rollback <basename> --confirm`.
+`python3 scripts/ --retire-rollback <basename> --confirm`.
 The command accepts no path or glob, holds the project lease, rejects links or
 WAL/SHM companions, quick-checks the current authority, fsyncs the deletion,
 and verifies the postcondition.
 
-For an authority created before bounded attempt frames/retention, first run the read-only `python3 scripts/storage_deep_clean.py --analyze`. Its `compaction_plan` reports live/source bytes, required reserve, available space, the bulk-compaction verdict, and missing deferred indexes. The deferred catalogue includes the attempt-retention trio (`idx_storage_generation_attempts_settled`, `idx_storage_conversation_turns_current_attempt`, `idx_storage_conversation_changes_attempt`) that covers the `turn.events.prune` / `turn.cleanup` candidate queries; without them one maintenance call full-scans three large tables inside the single SQLite writer and starves user-priority writes past their acquisition cap. The `tables` section measures exact encoded payload bytes and real row counts rather than multiplying a sparse `max(rowid)` by a sample average; it also exposes rowid holes and a 64-group exact `storage_events` stream/type breakdown. The same canonical selectors used by offline deletion report exact settled Sidecar `storage_attempt_events`, legacy `attempt_events`, and streaming/structural `task_events` rows plus encoded bytes for the requested `--ttl-days`; invalid horizons fail before opening the authority. These logical payload totals exclude SQLite page/index overhead. All measurements share one 60-second SQL progress deadline: a slow authority returns explicit `analysis_budget_exhausted` partial results instead of continuing an unbounded diagnostic scan. `offline_compaction_recommended` describes existing freelist pressure only; `offline_maintenance` combines that signal with exact expired transport, conditional legacy-mirror payload, deferred indexes, copy capacity, and one stopped-server command. A capacity-blocked verified copy returns no command rather than silently choosing the no-rollback low-space mode. Physical compaction is intentionally offline and explicit: `python3 scripts/storage_deep_clean.py --offline --confirm`. It acquires the project lease, deletes only expired transport rows, verifies a compact copy, and retains the pre-clean authority for operator-controlled rollback. Never run the offline mode while Tofu is serving, and verify free space before the maintenance window. While that lease is held, the lifecycle manager reports `maintenance` with the safe owner label/PID, queues an explicit start request without consuming the crash-loop budget, and starts Tofu automatically after the OS lock is released. The lease stamp is diagnostic only; the OS lock stays authoritative, so a stale `running` stamp never blocks startup. The verified compact copy also receives every missing deferred performance index and retires superseded indexes before building their replacement, so their pages can be reused; established authorities never build such indexes implicitly during startup. When `--analyze` reports only missing/obsolete deferred indexes and no physical compaction need, use `python3 scripts/storage_deep_clean.py --offline --no-vacuum --confirm`: it performs current transport retention and the in-place index transition under the same lease without allocating a second authority copy. It deliberately skips task-event type recovery/codec backfill and does not delete frozen legacy transport rows because either would create a large freelist without returning physical space. If a personal disk cannot hold both the compact copy and the old authority, first make and verify an independent backup, then use `python3 scripts/storage_deep_clean.py --offline --low-space --confirm`. That mode returns free pages in bounded in-place batches and verifies integrity plus authority row counts, but intentionally cannot retain an on-volume rollback copy.
+For an authority created before bounded attempt frames/retention, first run the read-only `python3 scripts/ --analyze`. Its `compaction_plan` reports live/source bytes, required reserve, available space, the bulk-compaction verdict, and missing deferred indexes. The deferred catalogue includes the attempt-retention trio (`idx_storage_generation_attempts_settled`, `idx_storage_conversation_turns_current_attempt`, `idx_storage_conversation_changes_attempt`) that covers the `turn.events.prune` / `turn.cleanup` candidate queries; without them one maintenance call full-scans three large tables inside the single SQLite writer and starves user-priority writes past their acquisition cap. The `tables` section measures exact encoded payload bytes and real row counts rather than multiplying a sparse `max(rowid)` by a sample average; it also exposes rowid holes and a 64-group exact `storage_events` stream/type breakdown. The same canonical selectors used by offline deletion report exact settled Sidecar `storage_attempt_events`, legacy `attempt_events`, and streaming/structural `task_events` rows plus encoded bytes for the requested `--ttl-days`; invalid horizons fail before opening the authority. These logical payload totals exclude SQLite page/index overhead. All measurements share one 60-second SQL progress deadline: a slow authority returns explicit `analysis_budget_exhausted` partial results instead of continuing an unbounded diagnostic scan. `offline_compaction_recommended` describes existing freelist pressure only; `offline_maintenance` combines that signal with exact expired transport, conditional legacy-mirror payload, deferred indexes, copy capacity, and one stopped-server command. A capacity-blocked verified copy returns no command rather than silently choosing the no-rollback low-space mode. Physical compaction is intentionally offline and explicit: `python3 scripts/ --offline --confirm`. It acquires the project lease, deletes only expired transport rows, verifies a compact copy, and retains the pre-clean authority for operator-controlled rollback. Never run the offline mode while Tofu is serving, and verify free space before the maintenance window. While that lease is held, the lifecycle manager reports `maintenance` with the safe owner label/PID, queues an explicit start request without consuming the crash-loop budget, and starts Tofu automatically after the OS lock is released. The lease stamp is diagnostic only; the OS lock stays authoritative, so a stale `running` stamp never blocks startup. The verified compact copy also receives every missing deferred performance index and retires superseded indexes before building their replacement, so their pages can be reused; established authorities never build such indexes implicitly during startup. When `--analyze` reports only missing/obsolete deferred indexes and no physical compaction need, use `python3 scripts/ --offline --no-vacuum --confirm`: it performs current transport retention and the in-place index transition under the same lease without allocating a second authority copy. It deliberately skips task-event type recovery/codec backfill and does not delete frozen legacy transport rows because either would create a large freelist without returning physical space. If a personal disk cannot hold both the compact copy and the old authority, first make and verify an independent backup, then use `python3 scripts/ --offline --low-space --confirm`. That mode returns free pages in bounded in-place batches and verifies integrity plus authority row counts, but intentionally cannot retain an on-volume rollback copy.
 
 The verified-copy and low-space modes make one rowid-keyset pass over current
 `storage_events` task streams before reclaim. Explicit event types receive the
@@ -2763,7 +2744,7 @@ flag because deleting mirrors without returning disk space has no user-visible
 value; low-space mode requires the same explicit independent-backup contract as
 its other in-place mutations.
 
-For SQLite on a high-tail-latency FUSE/network volume, see [`TRB-fastpath.md`](contracts/TRB-fastpath.md). The local-front mode preserves `synchronous=FULL` on the serving database and activates only after filesystem, WAL-recovery, capacity, lineage, and measured-speedup checks. It deliberately has a bounded RPO if the local disk itself is lost; enabling it is an operator durability decision, not an automatic response to a slow mount. New activation never creates or restores an absent implicit `/tmp` front; it requires an explicit persistent-local directory. A surviving legacy temporary front stays readable so it can be retired without losing an unshipped crash tail. If a shadow exists while no verified front is selectable, startup fails closed rather than opening the stale classic file. The explicit offline command `python3 scripts/storagectl.py retire-fastpath --confirm` is the exclusive transition back to classic SQLite. It prefers a uniquely verified surviving front, WAL-checkpoints and integrity-checks a private candidate, publishes only after authority-UUID validation, retains rollback authorities, and reclaims only exact incomplete shipper artifacts after success. First activation uses source-fingerprinted, fsynced copy checkpoints and resumes only owned partial bytes whose classic database/WAL identity is unchanged. The Sidecar reports bounded startup progress to a renewable stall watchdog inside one immutable topology-aware hard deadline; the ASGI lifespan shares that deadline plus a fixed reserve, so no outer layer repeatedly kills valid work. Completed 256 MiB copy ranges are fsynced before their page-cache pages are released best-effort. The first verified shadow reuses the immutable classic database through a same-filesystem hard link; later generations copy the stable post-checkpoint database image sequentially and capture concurrent commits in the new WAL prefix. Thus a large authority neither needs a second durable database-sized allocation on first activation nor restarts page-wise backup work whenever the live front receives a write. Full-copy rebases are triggered by an adaptive WAL maintenance watermark: one quarter of the current authority (at least 64 MiB), capped as a trigger by two percent of launch-time free disk and 16 GiB. Shipper construction considers both local-front and durable-shadow volumes; probe failure retains the launch hint. Rebase starts at 15/16 of the watermark to create an early maintenance opportunity. This sizes copy frequency and reports pressure; it never rejects new transactions or guarantees a four-percent disk envelope. Every accepted transaction retains SQLite FULL fsync and caller deadlines. The existing ship-to-end, checkpoint, stable image, concurrent WAL prefix and manifest-generation owners catch up; physical SQLite I/O failures keep their typed failure and rollback behavior. Publication still verifies image-plus-tail capacity and preserves the previous recovery generation on failure. WAL-stat failure reports untrusted size and zero watermark headroom without blocking writes. Retired refusal counters remain zero for dashboards.
+For SQLite on a high-tail-latency FUSE/network volume, see [`TRB-fastpath.md`](contracts/TRB-fastpath.md). The local-front mode preserves `synchronous=FULL` on the serving database and activates only after filesystem, WAL-recovery, capacity, lineage, and measured-speedup checks. It deliberately has a bounded RPO if the local disk itself is lost; enabling it is an operator durability decision, not an automatic response to a slow mount. New activation never creates or restores an absent implicit `/tmp` front; it requires an explicit persistent-local directory. A surviving legacy temporary front stays readable so it can be retired without losing an unshipped crash tail. If a shadow exists while no verified front is selectable, startup fails closed rather than opening the stale classic file. The explicit offline command `python3 scripts/ retire-fastpath --confirm` is the exclusive transition back to classic SQLite. It prefers a uniquely verified surviving front, WAL-checkpoints and integrity-checks a private candidate, publishes only after authority-UUID validation, retains rollback authorities, and reclaims only exact incomplete shipper artifacts after success. First activation uses source-fingerprinted, fsynced copy checkpoints and resumes only owned partial bytes whose classic database/WAL identity is unchanged. The Sidecar reports bounded startup progress to a renewable stall watchdog inside one immutable topology-aware hard deadline; the ASGI lifespan shares that deadline plus a fixed reserve, so no outer layer repeatedly kills valid work. Completed 256 MiB copy ranges are fsynced before their page-cache pages are released best-effort. The first verified shadow reuses the immutable classic database through a same-filesystem hard link; later generations copy the stable post-checkpoint database image sequentially and capture concurrent commits in the new WAL prefix. Thus a large authority neither needs a second durable database-sized allocation on first activation nor restarts page-wise backup work whenever the live front receives a write. Full-copy rebases are triggered by an adaptive WAL maintenance watermark: one quarter of the current authority (at least 64 MiB), capped as a trigger by two percent of launch-time free disk and 16 GiB. Shipper construction considers both local-front and durable-shadow volumes; probe failure retains the launch hint. Rebase starts at 15/16 of the watermark to create an early maintenance opportunity. This sizes copy frequency and reports pressure; it never rejects new transactions or guarantees a four-percent disk envelope. Every accepted transaction retains SQLite FULL fsync and caller deadlines. The existing ship-to-end, checkpoint, stable image, concurrent WAL prefix and manifest-generation owners catch up; physical SQLite I/O failures keep their typed failure and rollback behavior. Publication still verifies image-plus-tail capacity and preserves the previous recovery generation on failure. WAL-stat failure reports untrusted size and zero watermark headroom without blocking writes. Retired refusal counters remain zero for dashboards.
 
 WAL demand ownership — Problem: maintenance estimates and stat failures fenced
 writes. Decision: remove resource-admission hooks; observe watermarks.
@@ -3139,12 +3120,12 @@ regression report measures 14,125 UTF-8 JSON bytes per preview, versus 1,476
 bytes with the old slice (12,649 bytes additional per copy). Model injection
 bytes are unchanged. Browser scanning and Markdown remain bounded by
 `docs/RENDER_CONTRACT.md`; durable user reports are not deleted to meet display
-limits. Test: `tests/tasks_pkg/test_swarm_inbox_reports.py`.
+limits. Test: the owning crate's test suite.
 
 ### Swarm run result retention
 
 Each settled sub-agent outcome is one generic record in namespace
-`swarm.run_results.v1` (`lib/swarm/persistence.py`), retained as durable user
+`swarm.run_results.v1` (`packages/tofu-swarm/`), retained as durable user
 state after TTL eviction and new-wave replacement reclaim the
 conversation-keyed `swarm_sessions`/`swarm_agents` resumable rows (decision:
 [AGENT_LIFECYCLE.md](AGENT_LIFECYCLE.md#swarm-results-outlive-their-session)).
@@ -3158,7 +3139,7 @@ background lifecycle is added. A record that cannot be written (storage
 unavailable, or an answer above the generic document bound) keeps the
 resumable rows instead of deleting them. Conversation purge does not yet
 cascade to swarm rows or these records. Test:
-`tests/swarm/test_swarm_run_results.py`.
+the owning crate's test suite.
 
 ### Exact Swarm lifecycle receipts (SQL prerequisite)
 
@@ -3224,7 +3205,7 @@ its unchanged identity and parent config. Archive/teardown failure retains
 evidence and does not authorize replacement.
 
 Explicit SQL Continue uses `swarm.session.save` with `save_mode=continue_rebind`
-([payload contract](../lib/swarm/persistence_contract.py)). It binds the current,
+(payload contract). It binds the current,
 owner-scoped, accepted Continue Attempt to the exact undisposed run and frozen
 session revision. The SQL authority reads the accepted Attempt's `_resumeSource`
 and checks scope, current main Turn, and cancellation under the existing
@@ -3299,8 +3280,8 @@ key index and receipt JSON), without checkpoints or transcripts. The scratch
 fixture measured 268 compact JSON bytes without a roster and 325 for one child;
 actual size depends on the identifiers and serialized specs. Receipt eviction
 cannot reopen a consumed run. Test:
-`tests/storage_authority_sql/test_swarm_lifecycle_receipt.py` and
-`tests/storage_authority_sql/test_swarm_runtime_lifecycle.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 ### Original result retention for text report views
 
@@ -3318,7 +3299,7 @@ record overhead is retained per distinct formatted report. On this host, 100
 formatting passes average 0.067 ms with 43,683 peak traced working bytes. JSON
 inspection visits at most 2,048 nodes through depth 16 and skips JSON parsing
 beyond 262,144 characters; output expansion is separately bounded. Verify with
-`tests/tools/test_result_surfaces.py` and the canonical artifact/reuse neighbors.
+the owning crate's test suite and the canonical artifact/reuse neighbors.
 
 ## Native fastpath operations
 
@@ -3500,13 +3481,13 @@ of the authority's bytes (`.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`
 - Fresh authorities create none of the five (`schema.py`,
   `DUPLICATE_KEY_INDEX_NAMES`).
 - Established authorities keep writing them until the explicit offline index
-  transition (`scripts/storage_deep_clean.py --offline --no-vacuum --confirm`)
+  transition (`scripts/ --offline --no-vacuum --confirm`)
   or the PostgreSQL migration job drops them, because they are
   `OBSOLETE_DEFERRED_INDEX_NAMES`. Startup never runs that DDL.
 - The Request Inspector child-summary probe keeps its SQLite `INDEXED BY` hint.
   It names the table's primary-key index from `pragma_index_list` (`origin='pk'`)
   instead of the duplicate.
-- `tests/storage_authority_sql/test_schema_index_redundancy.py` keeps any new
+- the owning crate's test suite keeps any new
   duplicate out.
 
 **Alternatives considered:**
@@ -3661,7 +3642,7 @@ scanner is pinned by its own negative controls). Message text is never
 evidence: a raw `OutOfMemory` with a bound's exact wording classifies as
 `other`. The bound's literal is a `&'static str`, so the wire message cannot
 echo request bytes; retryable refusals keep echoing the code, which
-`lib/raw_archive.py` relies on to pause capture. No limit value changed. The
+lib/raw_archive.py relies on to pause capture. No limit value changed. The
 Python client already keeps non-retryable `database_resource_exhausted` out of
 its replay loop; `is_resource_bound_refusal` shrinks a conversation read page
 on that code. The
@@ -3669,7 +3650,7 @@ SQL authority already raises its one bound (`Run retirement exceeds its
 bound`) as non-retryable `database_resource_exhausted`. Specs:
 `resource_exhaustion::` (classes, wire flags, counters, the gate, a billing
 list offset past its scan bound) and
-`tests/tofudb/test_tofudb_resource_refusal_retry.py` (the production client
+the owning crate's test suite (the production client
 against a real daemon: one dispatch and the bound's literal for the bound,
 replay for the swarm session quota; against the pre-change engine the same
 bound was dispatched three times and surfaced as `database_unavailable`).

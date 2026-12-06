@@ -1,7 +1,7 @@
 # Offline portability comparison contracts
 
-Owners: `evaluations/portability/{scenario,models,run,journal,report,__main__}.py`.
-Offline specifications: `tests/evaluations/test_portability_*.py`.
+Owners: `evaluations/{scenario,models,run,journal,report,__main__}.py`.
+Offline specifications: `tests/*.py`.
 
 ## Current scope
 

@@ -83,18 +83,16 @@ would contaminate public artifacts and add startup dependencies.
 
 Platform integration uses the independently installed stdio MCP entry point:
 
-```sh
 python -m pip install './packages/tofu-environments[mcp]'
 tofu-environments-mcp --factory deployment.environments:binding
 ```
 
 First-party requirement ranges must admit the in-repo version of each
-first-party dependency (`tests/meta/test_first_party_requirements.py`); the
+first-party dependency (the owning crate's test suite); the
 internal provider's floors (`tofu-environments>=0.2`, `tofu-mtsso-auth>=0.3`)
 also keep an older installed release from satisfying it. Install a provider
 together with the in-repo packages it needs, for example the Hope provider:
 
-```sh
 python -m pip install ./packages/tofu-environments ./packages/tofu-mtsso-auth \
   './bundles/meituan/environment-provider[official-auth]'
 ```
@@ -109,7 +107,7 @@ installed on 2026-10-11, beside a tofu-environments 0.1.0 copy without
 `capacity` or `configured_compute_providers`.
 
 **Decision:** installation stays the opt-in; the checkout that boots Tofu
-supplies the code. `lib/runtime/checkout_distributions.py` declares the
+supplies the code. `packages/tofu-server-platform/src/runtime/` declares the
 first-party distributions that import application modules
 (`CHECKOUT_DISTRIBUTIONS`: tofu-environments, tofu-meituan-environments). For
 each one installed in the interpreter, `server.py` puts its member directory
@@ -229,7 +227,6 @@ operating systems can inject a runner with equivalent cancellation/process clean
 
 Create a separately installable package declaring:
 
-```toml
 [project.entry-points."tofu.environment_providers"]
 my_platform = "my_package:provider_factory"
 ```
@@ -277,8 +274,8 @@ repositories reject new operations when their configured capacity is exhausted.
 
 Focused validation:
 
-```sh
-PYTHONPATH=packages/tofu-environments:. python -m pytest packages/tofu-environments/tests
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 These tests include real host storage restart/CAS, exact approval receipts,
@@ -537,8 +534,8 @@ have kept its cards with nothing able to consume its result.
   `compute_status` would stop jobs without approval.
 - Counting from `startTime` with a startup allowance: an invented constant.
 
-Verify with `bundles/meituan/environment-provider/tests/test_hope_attempts.py`,
-`test_hope_evidence.py` and `packages/tofu-environments/tests/test_jobs.py`.
+Verify with `bundles/meituan/environment-provider/tests/`,
+`test_hope_evidence.py` and packages/tofu-environments/tests/test_jobs.py.
 
 ### Queues that force a per-worker GPU count
 

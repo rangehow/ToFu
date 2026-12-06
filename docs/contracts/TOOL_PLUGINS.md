@@ -24,7 +24,7 @@ behavioral parity; MCP adds unnecessary transport for host-owned deliverables,
 but is the appropriate boundary for separately configured company platforms.
 
 The host ships dormant `papers`, `production`, `image_generation` and
-`local_models` descriptors in `lib/tools/optional_plugins.py`. They register
+`local_models` descriptors in `packages/tofu-tools/`. They register
 through the same ToolSpec/plugin gate as installed entry points; no domain
 service is imported by descriptor registration. Enable only the needed names
 with `config.plugins`. An explicit list, including `[]`, takes precedence over
@@ -40,7 +40,7 @@ allow-list removed a bundled tool from the executable catalog silently, so a
 deployment without `production` returned zero Tool Search hits for
 `produce_slides` / PPT and the model could not tell a hallucinated name from a
 disabled capability (nor which gate to enable). Decision:
-`bundled_plugin_search_availability` in `lib/tools/optional_plugins.py` projects
+`bundled_plugin_search_availability` in `packages/tofu-tools/` projects
 the same `resolve_enabled_plugins` decision into the existing read-only
 `capability_availability` evidence, aggregated once per plugin, when the
 namespace equals the plugin or the query contains a distinctive tool/product
@@ -51,14 +51,13 @@ Alternatives rejected: enabling bundled plugins by default (contradicts the
 fail-closed isolation this contract exists for), disclosing dormant schemas
 (would misrepresent authority), and keyword/BM25 matching (fires on generic
 capability words; only declared aliases count). Evidence never enables a plugin
-or starts a bridge. Verify with `tests/tools/test_bundled_plugin_discovery.py`.
+or starts a bridge. Verify with the owning crate's test suite.
 
 ## 1. The problem
 
 A third-party package contributes native tools by declaring a `tofu.tools`
-entry point (see `lib/tools/registry/_plugins.py::discover_plugin_specs`):
+entry point (see `packages/tofu-tools/::discover_plugin_specs`):
 
-```toml
 [project.entry-points."tofu.tools"]
 weather = "my_pkg.weather:register"
 ```
@@ -115,15 +114,14 @@ A plugin spec is still loaded once, process-global. What changes is **whether
 **Cache-stable load order.** `importlib.metadata` entry-point enumeration
 follows installation/metadata order, which is not a contract and differs
 between hosts. Plugin specs append to the same ordered list the provider tool
-array is projected from (`lib/tools/registry/_spec.py`), so loading in that
+array is projected from (`packages/tofu-tools/`), so loading in that
 order would give identical conversation history a different cached prefix
 after a restart. `discover_plugin_specs` therefore orders entry points by
 `(name, value)` before loading; within one plugin, its own registration order
 is preserved. Never sort the final tool array to compensate: the built-in
 order is the A/B-validated canonical layout. Verify with
-`tests/tools/test_plugin_registration_order.py`.
+the owning crate's test suite.
 
-```python
 def plugin_allowed(self, plugin_name: str) -> bool:
     if self.enabled_plugins is None:     # gate fully open (single-tenant)
         return True
@@ -147,8 +145,8 @@ The three states of `enabled_plugins`:
 
 ## 3. Resolving the allow-list per request
 
-`resolve_enabled_plugins(cfg)` (`lib/tools/registry/_plugins.py`) is the single
-resolution point, called from `lib/tasks_pkg/model_config.py::_assemble_tool_list`
+`resolve_enabled_plugins(cfg)` (`packages/tofu-tools/`) is the single
+resolution point, called from `packages/tofu-tasks-core/::_assemble_tool_list`
 when it builds the `ToolContext`. Resolution order — **first present wins**:
 
 1. **`cfg['plugins']`** — request-scoped. A headless caller sets it via
@@ -173,7 +171,6 @@ value meaning "allow everything".
 
 ## 4. Data flow
 
-```
 POST /api/v1/agent/run                 lib/tasks_pkg/model_config.py
   body.config.plugins ──► _build_cfg ──► cfg['plugins']
                                               │
@@ -209,7 +206,6 @@ always.
 
 A caller that *wants* a plugin opts in per request:
 
-```jsonc
 POST /api/v1/agent/run
 {
   "model": "…",
@@ -222,7 +218,6 @@ POST /api/v1/agent/run
 
 Set the deployment default once and forget it:
 
-```bash
 # expose ALL installed plugins (old behaviour)
 export TOFU_DEFAULT_TOOL_PLUGINS='*'
 
@@ -235,7 +230,7 @@ request.
 
 ### 5.3 Discovering what's installed
 
-`available_plugins()` (`lib/tools/registry/_plugins.py`) maps each loaded plugin name →
+`available_plugins()` (`packages/tofu-tools/`) maps each loaded plugin name →
 the spec keys it registered (built-ins excluded). Surface it from ops tooling
 or a `/api/v1/capabilities`-style endpoint so a caller knows what names are
 valid in `config.plugins`.
@@ -258,13 +253,13 @@ valid in `config.plugins`.
 
 * `ToolSpec.plugin_api_version` (default `1`) declares the plugin API the spec
   was authored against. The host's `PLUGIN_API_VERSION`
-  (`lib/tools/registry/_plugins.py`) is the ceiling: a spec requiring a newer
+  (`packages/tofu-tools/`) is the ceiling: a spec requiring a newer
   version is **refused fail-visibly** at load (warning names the plugin and
   the versions) instead of half-executing against a surface it never
   targeted. Bump the host constant only for a deliberate breaking change to
   the `ToolSpec`/`register` surface.
 * Plugin code consumes host capabilities through the ports in
-  `lib/protocols.py` — `resolve_llm_service()` (LLM chat/stream),
+  lib/protocols.py — `resolve_llm_service()` (LLM chat/stream),
   `resolve_body_builder()` (request bodies), `resolve_fetch_service()` (web
   fetch) — and through its declarative storage manifest. Do NOT import
   execution internals (`lib.llm_dispatch`, `lib.llm`, `lib.agent_core`,
@@ -292,17 +287,17 @@ valid in `config.plugins`.
 
 | File | Change |
 |---|---|
-| `lib/tools/registry/` | `ToolSpec.source` / `.plugin_name` fields; `ToolContext.enabled_plugins` + `plugin_allowed()`; `assemble_tool_list` visibility gate; auto-stamping wrapper in `discover_plugin_specs`; `resolve_enabled_plugins()`, `_parse_plugin_spec()`, `available_plugins()`; package "Plugin isolation" note |
-| `lib/tools/__init__.py` | export `resolve_enabled_plugins`, `available_plugins` |
-| `lib/tasks_pkg/model_config.py` | resolve `enabled_plugins` from cfg and pass into `ToolContext` |
-| `routes/api_v1/agent_run.py` | `config.plugins` alias → `cfg['plugins']`; docstring + OpenAPI note |
-| `tests/tools/test_plugin_isolation.py` | **new** — resolution order, three-state gate, fail-closed empty name, auto-stamping, `available_plugins` |
+| `packages/tofu-tools/` | `ToolSpec.source` / `.plugin_name` fields; `ToolContext.enabled_plugins` + `plugin_allowed()`; `assemble_tool_list` visibility gate; auto-stamping wrapper in `discover_plugin_specs`; `resolve_enabled_plugins()`, `_parse_plugin_spec()`, `available_plugins()`; package "Plugin isolation" note |
+| `packages/tofu-tools/` | export `resolve_enabled_plugins`, `available_plugins` |
+| `packages/tofu-tasks-core/` | resolve `enabled_plugins` from cfg and pass into `ToolContext` |
+| `packages/tofu-front-rs/host/src/routes/` | `config.plugins` alias → `cfg['plugins']`; docstring + OpenAPI note |
+| the owning crate's test suite | **new** — resolution order, three-state gate, fail-closed empty name, auto-stamping, `available_plugins` |
 
 ---
 
 ## 9. Guardrails (tests)
 
-`tests/tools/test_plugin_isolation.py` asserts:
+the owning crate's test suite asserts:
 
 * `resolve_enabled_plugins`: cfg wins over env; env default when cfg absent;
   absent-everything is fail-closed `set()`; `'*'` → `None`; empty → `set()`.

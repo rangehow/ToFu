@@ -4,8 +4,8 @@ Responsibility: what "the #1 agent harness" means in numbers — seven metrics,
 their exact definitions, the first baseline and the targets. A harness is #1
 when the owner gives it work and then only steers: it starts Workers at once,
 recovers from its own faults, delivers, and never needs the owner to unstick
-it. Owner: `scripts/harness_metrics.py` (computation) with
-`tests/diagnostics/test_harness_metrics.py` (specification). The evidence
+it. Owner: `scripts/` (computation) with
+the owning crate's test suite (specification). The evidence
 owners are [PROJECT_COORDINATION.md](PROJECT_COORDINATION.md) (assignments,
 births), [ROUTER.md](ROUTER.md) (Routers, Watchdog signals, owner delegation)
 and the conversation sync protocol (`contracts/conversation_sync_v3.yaml`).
@@ -170,13 +170,8 @@ There is no setting: the script takes the window and output paths as
 arguments. Run it once a day, after midnight, as an owner-visible scheduler
 `command` task (for example `30 8 * * *`) from the deployment checkout:
 
-```sh
-D=$(date -d yesterday +%F)
-.venv/bin/python3 scripts/harness_metrics.py --days 1 \
-  --evidence data/harness-metrics/evidence-$D.json --json data/harness-metrics/$D.json
-# the week, from the last seven daily evidence files, with no API reads:
-.venv/bin/python3 scripts/harness_metrics.py \
-  --from-evidence $(ls data/harness-metrics/evidence-*.json | tail -7)
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 A one-day run reads about 0.5 GB in 5 minutes; a seven-day run reads about

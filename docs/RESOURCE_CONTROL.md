@@ -7,7 +7,7 @@ opportunity.** CPU count, affinity/cgroup CPU quota, memory capacity or
 headroom, process RSS and cgroup pressure never size, cap, queue, refuse,
 shrink, recycle or kill user work. Reopening this needs a new explicit owner
 decision recorded in this section. `AGENTS.md` design principle 3 states the
-rule, and `tests/meta/test_hardware_never_limits_work.py` enforces it.
+rule, and the owning crate's test suite enforces it.
 
 **Owner clarification, 2026-10-26.** Concurrent task counts and memory usage
 must not limit execution, including fixed limits described as structural bounds.
@@ -109,14 +109,14 @@ without keepalive ticks; a model attempt refused before sending raises
 `LocalRequestPreparationError(stage='thread_start')`, which releases its slot
 neutrally and authorizes no model switch; every refusal settles as `internal`,
 retryable, `origin=local`, `failureStage=thread_start`
-(`lib/error_envelope/_classify.py`). A tickless round does not refresh reaper
+(lib/error_envelope/_classify.py). A tickless round does not refresh reaper
 liveness for an exempt human wait. Alternatives rejected: a thread ceiling or
 admission queue (forbidden above) and automatic retry, which adds load to an
 exhausted host.
 
 **Execution shards follow concurrent jobs.** The resident execution host
 starts one `execution_shard` process per job it had to claim beside another
-(`serverctl_pkg/execution_shards.py`); no launch setting, CPU count or memory
+(`packages/tofu-manager/`); no launch setting, CPU count or memory
 probe sizes them, and none refuses a job: with no idle shard the host claims
 the job itself. An idle shard retires itself after the existing evict-only
 `TOFU_EXECUTOR_IDLE_SECONDS`, so idle RSS returns to the single host. Measured
@@ -160,17 +160,17 @@ work.
 - The Docker environment provider (`packages/tofu-environments`) bounds copied
   build context by the staging volume only; command output uses the runner's
   fixed maximum.
-- The Overleaf Git worker sandbox (`packages/tofu-overleaf-mcp`) keeps fixed
+- The Overleaf Git worker sandbox (packages/tofu-overleaf-mcp) keeps fixed
   isolation bounds for untrusted repository content: 256 MiB of memory and one
   CPU. These are security bounds on untrusted processes, never derived from
   the host; its probe is diagnostic.
 
-**The test harness is not user work.** `tests/conftest.py` sizes `-n auto`
+**The test harness is not user work.** the owning crate's test suite sizes `-n auto`
 from the launch probe (one worker per effective CPU and per GiB of memory
 headroom, at most four, never more than the selected test files), and every
-pytest process runs at nice 19 in the idle I/O class so it yields to the live
+the test suite process runs at nice 19 in the idle I/O class so it yields to the live
 server and its TofuDB (owner decision 2026-11-08). The guard does not scan
-`tests/`: harness sizing decides how fast the suite runs, never what a user
+the owning crate's test suite: harness sizing decides how fast the suite runs, never what a user
 can run. Decisions and measurement: [TESTING_STRATEGY.md](TESTING_STRATEGY.md),
 "Parallel execution policy".
 
@@ -200,7 +200,7 @@ a 220 GiB cgroup, adj 1000 adds 220 GiB to a work process's badness and adj
 about 99 GiB more. Nothing is capped, refused or recycled, and there is no new
 setting or environment variable.
 
-- `lib/runtime/work_process_priority.work_process_argv` prefixes the argv with
+- `packages/tofu-server-platform/src/runtime/` prefixes the argv with
   `/bin/sh -c '{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null; exec /usr/bin/nice -n 19 -- /usr/bin/ionice -t -c 3 -- "$@"' sh`
   (the CPU and I/O part is the next section).
   The write runs in the new process after its exec, so neither the spawning
@@ -222,20 +222,20 @@ setting or environment variable.
   a read-only `/proc`, macOS, Windows), argv passes through unchanged. Linux
   logs one warning per process.
 - Adopters, every spawn of per-request work:
-  - `lib/project_mod/run_command.py`: foreground, interactive and structured
+  - `packages/tofu-project/`: foreground, interactive and structured
     launches, which also carry background commands and sandboxed commands;
-  - `lib/mcp/client/_bridge.py`: stdio MCP servers;
-  - `lib/scheduler/process_runner.py`: scheduled jobs and readiness
+  - `packages/tofu-mcp/`: stdio MCP servers;
+  - `packages/tofu-scheduler/`: scheduled jobs and readiness
     predicates;
-  - `lib/conversations/project_brain.py` (Project Brain checkers) and
-    `lib/project_mod/landing_verification.py` (landing test runs);
-  - `lib/runtime/owned_helper_process.py` (OCR, VLM page rendering) and
-    `lib/response_assets.py` (image validation);
-  - `lib/local_serve/_process.py`: managed local model servers;
-  - `lib/motion_video/_render.py` and `_concat.py`, `lib/video_analysis/_frames.py`
-    and `_audio.py`, and `lib/paper/podcast_engine/_audio.py`: renders and
+  - `packages/tofu-turn-lifecycle/` (Project Brain checkers) and
+    `packages/tofu-project/` (landing test runs);
+  - `packages/tofu-server-platform/src/runtime/` (OCR, VLM page rendering) and
+    lib/response_assets.py (image validation);
+  - `packages/tofu-server-platform/src/local_serve/`: managed local model servers;
+  - `packages/tofu-media-studio/` and `_concat.py`, lib/video_analysis/_frames.py
+    and `_audio.py`, and `packages/tofu-paper/`: renders and
     `ffmpeg`;
-  - `lib/paper/builds/process.py` and `pdf_validation.py`: paper builds and
+  - `packages/tofu-paper-build/` and `pdf_validation.py`: paper builds and
     PDF validation.
 - These keep the inherited value:
   - the server and lifecycle processes: supervisor, API host, execution host,
@@ -251,7 +251,7 @@ setting or environment variable.
 - Running processes keep their value. The change applies to work started after
   the execution host and API host run this code.
 
-Specification: `tests/project_mod/test_work_process_oom_priority.py`. Each of
+Specification: the owning crate's test suite. Each of
 these reads the maximum from `/proc/self/oom_score_adj`, and so does its child:
 a foreground, interactive and structured command, a project and a standalone
 background command, a scheduled job, a one-job helper and a stdio MCP server.
@@ -349,18 +349,18 @@ nice-19 threads runnable. After that job moved to a Hope node at 15:57:45:
 The event loop itself stays free of the blocking calls the stalls sampled:
 the async dispatcher's slot pick (key-stats store reads, durable quota
 alerts) runs on a worker thread
-(`lib/llm_dispatch/_api_stream._pick_off_loop`), `StorageSupervisor.status()`
+(`packages/tofu-llm-dispatch/`), `StorageSupervisor.status()`
 no longer reads the deployment configuration under its lock once a backend is
-ready, and `lib/http_transport/outbound_async.py` resolves httpcore's
+ready, and `packages/tofu-server-platform/src/http_transport/` resolves httpcore's
 per-request `import sniffio` at boot.
 
-Specification: `tests/project_mod/test_work_process_cpu_io_priority.py`
+Specification: the owning crate's test suite
 (foreground, structured and background commands read nice 19 and the idle
 class in themselves and their children; the spawning process keeps its class;
 arguments, exit status and launch errors are preserved),
-`tests/llm_dispatch/test_async_dispatch_stream.py::TestAsyncDispatchStreamPicksOffTheLoop`,
-`tests/storage/test_storage_supervisor_status_nonblocking.py` and
-`tests/proxy/test_outbound_async_import_ahead.py`.
+`tests/::TestAsyncDispatchStreamPicksOffTheLoop`,
+the owning crate's test suite and
+the owning crate's test suite.
 
 **Alternatives rejected.**
 
@@ -389,7 +389,7 @@ walks referrers to owners. The live server was not restarted.
 | API host (`server.py`) | 0.85 GiB; 1.8 GiB high-water, about 150 MiB of live Python objects, the rest freed arena pages (see "Assignment history previews") |
 | Playwright driver and headless shells | 0.31 GiB, separate processes |
 | Storage host | 0.05 GiB |
-| Worker commands (descendants of the execution host: pytest, builds, a `gc-census`) | 3.3 GiB, transient |
+| Worker commands (descendants of the execution host: the test suite, builds, a `gc-census`) | 3.3 GiB, transient |
 | Cloud IDE and Jupyter (not Tofu) | 3.4 GiB |
 
 The execution host held 3.85 M live dicts, 3.1 M strs and 0.6 M `SettledDict`
@@ -428,7 +428,7 @@ already swept most of them. Each task was pinned from outside the registry:
    (`task_abort_signal.registered_runtimes`) by that runtime's own TTL. Wrapper
    indexes already prune orphaned ids. *Alternative rejected:* expiring only on
    `create`, which leaves idle runtimes holding results indefinitely.
-4. **Load-test roots on tmpfs (15 GiB).** *Problem:* `scripts/tofudb_load_test.py`
+4. **Load-test roots on tmpfs (15 GiB).** *Problem:* `scripts/`
    keeps its root (seed, authority, checkout copy) for `--reuse-seed`; roots on
    `/dev/shm` are unreclaimable cgroup memory. *Decision:* it refuses a root that
    `local_placement.describe_volume` classifies as a memory filesystem, before
@@ -440,7 +440,7 @@ None of these caps, queues, refuses or recycles work, and no setting was added.
 The released state is durable elsewhere (storage replay, settled Turns) or is
 dead: a stale attempt's frame can never commit.
 
-**Replay** (`benchmarks/settled_turn_retention.py --turns 100 --waves 5`, the
+**Replay** (`benchmarks/ --turns 100 --waves 5`, the
 measured mix through the real owners, pre-change tree vs this tree, alternating
 fresh processes):
 
@@ -452,11 +452,10 @@ fresh processes):
 | RSS growth after waves 1–5 (MiB) | 124, 249, 389, 498, 606 | 101–102, 120, 122–123, 122–123, 124 |
 | Settle p50 / p90 | 0.31–0.32 / 0.38 ms | 0.32–0.37 / 0.36–0.47 ms (host noise) |
 
-Specifications: `tests/tasks_pkg/test_task_event_delivery.py`
+Specifications: the owning crate's test suite
 (`test_definitive_authority_loss_releases_the_lane_and_its_task`),
-`tests/tasks_pkg/test_terminal_subscriber_release.py`,
-`tests/agent_core/test_task_runtime_ttl_sweep.py` and
-`tests/tofudb/test_tofudb_load_test.py`
+the owning crate's test suite and
+the owning crate's test suite
 (`test_root_on_a_memory_filesystem_is_refused`). Each one asserts on retained
 objects (weak-reference probes, registry membership), never on an RSS
 threshold.
@@ -490,7 +489,7 @@ account or sink to the task, which would drop a task still running; calling
 `gc.collect()` on a timer, which is an interval knob and pauses the host in
 proportion to its heap.
 
-Replay (`benchmarks/settled_turn_retention.py --turns 100 --waves 5`, now
+Replay (`benchmarks/ --turns 100 --waves 5`, now
 also giving each task its execution account, an observer closure and a stored
 refusal; waves run with the cyclic collector disabled, as on a large heap;
 shared-checkout tree vs this tree, alternating fresh processes, two runs each):
@@ -503,7 +502,7 @@ shared-checkout tree vs this tree, alternating fresh processes, two runs each):
 | RSS growth after waves 1–5 (MiB) | 126, 252, 394, 504, 615 | 122, 140–141, 141–143, 143–144, 151–152 |
 | Settle p50 / p90 | 0.36–0.40 / 0.72–0.73 ms | 0.36–0.39 / 0.72–0.76 ms |
 
-Specification: `tests/agent_core/test_evicted_task_release.py` runs with the
+Specification: the owning crate's test suite runs with the
 cyclic collector disabled and asserts on weak-reference probes.
 
 ## Assignment history previews
@@ -552,15 +551,15 @@ scans megabytes per row; `malloc_trim` on an interval, a knob that returns
 pages only after the peak (the cgroup relief path already trims under
 pressure and the arenas stayed resident).
 
-`benchmarks/project_assignment_page_reads.py` (disposable SQLite authority,
+`benchmarks/` (disposable SQLite authority,
 32 rows with 2.1 MB projections, alternating fresh processes) measured bytes
 returned to the host per build: cold 134,918,688 → 152,788; a changed Turn
 4,302,327 → 90,830; warm 88,148 both. Cold build 255/922 ms before and
 254/404 ms after, warm median 20.8/28.4 → 19.1/19.4 ms (host noise).
-Specifications: `tests/turn_lifecycle/test_turn_metadata_read.py` (preview
+Specifications: the owning crate's test suite (preview
 shape, Unicode prefix, refusals; SQL and native lanes),
-`tests/project_mod/test_project_dispatch_history_projection.py` and
-`tests/storage/test_project_dispatch_history.py` (no history build reads a
+the owning crate's test suite and
+the owning crate's test suite (no history build reads a
 body), plus `packages/tofu-db/src/turn/metadata_read_tests.rs`.
 
 **Idle footprint of optional capabilities.** After 17 h, neither host maps
@@ -580,19 +579,19 @@ Idle model residency is zero after successful retirement. Failed cleanup retains
 the process (and any explicit reservation), fences new scoring and requires the
 owner's retryable `close()`.
 MCP startup owns this scope; request configurations borrow it. Host callers use
-`lib/search/search_bridge.py::bind_search_reranking` with their own owner.
+`packages/tofu-search/rust/::bind_search_reranking` with their own owner.
 
-`tofu_workers/resources.py` is the shared stdlib observation owner for affinity,
+`packages/tofu-execution-host/` is the shared stdlib observation owner for affinity,
 cgroup CPU, physical/cgroup memory capacity and headroom, and volume free space.
 Application caching and volume selection remain in `runtime_guards.py`.
-`scripts/gen_packaged_search_runtime.py` exports this probe and the shared
-`lib/project_mod/process_group.py` retirement implementation into standalone
+`scripts/` exports this probe and the shared
+`packages/tofu-project/` retirement implementation into standalone
 search. Generated copies import no host module.
 
 **Parent lifetime:** normal retirement cannot run after the supervisor is killed.
 The local worker therefore binds its launching parent before reading the request
 or loading model libraries, using the existing `bind_parent_lifetime` owner in
-`lib/paper/builds/pdf_validation_limits.py`, exported by the same generator.
+`packages/tofu-paper-build/`, exported by the same generator.
 Linux parent-death signaling kills this worker and its native threads; checks
 before and after registration close the startup race. Missing, stale or failed
 binding refuses inference. This is not an arbitrary-descendant containment
@@ -693,12 +692,12 @@ item and does not keep up).
 **Problem (measured read-only 2026-11-12).** Tofu put its local writes on the
 container's root overlay `/`: 252 GB shared with the image, 98% full. Its
 share was:
-- lanes: 88 GiB, of which 66.3 GiB was `packages/tofu-db/target-differential`
+- lanes: 88 GiB, of which 66.3 GiB was packages/tofu-db/target-differential
   in 17 lane checkouts and the recycled spares that carry it forward;
 - native compiler caches: 28 GiB;
 - runtime replicas: 11 GiB;
 - agents' own `CARGO_TARGET_DIR`s under `$HOME`: about 25 GiB;
-- `/var/tmp`, also the overlay: 22 GiB of pytest roots from 2026-11-08 runs.
+- `/var/tmp`, also the overlay: 22 GiB of the test suite roots from 2026-11-08 runs.
   Their `tempfile` had fallen back from `/tmp` after a failed write probe,
   and kept that choice for the process.
 
@@ -707,7 +706,7 @@ sent there by guidance that recommended `TMPDIR=/dev/shm/<dir>`. `/tmp` is its
 own local xfs disk with 13 TB free, which placement refused as a temporary
 directory.
 
-**Decision.** One host-level decision, `serverctl_pkg/local_placement.py`
+**Decision.** One host-level decision, `packages/tofu-manager/`
 `scratch_disk()`: the local scratch disk is the host's temporary directory
 (`/tmp` on POSIX, never a process's `TMPDIR` or `tempfile` fallback), when it
 is itself the mount point of a local disk that no age cleaner reaches.
@@ -728,13 +727,13 @@ exists, every Tofu-owned local write lands there:
   creates itself. A checkout already on the local disk keeps its target in
   the checkout; its first creation is a copy-on-write seed from a sibling
   checkout ("Filesystem and Git artifact lifecycles" below).
-- Test temp: `tests/conftest.py` calls `pin_temporary_directory()` before the
+- Test temp: the owning crate's test suite calls `pin_temporary_directory()` before the
   suite creates a file. Pytest roots, the suite's data roots and spawned
   processes then never fall back to `/var/tmp` or follow a launcher's `TMPDIR`
   onto `/dev/shm`, and a failing scratch disk fails loudly.
 - Benchmark and drill data default to the scratch disk through `tempfile`.
   Tmpfs is used only where a run explicitly measures it (a benchmark's
-  directory option, or the `TMPDIR` that `scripts/tofudb_perf_compare.py`
+  directory option, or the `TMPDIR` that `scripts/`
   records in its report). Such a run uses a private `mktemp -d` directory
   that an `EXIT` trap removes.
 - State that must survive a TofuDB outage stays off the overlay as well. The
@@ -755,10 +754,8 @@ Migration: new objects take the new placement, and old ones drain:
   interpreter and builds the replica once the worker is ready; the first engine
   preparation for each checkout compiles cold.
 
-Specifications: `tests/server/test_local_placement.py`,
-`tests/server/test_restart_build_cache.py`,
-`tests/meta/test_native_candidate_selection.py` and
-`tests/tofudb/test_tofudb_bench_build_retirement.py`.
+Specifications: the owning crate's test suite and
+the owning crate's test suite.
 
 **Alternatives rejected:**
 - `TOFU_LOCAL_DIR=/tmp/...` per host: an operator setting, still refused as a
@@ -774,10 +771,10 @@ Specifications: `tests/server/test_local_placement.py`,
   and Git artifact lifecycles" below).
 
 Still under `$HOME`:
-- `lib/storage_authority_sql/fastpath.py` prefers `~/.local/state/tofu-fastpath`
+- `packages/tofu-sql-authority/` prefers `~/.local/state/tofu-fastpath`
   for the SQL authority's local front; that authority is not selected here.
 - `rootless_vm` refuses `/tmp` by policy, so its test owner
-  (`~/.cache/tofu-pytest-host-scratch`) and its opt-in root remain in the home
+  (`~/.cache/tofu-the test suite-host-scratch`) and its opt-in root remain in the home
   directory.
 - Landing verification gives test runs `~/.cache` tool caches.
 
@@ -794,12 +791,12 @@ artifact lifecycles" below).
 `find`, Git counts from `count-objects -v` and `for-each-ref`).** Growth is
 what the artifact gained since the host's 2026-11-15 15:58 start unless noted.
 The lifecycle owner is what removes it. Re-measure with
-`python3 scripts/resource_inventory.py --project <checkout> [--record]`: it
+`python3 scripts/ --project <checkout> [--record]`: it
 measures the same artifacts (allocated blocks, hard links once), names each
 lifecycle owner, and with `--record` appends to `data/resource-inventory.jsonl`
 and prints growth since the previous record (a full run took 15 min here,
 most of it the 1.0 TiB of other `/tmp` entries). Verify
-`tests/meta/test_resource_inventory.py`.
+the owning crate's test suite.
 
 | Artifact | Bytes / files | Growth | Lifecycle owner |
 |---|---|---|---|
@@ -809,10 +806,10 @@ most of it the 1.0 TiB of other `/tmp` entries). Verify
 | Landing verification checkouts | inside lanes and data root | per landing | `landing_verification` (warm merge checkout, reused) |
 | Runtime replicas | 3.0 GiB / 66k (application + interpreter, one generation) | per source generation | `runtime_replica` replaces a generation on the next build |
 | Native compiler caches `/tmp/tofu-<uid>-native-builds` | 1.8 GiB / 4k (one checkout) | per checkout that builds | each names its checkout (`CHECKOUT`); a build preparation removes caches whose checkout is gone |
-| Cargo targets in local checkouts (`packages/tofu-db/target-*`) | 3.3 GB per checkout that ran the test engine | per checkout | the checkout's lifecycle; first creation is a copy-on-write seed (below) |
+| Cargo targets in local checkouts (`packages/tofu-db/*`) | 3.3 GB per checkout that ran the test engine | per checkout | the checkout's lifecycle; first creation is a copy-on-write seed (below) |
 | Agent-chosen Cargo targets (`~/.cache/tofu-own-answer-target`) | 3.1 GiB, reclaimed (built 2026-11-15 17:08-17:11 by a Worker, tofu-db + tofu-runtime; no process held it, Cargo locks free) | per agent | prevented: `packages/tofu-db/AGENTS.md` sends targets to the checkout's seeded target or `$TMPDIR/target` |
 | Search projection namespaces `/tmp/tofu-<uid>-indexes/tofudb-search/<authority hash>` | serving 180.5 GiB; 13 orphans 45.2 GiB reclaimed | one namespace per authority path ever opened (drill copies) | none for orphans (finding below) |
-| Test bundle cache `/tmp/tofu-test-bundle-cache-<uid>` | 2.0 GiB / 24k | per frontend revision | `tests/_runtime_sections.py` prune (7-day age) |
+| Test bundle cache `/tmp/tofu-test-bundle-cache-<uid>` | 2.0 GiB / 24k | per frontend revision | the owning crate's test suite prune (7-day age) |
 | Test scratch `tofu-runtime-sections-*`, `tofu-frontend-test-root-*`, `chat-sidecar-*` | 5.53 GiB / 513 dirs, reclaimed | 110 dirs (5.5 GiB) in 10 hours | owner-process exit (below) |
 | Other test scratch (`tofu-standalone-storage-*`, `tofu_primary_*`, `proj_a_*`, `no-bundles-*`) | < 2 MiB / ~100 dirs | per run | none; bytes negligible |
 | Worker command scratch (`/tmp/audit`, `/tmp/recov`, `tofu-os-export-*`, …) | `tofu-os-export-*` 1.7 GiB; ~1,950 `/tmp` entries | per Worker task | from now: the task checkout's `TMPDIR` (above). Existing named `/tmp` entries have no owner Tofu can prove and are left to the operator |
@@ -820,15 +817,15 @@ most of it the 1.0 TiB of other `/tmp` entries). Verify
 | Playwright browsers `~/.cache/ms-playwright` | 907 MiB / 914 (chromium 1228, headless shell 1228 and 1234, ffmpeg) | per browser release | one shared registry: `apply_tool_paths` pins every child's `PLAYWRIGHT_BROWSERS_PATH` to it, and no checkout holds a copy (checked: no other `ms-playwright`); Playwright's own `install` removes revisions no installation links (`.links`) |
 | Package caches `~/.cache/pip`, `~/.cache/uv` | 29.6 GiB, 23.2 GiB | per install | the tools' own `cache purge`/`cache prune`; Tofu never runs them |
 | Node build outputs `static/` | 38 MiB / 529 | replaced per build | Vite publication (`vite_asset_publication.mjs`) |
-| `logs/` | 91 MiB / 18 | rotating | `lib/logging_pkg/log_retention.py` |
-| `data/mcp-cache` | 460 MiB allocated (2.1 GiB apparent) / 82k: pip 229 MiB, uv 142 MiB, installed uv tools 65 MiB, npm 24 MiB; 2026-11-18 before the first prune: uv 6.8 GB, pip 1.0 GB, about 146k reclaimable files | per tool install | one shared tool cache and installed MCP tools for all commands (`tool_cache_root`); installed tools are durable runtime. Commands' uv cache (`uv-commands`) and pip cache: `lib/tools/tool_cache_retention.py` runs `uv cache prune` and `pip cache purge` after every command that ran an installer; the launchers' uv cache (`uv`): none (below) |
+| `logs/` | 91 MiB / 18 | rotating | `packages/tofu-server-platform/src/logging_pkg/` |
+| `data/mcp-cache` | 460 MiB allocated (2.1 GiB apparent) / 82k: pip 229 MiB, uv 142 MiB, installed uv tools 65 MiB, npm 24 MiB; 2026-11-18 before the first prune: uv 6.8 GB, pip 1.0 GB, about 146k reclaimable files | per tool install | one shared tool cache and installed MCP tools for all commands (`tool_cache_root`); installed tools are durable runtime. Commands' uv cache (`uv-commands`) and pip cache: `packages/tofu-tools/` runs `uv cache prune` and `pip cache purge` after every command that ran an installer; the launchers' uv cache (`uv`): none (below) |
 | `data/tofudb-authority` | 417 GB / 4,411 entries to depth 2 (2026-11-18; payload segments and WALs) | per durable write | durable storage authority, kept; segments are rewritten and retired by the TofuDB online GC. Inventory sizes it by stat to depth 2, never a walk |
-| `.eval-runs` | ≥ 45 GB (2026-11-18, partial `du`); about 1.3M files copied in by the 11-17/18 takeover copy | per evaluation run | runs, trials, manifests and copied evidence are durable; `scripts/eval_runs_retention.py` reclaims only the `.runtime/{tmp,cache}` of finished runs ("Evaluation run scratch"). Inventory sizes it by stat to depth 2 |
+| `.eval-runs` | ≥ 45 GB (2026-11-18, partial `du`); about 1.3M files copied in by the 11-17/18 takeover copy | per evaluation run | runs, trials, manifests and copied evidence are durable; `scripts/` reclaims only the `.runtime/{tmp,cache}` of finished runs ("Evaluation run scratch"). Inventory sizes it by stat to depth 2 |
 | `data/host-state` | 1.36 GiB / 5.6k | per `migrate_host --save` | kept: the host move's copy of local-only user state |
 | `data/export` | 517 MiB / 28k: `tofu-open` 405 MiB, `publication-audit-2026-11-15` 113 MiB | per export | kept: release state. Not deduplicated: DolphinFS has no reflinks and hard links would let an edit of one tree change the other |
 | `data/backups` | 1.05 GiB / 583k | per online backup | native online backup retention (STORAGE_OPERATIONS.md) |
 | `data/git-hygiene` | 1.0 GiB (task-ref archive bundle) | per archival pass | none: archived user work, kept |
-| Git refs | before: 9,330 refs (`refs/heads` 2,915 + `recovered/*` 1,952, `refs/tofu/checkpoints` 3,033, `inputs` 823, `workspace-wip` 214, `delivery-*` 265, `host-move` 6); after: 5,145 | ~120 task refs a day | delivered tasks: `retire_task_refs`; others: `scripts/git_task_ref_archive.py` (below) |
+| Git refs | before: 9,330 refs (`refs/heads` 2,915 + `recovered/*` 1,952, `refs/tofu/checkpoints` 3,033, `inputs` 823, `workspace-wip` 214, `delivery-*` 265, `host-move` 6); after: 5,145 | ~120 task refs a day | delivered tasks: `retire_task_refs`; others: `scripts/` (below) |
 | Git objects | before: 151,519 loose (2.20 GiB), 40 packs (8.07 GiB), `.git/objects` 10.27 GiB; after the archive and one pass: 1 pack (1.40 GiB) and 43,271 loose (9.71 GiB, the now-unreachable objects, prunable from 2026-11-17 02:21 because archiving freshened their pack), `.git/objects` 11.10 GiB until that prune | ~7 GiB pinned by task refs | `git_object_maintenance` after delivery commits (below) |
 
 **Problem.** Four producers grew without an owner. Module-level test scratch
@@ -844,7 +841,7 @@ versioned. And Git object maintenance only ran when an operator ran it.
 
 **Decision.** Each lifecycle follows an event, never a timer:
 - Test scratch is named after its owner PID
-  (`tests/support/process_scratch.py`); creating one removes this user's
+  (the owning crate's test suite); creating one removes this user's
   directories of the same prefix whose owner has exited, and a normal exit
   removes its own. A live PID, possibly reused, only defers removal.
 - A local checkout's first Cargo target is a copy-on-write clone of the most
@@ -853,18 +850,18 @@ versioned. And Git object maintenance only ran when an operator ran it.
   copy. Measured: clone 0.22 s and 7 MiB of new blocks; the first debug build
   of tofu-db compiled 4 crates instead of 192, 58 s instead of 91 s (host load
   6-18). The test harness's engine preparation
-  (`tests/support/tofudb_binary.ensure_engine_binary`, alternating
+  (the owning crate's test suite, alternating
   cold/seeded/cold/seeded on 2026-11-16, host load 54-184) took 285 s and
   318 s cold, 145 s and 146 s seeded; the cold arms ended at load 178 and
   184, much of it their own 192 parallel crate builds. Worker start is
   unchanged: none of these commits touches the start path, and the three
-  task-start specifications in `tests/storage/test_task_spares.py` (spare
+  task-start specifications in the owning crate's test suite (spare
   claim, no admission, branch input) summed 8.1/9.4/7.1 s without these
   commits and 6.2/5.7/6.8 s with them (alternating rounds, same local disk). Each checkout keeps its own target, so concurrent builds never share
   a Cargo lock, and the target goes with its checkout. No reflink support, or
   every sibling building, leaves an empty target as before.
 - `.gitignore` ignores `target/` and `target-*/` anywhere and `/.venv-*`.
-  `scripts/git_task_ref_archive.py` removes the task refs of tasks with no
+  `scripts/` removes the task refs of tasks with no
   registered worktree and no live integration row: refs the branch contains
   are deleted, the rest first go into one verified bundle (CACHEDIR.TAG-tagged
   build directories reset to the merge base). Delivered tasks' refs keep
@@ -947,7 +944,7 @@ Problem (2026-11-27): a rehearsal inherited the installer's
 that shared directory; a unique task marker in a cached wheel object confirmed
 the write. Reproduced with a local wheel under an isolated synthetic inherited
 cache; the failing specification is
-`tests/storage/test_task_command_cache_isolation.py`. The fix is the task-cache
+the owning crate's test suite. The fix is the task-cache
 default above, not deletion or permission changes on existing caches.
 
 **Background commands own their scratch until exit (2026-11-27).** A
@@ -961,7 +958,7 @@ is never treated as evidence that the child exited. Sibling background commands
 of one task share the same task scratch, so one finishing does not make it
 reclaimable. Once the last process actually exits, the next delivery pass or
 explicit `retire_discarded_checkout` call removes the checkout and scratch.
-Specifications: `tests/storage/test_task_command_background_lifecycle.py`.
+Specifications: the owning crate's test suite.
 
 Alternatives rejected for the short path: a `TMPDIR` only for browser launches
 (every other socket user, e.g. Python multiprocessing, still fails); a shorter
@@ -1048,7 +1045,7 @@ shared lock on its cache for the whole life of every `uv run` process, and
 long-lived `uv run` processes, so a prune of their cache waits as long as Tofu
 runs.
 
-Decision: `lib/tools/tool_cache_retention.py` owns the retention of the tool
+Decision: `packages/tofu-tools/` owns the retention of the tool
 cache. After a `run_command` command that ran uv, uvx or pip finishes
 (`invokes_package_installer`; restricted principals keep their per-checkout
 cache, which retires with the checkout; a managed task checkout writes only
@@ -1069,7 +1066,7 @@ installs. Installed uv tools, managed Pythons and npm data are never touched.
 Measured: with a prune after each of four repeated installs of a changed local
 wheel, the commands' cache stayed at or below its size after the first install;
 without it, every install left its archive behind
-(`tests/tools/test_tool_cache_retention.py`). No setting, threshold or timer
+(the owning crate's test suite). No setting, threshold or timer
 was added.
 
 Alternatives rejected: one shared uv cache pruned when its lock is free (with
@@ -1088,7 +1085,7 @@ runs are driven from several places: Tofu Workers, the benchmark matrix
 (being moved to the sandbox), relays and schedulers. Nothing can tell from a
 directory alone whether a run is finished.
 
-Decision: `scripts/eval_runs_retention.py` is the owner. Dry run by default;
+Decision: `scripts/` is the owner. Dry run by default;
 `--apply` reclaims. What is reclaimable is fixed by the contract that creates
 it: `rootless_vm.host_paths.child_storage_environment(owner_root)` gives each
 run or session `<owner_root>/.runtime/{tmp,cache,state,data,home,config}` and
@@ -1126,7 +1123,7 @@ files; the reclaimable scratch is the only tree that must be walked).
 Problem: every task-startup prefetch re-tokenized the whole metadata corpus
 for its BM25 shortlist (47 ms of CPU for 1,952 memories, about 89% of it
 tokenization), CPU that queues behind every busy thread under GIL pressure.
-Decision: `lib/memory/prefetch/_shortlist.py` retains exactly one
+Decision: `packages/tofu-memory/` retains exactly one
 `TokenCorpusIndex` (per-document term counts over a shared vocabulary), keyed
 by the exact source-ordered document texts. An unchanged corpus is never
 re-tokenized; any renamed, re-described, re-tagged, added, removed or reordered
@@ -1141,12 +1138,12 @@ prove a same-size edit inside a coarse filesystem timestamp tick (the
 frontmatter LRU needs its settle window for that reason), while the document
 text is exact by construction; postings lists retained 5.2 MiB and rebuilt in
 78 ms; several slots or a sized LRU would need a capacity knob. Specs:
-`tests/memory/test_memory_prefetch_corpus_index.py`.
+the owning crate's test suite.
 
 ## Resident memory listing retention
 
 The startup prefetch corpus comes from per-directory resident snapshots
-(`lib/memory/storage/_resident_listing.py`; decision and freshness contract in
+(`packages/tofu-memory/`; decision and freshness contract in
 [DEFENSIVE_PATTERNS.md](DEFENSIVE_PATTERNS.md), "Startup reads a resident
 memory listing"). Retention follows the durable corpus, not time or traffic:
 one snapshot per store directory this process has listed, replaced in place
@@ -1374,7 +1371,7 @@ Measurement: the real TCP model/tool/model test records two requests over one ke
 
 Each stream owns one bounded protocol map, usage accumulator and existing SSE / Chat owners. Block count and conservative byte charges are explicit composition inputs; protocol index/name ceilings derive from the retained authority. Event encoded size is checked before field copies with a counting writer. Initial block/replay identities, reverse-name metadata and input/text growth are charged; usage replacement conservatively remains charged over the response lifetime. This is serialized-payload admission plus bounded metadata, not exact allocator RSS. Detached snapshots become caller-owned output. No worker, timer, queue, cache or persistent state is introduced. Native host/HTTP enablement remains separate from this stream parser.
 
-Measurement: `benchmarks/anthropic_stream_measure.py` and the release example compare both actual translators on 10,000 one-character server-tool JSON input fragments, including event JSON parse and final verified replay snapshot. Two seven-sample runs measured Python medians 118.586 / 160.673 ms and native 7.991 / 8.001 ms. Conservative native protocol charge was 40,495 bytes; this is not RSS. Raw samples and source/binary hashes accompany each local result. Python reparses growing input on each delta; native parses at closure/snapshot. These isolated kernel observations exclude SSE framing, transport, model time, application queues and billing; they are not whole-application speedup evidence.
+Measurement: `benchmarks/` and the release example compare both actual translators on 10,000 one-character server-tool JSON input fragments, including event JSON parse and final verified replay snapshot. Two seven-sample runs measured Python medians 118.586 / 160.673 ms and native 7.991 / 8.001 ms. Conservative native protocol charge was 40,495 bytes; this is not RSS. Raw samples and source/binary hashes accompany each local result. Python reparses growing input on each delta; native parses at closure/snapshot. These isolated kernel observations exclude SSE framing, transport, model time, application queues and billing; they are not whole-application speedup evidence.
 
 ## Native tool model-round metadata
 
@@ -1546,7 +1543,7 @@ The native runtime HTTP composition accepts explicit capacity-derived pool budge
 
 Users submit work and expect correct results quickly. An independent fixed resource limit can reject useful work even when the machine has room: a route pool counts candidate handles, whereas execution pools count running tasks. Increasing every constant hides leaks and can instead exhaust memory.
 
-The resource catalog in `contracts/resource_policy_v1.json` owns launch defaults and live resource declarations; derive their inventory from the contract rather than a copied count. Its generated stdlib projection (`scripts/gen_resource_policy.py`) supplies `runtime_guards.py`; the cached launch probe sizes only `retention` settings (see "Hardware never limits work"). Explicit operator settings retain their documented domain meaning. Demand execution owners interpret legacy worker/slot values as idle-reuse or accounting hints, so an override cannot restore a removed admission quota. No tuning control is added to the user task flow. Explicit financial authorization and genuine provider/daemon constraints stay with their respective authorities.
+The resource catalog in `contracts/resource_policy_v1.json` owns launch defaults and live resource declarations; derive their inventory from the contract rather than a copied count. Its generated stdlib projection (`scripts/`) supplies `runtime_guards.py`; the cached launch probe sizes only `retention` settings (see "Hardware never limits work"). Explicit operator settings retain their documented domain meaning. Demand execution owners interpret legacy worker/slot values as idle-reuse or accounting hints, so an override cannot restore a removed admission quota. No tuning control is added to the user task flow. Explicit financial authorization and genuine provider/daemon constraints stay with their respective authorities.
 
 One serving-loop controller adjusts local budgets using measured demand, never memory pressure. [Scan/heartbeat isolation](DEFENSIVE_PATTERNS.md#background-fan-out-before-demand-submission) protects the serving loop. Root acceptance is demand-driven; native owners retain usage, fairness and teardown; there is no second execution registry or lease counter. Storage selection, provider credentials/quotas, model choice, task quality, context, cost limits, and durable user state remain under their existing authorities.
 
@@ -1638,7 +1635,7 @@ Alternatives rejected: increasing the queue only postpones rejection; waiting fo
 
 Measurement on this host with a synthetic parked-I/O barrier: 64 tasks all entered within 12.536 ms with an idle reuse target of one, zero queued jobs at the barrier and a 796 KiB increase in process peak RSS. All 64 completed and resident worker threads drained to one. This measures thread scheduling and cleanup only; real provider payloads and OS thread-start limits still matter.
 
-`benchmarks/conversation_concurrency.py` measures production executor and durable Turn operations on a disposable native authority, with a barrier provider to prove simultaneous running tasks, bounded output, SIGKILL/reopen, RSS and latency. It does not spend tokens or measure real-provider quotas. Use `--conversations 1000 --restart-while-running --rounds 4 --chunk-bytes 8192` on the target volume; `--recover-interrupted` instead checks application boot settlement of every interrupted attempt. Reports include the exact binary hash and filesystem, and retain failed authorities for diagnosis. Verify with `tests/resource_control/test_thousand_conversations.py` and the native run; capacity is conditional on the measured workload and current machine pressure.
+`benchmarks/` measures production executor and durable Turn operations on a disposable native authority, with a barrier provider to prove simultaneous running tasks, bounded output, SIGKILL/reopen, RSS and latency. It does not spend tokens or measure real-provider quotas. Use `--conversations 1000 --restart-while-running --rounds 4 --chunk-bytes 8192` on the target volume; `--recover-interrupted` instead checks application boot settlement of every interrupted attempt. Reports include the exact binary hash and filesystem, and retain failed authorities for diagnosis. Verify with the owning crate's test suite and the native run; capacity is conditional on the measured workload and current machine pressure.
 
 Native readiness distinguishes a stuck authority holder from sustained useful contention. Successful foreground mutex acquisitions advance one authority-local counter; the watchdog observes it without taking the mutex. Progress resets the contention window even when every sampled `try_lock` is busy. A held mutex with no progress still trips the existing ten-second threshold, and poisoning never clears on progress. A process-global counter was rejected because work in another authority could mask a real wedge. Raising the threshold would only delay recovery. Published-view reads (lock-free replicas and cached query answers) never advance the counter: on 2026-11-02 a 1,585 s `log_aggregate.flush` hold kept `system.health` ready while the published view answered the application's reads, so no liveness probe failed until the hold ended. Counting served reads as a separate liveness signal was rejected: they prove readers are served, not that the writer can make progress. Thousand-task verification must sample readiness as well as completion: correct readback alone does not prove the supervisor will keep a busy, healthy daemon alive.
 
@@ -1646,7 +1643,7 @@ Native readiness distinguishes a stuck authority holder from sustained useful co
 
 Storage warmup reads one metadata catalog page with no messages or settings. A generic conversation listing with a caller-side limit was rejected because it can still hydrate large documents and hit the response-frame bound.
 
-Run `python3 scripts/gen_resource_policy.py --check` and `pytest -q tests/resource_control` first, then the neighboring executor, server-loop, dispatch, Swarm, storage and deployment contracts. Tests cover real queued-work growth, in-flight shrink, failed/stale plans, retry/backoff, exact release, cancellation, lazy imports, native authority limits and sampler shutdown. Pool shrink must never lend a returned excess session while older borrowers still exceed the new budget. Racing dispatch transfers a singleton reservation before ordinary dispatch and releases cancelled/unsubmitted slots.
+Run `python3 scripts/ --check` and `the test suite -q tests/` first, then the neighboring executor, server-loop, dispatch, Swarm, storage and deployment contracts. Tests cover real queued-work growth, in-flight shrink, failed/stale plans, retry/backoff, exact release, cancellation, lazy imports, native authority limits and sampler shutdown. Pool shrink must never lend a returned excess session while older borrowers still exceed the new budget. Racing dispatch transfers a singleton reservation before ordinary dispatch and releases cancelled/unsubmitted slots.
 
 A local synthetic measurement (12 independent 40 ms waiting jobs, one initial worker, sufficient headroom, feedback samples advanced for the experiment) completed in 0.4821 s at fixed capacity and 0.2417 s after automatic growth to two workers. This measures queue parallelism, not provider latency. With six synthetic idle owners, 1,000 feedback ticks averaged 0.149 ms/tick under tracemalloc; retained traced allocation after collection was 1,664 bytes (peak 212,848 bytes). Startup/idle creates no resource-controller thread.
 
@@ -1666,7 +1663,7 @@ On the 60-CPU / roughly 210 GiB DolphinFS host, byte-bounded merge admission pas
 
 ## Conversation presentation working set
 
-The Surface's keyed commit publishes its bounded mounted-Turn identities. Task-time demand and rendered-state notification reuse them, removing the subtree MutationObserver and two whole-transcript selector scans per graph commit. One viewport latch replaces the retained four-listener latch and its extra animation frame; keyboard geometry shares the scoped window-height owner. Synthetic executable measurements: 100 artifact updates plus one graph update produce one additional commit; 100 conditional-follow nudges produce zero extra commits; 30 keyboard resize signals use one pending frame. Native cancellation failure is injected to verify that retired callbacks stay inert. No polling timer, persistent cache or history truncation is introduced. These are work counts, not claims about network latency. Pins: the controller/Surface/viewport unit tests and `tests/visual/test_visual_conversation_scroll_history.py`.
+The Surface's keyed commit publishes its bounded mounted-Turn identities. Task-time demand and rendered-state notification reuse them, removing the subtree MutationObserver and two whole-transcript selector scans per graph commit. One viewport latch replaces the retained four-listener latch and its extra animation frame; keyboard geometry shares the scoped window-height owner. Synthetic executable measurements: 100 artifact updates plus one graph update produce one additional commit; 100 conditional-follow nudges produce zero extra commits; 30 keyboard resize signals use one pending frame. Native cancellation failure is injected to verify that retired callbacks stay inert. No polling timer, persistent cache or history truncation is introduced. These are work counts, not claims about network latency. Pins: the controller/Surface/viewport unit tests and the owning crate's test suite.
 
 The browser's initial block window follows the actual chat viewport height; the policy and expansion semantics live in [RENDER_CONTRACT.md](RENDER_CONTRACT.md). Collapsed round bodies are constructed on disclosure. This bounds reconstructible DOM work without changing durable history, TurnStore authority, or worker concurrency. Before the change, sampled six heavy conversations constructed 13,066–32,709 chat nodes and blocked the main thread for 519–864 ms on selection. Keep browser navigation measurements alongside verification when changing this working set; cold snapshot time and rendering time must be reported separately. After viewport sizing and lazy round rendering, the same six conversations mounted 1,338–2,550 nodes and their longest render tasks were 105–170 ms. Two repeated selections reached content in 129–135 ms with zero snapshot requests (previously 553–837 ms). Cold selections still took 1.1–1.8 s including the large snapshot read and transfer; host load makes these measurements a moving target.
 
@@ -1691,7 +1688,7 @@ Decision: decide exactness from the input bytes and parse once. Measured on CPyt
 
 Alternatives rejected: keeping the float heuristic, which stays on stdlib or parses twice for every projection; admitting floats unchecked, which silently rounds exact large integers and long mantissas; walking the decoded tree for suspicious floats, which runs at Python speed (2.5–4.8 ms per 1–2 MiB page here, slower than the scan on container-heavy pages); regex digit scans (6–15 ns/byte against about 1.4 ns/byte for translate + find on this host); and a compiled scan inside the CRC accelerator, which would remove most of the remaining scan cost but adds compiler and verification machinery.
 
-Measurements: the figures are 15 interleaved samples on a shared, loaded host, before → after, median decoder time. Two live-captured snapshots took 12.28 → 6.78 ms (2.02 MiB) and 3.85 → 2.15 ms (0.68 MiB). Turn-history pages (1.30 and 1.40 MiB) took 16.37 → 6.57 ms and 6.93 → 4.88 ms. The conversation catalog (48 KiB) took 0.79 → 0.20 ms, and a 29.7 MiB storage-shaped synthetic page took 270.8 → 156.9 ms. Pure orjson takes 3.80 ms on the 2.02 MiB snapshot and 112.1 ms on the 29.7 MiB page, so the scan costs about 1.4 ns/byte. The captured payloads are HTTP browser projections, used as stand-ins for storage payloads of the same composition. These are decoder times only; native query time and HTTP rendering are separate. The differential, randomized, mutation and hypothesis specs in `tests/tofudb/test_tofudb_v2_client.py` compare values, float bits, key order and exception types with stdlib, and kill scan mutants that drop the range, context or long-run checks. Rerun them after any orjson upgrade: a new value-changing divergence must fail them, not ship.
+Measurements: the figures are 15 interleaved samples on a shared, loaded host, before → after, median decoder time. Two live-captured snapshots took 12.28 → 6.78 ms (2.02 MiB) and 3.85 → 2.15 ms (0.68 MiB). Turn-history pages (1.30 and 1.40 MiB) took 16.37 → 6.57 ms and 6.93 → 4.88 ms. The conversation catalog (48 KiB) took 0.79 → 0.20 ms, and a 29.7 MiB storage-shaped synthetic page took 270.8 → 156.9 ms. Pure orjson takes 3.80 ms on the 2.02 MiB snapshot and 112.1 ms on the 29.7 MiB page, so the scan costs about 1.4 ns/byte. The captured payloads are HTTP browser projections, used as stand-ins for storage payloads of the same composition. These are decoder times only; native query time and HTTP rendering are separate. The differential, randomized, mutation and hypothesis specs in the owning crate's test suite compare values, float bits, key order and exception types with stdlib, and kill scan mutants that drop the range, context or long-run checks. Rerun them after any orjson upgrade: a new value-changing divergence must fail them, not ship.
 
 ### Storage response frame receive
 
@@ -1731,7 +1728,7 @@ previous poll and store-refresh paths each leave one timer after settlement;
 the current owner leaves zero. A 41-address fixture proves the first payload
 is evicted and the remaining forty-entry FIFO policy is unchanged. These are
 resource-lifetime and retention measurements, not RSS, frame-time or whole-app
-throughput claims. Specifications: `tests/frontend/test_inspector_read_lifecycle.py`.
+throughput claims. Specifications: the owning crate's test suite.
 
 Browser feed navigation retains only the current wire's entries, ordinal
 projection and mounted divider index. `inspector-navigation.ts` uses the
@@ -1745,7 +1742,7 @@ For three Turns, a feed refresh reads canonical Turn order once instead of
 six times. Closing with pending navigation/highlight work leaves zero timers
 and the retired scroller schedules none. These count resource operations;
 they do not measure frame time, browser heap or overall application speed.
-Specs: `tests/frontend/test_inspector_navigation.py`.
+Specs: the owning crate's test suite.
 
 Trace presentation retains no new cache, timer or durable state. Its pure
 projection allocates one row per represented depth, rather than per possible
@@ -1777,7 +1774,7 @@ A separate removed-node control proves that collection runs. The previous
 renderer retains the panel in both cases; the native owner releases it before
 the request settles, then ignores the late response. This measures reachability
 of those specific DOM nodes, not browser heap, RSS, transport duration or total
-application memory. Specs: `tests/frontend/test_inspector_inline_browser.py`.
+application memory. Specs: the owning crate's test suite.
 
 The native flat-feed presenter retains one wire-view reference and a presentation
 token, with no additional DOM cache, timer, observer or transport. Read coalescing
@@ -1788,7 +1785,7 @@ clear obsolete `_rawMessages`/`_rawTools` copy roots. The synthetic one-message 
 one-tool fixture retained previous evidence in those fields before extraction;
 the native loading notice clears both while the new read remains unfinished.
 This checks those particular DOM-owned references, not browser heap or RSS.
-Specs: `tests/frontend/test_inspector_feed_owner.py`.
+Specs: the owning crate's test suite.
 
 ### Browser message reconciliation
 
@@ -1838,12 +1835,12 @@ Problem: full JavaScript must bound host queues, guest CPU/memory and cleanup wi
 
 `TOFU_PROGRAM_HEAP_MAX_MIB` uses the launch probe: personal heap grows with capacity/128 and headroom/64, with a 16..1,024 MiB envelope; unknown probes use 32 MiB. Distributed default is 256 MiB; explicit overrides use the same finite envelope. Linear memory is independently bounded to twice the heap plus 16 MiB. Apart from the compiled reactor below, there is no persistent instance, continuation, temporary file or child work owned by this adapter after completion, observation, cancellation or failure.
 
-**Compiled reactor reuse.** Problem: every process paid single-threaded Cranelift compilation (1,500–1,594 ms) before its first program; in a real-app probe the first program after a start finished its turn 2.4 s later than a warm one. Decision: `lib/tools/javascript/compiled_module.py` keeps one owner-only derived file, `data/javascript-engine/quickjs-<first 16 hex digits of the reactor SHA-256>.cwasm` (a SHA-256 of the payload, then Wasmtime's serialized module; 2,939,864 bytes for the pinned reactor on Wasmtime 49). A miss compiles exactly as before, writes atomically and removes files for other reactor builds, so retention stays at one file. Loading requires a regular file owned by this user without group/other write permission and a matching digest; Wasmtime itself rejects artifacts from another version, target or fuel/epoch configuration. Unreadable, foreign or corrupted files are misses; an unwritable data root only loses reuse. Fresh-process measurement (Python 3.12/Wasmtime 49): engine preparation 1,500–1,594 ms on a miss versus 13–21 ms on a hit, including a 2.9 MiB read from the FUSE data root. Alternatives rejected: parallel compilation (216 ms) still repeats per process and retains a compiler pool; Wasmtime's built-in cache adds a background worker, its own size settings and a home-directory location that may be unwritable; a packaged precompiled artifact breaks on CPU-feature differences; compiling at startup taxes every start. Verify `test_javascript_compiled_module.py`.
+**Compiled reactor reuse.** Problem: every process paid single-threaded Cranelift compilation (1,500–1,594 ms) before its first program; in a real-app probe the first program after a start finished its turn 2.4 s later than a warm one. Decision: `packages/tofu-tools/` keeps one owner-only derived file, `data/javascript-engine/quickjs-<first 16 hex digits of the reactor SHA-256>.cwasm` (a SHA-256 of the payload, then Wasmtime's serialized module; 2,939,864 bytes for the pinned reactor on Wasmtime 49). A miss compiles exactly as before, writes atomically and removes files for other reactor builds, so retention stays at one file. Loading requires a regular file owned by this user without group/other write permission and a matching digest; Wasmtime itself rejects artifacts from another version, target or fuel/epoch configuration. Unreadable, foreign or corrupted files are misses; an unwritable data root only loses reuse. Fresh-process measurement (Python 3.12/Wasmtime 49): engine preparation 1,500–1,594 ms on a miss versus 13–21 ms on a hit, including a 2.9 MiB read from the FUSE data root. Alternatives rejected: parallel compilation (216 ms) still repeats per process and retains a compiler pool; Wasmtime's built-in cache adds a background worker, its own size settings and a home-directory location that may be unwritable; a packaged precompiled artifact breaks on CPU-feature differences; compiling at startup taxes every start. Verify `test_javascript_compiled_module.py`.
 
 A fresh-process local measurement on Python 3.12/Wasmtime 49 processed 240 and 2,400 synthetic rows (84,784 and 852,635 input bytes): warm medians over five runs were 12.94 and 25.23 ms; the first run including compilation took 1,099.8 ms. Guest linear memory was 1,572,864 and 3,342,336 bytes. Process RSS was 19.4 MB before import, 34.1 MB after import, 85.3/87.9 MB after both workloads and 87.9 MB after collection; thread count stayed one. RSS includes compilation, native dependencies and allocator retention, and is distinct from guest memory. These adapter measurements exclude tools, models and gateway overhead. After removing fixed return rejection, a 1,200,000-byte UTF-8 return with a 64 MiB guest heap took 27.76 ms median over three warm runs and used 4 MiB WASM linear memory; this excludes model, tool and artifact delivery overhead. A 100,641-character string projected through `Object.keys` reproduced the old fuel failure at 23,592,960 linear-memory bytes, well below its heap limit. With the elapsed deadline it completed 100,641 keys (794,683 output bytes), consuming 3,828,887,994 instructions and 32,112,640 linear-memory bytes. Five warm local runs had a 734.9-ms median adapter latency; the last run recorded 647.8-ms active guest time. Thread count returned to one after every run. This measures local adapter work, not model latency, and claims no instruction or memory reduction. Failure diagnostics reuse the existing at-most-16 canonical child receipts and the program's 1 MiB input-delivery bound; they add no resident cache or worker. Only failure parses complete inline JSON to summarize its root and first item, with at most eight 64-character keys and no field values. A 1,000-row, 749,519-byte local input produced a 204-byte diagnostic: median 3.90 ms over 20 warm runs with Python allocation tracing, maximum traced allocation 1,002,312 bytes. This measures diagnostics after imports, excluding models, tool execution and the engine; parsed objects leave scope immediately. Alternatives: a resident VM pool adds task-state lifetimes; default parallel compilation retains an unnecessary compiler thread pool; an unmetered engine misses long-running built-ins. Verification: `test_javascript_program.py`, `test_javascript_resources.py`, resource catalog and existing gateway tests.
 
 
-Program result reuse adds one task-turn index, allocated only after an eligible post-hook capture. Application and storage-free entries both use the original `CanonicalReceipt` runtime descriptor with the same launch-probed `TOFU_TOOL_RESULT_CACHE_CAPACITY` (16..1,024; defaults scale with capacity). Small JSON arrays/objects use the same index and exact bindings; full delivery adds no model bytes. At capacity 16, 32 small manifest captures retain 16 entries / 672 source bytes / 21424 charged bytes. Terminal release clears the index; this is retained-source accounting, not RSS. Their charged bytes are bounded to capacity times 64 KiB (1..64 MiB), with each source at most 1 MiB; oldest entries leave the working set first. The charge includes canonical manifest size, frozen name/argument binding bytes, and 1 KiB per entry for metadata; it is a conservative capacity charge rather than an RSS measurement. Terminal callbacks release the index and native descriptors; a new Flow turn clears them. There is no new idle pool, persistent VM, raw model-preview cache or durable user-state deletion. A focused measurement with capacity 16 and twelve 150,004-byte canonical inputs retains six entries / 900,024 source bytes (plus charged descriptor metadata) under its 1,048,576-byte bound; terminal release leaves no index. This is a retained-text measurement, not RSS; no new persistence writes or storage reads are added. The public SDK integration performs one ordinary source call followed by one program reuse and delivers only `{"total":45}` to the model for that program. It proves execution behavior, not spontaneous adoption, saved model tokens or latency. Explicit `tools.keep` computed JSON uses this same bank, byte bound and terminal release, with no new resident pool. A sorted catalog-name SHA-256 fence adds 64 charged bytes per computed entry; all source coverage remains unknown. Sixteen keep attempts per program are separate from source calls and reads. A capacity-16 mixed measurement of twelve 150,000-character payloads plus one original `[9]` input retains six computed values and one original input: 900,155 source bytes, 909,397 charged bytes under 1,048,576. Python tracemalloc peak is 2,034,237 bytes, not RSS; terminal release removes the bank. The real SDK contract executes observation, model selection and a second fresh VM with one source call total and zero additional source reads. It mocks only model transport, so it establishes behavior rather than spontaneous adoption or cost. Partial result delivery reuses that existing bank and adds only host-validated snapshot metadata, with no new worker, persistent cache, source read or write. A fixed 64-item preview with a 102,703-byte input and synthetic `input_` selector adds 202 UTF-8 bytes / 46 cl100k tokens including the derived read expression; Validated JSON kind adds 19 bytes / 5 tokens to the same encoded metadata; these are local encoding costs, not provider usage or savings. Complete views add zero bytes. The stable code-action schema and context guide expose operations and composition policy without repeating a full manual. Validation, VM bounds and authority stay fixed; local token counts must be distinguished from actual provider usage and paired quality. Round aggregate budgeting counts the metadata and recomputes exact visible bytes; original coverage and bank capacity/lifecycle remain authoritative. JSON classification decodes at most 1 MiB once at admission, retaining only a kind, never a second tree. A 101,641-byte row array peaks at 112,686 traced Python bytes; a 1,000,001-byte scalar array peaks at 4,169,516 bytes (not RSS). Directory/projection never reread bodies. Failed execution snapshots actual counters before Store closure, without extending VM life. The private input directory uses the same index, owner and turn lifecycle. Bindings are bounded by the existing 32 KiB name/argument binding limit, held as immutable UTF-8 bytes, and excluded from JSON task metadata. Queries return at most 16 bindings and execute at most 16 times per program; inspection does not load result bodies. A synthetic 32-capture / capacity-16 measurement with 30,000-character argument values retains 16 entries, 48 source bytes and 480,608 binding bytes; the charged set is 500,784 bytes under 1,048,576. One directory page encodes to 482,233 bytes. Python tracemalloc peak is 2,627,177 bytes across capture and query; this is not RSS. No storage reads, writes, resident workers or durable state are introduced. Verify with `tests/tools/test_program_result_reuse.py` and its real SDK execution contract. Each capture has a versioned 38-byte runtime reference charged to the same bound. The composer reads at most four metadata records without decoding argument bytes, emits at most 256 content tokens / 4,096 bytes, and adds no resident cache or source-body read. Initial global-budget admission is atomic. A 100-sample synthetic measurement at capacities 16/1,024 emitted 199..208 tokens / 622..624 bytes; median generation was 0.60..2.89 ms with tracemalloc enabled. Peak Python allocation was 19,565 bytes including four reference expressions; 30,000-character arguments remain outside context. This is not RSS. Context history uses existing task token/compaction lifecycle bounds; snapshot changes do not alter the static schema or guidance.
+Program result reuse adds one task-turn index, allocated only after an eligible post-hook capture. Application and storage-free entries both use the original `CanonicalReceipt` runtime descriptor with the same launch-probed `TOFU_TOOL_RESULT_CACHE_CAPACITY` (16..1,024; defaults scale with capacity). Small JSON arrays/objects use the same index and exact bindings; full delivery adds no model bytes. At capacity 16, 32 small manifest captures retain 16 entries / 672 source bytes / 21424 charged bytes. Terminal release clears the index; this is retained-source accounting, not RSS. Their charged bytes are bounded to capacity times 64 KiB (1..64 MiB), with each source at most 1 MiB; oldest entries leave the working set first. The charge includes canonical manifest size, frozen name/argument binding bytes, and 1 KiB per entry for metadata; it is a conservative capacity charge rather than an RSS measurement. Terminal callbacks release the index and native descriptors; a new Flow turn clears them. There is no new idle pool, persistent VM, raw model-preview cache or durable user-state deletion. A focused measurement with capacity 16 and twelve 150,004-byte canonical inputs retains six entries / 900,024 source bytes (plus charged descriptor metadata) under its 1,048,576-byte bound; terminal release leaves no index. This is a retained-text measurement, not RSS; no new persistence writes or storage reads are added. The public SDK integration performs one ordinary source call followed by one program reuse and delivers only `{"total":45}` to the model for that program. It proves execution behavior, not spontaneous adoption, saved model tokens or latency. Explicit `tools.keep` computed JSON uses this same bank, byte bound and terminal release, with no new resident pool. A sorted catalog-name SHA-256 fence adds 64 charged bytes per computed entry; all source coverage remains unknown. Sixteen keep attempts per program are separate from source calls and reads. A capacity-16 mixed measurement of twelve 150,000-character payloads plus one original `[9]` input retains six computed values and one original input: 900,155 source bytes, 909,397 charged bytes under 1,048,576. Python tracemalloc peak is 2,034,237 bytes, not RSS; terminal release removes the bank. The real SDK contract executes observation, model selection and a second fresh VM with one source call total and zero additional source reads. It mocks only model transport, so it establishes behavior rather than spontaneous adoption or cost. Partial result delivery reuses that existing bank and adds only host-validated snapshot metadata, with no new worker, persistent cache, source read or write. A fixed 64-item preview with a 102,703-byte input and synthetic `input_` selector adds 202 UTF-8 bytes / 46 cl100k tokens including the derived read expression; Validated JSON kind adds 19 bytes / 5 tokens to the same encoded metadata; these are local encoding costs, not provider usage or savings. Complete views add zero bytes. The stable code-action schema and context guide expose operations and composition policy without repeating a full manual. Validation, VM bounds and authority stay fixed; local token counts must be distinguished from actual provider usage and paired quality. Round aggregate budgeting counts the metadata and recomputes exact visible bytes; original coverage and bank capacity/lifecycle remain authoritative. JSON classification decodes at most 1 MiB once at admission, retaining only a kind, never a second tree. A 101,641-byte row array peaks at 112,686 traced Python bytes; a 1,000,001-byte scalar array peaks at 4,169,516 bytes (not RSS). Directory/projection never reread bodies. Failed execution snapshots actual counters before Store closure, without extending VM life. The private input directory uses the same index, owner and turn lifecycle. Bindings are bounded by the existing 32 KiB name/argument binding limit, held as immutable UTF-8 bytes, and excluded from JSON task metadata. Queries return at most 16 bindings and execute at most 16 times per program; inspection does not load result bodies. A synthetic 32-capture / capacity-16 measurement with 30,000-character argument values retains 16 entries, 48 source bytes and 480,608 binding bytes; the charged set is 500,784 bytes under 1,048,576. One directory page encodes to 482,233 bytes. Python tracemalloc peak is 2,627,177 bytes across capture and query; this is not RSS. No storage reads, writes, resident workers or durable state are introduced. Verify with the owning crate's test suite and its real SDK execution contract. Each capture has a versioned 38-byte runtime reference charged to the same bound. The composer reads at most four metadata records without decoding argument bytes, emits at most 256 content tokens / 4,096 bytes, and adds no resident cache or source-body read. Initial global-budget admission is atomic. A 100-sample synthetic measurement at capacities 16/1,024 emitted 199..208 tokens / 622..624 bytes; median generation was 0.60..2.89 ms with tracemalloc enabled. Peak Python allocation was 19,565 bytes including four reference expressions; 30,000-character arguments remain outside context. This is not RSS. Context history uses existing task token/compaction lifecycle bounds; snapshot changes do not alter the static schema or guidance.
 
 ## Application DOM resources
 
@@ -1851,7 +1848,7 @@ Problem: completed scope timeouts retained cleanup records, while boot DOM work 
 
 Measurement: 10,000 timeout/frame cycles deliver 20,000 callbacks and retain zero task records afterward. A 100-event typing/scroll burst schedules two frames and reads composer scrollHeight twice; 100 unchanged observer notifications add no repaint. A 100-event resize/orientation burst retains one frame and two timers, then zero after disposal. These are deterministic resource/DOM-read counts, not RSS or latency claims. Edited text and conversation identity fence paste results; modal-owned off-target drops prevent tab navigation without attaching files to chat. Browser contracts exercise actual autosizing, stable reading scroll, viewport resizing, shortcuts and positive/stale paste responses at 390 and 1180 pixels.
 
-Alternatives rejected: retaining per-timeout cleanup closures grows with tab age; unbounded retries add redundant work; painting every response can overwrite a newer draft. Seven explicit owners improve source context and cleanup behavior; measured gzip-9 main JavaScript grows 402,955 → 404,665 bytes and the complete module graph grows 1,460,032 → 1,461,734 bytes; download reduction is not claimed and no delivery budget is raised. Verification: `tests/application_interactions.test.cjs`, `tests/visual/test_visual_application_interactions.py`, native lifecycle/sync browser contracts and the frontend gate.
+Alternatives rejected: retaining per-timeout cleanup closures grows with tab age; unbounded retries add redundant work; painting every response can overwrite a newer draft. Seven explicit owners improve source context and cleanup behavior; measured gzip-9 main JavaScript grows 402,955 → 404,665 bytes and the complete module graph grows 1,460,032 → 1,461,734 bytes; download reduction is not claimed and no delivery budget is raised. Verification: `tests/application_interactions.test.cjs`, the owning crate's test suite, native lifecycle/sync browser contracts and the frontend gate.
 
 ## Composer model picker
 
@@ -1875,7 +1872,7 @@ Bounds: a hung native start fails at its learned budget, at most the ceiling. On
 
 Measurement on this host with the learned budget, metadata only (no renewal, no credential read) against the same network home in a fresh process: the 4- and 8-second attempts timed out at 4.02 and 8.02 seconds; the 16-second attempt succeeded in 9.60 seconds (shell, spawn and initialize 9.58 seconds) and learned 19.17 seconds; the next cold start after clear succeeded first time in 9.35 seconds and relearned 18.62 seconds. No app-server child remained after clear. Synthetic comparison with a 1.05-second startup and a 1-second default: the previous fixed budget timed out on 3 of 3 attempts, while the learned budget recovered on the second and stayed healthy. End-to-end task preparation and renewal against the real home were not measured. Synthetic specs (scaled budgets, never the real login) measured each rule. With a never-answering start and a 30-second budget, clear returned in 0.023 seconds during a discovery flight and 0.028 seconds during a renewal flight; the previous blocking clear took 30.00 seconds. A read whose discovery queued 2 seconds behind the flight lock ended in 3.5 seconds at its 3.3-second flight; chained flights took 5.0 seconds. In a 1.0-second, fast, 1.0-second start sequence the third start took 1.076 seconds within a 1.607-second budget, while halving left 9 ms (1.175 seconds observed against a 1.184-second budget). At a 0.6-second ceiling, three recoveries and three renewal reads each re-paid 0.60 seconds before the window; with it they took under 0.5 seconds in total and started no child.
 
-Alternatives rejected: raising the fixed constant lengthens every warm exchange and every hung start yet still fails on slower storage; moving `CODEX_HOME` to local disk breaks host migration, where an explicit home is the operator's authoritative source; persisting learned budgets would carry stale host and mount timing across migration, while relearning costs at most ceil(log2(t / 4 s)) failures per process; one global budget would let a slow launcher delay failure detection for unrelated launchers. A timed lock in clear would skip the wipe or abandon a child its flight still owns, and a new public `cancelled` issue would cross the compaction and frontend vocabulary. Separate discovery and renewal budgets doubled read latency, and a deadline fixed at the read's entry would discard a budget learned mid-read. Halving on a fast start leaves no headroom, and keeping the maximum never adapts. Lengthening only the discovery failure cache leaves explicit recovery and renewal re-paying the ceiling, and refusing indefinitely would never notice storage that became fast. Tests: `tests/oauth/test_codex_native_startup_budget.py`.
+Alternatives rejected: raising the fixed constant lengthens every warm exchange and every hung start yet still fails on slower storage; moving `CODEX_HOME` to local disk breaks host migration, where an explicit home is the operator's authoritative source; persisting learned budgets would carry stale host and mount timing across migration, while relearning costs at most ceil(log2(t / 4 s)) failures per process; one global budget would let a slow launcher delay failure detection for unrelated launchers. A timed lock in clear would skip the wipe or abandon a child its flight still owns, and a new public `cancelled` issue would cross the compaction and frontend vocabulary. Separate discovery and renewal budgets doubled read latency, and a deadline fixed at the read's entry would discard a budget learned mid-read. Halving on a fast start leaves no headroom, and keeping the maximum never adapts. Lengthening only the discovery failure cache leaves explicit recovery and renewal re-paying the ceiling, and refusing indefinitely would never notice storage that became fast. Tests: the owning crate's test suite.
 
 ## Stage counter contention experiment
 
@@ -1957,9 +1954,9 @@ Measurements on this host: 512 unacknowledged 32 KiB frames held 16,790,418 seri
 
 ## Desktop device resources
 
-Problem: fixed worker clamps underused larger devices, while lifetime replay retention grew indefinitely. Decision: `lib/desktop_agent/_runtime.py` preserves demand-driven local admission and the existing private output spool. Each poll advertises the fixed `command_batch` delivery credit; CPU count and memory never size delivery or execution (the earlier CPU- and memory-derived delivery credits and replay-ID sizing are retired under "Hardware never limits work"). The retired worker override cannot reject issued commands. Resident output memory, the only probe-derived value, uses 1/128 of capacity/headroom (1 MiB lean fallback), split 7/8 results and 1/8 streams; larger output spools to private temporary files. Frames and HTTP prefixes stay bounded independently of pending disk output. Actual storage errors remain visible. Spool ACK deletes files promptly; shutdown joins owned work before reclaiming spools. One poll Session closes at run exit. Finite-deadline replay entries retire only after completion, expiry and acknowledgement, using a monotonic server-clock watermark and expiry heap; legacy records stay pinned until joined shutdown. Alternatives rejected: deleting IDs without command expiry permits repeated side effects; a larger whole HTTP body can exceed request-size limits and block ACK forever; abandoning workers before spool cleanup loses owned output lifecycle.
+Problem: fixed worker clamps underused larger devices, while lifetime replay retention grew indefinitely. Decision: `packages/tofu-node/` preserves demand-driven local admission and the existing private output spool. Each poll advertises the fixed `command_batch` delivery credit; CPU count and memory never size delivery or execution (the earlier CPU- and memory-derived delivery credits and replay-ID sizing are retired under "Hardware never limits work"). The retired worker override cannot reject issued commands. Resident output memory, the only probe-derived value, uses 1/128 of capacity/headroom (1 MiB lean fallback), split 7/8 results and 1/8 streams; larger output spools to private temporary files. Frames and HTTP prefixes stay bounded independently of pending disk output. Actual storage errors remain visible. Spool ACK deletes files promptly; shutdown joins owned work before reclaiming spools. One poll Session closes at run exit. Finite-deadline replay entries retire only after completion, expiry and acknowledgement, using a monotonic server-clock watermark and expiry heap; legacy records stay pinned until joined shutdown. Alternatives rejected: deleting IDs without command expiry permits repeated side effects; a larger whole HTTP body can exceed request-size limits and block ACK forever; abandoning workers before spool cleanup loses owned output lifecycle.
 
-Reproduce the offline admission/reclamation measurement with `python benchmarks/desktop_runtime.py --commands 100000`. The 1s synthetic pickup TTL and 0.01s clock tick retain at most 101 IDs and finish with 100, exceeding the old 65,536 lifetime ceiling without restart. Three timing samples completed 100,000 transitions in 0.308–0.310s (median 323,753/s); a separate tracemalloc run reports residency; this is a kernel measurement, not actual tool throughput, process RSS, provider performance or multi-client certification. A loopback HTTP regression verifies two polls reuse one TCP connection.
+Reproduce the offline admission/reclamation measurement with `python benchmarks/ --commands 100000`. The 1s synthetic pickup TTL and 0.01s clock tick retain at most 101 IDs and finish with 100, exceeding the old 65,536 lifetime ceiling without restart. Three timing samples completed 100,000 transitions in 0.308–0.310s (median 323,753/s); a separate tracemalloc run reports residency; this is a kernel measurement, not actual tool throughput, process RSS, provider performance or multi-client certification. A loopback HTTP regression verifies two polls reuse one TCP connection.
 
 ## Browser request and lease ownership
 
@@ -2114,11 +2111,11 @@ Problem: local Push connection registration rejected process/owner counts at 64/
 
 ## Latest-value push frames
 
-Problem: an incremental translation pushed the whole cumulative partial of its block on every provider chunk. Each value deep-copied its frame on the translation thread, submitted an encode job to the Push frame pool shared by every conversation, spooled the text to a file range, and was read back and sent, even when a newer value of the same block was already queued for that socket. Translation threads waited on that pool's lock per chunk, encoding grew quadratically with a block's length, and a socket that fell behind received every stale partial before the final one. Decision: a publisher may name a latest-value key for a value that contains every earlier value of that key (`push_event(..., latest_value_key=...)`; incremental previews use the block id). The hub takes no deep copy and submits no work for such a value at publication. Each socket keeps one queued position per `(channel, taskId)` stream for the newest value of a key it has not dequeued: a newer value replaces it in place, any other frame of the stream fences the position, and a dequeued value is final. The value is encoded on a demand worker when the first socket sends it, once for every socket sending it, without a file range because it is consumed at once. A socket that keeps up still receives every value; frame-only clients and publication listeners (webhooks) receive every value; receivers replace per block, so skipped intermediates leave the same preview and the final translation is always delivered last. No count, byte, interval or debounce limit is introduced and no other frame is dropped. Alternatives rejected: a send interval or debounce (a tuning knob that delays the final value and still encodes values no socket needs); coalescing in the translation worker (it cannot know what a socket has sent, and asynchronous publication would need its own thread); encoding eagerly and discarding stale queued frames at send time (keeps the per-chunk copy, pool submission, encoding and spool write); superseding across other frames of the stream (a newer preview could overtake its task's `done`/`error` frame). Measurement, synthetic fixture with the real Hub, frame store and serving loop draining four owner sockets under four CPU-bound threads, four translations of 200 cumulative chunks each, and eight commit writers loading the same sockets, three alternating fresh-process runs: per-chunk publication p50 13–18 ms → 0.03–0.04 ms; frame-pool submissions 4,618–4,786 → 1,966–2,108; partial frames sent 800 → 7–8 and socket bytes 724–740 KB → 200–215 KB; translations finished in 10.1–11.6 s → 6.0–6.4 s; the final partial reached its socket 64–115 s → 0.2–29 s after publication, and was identical in every run. One pre-change run stalled in the pool convoy the production dump showed (translation 326 s, publication p50 1.3 s, max 51 s). These are component observations on a shared host, not production latency or browser paint time. Specs: `tests/agent_core/test_push_latest_value.py`, `tests/translate/test_translation_preview_frames.py` and `frontend/src/conversation/application/translation-activity.test.ts`.
+Problem: an incremental translation pushed the whole cumulative partial of its block on every provider chunk. Each value deep-copied its frame on the translation thread, submitted an encode job to the Push frame pool shared by every conversation, spooled the text to a file range, and was read back and sent, even when a newer value of the same block was already queued for that socket. Translation threads waited on that pool's lock per chunk, encoding grew quadratically with a block's length, and a socket that fell behind received every stale partial before the final one. Decision: a publisher may name a latest-value key for a value that contains every earlier value of that key (`push_event(..., latest_value_key=...)`; incremental previews use the block id). The hub takes no deep copy and submits no work for such a value at publication. Each socket keeps one queued position per `(channel, taskId)` stream for the newest value of a key it has not dequeued: a newer value replaces it in place, any other frame of the stream fences the position, and a dequeued value is final. The value is encoded on a demand worker when the first socket sends it, once for every socket sending it, without a file range because it is consumed at once. A socket that keeps up still receives every value; frame-only clients and publication listeners (webhooks) receive every value; receivers replace per block, so skipped intermediates leave the same preview and the final translation is always delivered last. No count, byte, interval or debounce limit is introduced and no other frame is dropped. Alternatives rejected: a send interval or debounce (a tuning knob that delays the final value and still encodes values no socket needs); coalescing in the translation worker (it cannot know what a socket has sent, and asynchronous publication would need its own thread); encoding eagerly and discarding stale queued frames at send time (keeps the per-chunk copy, pool submission, encoding and spool write); superseding across other frames of the stream (a newer preview could overtake its task's `done`/`error` frame). Measurement, synthetic fixture with the real Hub, frame store and serving loop draining four owner sockets under four CPU-bound threads, four translations of 200 cumulative chunks each, and eight commit writers loading the same sockets, three alternating fresh-process runs: per-chunk publication p50 13–18 ms → 0.03–0.04 ms; frame-pool submissions 4,618–4,786 → 1,966–2,108; partial frames sent 800 → 7–8 and socket bytes 724–740 KB → 200–215 KB; translations finished in 10.1–11.6 s → 6.0–6.4 s; the final partial reached its socket 64–115 s → 0.2–29 s after publication, and was identical in every run. One pre-change run stalled in the pool convoy the production dump showed (translation 326 s, publication p50 1.3 s, max 51 s). These are component observations on a shared host, not production latency or browser paint time. Specs: the owning crate's test suite and `frontend/src/conversation/application/translation-activity.test.ts`.
 
 ## JSON frame worker reuse
 
-Problem: the Push, direct-relay and webhook `JsonFrameStore` executors took their idle reuse target from `TOFU_AGENT_WORKERS`, the agent-task concurrency (1,200 on an operator-overridden throughput host), so short encode/read/HTTP jobs kept every carrier of their peak burst resident (291 Push frame threads observed). Decision: `resolve_push_budget` and `resolve_webhook_budget` size frame worker reuse from `TOFU_SYNC_WORKERS`, the fixed idle-reuse hint for short blocking jobs that also sizes the default executor ("Hardware never limits work"); overrides clamp at that pool's 512. Every accepted job still starts immediately; the value bounds only idle residency, and surplus carriers retire as soon as a burst drains. Alternatives rejected: agent concurrency (unrelated to the work class); a dedicated frame-worker knob (a second setting for the same job class). Measurement, 300 concurrent transport jobs through one store on this host: 300 carriers stay resident at reuse 1,200 versus 126 at the value then probed on this host (the fixed hint is now 16), VmRSS after the burst is 22,916 versus 22,252 KiB, and a post-burst frame read still completes in 0.15–0.2 ms. Idle carriers no longer cost per-event wake-ups (see targeted carrier wake-ups in [modules/task_engine.md](modules/task_engine.md)), so this bounds thread residency, not latency. `tests/agent_core/test_push_resource_policy.py` and `tests/webhook_policy/test_webhook_resource_policy.py` pin the source.
+Problem: the Push, direct-relay and webhook `JsonFrameStore` executors took their idle reuse target from `TOFU_AGENT_WORKERS`, the agent-task concurrency (1,200 on an operator-overridden throughput host), so short encode/read/HTTP jobs kept every carrier of their peak burst resident (291 Push frame threads observed). Decision: `resolve_push_budget` and `resolve_webhook_budget` size frame worker reuse from `TOFU_SYNC_WORKERS`, the fixed idle-reuse hint for short blocking jobs that also sizes the default executor ("Hardware never limits work"); overrides clamp at that pool's 512. Every accepted job still starts immediately; the value bounds only idle residency, and surplus carriers retire as soon as a burst drains. Alternatives rejected: agent concurrency (unrelated to the work class); a dedicated frame-worker knob (a second setting for the same job class). Measurement, 300 concurrent transport jobs through one store on this host: 300 carriers stay resident at reuse 1,200 versus 126 at the value then probed on this host (the fixed hint is now 16), VmRSS after the burst is 22,916 versus 22,252 KiB, and a post-burst frame read still completes in 0.15–0.2 ms. Idle carriers no longer cost per-event wake-ups (see targeted carrier wake-ups in [modules/task_engine.md](modules/task_engine.md)), so this bounds thread residency, not latency. the owning crate's test suite and the owning crate's test suite pin the source.
 
 ## Webhook subscription demand
 
@@ -2126,11 +2123,11 @@ Problem: registration rejected global and owner subscription counts, while the l
 
 ## Webhook event and retry residency
 
-Problem: count/byte admission dropped immediate/retry work, individual large frames were refused, and five actual transient failures discarded a delivery. Decision: ordered immediate and delayed references retain accepted work without count/byte/frame/attempt admission. Shared JSON encoding/file residency now lives in the standard-library `tofu_workers/json_frames.py`; Push binds its launch hints through its adapter, and Webhook uses its own launch-derived file/worker reuse hints. Each publication encodes once off the publisher thread; matching subscriptions and retries pin one immutable anonymous-file range. Only the active HTTP attempt materializes its body, preserving timestamp/HMAC bytes, owner-marker removal, URL revalidation, redirect denial and permanent-status classification. Transient retries share the coordinator's delayed heap with backoff derived from actual failures; exponent calculation saturates without allocating ever-growing integers. Deleted/disabled subscriptions withdraw work. Actual invalid-input, encoding/storage and outbound transport failures remain observable; temporary residency introduces no new durable delivery authority. Shutdown withdraws the publication listener and observes both the sender and exact encoding join carrier through one deadline. A timeout retains physical ownership and reports unfinished close; completion requires both to exit. Alternatives: larger quotas still discard valid work; resident payload mirrors multiply heap; one Timer thread per retry retains idle physical workers; moving file code into each transport creates two lifecycle implementations. The coordinator now delegates blocking HTTP work to the joined demand owner through the injected transport port described below. A controlled 129-event/33-subscription fixture retains 4,257 references to 135,269,051 file bytes, with 1,634,461 resident and 14,000,747 peak traced Python allocation after 0.6139 s preparation. Source bodies were created during tracing; peak includes active encoding. Queue withdrawal and physical close leave 0 files. Tests retain 4,257 retries, progress beyond five attempts, deliver a signed 9 MiB Unicode body, and reject premature shutdown completion while an encoder is blocked. These measurements are transport residency, not total RSS or network throughput.
+Problem: count/byte admission dropped immediate/retry work, individual large frames were refused, and five actual transient failures discarded a delivery. Decision: ordered immediate and delayed references retain accepted work without count/byte/frame/attempt admission. Shared JSON encoding/file residency now lives in the standard-library `packages/tofu-execution-host/`; Push binds its launch hints through its adapter, and Webhook uses its own launch-derived file/worker reuse hints. Each publication encodes once off the publisher thread; matching subscriptions and retries pin one immutable anonymous-file range. Only the active HTTP attempt materializes its body, preserving timestamp/HMAC bytes, owner-marker removal, URL revalidation, redirect denial and permanent-status classification. Transient retries share the coordinator's delayed heap with backoff derived from actual failures; exponent calculation saturates without allocating ever-growing integers. Deleted/disabled subscriptions withdraw work. Actual invalid-input, encoding/storage and outbound transport failures remain observable; temporary residency introduces no new durable delivery authority. Shutdown withdraws the publication listener and observes both the sender and exact encoding join carrier through one deadline. A timeout retains physical ownership and reports unfinished close; completion requires both to exit. Alternatives: larger quotas still discard valid work; resident payload mirrors multiply heap; one Timer thread per retry retains idle physical workers; moving file code into each transport creates two lifecycle implementations. The coordinator now delegates blocking HTTP work to the joined demand owner through the injected transport port described below. A controlled 129-event/33-subscription fixture retains 4,257 references to 135,269,051 file bytes, with 1,634,461 resident and 14,000,747 peak traced Python allocation after 0.6139 s preparation. Source bodies were created during tracing; peak includes active encoding. Queue withdrawal and physical close leave 0 files. Tests retain 4,257 retries, progress beyond five attempts, deliver a signed 9 MiB Unicode body, and reject premature shutdown completion while an encoder is blocked. These measurements are transport residency, not total RSS or network throughput.
 
 ## Independent webhook HTTP delivery
 
-Problem: the single delivery daemon blocked every subscription behind one slow HTTP request, despite accepting the references. Decision: a lightweight coordinator owns FIFO lanes keyed by explicit owner/subscription identity and retry timing; the existing demand worker owner runs independent HTTP effects. No process active-count/queue quota exists. Only one unresolved head per logical subscription preserves event order; another owner/subscription progresses immediately. Each head retains actual retry state until success, permanent failure or revocation, replacing the redundant evicting failure cache. Physical entry rechecks live owner identity and deletion/disable before network work. Shutdown signals the coordinator and joins the same owned HTTP/encoding workers; a short observation timeout retains physical ownership instead of reporting completion. Startup publishes its worker/listener only after activation succeeds; partial physical start is signaled and joined without sending HTTP prematurely. The real startup path also fixes previously missing global declarations. Alternatives: a fixed send pool still blocks independent endpoints; unbounded parallel posts within one subscription reorder events; one waiting Timer per retry retains idle threads. The synthetic 32-blocked-request fixture completes the healthy 33rd call in 0.00022 s before any blocked request releases, then joins to zero workers. This is controlled scheduling latency, not network throughput. Tests cover owner-scoped lane identity, ordered retries beyond the former five attempts, live revocation, listener activation/withdrawal and physical close. Owner: `lib/webhook_delivery/coordinator.py`; route/storage/HTTP/auth ports remain in `routes/api_v1/webhooks.py`, while `tofu_workers/json_frames.py` owns physical encoding/read/associated transport work under one close boundary.
+Problem: the single delivery daemon blocked every subscription behind one slow HTTP request, despite accepting the references. Decision: a lightweight coordinator owns FIFO lanes keyed by explicit owner/subscription identity and retry timing; the existing demand worker owner runs independent HTTP effects. No process active-count/queue quota exists. Only one unresolved head per logical subscription preserves event order; another owner/subscription progresses immediately. Each head retains actual retry state until success, permanent failure or revocation, replacing the redundant evicting failure cache. Physical entry rechecks live owner identity and deletion/disable before network work. Shutdown signals the coordinator and joins the same owned HTTP/encoding workers; a short observation timeout retains physical ownership instead of reporting completion. Startup publishes its worker/listener only after activation succeeds; partial physical start is signaled and joined without sending HTTP prematurely. The real startup path also fixes previously missing global declarations. Alternatives: a fixed send pool still blocks independent endpoints; unbounded parallel posts within one subscription reorder events; one waiting Timer per retry retains idle threads. The synthetic 32-blocked-request fixture completes the healthy 33rd call in 0.00022 s before any blocked request releases, then joins to zero workers. This is controlled scheduling latency, not network throughput. Tests cover owner-scoped lane identity, ordered retries beyond the former five attempts, live revocation, listener activation/withdrawal and physical close. Owner: lib/webhook_delivery/coordinator.py; route/storage/HTTP/auth ports remain in `packages/tofu-front-rs/host/src/routes/`, while `packages/tofu-execution-host/` owns physical encoding/read/associated transport work under one close boundary.
 
 ## Account-usage refresh demand
 
@@ -2305,7 +2302,7 @@ Problem: native tool_calls bounded both one response and the entire task, termin
 
 ## Native issued resource profile compilation
 
-Problem: prepared native execution required callers to repeat byte boundaries for history, HTTP payloads and tool feedback, leaving production composition without an automatic resource adapter. Decision: native_resources consumes the existing issued launch_policy frame_maximum and NativeProcessClient Budget. Context/request/feedback defaults use the minimum launch/configuration/frame bound; stream/output/tool-frame defaults use the launch/frame minimum. The response tool-count bound defaults to the output-byte bound rather than a small fixed fan-out quota. Explicit positive overrides remain; rounds, relative expiry and total tools default to absent limits. Native prepared entry accepts the issued resource_policy and compiles before gateway/route acquisition. HTTP timeouts, terminal retry, model counting and recovery retain their explicit owners. Production application composition uses `lib/tasks_pkg/native_production_profile.py`; `compose_native_application` pairs an explicit archive pin, current application version, issued launch policy and frozen ROOT/Flow options for the existing app lifespan, with lazy release admission and no storage selection: the existing HTTP compiler, launch/configuration/frame byte minimum for model input, and canonical depth 128 with a 2 MiB scoped counting stack. This stack is a per-count virtual reservation and joins before returning; it adds no idle worker or concurrency quota. `compile_native_transport_budget` is shared with SDK setup and uses the release contract binary bound. Problem: copied 4 KiB/5-second test policies rejected ordinary production work. Decision: model and terminal ACK budgets explicitly default to null, preserving task Stop/deadline, callback joins and persistence-owner failure; missing or malformed values refuse. The terminal allows one retry only after an explicit retry ACK for the same frozen candidate. Alternatives rejected: another probe duplicates capacity ownership; larger hardcoded timeouts still race real storage; unbounded retries can conceal persistent commit failure. `test_native_production_profile.py`, real stdio/account tests and the full production crash/readback gate verify this composition; whole-system performance/default admission remains separate. Source-bound verification records delayed callbacks, selected-storage routes, crash recovery and joined shutdown. Alternatives: probing per task repeats launch work; task RSS reserve is an admission estimate, not a payload ceiling; inventing timeouts or fee policy would change another authority. No cache, queue, worker, store or reservation is added; the result is one call-local mapping, with nested policy values borrowed until existing configuration binding. Real three-protocol prepared-entry tests exercise missing byte fields through the existing host's explicit smaller bounds. This establishes composition, not end-to-end performance or default production selection.
+Problem: prepared native execution required callers to repeat byte boundaries for history, HTTP payloads and tool feedback, leaving production composition without an automatic resource adapter. Decision: native_resources consumes the existing issued launch_policy frame_maximum and NativeProcessClient Budget. Context/request/feedback defaults use the minimum launch/configuration/frame bound; stream/output/tool-frame defaults use the launch/frame minimum. The response tool-count bound defaults to the output-byte bound rather than a small fixed fan-out quota. Explicit positive overrides remain; rounds, relative expiry and total tools default to absent limits. Native prepared entry accepts the issued resource_policy and compiles before gateway/route acquisition. HTTP timeouts, terminal retry, model counting and recovery retain their explicit owners. Production application composition uses `packages/tofu-tasks-core/`; `compose_native_application` pairs an explicit archive pin, current application version, issued launch policy and frozen ROOT/Flow options for the existing app lifespan, with lazy release admission and no storage selection: the existing HTTP compiler, launch/configuration/frame byte minimum for model input, and canonical depth 128 with a 2 MiB scoped counting stack. This stack is a per-count virtual reservation and joins before returning; it adds no idle worker or concurrency quota. `compile_native_transport_budget` is shared with SDK setup and uses the release contract binary bound. Problem: copied 4 KiB/5-second test policies rejected ordinary production work. Decision: model and terminal ACK budgets explicitly default to null, preserving task Stop/deadline, callback joins and persistence-owner failure; missing or malformed values refuse. The terminal allows one retry only after an explicit retry ACK for the same frozen candidate. Alternatives rejected: another probe duplicates capacity ownership; larger hardcoded timeouts still race real storage; unbounded retries can conceal persistent commit failure. `test_native_production_profile.py`, real stdio/account tests and the full production crash/readback gate verify this composition; whole-system performance/default admission remains separate. Source-bound verification records delayed callbacks, selected-storage routes, crash recovery and joined shutdown. Alternatives: probing per task repeats launch work; task RSS reserve is an admission estimate, not a payload ceiling; inventing timeouts or fee policy would change another authority. No cache, queue, worker, store or reservation is added; the result is one call-local mapping, with nested policy values borrowed until existing configuration binding. Real three-protocol prepared-entry tests exercise missing byte fields through the existing host's explicit smaller bounds. This establishes composition, not end-to-end performance or default production selection.
 
 Approval requests now carry required nullable remaining_ms: null means the existing task has no expiry. Rust derives it from the same session snapshot; the host uses asyncio.timeout(None), retains joined cancellation and grants only the existing declared receipt authority. Missing/zero/negative/boolean values refuse before policy dispatch. Finite deadlines still deny late grants. The real write-tool cohort exposed the previous unconditional deadline demand; nullable transport fixes it without adding an expiry or changing tool policy.
 
@@ -2375,7 +2372,7 @@ Alternatives: scraping arbitrary feedback invents source classification; copying
 
 ## Sources footer cites only pages the turn opened
 
-**Problem.** `_maybe_append_sources_footer` (`lib/tasks_pkg/orchestrator/_finalize.py`) regex-scanned the turn's search/fetch corpus and listed its first five URLs whenever the answer cited none. That corpus holds every engine hit of every `web_search` listing (the listing itself labels them unverified candidates) and every link inside opened page bodies, while `fetch_url` results served by the streaming prefetch did not enter it (the executor cached them with `is_search=False`). Footers were therefore inverted. On 2026-10-26 a finance spot-check received all five of its `fetch_url` results through the prefetch, and its footer listed five search hits led by Microsoft Learn and Office-support pages instead. A turn that opened one platform.claude.com page also listed four links from that page's body. man7 COLOPHON links appeared as sources, and a swarm report about a no-channel 503 carried four IMDb title pages. Two engineering queries reproduced the same day opened their listings with "Candidate for follow-up" lines, the first URLs the regex took, naming nytimes.com and an AI-art spam site.
+**Problem.** `_maybe_append_sources_footer` (`packages/tofu-tasks-core/`) regex-scanned the turn's search/fetch corpus and listed its first five URLs whenever the answer cited none. That corpus holds every engine hit of every `web_search` listing (the listing itself labels them unverified candidates) and every link inside opened page bodies, while `fetch_url` results served by the streaming prefetch did not enter it (the executor cached them with `is_search=False`). Footers were therefore inverted. On 2026-10-26 a finance spot-check received all five of its `fetch_url` results through the prefetch, and its footer listed five search hits led by Microsoft Learn and Office-support pages instead. A turn that opened one platform.claude.com page also listed four links from that page's body. man7 COLOPHON links appeared as sources, and a swarm report about a no-channel 503 carried four IMDb title pages. Two engineering queries reproduced the same day opened their listings with "Candidate for follow-up" lines, the first URLs the regex took, naming nytimes.com and an AI-art spam site.
 
 **Decision.** The footer reads only the turn's settled page-reading rounds in `task['toolRounds']`:
 
@@ -2394,7 +2391,7 @@ The cited-answer, empty/aborted, first-open order and five-link rules are unchan
 - Footers for search-only turns built from engine-excerpted hits. The engine fetches its top candidates for every query regardless of relevance (17 of the 20 reproduced hits carried page excerpts), so the footer would list arbitrary candidates.
 - A separate task-level list filled by handlers. It needs resets at every per-turn boundary, plus a second recording point for prefetch hits that `toolRounds` already settles.
 
-Specs: `tests/tasks_pkg/test_sources_footer.py` covers the unit rules and real `run_task` turns (search-only, handler-fetched and streaming-prefetched). The native and browser sides are covered by `tests/tasks_pkg/test_native_prepared.py`, `tests/storage/test_native_task_terminal.py::test_native_source_footer_is_committed_with_final_display_text` and `tests/browser/test_browser_read_payload.py::TestReadPageUrlReceipt`.
+Specs: the owning crate's test suite covers the unit rules and real `run_task` turns (search-only, handler-fetched and streaming-prefetched). The native and browser sides are covered by the owning crate's test suite, `tests/::test_native_source_footer_is_committed_with_final_display_text` and `tests/::TestReadPageUrlReceipt`.
 
 
 ## Native transition preserves the issued task route
@@ -2610,7 +2607,7 @@ Problem: entry/frontier ceilings, a 30-level depth cutoff and a 600-second build
 
 `TOFU_TREE_INDEX_MAX_ENTRIES` is now an idle retention target. The newest usable index survives even above it; older indexes checkpoint write-fresh rows before LRU removal. Borrowed index objects remain owned by their query callers. Disk reload validates exact column/path counts and lengths rather than applying an admission quota. Live rg/fd/Python search no longer has the private depth cutoff; existing result presentation and explicit transport/time policies remain. Alternatives considered: raising thresholds repeats the same valid-source failure; one Future per directory creates a thread storm. The complete frontier uses descriptors while directory Futures remain windowed.
 
-Verification: `tests/project_mod/test_tree_index.py` creates 10,201 real files above a 10,000 retention target, builds/reloads the full index, changes it and checkpoints the complete revision on eviction. A 42-level real directory is queryable through both the index and cold live grep/Python find. `test_tree_index_scan_pressure.py` retains the 4,096-directory window/lifecycle measurement and verifies complete traversal past the legacy deadline and target. These tests do not prove constant frontier or retained-index RAM.
+Verification: the owning crate's test suite creates 10,201 real files above a 10,000 retention target, builds/reloads the full index, changes it and checkpoints the complete revision on eviction. A 42-level real directory is queryable through both the index and cold live grep/Python find. `test_tree_index_scan_pressure.py` retains the 4,096-directory window/lifecycle measurement and verifies complete traversal past the legacy deadline and target. These tests do not prove constant frontier or retained-index RAM.
 
 Problem: the walk tests every entry against gitignore buckets that were each one `|`-joined regex of up to several hundred alternatives, and every unanchored `(?:^|/)` alternative is retried at each `/`. A live GIL profile attributed about 11% of all server GIL samples to this matching. Decision: `_GiBucket` answers wildcard-free unanchored globs with a component-set lookup, `*suffix`/`prefix*` globs with component `endswith`/`startswith`, and wildcard-free anchored globs with a path/prefix lookup; the remaining anchored alternatives share one `match` regex and the remaining unanchored ones one `search` regex. A bucket containing a bracket class that Python parses differently from the glob translator, and any path containing a newline, keep the original combined regex. Measured on this checkout's recorded walk (12,627 checks): 585 → 40 ms of matching per scan (14.8x); a full walk took 1.35 → 0.69 s process CPU with an identical file list. Verdicts matched exactly over the recorded walk, 39,643 paths from three trees, and three fuzz seeds of 424 rule sets each (2.7 M checks per seed). Alternatives considered: a fully factored per-pattern matcher was no faster and more complex; keeping the combined regex keeps the measured cost. Rebuild cadence is unchanged. `test_gitignore_buckets_answer_exactly_like_their_combined_regex` pins verdict parity, including the malformed-class fallback.
 
@@ -2618,13 +2615,13 @@ Problem: the walk tests every entry against gitignore buckets that were each one
 
 Problem: eagerly submitting every indexed search chunk to the demand executor created a thread/process per chunk; concurrent timeout cleanup then scanned the whole host's `/proc` before reaping those children. Decision: the existing measured search profile defines an internal submission window; exact withheld counts use their existing two-chunk window. Every candidate remains eligible, results retain input order, and explicit `TOFU_GREP_INDEX_JOBS` overrides are honoured without the former eight-job clamp. Early completion cancels and joins prefetched searches. Cleanup reads only owned processes' per-thread child lists, closes pipes and reaps the direct child even after an output callback raises. Alternatives rejected: limiting the shared executor blocks independent user tasks; dropping chunks silently loses evidence; detached cleanup accumulates processes after the result has returned.
 
-Measurement: 1,024 synthetic 2 ms chunks retained all results at windows 2/8/16, with peak active chunks 2/8/16, elapsed 1.148/0.296/0.172 seconds and zero remaining search workers after each return. This measures scheduling, not storage throughput. Specs: `test_grep_withheld_recovery.py` and `test_grep_process_retirement.py` under `tests/project_mod/` cover complete counts, cancellation, failed worker creation, scoped child discovery, and direct-child/descriptor retirement.
+Measurement: 1,024 synthetic 2 ms chunks retained all results at windows 2/8/16, with peak active chunks 2/8/16, elapsed 1.148/0.296/0.172 seconds and zero remaining search workers after each return. This measures scheduling, not storage throughput. Specs: `test_grep_withheld_recovery.py` and `test_grep_process_retirement.py` under the owning crate's test suite cover complete counts, cancellation, failed worker creation, scoped child discovery, and direct-child/descriptor retirement.
 
 ## Command stdin sensor discovery
 
 Problem: every interactive `run_command` keeps one stdin sensor that looks every 0.2 s for a descendant blocked in `read(0)` on the command's stdin pipe. Its descendant discovery read `/proc/<pid>/stat` of every process on the host, so each tick grew with the host's process count and every running command repeated the scan; a live server profile (2026-11-01, 240 s) attributed 154 GIL and 751 active samples to it. Decision: the sensor discovers descendants through `process_group.descendant_pids`, the owner search cleanup and activity supervision already use, which reads only the command's own per-thread child lists (`/proc/<pid>/task/<tid>/children`). A kernel that publishes no child lists (no `CONFIG_PROC_CHILDREN`, detected once per process on the calling thread's own task) falls back to one parent-link pass over `/proc`; previously such a kernel made `descendant_pids` return an empty subtree, so this also corrects search cleanup and activity supervision there. Detection semantics are unchanged: grandchildren and children forked by any thread are found, a member that exits mid-walk is skipped, and an orphan reparented out of the subtree is outside it for either method. Cadence and the one-sensor-per-command lifecycle are unchanged. Alternatives considered: one sensor thread serving every command in a single pass saves nothing once discovery is per subtree, because the subtrees are disjoint, and it would let one blocked procfs read (a `/proc/<pid>/syscall` read waits while its target holds the exec/ptrace credential lock) stall stdin detection for every other command; sharing one host scan per tick across commands still costs the whole host per tick; event-driven detection is unavailable because Linux reports no notification for a reader blocking on a pipe.
 
-Measurement on this 91-CPU host (130-215 visible processes): a `sh -> sh -> sleep` tree with stdin pipes and the production `StdinProbe`, 6 s windows, fresh processes alternating the pre-change tree and this one for two rounds. One tick touched 151 `/proc` paths across 144 processes before and 12 paths across the tree's 3 processes after. Sensor CPU per tick fell from 3.9-4.9 ms to 0.30-0.32 ms with one command and from 7.9-11.3 ms to 0.45-0.53 ms per command with eight; the eight sensors together fell from 303-421 to 19-23 ms of CPU per second. Beside four CPU-bound Python threads no full-scan tick completed within 6 s, because every procfs syscall is a GIL handoff, while subtree ticks completed in 0.95-1.3 s on average; in that saturated regime sensor CPU per second and the CPU-bound threads' throughput loss (2-8%) stayed within noise of each other. Specs: `tests/tasks_pkg/test_run_command_stdin_probe.py` (instrumented subtree-only reads with a full-scan control, discovery parity, a child exiting mid-scan, children of a non-main thread, parenthesized process names) and `tests/project_mod/test_grep_process_retirement.py`.
+Measurement on this 91-CPU host (130-215 visible processes): a `sh -> sh -> sleep` tree with stdin pipes and the production `StdinProbe`, 6 s windows, fresh processes alternating the pre-change tree and this one for two rounds. One tick touched 151 `/proc` paths across 144 processes before and 12 paths across the tree's 3 processes after. Sensor CPU per tick fell from 3.9-4.9 ms to 0.30-0.32 ms with one command and from 7.9-11.3 ms to 0.45-0.53 ms per command with eight; the eight sensors together fell from 303-421 to 19-23 ms of CPU per second. Beside four CPU-bound Python threads no full-scan tick completed within 6 s, because every procfs syscall is a GIL handoff, while subtree ticks completed in 0.95-1.3 s on average; in that saturated regime sensor CPU per second and the CPU-bound threads' throughput loss (2-8%) stayed within noise of each other. Specs: the owning crate's test suite (instrumented subtree-only reads with a full-scan control, discovery parity, a child exiting mid-scan, children of a non-main thread, parenthesized process names) and the owning crate's test suite.
 
 Problem (2026-11-02): a live profile of the deployed server (35be815b9, 300 s) still charged 238 GIL samples to `descendant_pids` (267 to the sensor threads). The host kernel (4.18) publishes child lists (`CONFIG_PROC_CHILDREN=y`, `/proc/self/task/<tid>/children` present), so the whole-`/proc` fallback never ran, and no other caller scans per tick: 231 of the 238 samples came through the sensor's `_collect_descendants` and the rest from activity supervision. They sat on the per-thread child-list read (164) and the per-member thread listing (63). `Path.read_text` issues eight syscalls for an empty child list (openat, two fstat, ioctl, two lseek, read, close; strace), each a GIL release, and builds pathlib and text-layer objects, while live command trees are thread-heavy (one Python test run held 35 processes with 901 threads). Decision: read each child list through one raw descriptor until EOF (openat, read, close for an empty list) and list thread directories with `os.listdir`; the subtree, the walk order and the error behavior are unchanged, and discovery stays proportional to the subtree's threads because the kernel lists children per thread. Alternatives considered: one parent-link pass shared by every sensor per tick costs about 4.5 ms of CPU on this host (about 250 visible processes) against 0.05 ms for a small subtree and 1.4 ms for a 201-thread one, so it wins only above roughly 600 subtree threads; choosing per tick between the two needs the host's process count, which a container cannot read without that scan (`/proc`'s link count is host-wide); a helper process per tick (`ps`) avoids the GIL handoffs but launches a process every 0.2 s and depends on an external binary.
 

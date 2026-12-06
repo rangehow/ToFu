@@ -132,7 +132,6 @@ that registry returns a typed refusal; it never fabricates a background id.
 
 ## Verification
 
-```sh
 make test-execution-host
 make test-engine
 make test-server
@@ -141,7 +140,6 @@ make test-contracts
 
 Focused case:
 
-```sh
 cargo test --locked --offline \
   --manifest-path packages/tofu-core-rs/Cargo.toml \
   --test engine_resident_serve <test_name>

@@ -13,7 +13,6 @@ provider model array, alias pool or separate BYO routing authority.
 
 ## Entity meanings
 
-```text
 Creator ── Model
               ↑
 Provider ── ProviderAccess ── Offering
@@ -211,7 +210,6 @@ existing scheduler owner; no second polling loop is added.
 
 ## Verification
 
-```sh
 cargo test --locked --offline --manifest-path packages/tofu-model-routing/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-oauth/Cargo.toml
 make test-contracts

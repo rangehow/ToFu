@@ -23,18 +23,18 @@ tooling. It is an evidence record, not a production-readiness claim.
 
 ## Removed non-code Python surfaces
 
-- `packages/tofu-harness-py/` — PyO3 Python SDK wheel with no remaining
+- packages/tofu-harness-py/ — PyO3 Python SDK wheel with no remaining
   consumer; its build instructions required the deleted Python tree.
 - `packages/tofu-xtask/` — the restored Rust/TypeScript contract generator.
   `make contracts` renders the API/event Rust artifacts, the endpoint index and
   the golden wire fixtures without any Python emit path.
-- `clients/python/` — the Python API client facade.
-- `scripts/release_harness_db.sh` — standalone harness release dry-run whose
+- clients/python/ — the Python API client facade.
+- `scripts/` — standalone harness release dry-run whose
   steps shell out to Python and build the PyO3 wheel.
-- Python-era `AGENTS.md` maps under `lib/`, `routes/`, `bootstrap_pkg/`,
-  `serverctl_pkg/`, `tofu_db/`, `tofu_workers/`, `tofu_agent/` and `scripts/`,
-  plus the retired `tofu_agent/setup_ui/` assets.
-- `packages/tofu-overleaf-mcp/` Python package; its two generated JSON schemas
+- Python-era `AGENTS.md` maps under `lib/`, `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-cli/`,
+  `packages/tofu-manager/`, `packages/tofu-db/`, `packages/tofu-execution-host/`, `packages/tofu-agent-runtime/` and `scripts/`,
+  plus the retired `packages/tofu-agent-runtime/` assets.
+- packages/tofu-overleaf-mcp/ Python package; its two generated JSON schemas
   moved to `contracts/generated/` and are embedded by `tofu-ops-tools`.
 
 ## Verification
@@ -65,7 +65,7 @@ The deleted Python tools that still blocked a lifecycle restart were ported:
 
 - `tofu ctl prepare-frontend` validates the Vite graph and authoring digest in
   Rust (`packages/tofu-cli/src/frontend_artifact.rs`) instead of
-  `scripts/verify_frontend_dist.py`.
+  `scripts/`.
 - `scripts/frontend_bundle_canary.mjs` speaks CDP directly, replacing the
   Python/Playwright canary. The frontend build no longer needs Python.
 - `scripts/note_presentation_registry.mjs` reads the presentation contract from
@@ -104,7 +104,7 @@ Verified live on 2026-12-04:
   manager and `connectionFile` under `data/`; no Python child is spawned.
 - A changed engine binary is probed natively: `tofu-db init` + `serve` on a
   disposable authority must publish `storage.ready` protocol 2 before drain,
-  replacing `scripts/check_tofudb_engine_drift.py`.
+  replacing `scripts/`.
 
 ## Known follow-ups
 

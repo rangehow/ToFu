@@ -1,0 +1,109 @@
+//! Existing owned OAuth account metadata commands use the durable routing revision.
+
+use super::{knowledge_batch_upload::json_response, *};
+
+const COMMANDS: &str = "/api/v4/oauth/accounts/commands";
+const ACCOUNTS: &str = "/api/v4/oauth/accounts?provider=codex";
+const FIRST: &str = "oa_11111111111111111111111111111111";
+const SECOND: &str = "oa_22222222222222222222222222222222";
+
+#[test]
+fn sqlite_oauth_account_metadata_commands() {
+    let root = scratch("sqlite-oauth-account-metadata");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
+    verify(root, connection, |operation, payload, id| {
+        sidecar.seed(operation, payload, id)
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_oauth_account_metadata_commands() {
+    let root = scratch("tofudb-oauth-account-metadata");
+    let authority = start_native_authority(&root, false);
+    let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+        "ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify(root, connection, |operation, payload, id| {
+        client
+            .command(operation, payload.as_object(), Some(id), None)
+            .unwrap()
+    });
+}
+
+fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> Value) {
+    let mut routing = paper_podcast_reads::routing(SocketAddr::from(([127, 0, 0, 1], 9)), false, 1);
+    let account = |provider: &str, id: &str, alias: &str, default: bool, subject: &str| {
+        let secret = format!("oauth_{}", &id[3..]);
+        assert_eq!(
+            seed(
+                "model_routing.secret.put",
+                json!({
+                    "owner_user_id":1,"tenant_id":"","secret_reference":secret,
+                    "ciphertext":"opaque-test-fixture","updated_at":1.0,
+                }),
+                &secret
+            )["secret_reference"],
+            secret
+        );
+        json!({
+            "provider":provider, "account_id":id, "subject_fingerprint":subject.repeat(64),
+            "method":"browser", "alias":alias, "expires_at":4_102_444_800u64,
+            "is_default":default, "secret_reference":secret, "credential_id":"",
+        })
+    };
+    routing["document"]["subscription_accounts"] = json!([
+        account("codex", FIRST, "Primary", true, "a"),
+        account(
+            "claude",
+            "oa_33333333333333333333333333333333",
+            "Keep",
+            true,
+            "c"
+        ),
+        account("codex", SECOND, "Secondary", false, "b"),
+    ]);
+    assert_eq!(
+        seed("model_routing.commit", routing, "oauth-metadata-fixture")["revision"],
+        1
+    );
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let read = |path| json_response(&get(server.address, path), 200)["data"].clone();
+    let command = |payload: Value| {
+        request_with_body(server.address, "POST", COMMANDS, None, &payload.to_string())
+    };
+    let initial = read(ACCOUNTS);
+    assert_eq!(initial["revision"], 1);
+    assert_eq!(initial["default_account_id"], FIRST);
+    let rename = command(
+        json!({"action":"rename", "provider":"codex", "account_id":SECOND,
+        "alias":"  Work  ", "expected_revision":1}),
+    );
+    let revision = read(ACCOUNTS)["revision"].clone();
+    let select = command(
+        json!({"action":"default", "provider":"codex", "account_id":SECOND,
+        "expected_revision":revision}),
+    );
+    assert!(
+        rename.starts_with("HTTP/1.1 200 ") && select.starts_with("HTTP/1.1 200 "),
+        "rename: {rename}\ndefault: {select}",
+    );
+    assert_eq!(json_response(&rename, 200)["data"]["revision"], 2);
+    assert_eq!(json_response(&select, 200)["data"]["revision"], 3);
+    let final_inventory = read(ACCOUNTS);
+    assert_eq!(final_inventory["default_account_id"], SECOND);
+    let rows = final_inventory["accounts"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["account_id"] == SECOND
+        && row["alias"] == "Work"
+        && row["is_default"] == true));
+    let claude = read("/api/v4/oauth/accounts?provider=claude");
+    assert_eq!(
+        claude["default_account_id"],
+        "oa_33333333333333333333333333333333"
+    );
+}

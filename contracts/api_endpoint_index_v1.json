@@ -7282,6 +7282,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/optimizer/evidence",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the retained evidence available to the Daily Optimizer",
+      "tags": [
+        "optimizer"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_evidence"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/optimizer/proposals",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -12988,6 +13006,24 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "summary": "Read historical trading replay status",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/benchmark",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Compare terminal historical replay with a retained index",
       "tags": [
         "trading"
       ],

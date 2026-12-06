@@ -1,4 +1,4 @@
-//! Restore one managed write using the owned Attempt and its durable project journal.
+//! Undo or redo one managed write using the owned Attempt and project journal.
 
 use std::io;
 
@@ -27,10 +27,19 @@ pub(super) async fn apply(
     conversation: &str,
     turn_id: &str,
     turn: &Value,
+    operation: &str,
     command: &str,
     revision: u64,
 ) -> Result<Option<Value>, UndoError> {
     let block = &turn["projection"]["fileChanges"];
+    let (pending_state, target_state, redo_of) = if operation == "redo" {
+        let Some(source) = block["effect"]["undoReceipt"].as_str() else {
+            return Ok(None);
+        };
+        ("redoing", "applied", Some(source.to_owned()))
+    } else {
+        ("undoing", "undone", None)
+    };
     let Some(files) = block["files"].as_array().filter(|files| files.len() == 1) else {
         return Ok(None);
     };
@@ -106,6 +115,7 @@ pub(super) async fn apply(
         write_id: write_id.into(),
         command: command.into(),
         revision,
+        redo_of: redo_of.clone(),
     };
     let journal = match UndoJournal::open(&routes.data_dir(), quote, &reference) {
         Ok(Some(journal)) => journal,
@@ -120,7 +130,7 @@ pub(super) async fn apply(
         return Err(UndoError::Changed);
     }
     if resuming
-        && matches_state(turn, &journal, "undone")
+        && matches_state(turn, &journal, target_state)
         && turn["projection"]["fileChanges"]["effect"] == json!(applied)
     {
         let Some(effect) = applied else {
@@ -137,7 +147,7 @@ pub(super) async fn apply(
     }
     let pending_revision = revision.checked_add(1).ok_or(UndoError::Stale)?;
     let pending = if resuming
-        && matches_state(turn, &journal, "undoing")
+        && matches_state(turn, &journal, pending_state)
         && turn["projectionRevision"] == pending_revision
         && reservation.as_ref() == Some(&turn["projection"]["fileChanges"])
     {
@@ -146,10 +156,17 @@ pub(super) async fn apply(
         if turn["projectionRevision"] != revision {
             return Err(UndoError::Stale);
         }
+        if journal
+            .source_undo_command
+            .as_deref()
+            .is_some_and(|source| block["commandId"] != source)
+        {
+            return Err(UndoError::Changed);
+        }
         let mut eligible = turn.clone();
         eligible["projection"]["fileChanges"]["undoAvailable"] = json!(true);
         let plan =
-            plan_file_changes_transition("undo", command, eligible.as_object().unwrap(), true)
+            plan_file_changes_transition(operation, command, eligible.as_object().unwrap(), true)
                 .map_err(|_| UndoError::Changed)?;
         if plan["needsPendingWrite"] != true || applied.is_some() {
             return Err(UndoError::Changed);
@@ -166,6 +183,9 @@ pub(super) async fn apply(
             .as_object_mut()
             .unwrap()
             .remove("effect");
+        if let Some(source) = redo_of.as_deref() {
+            projection["fileChanges"]["effect"] = json!({"undoReceipt":source});
+        }
         let expected = &projection["fileChanges"];
         journal.reserve(expected).map_err(UndoError::Journal)?;
         let result = update(routes, owner, &journal, revision, &projection, "prepare").await;
@@ -187,7 +207,7 @@ pub(super) async fn apply(
     let fresh = refresh(routes, owner, &journal).await?;
     if fresh["projectionRevision"] != pending_revision
         || fresh["status"] != "completed"
-        || !matches_state(&fresh, &journal, "undoing")
+        || !matches_state(&fresh, &journal, pending_state)
         || fresh["projection"]["fileChanges"] != pending["projection"]["fileChanges"]
     {
         return Err(UndoError::Stale);
@@ -198,14 +218,17 @@ pub(super) async fn apply(
     } else {
         with_scope(&root, relative, root_identity, |fs| restore(fs, &journal))?
     };
-    let projection = merge_file_changes_settlement(
+    let mut projection = merge_file_changes_settlement(
         fresh.as_object().unwrap(),
         command,
-        "undone",
+        target_state,
         Some(&effect),
         None,
     )
     .map_err(|_| UndoError::Stale)?;
+    if let Some(block) = projection.get_mut("fileChanges") {
+        block["undoAvailable"] = json!(effect["undoReceipt"].is_string());
+    }
     let result = update(
         routes,
         owner,
@@ -216,7 +239,7 @@ pub(super) async fn apply(
     )
     .await;
     let settled = refresh(routes, owner, &journal).await?;
-    if !matches_state(&settled, &journal, "undone")
+    if !matches_state(&settled, &journal, target_state)
         || settled["projectionRevision"].as_u64() != pending_revision.checked_add(1)
         || settled["projection"]["fileChanges"]["effect"] != effect
     {
@@ -254,7 +277,7 @@ fn restore(fs: &ScopedFilesystem<'_>, journal: &UndoJournal) -> Result<Value, Un
     let stage = format!(".tofu_atomic_{}", journal.operation);
     let applied = if let Some(intent) = journal.intent().map_err(UndoError::Journal)? {
         let staged = pair(&intent["stagedIdentity"]).ok_or(UndoError::Changed)?;
-        if identity == staged && current == journal.preimage {
+        if identity == staged && current == journal.replacement {
             fs.sync_file_parent(relative, journal.quote.root_identity)
                 .map_err(UndoError::Journal)?;
         } else {
@@ -264,7 +287,7 @@ fn restore(fs: &ScopedFilesystem<'_>, journal: &UndoJournal) -> Result<Value, Un
             fs.resume_journaled_file(
                 relative,
                 &current,
-                &journal.preimage,
+                &journal.replacement,
                 journal.quote.root_identity,
                 &stage,
                 staged,
@@ -280,7 +303,7 @@ fn restore(fs: &ScopedFilesystem<'_>, journal: &UndoJournal) -> Result<Value, Un
         fs.replace_journaled_file(
             relative,
             &current,
-            &journal.preimage,
+            &journal.replacement,
             journal.quote.root_identity,
             &stage,
             &mut |identity| {
@@ -293,7 +316,7 @@ fn restore(fs: &ScopedFilesystem<'_>, journal: &UndoJournal) -> Result<Value, Un
         staged.ok_or(UndoError::Changed)?
     };
     journal
-        .record_applied(&journal.preimage, applied)
+        .record_applied(&journal.replacement, applied)
         .map_err(UndoError::Journal)
 }
 
@@ -402,10 +425,15 @@ async fn update(
     projection: &Value,
     phase: &str,
 ) -> Result<Value, RouteStorageError> {
+    let operation = if journal.quote.redo_of.is_some() {
+        "redo"
+    } else {
+        "undo"
+    };
     routes.command("turn.projection.update", fields(json!({
         "conversation_id":journal.quote.conversation,"user_id":owner,"turn_id":journal.quote.turn,
         "expected_projection_revision":revision,"projection":projection,"preserve_activity":false
-    })), Some(format!("managed-file-undo:{}:{phase}", journal.operation))).await
+    })), Some(format!("managed-file-{operation}:{}:{phase}", journal.operation))).await
 }
 
 async fn reply(

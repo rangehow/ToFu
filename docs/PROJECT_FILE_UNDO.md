@@ -49,7 +49,10 @@ A retry can resume the verified stage or recognize its completed rename.
 A newly admitted pending Turn exposes the original command ID and source
 projection revision in `fileChanges.effect.resumeRequest`. Refreshing the
 conversation makes that exact request available for an explicit Resume click.
-A changed request or projection needs another refresh. The server still
+For older pending commands, the owned snapshot, Turn and history reads can recover this
+request when the complete persisted pending block matches the exact private
+reservation and original write proof. This recovery only affects the returned
+projection. A changed request or projection needs another refresh. The server still
 validates the original private reservation and current workspace before
 performing any reconciliation. The public pending request disappears when the
 Turn settles. The journal keeps the original quote with its existing reservation.

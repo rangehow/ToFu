@@ -283,6 +283,8 @@ mod timer_evaluation;
 mod timer_model_payer;
 #[path = "support/ui_language.rs"]
 mod ui_language;
+#[path = "support/folder_metadata.rs"]
+mod folder_metadata;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
 #[path = "support/timer_due.rs"]

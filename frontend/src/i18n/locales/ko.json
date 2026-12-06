@@ -2094,7 +2094,7 @@
   "optimizer.rejectPrompt": "이 제안을 거부하는 이유(선택 사항):",
   "optimizer.rejectTitle": "거부됨으로 표시",
   "optimizer.revert": "↩ 되돌리기",
-  "optimizer.revertConfirm": "적용된 이 변경 사항을 되돌리시겠습니까? 기본 설정이 롤백되고 lib.SKIP_DOMAINS(또는 유사 항목)가 핫 리로드됩니다.",
+  "optimizer.revertConfirm": "승인된 가져오기 품질 규칙을 취소하시겠습니까?",
   "optimizer.revertTitle": "이 변경 사항 실행 취소",
   "optimizer.revertedToday": "오늘 되돌림 / 만료됨",
   "optimizer.runUnconfirmed": "최적화 도구의 응답을 확인하지 못했습니다.",

@@ -2094,7 +2094,7 @@
   "optimizer.rejectPrompt": "Grund für die Ablehnung dieses Vorschlags (optional):",
   "optimizer.rejectTitle": "Als abgelehnt markieren",
   "optimizer.revert": "↩ Rückgängig",
-  "optimizer.revertConfirm": "Diese übernommene Änderung rückgängig machen? Die zugrunde liegende Konfiguration wird zurückgesetzt und lib.SKIP_DOMAINS (oder Ähnliches) wird im laufenden Betrieb neu geladen.",
+  "optimizer.revertConfirm": "Diese genehmigte Regel zur Abrufqualität widerrufen?",
   "optimizer.revertTitle": "Diese Änderung rückgängig machen",
   "optimizer.revertedToday": "Heute rückgängig gemacht / abgelaufen",
   "optimizer.runUnconfirmed": "Die Antwort des Optimierers konnte nicht bestätigt werden.",

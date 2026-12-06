@@ -18,6 +18,7 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use tofu_contracts::optimizer_fetch_quality as quality;
 
 enum OptimizerRoute {
     Evidence,
@@ -649,6 +650,11 @@ async fn handle_approve_proposal(
                 request_id,
             ));
         }
+        if receipt["id"].as_str().is_some_and(|id| id.starts_with(quality::ID_PREFIX)) {
+            return Some(transition_fetch_quality(
+                routes, method, path, request_id, owner_id, proposal_id, quality::APPLY,
+            ).await);
+        }
         return Some(v4_json_response(
             method,
             StatusCode::OK,
@@ -666,15 +672,10 @@ async fn handle_approve_proposal(
         .get("action_type")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if action_type == "block_search_domain" {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::NOT_IMPLEMENTED,
-            "optimizer_action_unavailable",
-            "Applying an Optimizer search-domain action requires a native configuration executor.",
-            path,
-            request_id,
-        ));
+    if action_type == quality::ACTION_TYPE {
+        return Some(transition_fetch_quality(
+            routes, method, path, request_id, owner_id, proposal_id, quality::APPLY,
+        ).await);
     }
     let mut update_payload = Map::new();
     update_payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -752,7 +753,7 @@ async fn handle_revert_proposal(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     let status = prop.get("status").and_then(Value::as_str).unwrap_or("");
-    if status != "applied" {
+    if !matches!(status, "applied" | "reverted") {
         return Some(v4_bad_request(
             method,
             &format!("can only revert applied proposals (current status={status})"),
@@ -764,15 +765,10 @@ async fn handle_revert_proposal(
         .get("action_type")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if action_type == "block_search_domain" {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::NOT_IMPLEMENTED,
-            "optimizer_action_unavailable",
-            "Reverting an Optimizer search-domain action requires a native configuration executor.",
-            path,
-            request_id,
-        ));
+    if action_type == quality::ACTION_TYPE {
+        return Some(transition_fetch_quality(
+            routes, method, path, request_id, owner_id, proposal_id, quality::REVERT,
+        ).await);
     }
     Some(v4_bad_request(
         method,
@@ -780,4 +776,51 @@ async fn handle_revert_proposal(
         path,
         request_id,
     ))
+}
+
+
+async fn transition_fetch_quality(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    proposal_id: &str,
+    operation: &'static str,
+) -> Response<BoxBody> {
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("proposal_id".into(), json!(proposal_id)),
+        (quality::FLAG.into(), json!(true)),
+    ]);
+    let result = match routes.command(operation, payload, None).await {
+        Ok(result) => result,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
+    };
+    let (status, code, detail) = match result["status"].as_str() {
+        Some("applied") if operation == quality::APPLY => {
+            return v4_json_response(method, StatusCode::OK, &result, request_id);
+        }
+        Some("reverted") if operation == quality::REVERT => {
+            return v4_json_response(method, StatusCode::OK, &result, request_id);
+        }
+        Some("missing") => return v4_not_found(method, "Proposal not found", path, request_id),
+        Some("invalid") => (
+            StatusCode::BAD_REQUEST, "optimizer_fetch_quality_invalid",
+            "The proposal must contain a host and a valid fetch-quality rule lifetime.",
+        ),
+        Some("closed") => (
+            StatusCode::CONFLICT, "optimizer_review_closed",
+            "The proposal or its fetch-quality rule has expired or reached a terminal state.",
+        ),
+        Some("unconfirmed") => (
+            StatusCode::CONFLICT, "optimizer_action_unconfirmed",
+            "Revoking a fetch-quality rule requires its native ownership receipt.",
+        ),
+        _ => (
+            StatusCode::BAD_GATEWAY, "optimizer_action_unconfirmed",
+            "The storage authority returned an invalid fetch-quality receipt.",
+        ),
+    };
+    v4_problem_with_code(method, status, code, detail, path, request_id)
 }

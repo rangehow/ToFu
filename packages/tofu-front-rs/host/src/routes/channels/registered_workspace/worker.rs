@@ -77,7 +77,7 @@ async fn registered_checkout(
     {
         return Err(UNKNOWN_WORKER);
     }
-    let task = text(&record["execution"]["taskId"])?;
+    let task = assigned_task(routes, owner, record).await?;
     let workspace = routes
         .query(
             "integration.workspace.get",
@@ -99,6 +99,52 @@ async fn registered_checkout(
         assignment_version: document.version,
         workspace,
     })
+}
+
+async fn assigned_task(
+    routes: &NativeRoutes,
+    owner: i64,
+    record: &Value,
+) -> Result<String, &'static str> {
+    let execution = &record["execution"];
+    match execution.get("taskId") {
+        Some(Value::String(task)) if !task.is_empty() => return Ok(task.clone()),
+        Some(Value::String(_)) | Some(Value::Null) | None => {}
+        Some(_) => return Err(UNKNOWN_WORKER),
+    }
+
+    // Older assignments kept the task ID on their accepted Attempt.
+    let attempt_id = text(&execution["attemptId"])?;
+    let turn_id = text(&execution["turnId"])?;
+    let recipient = text(&record["request"]["recipientId"])?;
+    let revision = record["grant"]["revision"]
+        .as_u64()
+        .filter(|revision| *revision > 0)
+        .ok_or(UNKNOWN_WORKER)?;
+    let attempt = routes
+        .query(
+            "turn.attempt.get",
+            payload(
+                json!({"user_id":owner,"attempt_id":attempt_id,"include_execution_config":true}),
+            ),
+        )
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let admission = &attempt["config"]["_projectDispatchAdmission"];
+    if attempt["attemptId"] != attempt_id
+        || attempt["turnId"] != turn_id
+        || attempt["conversationId"] != recipient
+        || admission["version"] != 1
+        || admission["assignmentId"] != record["id"]
+        || admission["owner"] != owner
+        || admission.get("tenant") != Some(&Value::Null)
+        || admission["projectPath"] != record["request"]["projectPath"]
+        || admission["revision"] != revision
+        || admission["recipientId"] != recipient
+    {
+        return Err(UNKNOWN_WORKER);
+    }
+    Ok(text(&attempt["taskId"])?.to_owned())
 }
 
 pub(in crate::routes::channels) async fn read(

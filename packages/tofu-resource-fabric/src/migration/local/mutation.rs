@@ -75,14 +75,18 @@ fn stage_file<'a>(
     directory: &'a OwnedFd,
     filename: &str,
     initial: Option<&Stat>,
+    requested: Option<&str>,
 ) -> io::Result<(File, StagedFile<'a>)> {
     loop {
-        let name = format!(
+        let name = requested.map_or_else(|| format!(
             ".tofu-workspace-file.{}.{}",
             std::process::id(),
             TEMP_NONCE.fetch_add(1, Ordering::Relaxed),
-        );
+        ), str::to_owned);
         if name == filename {
+            if requested.is_some() {
+                return Err(invalid("The file name is reserved for its write stage"));
+            }
             continue;
         }
         let mode = initial.map_or(Mode::from_bits_truncate(0o644), |stat| {
@@ -107,7 +111,7 @@ fn stage_file<'a>(
                 }
                 return Ok((file, staged));
             }
-            Err(Errno::EXIST) => continue,
+            Err(Errno::EXIST) if requested.is_none() => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -141,6 +145,7 @@ pub(super) fn mutate_scoped_file(
         name,
         FileSource::Mutation(mutation),
         Some((scope, relative)),
+        None,
     )
 }
 
@@ -157,6 +162,31 @@ pub(super) fn replace_scoped_edit(
         name,
         FileSource::ScopedEdit { previous, content },
         Some((scope, relative)),
+        None,
+    )
+}
+
+pub(super) fn replace_journaled_file(
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    previous: &[u8],
+    content: &[u8],
+    stage_name: &str,
+    before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
+) -> io::Result<String> {
+    if !stage_name.strip_prefix(".tofu_atomic_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(invalid("Invalid project write stage name"));
+    }
+    scope.require(FileAccess::Write(relative))?;
+    let (directory, name) = scope.parent(relative, false)?;
+    publish_at(
+        directory,
+        name,
+        FileSource::ScopedEdit { previous, content },
+        Some((scope, relative)),
+        Some((stage_name, before_publish)),
     )
 }
 
@@ -176,7 +206,7 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
     }
     let (parent, filename) = relative.rsplit_once('/').unwrap_or(("", &relative));
     let directory = open_relative_directory(root, parent)?;
-    publish_at(directory, filename, source, None)
+    publish_at(directory, filename, source, None, None)
 }
 
 fn publish_at(
@@ -184,6 +214,7 @@ fn publish_at(
     filename: &str,
     source: FileSource<'_>,
     scope: Option<(&ScopedFilesystem<'_>, &str)>,
+    tracked_stage: Option<(&str, &mut dyn FnMut([u64; 2]) -> io::Result<()>)>,
 ) -> io::Result<String> {
     flock(&directory, FlockOperation::LockExclusive)?;
     let entry = match statat(&directory, filename, AtFlags::SYMLINK_NOFOLLOW) {
@@ -217,7 +248,7 @@ fn publish_at(
         None
     };
 
-    let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref())?;
+    let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref(), tracked_stage.as_ref().map(|stage| stage.0))?;
     let receipt = match source {
         FileSource::Mutation(FileMutation::Write {
             content,
@@ -279,6 +310,11 @@ fn publish_at(
         }
     };
     output.sync_all()?;
+    if let Some((_, before_publish)) = tracked_stage {
+        let identity = fstat(&output)?;
+        rustix::fs::fsync(&directory)?;
+        before_publish([identity.st_dev as u64, identity.st_ino as u64])?;
+    }
     if let Some((scope, relative)) = scope {
         scope.require(FileAccess::Write(relative))?;
         scope.check_parent(relative, &directory)?;

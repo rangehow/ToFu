@@ -23,6 +23,16 @@ export interface TradingHoldingInput {
 
 export type TradingHoldingEdit = Omit<TradingHoldingInput, 'symbol' | 'asset_name'>;
 
+export interface TradingHoldingClearSelection {
+  holding_id: string;
+  expected_version: string;
+}
+
+interface TradingHoldingClearResult {
+  deleted: number;
+  conflicts: Array<{holding_id: string; reason: 'missing' | 'version_changed'}>;
+}
+
 export interface TradingPortfolio {
   holdings: TradingHolding[];
   available_cash: number;
@@ -195,6 +205,11 @@ export function createTradingEndpoints(ports: EndpointPorts) {
       `${_TRADING_BASE}/holdings/${encodeURIComponent(holdingId)}?expected_version=${encodeURIComponent(version)}`,
       {method: 'DELETE', headers: {'Idempotency-Key': key}, parse: 'json', signal},
     ),
+    clearHoldings: (holdings: TradingHoldingClearSelection[] | null, key: string, signal?: AbortSignal) =>
+      request<TradingHoldingClearResult>(`${_TRADING_BASE}/holdings/all`, {
+        method: 'DELETE', headers: {'Idempotency-Key': key}, parse: 'json', signal,
+        ...(holdings === null ? {} : {json: {holdings}}),
+      }),
     cash: (signal?: AbortSignal) => request<TradingCash>(
       `${_TRADING_BASE}/cash`, {method: 'GET', parse: 'json', signal},
     ),

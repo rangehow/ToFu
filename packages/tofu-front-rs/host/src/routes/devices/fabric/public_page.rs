@@ -1175,16 +1175,15 @@ pub(super) fn observed_route_is_usable(manifest: &NodeManifest, target: &str, pr
 
 /// Resolve the same service offer at command placement and when the owner
 /// opens its review. Protocol support and reachability belong to the offer.
-pub(super) fn resolve_live_named_service(
-    routes: &NativeRoutes,
-    request: &changes::NamedServiceRequest,
-    providers: &[LiveProvider],
+pub(super) fn live_named_offer_filter<'a>(
+    routes: &'a NativeRoutes,
+    providers: &'a [LiveProvider],
     now: f64,
-) -> Result<changes::ChangeIntent, String> {
+) -> impl Fn(&tofu_resource_fabric::NodeManifest, &tofu_resource_fabric::discovery::ExportedServiceDecl) -> bool + 'a {
     let bindings: BTreeMap<_, _> = providers.iter().map(|(binding, manifest, _)| {
         (&manifest.node.id, binding)
     }).collect();
-    request.resolve_with(providers.iter().map(|(_, manifest, _)| manifest), now, |manifest, offer| {
+    move |manifest, offer| {
         bindings.get(&manifest.node.id).is_some_and(|binding| {
             let commands = &routes.desktop_commands;
             let supported = if offer.protocol == tcp_service::PROTOCOL {
@@ -1195,7 +1194,7 @@ pub(super) fn resolve_live_named_service(
             };
             supported && observed_route_is_usable(manifest, &offer.target, &offer.protocol, now)
         })
-    })
+    }
 }
 
 pub(super) fn resolve_named_service_review(
@@ -1205,7 +1204,11 @@ pub(super) fn resolve_named_service_review(
     now: f64,
 ) -> Result<changes::ChangeIntent, String> {
     if request.offer_digest.is_some() {
-        resolve_live_named_service(routes, request, providers, now)
+        request.resolve_with(
+            providers.iter().map(|(_, manifest, _)| manifest),
+            now,
+            live_named_offer_filter(routes, providers, now),
+        )
     } else {
         request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
     }

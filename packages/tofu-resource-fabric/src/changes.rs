@@ -34,7 +34,8 @@ mod workspace_execution;
 pub use command_access::{CommandAccessItem, CommandAccessReview};
 pub use draft::DraftRequest;
 pub use named_service::{
-    named_service_offer_digest, named_service_offers, named_service_protocols, NamedServiceOfferSelector, NamedServiceRequest,
+    named_service_offer_digest, named_service_offers, named_service_protocols, NamedServiceOffer,
+    NamedServiceOfferSelector, NamedServiceRequest,
 };
 pub use named_service_access::{NamedServiceAccess, NamedServiceAccessRequest};
 pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};

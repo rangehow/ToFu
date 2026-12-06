@@ -1367,8 +1367,10 @@ the notification robot keeps posting the text.
   registered checkout. The route rechecks the binding, assignment version and
   workspace registration after reading the file. The saved checkout path,
   size and SHA-256 must still match, and a discarded workspace is unavailable.
-  Global Router origins and legacy assignments need the same binding and
-  execution task evidence. Missing evidence returns `attachment_worker_unknown`.
+  Global Router originals use their owner's Router-home binding. An older
+  assignment can obtain its task ID from the exact owned Attempt when its Turn,
+  recipient and accepted dispatch grant all match. Missing evidence returns
+  `attachment_worker_unknown`.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,
 credentials and permissions the owner must provision, puts files behind URLs

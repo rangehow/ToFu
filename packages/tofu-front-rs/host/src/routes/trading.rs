@@ -42,6 +42,29 @@ pub(super) async fn manifest_is_missing(
         .map(|value| value.is_null())
 }
 
+pub(super) async fn register_trading_manifest(
+    routes: &NativeRoutes,
+    owner: u64,
+) -> Result<(), ReadError> {
+    let manifest = trading_storage_manifest();
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("manifest".into(), manifest.clone()),
+    ]);
+    let receipt = routes
+        .command(
+            "plugin.register",
+            payload,
+            Some(format!("trading-manifest-holding:{owner}")),
+        )
+        .await?;
+    if receipt["namespace"] == manifest["namespace"] && receipt["version"] == manifest["version"] {
+        Ok(())
+    } else {
+        Err(ReadError::InvalidReceipt)
+    }
+}
+
 pub(super) fn require_trading_owner(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,

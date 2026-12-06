@@ -20,7 +20,7 @@
 //! `engine::recovery`, `engine::provider_wire`, `engine::session`, and
 //! `engine::storage_v2`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -815,6 +815,8 @@ struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    file_changes: BTreeMap<String, Value>,
+    file_task: Option<String>,
     rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
 }
@@ -835,6 +837,8 @@ impl LiveProjection {
                 content: initial_content,
                 thinking: initial_thinking,
                 tool_rounds: initial_tool_rounds,
+                file_changes: BTreeMap::new(),
+                file_task: None,
                 rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
             }),
@@ -918,7 +922,27 @@ impl StorageProjection for LiveProjection {
                 }));
             }
             Some("tool_effect") => {
-                let state = event["executionEffect"]["state"].as_str().unwrap_or("");
+                let effect = &event["executionEffect"];
+                let state = effect["state"].as_str().unwrap_or("");
+                let reference = &effect["reconciliation"];
+                let journaled = event["toolName"] == "write_file" && reference["kind"] == "project_file_write";
+                if journaled && state == "entered" {
+                    guard.tool_rounds.push(json!({
+                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":"write_file",
+                        "taskId":reference["taskId"],"executionEffect":effect,"status":"running",
+                    }));
+                }
+                if journaled && state == "returned" && event["isError"] == false {
+                    if let (Some(path), Some(task)) = (reference["path"].as_str(), reference["taskId"].as_str()) {
+                        if guard.file_task.as_deref().is_none_or(|current| current == task) {
+                            guard.file_task.get_or_insert_with(|| task.to_owned());
+                            guard.file_changes.insert(path.to_owned(), json!({
+                                "changeId":reference["changeId"],"path":path,
+                                "rootPath":reference["basePath"],"action":"written",
+                            }));
+                        }
+                    }
+                }
                 if matches!(state, "returned" | "not_started" | "unknown") {
                     let finished = json!({
                         "toolCallId": event["toolCallId"],
@@ -928,10 +952,11 @@ impl StorageProjection for LiveProjection {
                         "status": if event["isError"] == true { "error" } else { "done" },
                     });
                     if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        round["toolCallId"] == event["toolCallId"] && (
+                        (journaled && round["executionEffect"]["operationId"] == effect["operationId"])
+                            || (round["toolCallId"] == event["toolCallId"] && (
                             round["status"] == "awaiting_human"
                             || (round["stdinId"].is_string() && matches!(round["status"].as_str(), Some("awaiting_stdin" | "running")))
-                        )
+                        ))
                     }) {
                         prompt.as_object_mut().expect("guidance round is an object")
                             .extend(finished.as_object().expect("finished round is an object").clone());
@@ -962,6 +987,16 @@ impl StorageProjection for LiveProjection {
         .as_object()
         .unwrap()
         .clone();
+        if let Some(task) = &guard.file_task {
+            // The Conversation Sync contract bounds projected file rows to 512.
+            const MAX_PROJECTED_FILE_CHANGES: usize = 512;
+            let count = guard.file_changes.len();
+            projection.insert("fileChanges".into(), json!({
+                "blockId":"file-changes","taskId":task,"count":count,"state":"applied","undoAvailable":false,
+                "truncated":count > MAX_PROJECTED_FILE_CHANGES,
+                "files":guard.file_changes.values().take(MAX_PROJECTED_FILE_CHANGES).collect::<Vec<_>>(),
+            }));
+        }
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
         }
@@ -3478,6 +3513,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         }
     }
     if let Some(publication) = response_publication {
+        #[cfg(unix)]
+        if !attended_checkpoint && attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE).is_none() {
+            tools.managed_file_write = Some(super::tools::managed_file_write::Binding {
+                data_root: ctx.data_root.clone(), claim: claim.clone(),
+            });
+        }
         tools = tools.with_response_publication(publication);
     }
     tools.client_tools = client_tools;

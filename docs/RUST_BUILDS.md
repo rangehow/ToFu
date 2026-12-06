@@ -29,6 +29,10 @@ worktrees. A supplied
 The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
+
+The CLI Chromium tests write their synthetic executable in a helper process.
+A concurrent unit-test fork cannot inherit a writable descriptor from that
+helper and prevent the native probe from executing the fixture.
 The front-host Turn fixture exercises retained legacy projections through
 Rust and checks that every route in the fixture stays on the native host.
 The composed server fixture closes its in-process storage listener at the end

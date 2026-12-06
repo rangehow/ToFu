@@ -2558,6 +2558,10 @@ fn compile_turn(
                 _ => Err(SemanticExecutionError::InvalidPayload),
             };
             let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
+            let planner_dispatch = dispatch_mode == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
+            if planner_dispatch {
+                dispatch_mode = "conversation_executor".to_owned();
+            }
             let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
                 let birth = crate::turn::project_birth::Request::parse(&payload)
                     .ok_or(SemanticExecutionError::InvalidPayload)?;
@@ -2722,6 +2726,15 @@ fn compile_turn(
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            let output_kind = defaulted_text("kind", "reply", 128)?;
+            if planner_dispatch && (!dispatch_worker || input_actor != "human"
+                || !payload.contains_key("dispatch_principal")
+                || !tofu_contracts::conversation_dispatch::managed_planner(
+                    config.get("planMode").unwrap_or(&Value::Null), &output_actor, &output_kind,
+                ))
+            {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
             use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
             let automation_agent: Option<QueueClaim> = payload.get(QUEUE_FIELD)
                 .map(|value| serde_json::from_value(value.clone()).map_err(|_| SemanticExecutionError::InvalidPayload))
@@ -2777,7 +2790,7 @@ fn compile_turn(
                         input_presentation_id,
                         output_presentation_id,
                         input_kind: defaulted_text("input_kind", "input", 128)?,
-                        output_kind: defaulted_text("kind", "reply", 128)?,
+                        output_kind,
                         run_id: defaulted_text("run_id", "", 256)?,
                         config,
                         parent_turn_id,

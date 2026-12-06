@@ -1240,7 +1240,7 @@ pub(crate) fn require_conversation_publication_claim(
     let job = read_job(database, transaction, task_id)?
         .ok_or_else(|| conflict_fence("Worker claim cannot publish this attempt"))?;
     if job.user_id != transaction.owner_user_id()
-        || job.task_kind != "conversation-attempt"
+        || !tofu_contracts::conversation_dispatch::is_conversation_job(&job.task_kind)
         || job.payload.get("attemptId").and_then(Value::as_str) != Some(attempt_id)
         || !live_claim_matches(
             database,
@@ -1868,7 +1868,7 @@ pub(crate) fn request_cancel(
     }
     let suspended = job.status == "suspended";
     let domain_cancel = job.status == "queued"
-        && (job.task_kind == "conversation-attempt" || orchestration_role);
+        && (tofu_contracts::conversation_dispatch::is_conversation_job(&job.task_kind) || orchestration_role);
     if job.status == "queued" && !domain_cancel {
         remove_queued_index(database, transaction, &job)?;
         job.status = "cancelled".to_owned();

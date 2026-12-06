@@ -1772,7 +1772,10 @@ baseline commit by `Tofu Integration`, a matching index, and the managed
 repository settings. Tofu creates `AGENTS.md` exclusively when the folder has
 no existing root guide (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`, `COPILOT.md`).
 It preserves user files. For a plain folder it builds Git metadata in a private
-staging directory and exclusively installs `.git`.
+staging directory and exclusively installs `.git`. The preparation lock is explicitly
+released when the operation exits, including cancellation and failed publication.
+Closing the preparation's descriptor alone can leave the OS lock held through
+a duplicate in a concurrently spawned Git process.
 
 For an unborn repository, Tofu keeps the existing Git directory, branch, object
 format, user configuration and ignore rules. The native publication journal

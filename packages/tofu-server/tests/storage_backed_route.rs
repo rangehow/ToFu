@@ -95,6 +95,8 @@ mod provider_settings;
 mod skill_zip;
 #[path = "support/log_digest.rs"]
 mod log_digest;
+#[path = "support/client_log_relay.rs"]
+mod client_log_relay;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

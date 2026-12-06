@@ -16,6 +16,7 @@ use super::{CancelToken, ProductionToolPort, ToolCall};
 
 pub(in crate::engine) struct Binding {
     pub data_root: PathBuf,
+    pub turn_id: String,
     pub claim: WorkerClaim,
 }
 

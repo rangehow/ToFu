@@ -5,7 +5,7 @@ use reqwest::Url;
 use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
 use tofu_contracts::generated_api_v1::{
-    TradingAssetMatch as Asset, TradingAssetMatchMarket as Market, TradingAssetSearch,
+    TradingAssetMatch as Asset, TradingAssetMarket as Market, TradingAssetSearch,
     TradingAssetSearchUnavailableSourcesItem as Source,
 };
 use tofu_front_host::routes::trading_asset_search::{

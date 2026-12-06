@@ -52,6 +52,15 @@ their separate market identities. A partial response lists unavailable
 catalogues, and complete catalogue failure returns 503. Blank queries
 return an empty response. Search does not write to the book or archive.
 
+GET `/api/v4/trading/market/history` reads published provider history for
+a six-digit code, an explicit market and inclusive dates. The same code can
+name different instruments on an exchange and in the open-end fund catalogue.
+The response identifies the provider and the price basis. Shanghai and
+Shenzhen use historical unadjusted daily open and close. Open-end
+funds return published NAV and a null opening price. Verified observations
+are date ordered. The route reports an incomplete or malformed source page
+as 502 and a provider connection failure as 503.
+
 The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
 `/api/v4/trading/sim/session/{session_id}` and
 `/api/v4/trading/sim/journal/{session_id}`. These reads use the same

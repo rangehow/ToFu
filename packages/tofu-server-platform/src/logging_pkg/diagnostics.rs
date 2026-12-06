@@ -335,25 +335,28 @@ struct IncidentBucket {
     correlations: [BTreeSet<String>; 4],
 }
 
-fn add_entry(buckets: &mut HashMap<String, IncidentBucket>, entry: &Map<String, Value>, ts: f64) {
-    let mut fp = value_or_empty_str(entry.get("fingerprint"));
-    let mut tmpl_override: Option<String> = None;
-    if fp.is_empty() {
-        let lvl = value_or_empty_str(entry.get("level"));
-        let lvl = if lvl.is_empty() { "WARNING" } else { &lvl };
-        let lgr = value_or_empty_str(entry.get("logger"));
-        let lgr = if lgr.is_empty() { "unknown" } else { &lgr };
-        let sample = value_or_empty_str(entry.get("sample"));
-        let text = if sample.is_empty() {
-            value_or_empty_str(entry.get("template"))
-        } else {
-            sample
-        };
-        let (computed_fp, computed_tmpl) = fingerprint_text(lvl, lgr, &text, None);
-        fp = computed_fp;
-        tmpl_override = Some(computed_tmpl);
+/// Preserve a persisted incident identity or derive it from the original text.
+pub fn incident_fingerprint(entry: &Map<String, Value>) -> (String, Option<String>) {
+    let persisted = value_or_empty_str(entry.get("fingerprint"));
+    if !persisted.is_empty() {
+        return (persisted, None);
     }
+    let level = value_or_empty_str(entry.get("level"));
+    let level = if level.is_empty() { "WARNING" } else { &level };
+    let logger = value_or_empty_str(entry.get("logger"));
+    let logger = if logger.is_empty() { "unknown" } else { &logger };
+    let sample = value_or_empty_str(entry.get("sample"));
+    let text = if sample.is_empty() {
+        value_or_empty_str(entry.get("template"))
+    } else {
+        sample
+    };
+    let (fingerprint, template) = fingerprint_text(level, logger, &text, None);
+    (fingerprint, Some(template))
+}
 
+fn add_entry(buckets: &mut HashMap<String, IncidentBucket>, entry: &Map<String, Value>, ts: f64) {
+    let (fp, tmpl_override) = incident_fingerprint(entry);
     let bucket = buckets.entry(fp.clone()).or_insert_with(|| {
         let lvl = value_or_empty_str(entry.get("level"));
         let lgr = value_or_empty_str(entry.get("logger"));

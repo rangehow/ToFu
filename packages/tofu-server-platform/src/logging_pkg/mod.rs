@@ -19,6 +19,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub use aggregates::{fingerprint_text, replay_log_lines_slice};
+pub use diagnostics::incident_fingerprint;
 
 #[derive(Debug, Default)]
 pub struct LoggingState {

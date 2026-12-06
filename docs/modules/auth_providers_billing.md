@@ -1008,6 +1008,9 @@ for account and model projections. Personal mode includes an owned Codex
 record after its account binding and expiry have been verified. The directory
 uses that credential's expiry to distinguish a connected account from one
 ready to use.
+The directory remains available with legacy Claude or Kimi files on disk.
+Claude and Kimi connection and readiness are projected from the owner's
+routing account evidence.
 
 The directory counts cached Antigravity models only for a verified personal
 CLI account in the same owned routing document. It uses the same normalized

@@ -4,6 +4,7 @@ use crate::{
     command_services::CommandServices,
     error::{codes, FabricError, Result},
     joint_placement::{check_runtime_requirements, place_joint, JointPlacementRequest},
+    migration::selection::WorkspaceMoveSelection,
     network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
@@ -23,9 +24,11 @@ pub fn schema() -> Value {
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "workspace_candidates":WorkspaceCandidates::schema("With execute, find a runnable workspace. Omit workspace, workspace_id and path."),
+            "workspace_move":WorkspaceMoveSelection::schema("Check a proposed workspace move and its destination execution prerequisites. Use on its own or with services and runtimes. When the owner requests the move, pass this selector to resource_change with operation move_workspace."),
+
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},
-            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to tofu://service addresses or public HTTP(S) URLs. Use each service review's review_request with resource_change. For offer_choices, ask which endpoint to review. For review_choices, ask whether to share the requested pages or the entire site with paired nodes."},
+            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute or workspace_move, map environment names to tofu://service addresses or public HTTP(S) URLs. Use each service review's review_request with resource_change. For offer_choices, ask which endpoint to review. For review_choices, ask whether to share the requested pages or the entire site with paired nodes."},
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
             "service_id":{"type":"string","description":"Optional registered dependency service."},
@@ -51,6 +54,8 @@ pub struct AdviceRequest {
     path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_candidates: Option<WorkspaceCandidates>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_move: Option<WorkspaceMoveSelection>,
     #[serde(default)]
     execute: bool,
     services: Option<Value>,
@@ -79,6 +84,12 @@ pub enum WorkspaceCandidates {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceCandidateScope {
     Registered,
+}
+
+pub struct WorkspaceMoveRequirements<'a> {
+    pub selection: &'a WorkspaceMoveSelection,
+    pub runtimes: &'a BTreeSet<String>,
+    pub services: CommandServices,
 }
 
 pub struct WorkspaceAlternatives {
@@ -123,6 +134,19 @@ impl AdviceRequest {
     pub fn has_shared_network_requirements(&self) -> bool {
         matches!(self.network, Some(Network::Address(_)))
             || self.services.as_ref().and_then(Value::as_object).is_some_and(|services| !services.is_empty())
+    }
+
+    pub fn workspace_move(&self) -> Result<Option<WorkspaceMoveRequirements<'_>>> {
+        let Some(selection) = &self.workspace_move else { return Ok(None); };
+        if self.workspace.is_some() || self.workspace_id.is_some() || self.workspace_candidates.is_some()
+            || self.path.is_some() || self.execute || self.model_resource_id.is_some()
+            || self.service_id.is_some() || self.network.is_some()
+        {
+            return Err(FabricError::invalid("Use workspace_move on its own or with services and runtimes."));
+        }
+        let services = CommandServices::from_tool(self.services.as_ref())
+            .map_err(|error| FabricError::invalid(error.to_string()))?;
+        Ok(Some(WorkspaceMoveRequirements { selection, runtimes: &self.runtimes, services }))
     }
 
     pub fn take_workspace_alternatives(
@@ -276,8 +300,8 @@ pub enum SharedRouteTarget {
 }
 
 pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result<Advice> {
-    if request.workspace_candidates.is_some() {
-        return Err(FabricError::invalid("Workspace alternatives need live Home placement checks."));
+    if request.workspace_candidates.is_some() || request.workspace_move.is_some() {
+        return Err(FabricError::invalid("Workspace alternatives and moves need live Home placement checks."));
     }
     if request.workspace.is_none()
         && request.workspace_id.is_none()
@@ -432,6 +456,32 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
 mod tests {
     use super::*;
     use crate::registered;
+
+    #[test]
+    fn move_requirements_use_the_shared_selector_and_reject_current_placement_fields() {
+        let input = json!({
+            "workspace_move":{"workspace":"Project","destination_node":"Build node","alias":"files"},
+            "runtimes":["git"],
+            "services":{"DATABASE_ADDR":"tofu://service/db"}
+        });
+        let request = AdviceRequest::parse(&input).unwrap();
+        let movement = request.workspace_move().unwrap().unwrap();
+        assert_eq!(movement.selection.destination_node, "Build node");
+        assert_eq!(movement.selection.alias.as_deref(), Some("files"));
+        assert!(movement.runtimes.contains("git"));
+        assert_eq!(movement.services.service_ids(), [ServiceId::parse("db").unwrap()].into());
+
+        for field in [
+            json!({"workspace":"Project"}),
+            json!({"execute":true}),
+            json!({"network":"tofu://service/db"}),
+        ] {
+            let mut conflicting = input.clone();
+            conflicting.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+            let request = AdviceRequest::parse(&conflicting).unwrap();
+            assert!(matches!(request.workspace_move(), Err(error) if error.code == codes::INVALID));
+        }
+    }
 
     #[test]
     fn alternatives_preserve_explicit_scope_and_require_existing_grants_for_automatic_selection() {

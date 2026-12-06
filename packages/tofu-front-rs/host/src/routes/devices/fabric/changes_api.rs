@@ -511,6 +511,15 @@ pub(in crate::routes::devices) async fn confirm(
         &record.intent,
         ChangeIntent::MoveWorkspace { .. } | ChangeIntent::RollbackWorkspace { .. }
     ) {
+        if record.settlement == Settlement::AwaitingConfirmation
+            && record.workspace_move_review.as_ref().is_some_and(|review| review.selection.workspace_exec)
+            && !serde_json::from_slice::<Value>(body).is_ok_and(|value| value["workspace_exec"] == true)
+        {
+            return v4_bad_request(
+                method, "Confirm the reviewed command execution permission on the destination.",
+                path, request_id,
+            );
+        }
         #[cfg(unix)]
         {
             return workspace_migration::confirm(

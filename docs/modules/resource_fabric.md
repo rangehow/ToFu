@@ -1623,8 +1623,9 @@ before publishing. The verified cutover stores the root, its read, search and
 write grants, and the existing workspace's new binding in one configuration
 revision. When execution is included, the existing execution review lists
 the exact destination and every writable binding affected by the root grant.
-The move rechecks the advertised directory and live execution policy before
-copying and before publishing. The same configuration revision publishes
+The same confirmation acknowledges the destination execution scope with
+`workspace_exec: true`. The move rechecks the advertised directory and live
+execution policy before copying and before publishing. The same configuration revision publishes
 the execution capability within the existing write scopes, along with the
 new binding. A move without an execution request grants no new command
 permission. Replays settle the same candidate and command ID. Rolling back

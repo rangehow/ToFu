@@ -496,9 +496,13 @@ export function openResourceChange(
       const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site'
         || intent?.operation === 'share_public_page_from_site'
         || intent?.operation === 'approve_command_access') && intent.follow_delegated_providers;
-      current = await (followsDelegation
-        ? store.client.confirmResourceChange(reviewedId, true)
-        : store.client.confirmResourceChange(reviewedId));
+      if (intent.operation === 'move_workspace' && current.workspace_execution_review) {
+        current = await store.client.confirmResourceChange(reviewedId, { workspace_exec: true });
+      } else if (followsDelegation) {
+        current = await store.client.confirmResourceChange(reviewedId, true);
+      } else {
+        current = await store.client.confirmResourceChange(reviewedId);
+      }
       if (current.state === 'applied') void store.refresh();
     } catch (failure) {
       if (disposed) return;

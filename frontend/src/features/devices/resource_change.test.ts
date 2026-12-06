@@ -288,7 +288,7 @@ it('reviews the workspace destination and displays the verified move receipt', a
       .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
     await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes')));
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
-    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(confirm).toHaveBeenCalledWith(draft.id, { workspace_exec: true });
     expect(refresh).toHaveBeenCalledOnce();
   } finally {
     close();

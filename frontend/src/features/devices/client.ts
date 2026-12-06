@@ -46,7 +46,7 @@ export interface DevicesClient {
   createResourceChange?(intent: ResourceChangeDraftRequest): Promise<ResourceChange>;
   resourceChange?(id: string, signal: AbortSignal): Promise<ResourceChange>;
   prepareResourceChange?(id: string): Promise<ResourceChange>;
-  confirmResourceChange?(id: string, followDelegatedProviders?: boolean): Promise<ResourceChange>;
+  confirmResourceChange?(id: string, approval?: boolean | { workspace_exec: true }): Promise<ResourceChange>;
   colabInventory?(signal: AbortSignal): Promise<ColabInventory>;
   authorizeColab?(): Promise<{ authorization_url: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
@@ -127,9 +127,9 @@ export function createDevicesClient(request: Request = transportRequest): Device
     createResourceChange: intent => send('/api/v4/resources/changes', 'POST', intent),
     resourceChange: (id, signal) => get(`/api/v4/resources/changes/${path(id)}`, signal),
     prepareResourceChange: id => send(`/api/v4/resources/changes/${path(id)}/prepare`, 'POST'),
-    confirmResourceChange: (id, followDelegatedProviders) => send(
+    confirmResourceChange: (id, approval) => send(
       `/api/v4/resources/changes/${path(id)}/confirm`, 'POST',
-      followDelegatedProviders ? { follow_delegated_providers: true } : undefined,
+      approval === true ? { follow_delegated_providers: true } : approval || undefined,
     ),
     // The mint route ignores a body kind: the redeeming node declares its own kind.
     pairCode: base => request<PairCode>('/api/v4/desktop/pair-code', {

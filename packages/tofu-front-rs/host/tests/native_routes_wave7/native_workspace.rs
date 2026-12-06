@@ -341,6 +341,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
         json!({"operation":"move_workspace","workspace_id":"fixture-project","target_resource_id":"fixture-native.destination"})
     };
     let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
+    let confirmation: &[u8] = if execution_on_move { br#"{"workspace_exec":true}"# } else { b"{}" };
     if execution_on_move {
         request["selection"]["workspace_exec"] = json!(true);
         let mut records = store.records.lock().unwrap();
@@ -388,7 +389,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
         let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
         assert_eq!(status, 201, "{draft}");
         let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-        let (status, _, conflict) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        let (status, _, conflict) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
         assert_eq!(status, 200, "{conflict}");
         assert_eq!(conflict["data"]["state"], "needs_reconciliation");
         assert_eq!(std::fs::read(&occupied).unwrap(), b"keep this");
@@ -443,8 +444,14 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
         let size = store.records.lock().unwrap()[&key].0["workspace_move_review"].to_string().len();
         eprintln!("Workspace move with advertised destination review: {size} compact JSON bytes");
         let policy = ("desktop.device_policy.v1".to_owned(), "1".to_owned());
+        if execution_on_move {
+            let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+            assert_eq!(status, 400, "{refusal}");
+            assert!(refusal["detail"].as_str().unwrap().contains("Confirm the reviewed command execution"), "{refusal}");
+            assert!(!target.join("payload.bin").exists());
+        }
         store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["write"] = json!(false);
-        let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
         assert_eq!(status, 400, "{refusal}");
         assert!(!target.join("payload.bin").exists());
         {
@@ -457,7 +464,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
         store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["write"] = json!(true);
         if execution_on_move {
             store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["exec"] = json!(false);
-            let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+            let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
             assert_eq!(status, 400, "{refusal}");
             assert!(refusal["detail"].as_str().unwrap().contains("does not allow execution"), "{refusal}");
             assert!(!target.join("payload.bin").exists());
@@ -465,7 +472,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
             store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["exec"] = json!(true);
         }
         store.lose_resource_receipt.store(true, Ordering::SeqCst);
-        let (status, _, missing_receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        let (status, _, missing_receipt) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
         assert_eq!(status, 503, "{missing_receipt}");
         assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), payload);
         let records = store.records.lock().unwrap();

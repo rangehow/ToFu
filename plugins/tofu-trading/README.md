@@ -47,6 +47,9 @@ status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 `GET /api/v4/trading/replays/{run_id}/days/{date}`. The account needs the `tasks`
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
+The status endpoint requests a thin projection from the selected authority.
+It reads the retained run’s status without transmitting the replay checkpoint
+over storage.v2. Older authorities can still return their existing run row.
 
 Open **持仓** on the same page to read saved positions and available cash.
 `GET /api/v4/trading/holdings` projects the owner’s book records in purchase

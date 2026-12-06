@@ -329,7 +329,7 @@ function _loadOAuthStatus(fromRepoll) {
       if (feedback) feedback.textContent = '';
       _updateOAuthCard('claude', data.claude);
       if (view.isCurrent()) _updateOAuthCard('codex', data.codex);
-      if (view.isCurrent()) kimiCodeLogin.render(data.kimi, _kimiPorts());
+      if (view.isCurrent()) kimiCodeLogin.render(data.kimi);
     },
   }, !!fromRepoll);
 }
@@ -1189,12 +1189,11 @@ function _autoConfigureOAuthProvider(provider, status, view) {
 function _catpawImport() { return catpawSettings.connect(); }
 function _catpawDisconnect() { return catpawSettings.disconnect(); }
 
-// ── Kimi Code device sign-in and domestic coding-plan cards ──
+// ── Kimi Code and domestic coding-plan cards ──
 // Action bridges into the typed owners (kimi-code-login.ts,
 // subscription-plans.ts); remove with the retained subscription presenter.
 function _kimiPorts() {
   return {
-    loadStatus: function(fromRepoll) { return _loadOAuthStatus(fromRepoll); },
     refreshCatalog: function(session) {
       return typeof _refreshSubscriptionModelCatalog === 'function'
         ? _refreshSubscriptionModelCatalog(session) : null;
@@ -1207,6 +1206,4 @@ function _planPorts() {
     stage: function(bundle, apiKey) { return _stageModelRoutingProviderBundle(bundle, apiKey); },
   };
 }
-function _kimiDeviceLogin() { return kimiCodeLogin.start(_kimiPorts()); }
 function _kimiLogout() { return kimiCodeLogin.logout(_kimiPorts()); }
-function _kimiCopyDeviceCode(button) { return kimiCodeLogin.copyCode(button); }

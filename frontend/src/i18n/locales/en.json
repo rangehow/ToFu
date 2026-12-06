@@ -7525,5 +7525,7 @@
   "trading.coverageFirst": "First date",
   "trading.coverageLast": "Last date",
   "trading.coverageIntel": "Dated intelligence",
-  "trading.coverageIntelDays": "Intelligence is available on {covered} of {days} days ({percentage}%)."
+  "trading.coverageIntelDays": "Intelligence is available on {covered} of {days} days ({percentage}%).",
+  "trading.activeReplayJobs": "Active replays",
+  "trading.activeReplayEmpty": "No active replay jobs"
 }

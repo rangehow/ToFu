@@ -33,6 +33,13 @@ pub fn task_id(owner: u64, run: &str) -> Option<String> {
         .then(|| format!("{}{owner}:{run}", text("taskPrefix")))
 }
 
+/// Recover a canonical replay identity from a compact worker activity row.
+pub fn run_for_task(owner: u64, task: &str) -> Option<&str> {
+    let prefix = format!("{}{owner}:", text("taskPrefix"));
+    let run = task.strip_prefix(&prefix)?;
+    (owner > 0 && canonical_trading_run_id(run).as_deref() == Some(run)).then_some(run)
+}
+
 pub fn probe_command() -> &'static str {
     text("probeCommand")
 }

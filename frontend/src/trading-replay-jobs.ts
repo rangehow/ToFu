@@ -25,6 +25,8 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
   const open = panel?.querySelector<HTMLAnchorElement>('#tradingManagedReplayOpen');
   if (!panel || !form || !file || !start || !status || !actions || !refresh || !cancel || !open) return;
 
+  mountActiveReplayJobs(panel, host);
+
   let run = new URLSearchParams(window.location.search).get('job') || '';
   let pending: AbortController | null = null;
   let last: TradingReplayJob | null = null;
@@ -89,4 +91,48 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
     actions.hidden = false;
     lookup();
   }
+}
+
+function mountActiveReplayJobs(root: HTMLElement, host: PluginHostV1): void {
+  const list = root.querySelector<HTMLDetailsElement>('#tradingActiveReplayJobs');
+  const status = list?.querySelector<HTMLElement>('#tradingActiveReplayStatus');
+  const rows = list?.querySelector<HTMLUListElement>('#tradingActiveReplayRows');
+  if (!list || !status || !rows) return;
+
+  let pending: AbortController | null = null;
+  const load = async (): Promise<void> => {
+    pending?.abort();
+    if (!list.open) return;
+    const request = new AbortController();
+    pending = request;
+    rows.replaceChildren();
+    status.textContent = t('compactionViewer.loading');
+    try {
+      const {jobs} = await host.api.trading.activeReplayJobs(request.signal);
+      if (request.signal.aborted) return;
+      const doc = rows.ownerDocument;
+      const fragment = doc.createDocumentFragment();
+      for (const job of jobs) {
+        const item = doc.createElement('li');
+        const link = doc.createElement('a');
+        const url = new URL(window.location.href);
+        url.searchParams.set('job', job.run_id);
+        link.href = url.href;
+        link.textContent = job.run_id;
+        item.append(link, ' · ', t(labels[job.status]));
+        fragment.append(item);
+      }
+      rows.replaceChildren(fragment);
+      status.textContent = jobs.length ? '' : t('trading.activeReplayEmpty');
+    } catch (error) {
+      if (!request.signal.aborted) {
+        status.textContent = error instanceof Error ? error.message : t('context.loadFailed');
+      }
+    } finally {
+      if (pending === request) pending = null;
+    }
+  };
+  list.addEventListener('toggle', () => void load());
+  window.addEventListener('pagehide', () => pending?.abort());
+  if (list.open) void load();
 }

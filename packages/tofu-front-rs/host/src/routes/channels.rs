@@ -1461,6 +1461,25 @@ async fn hydrate_thread_titles(
     Ok(titles)
 }
 
+fn sqlite_outbox_read_scope(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    (routes.store.bound_sqlite_owner().is_some()
+        && principal.is_some_and(|actor| actor.tenant_id.is_some()))
+        .then(|| {
+            v4_forbidden(
+                method,
+                "SQLite channel outbox reads require the default tenant",
+                path,
+                request_id,
+            )
+        })
+}
+
 async fn handle_outbox(
     routes: &NativeRoutes,
     method: &Method,
@@ -1473,6 +1492,9 @@ async fn handle_outbox(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return refusal;
+    }
     let raw_channel = query_param(query, "channel").unwrap_or_default();
     let trimmed_channel = raw_channel.trim();
     let channel_filter = if trimmed_channel.is_empty() {
@@ -1740,15 +1762,8 @@ async fn handle_outbox_attachment(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if routes.store.bound_sqlite_owner().is_some()
-        && principal.is_some_and(|actor| actor.tenant_id.is_some())
-    {
-        return Some(v4_forbidden(
-            method,
-            "SQLite outbox images require the default tenant",
-            path,
-            request_id,
-        ));
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return Some(refusal);
     }
     let outbox_key = format!("u{owner_id}/outbox/{item_id}");
     let item = match store_get(routes, &outbox_key).await {
@@ -1989,6 +2004,9 @@ async fn handle_audit(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return refusal;
+    }
     let raw_channel = query_param(query, "channel").unwrap_or_default();
     let Some(channel) = match_channel_name(raw_channel.trim()) else {
         return channel_error(

@@ -167,7 +167,22 @@ impl ApiStoragePort for Wave5MockStore {
                 }))
             }
             "conversation.turn_usage" if payload["conv_id"] == "fixture-account-usage" => {
-                Ok(json!({"turns":[{"apiRounds":[{"providerId":"oauth_codex"}]}]}))
+                Ok(json!({"turns":[{"apiRounds":[
+                    {
+                        "providerId":"oauth_codex",
+                        "subscriptionProvider":"codex",
+                        "accountId":"oa_fixture",
+                        "usageReceiptId":"fixture-account-present",
+                        "usage":{"input_tokens":10,"output_tokens":6}
+                    },
+                    {
+                        "providerId":"oauth_codex",
+                        "subscriptionProvider":"codex",
+                        "accountId":"oa_removed",
+                        "usageReceiptId":"fixture-account-removed",
+                        "usage":{"input_tokens":3,"output_tokens":1}
+                    }
+                ]}]}))
             }
             "conversation.turn_usage" => Ok(json!({"turns": []})),
             "conversation.list" => {
@@ -1521,7 +1536,24 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
     assert_eq!(inventory.status, 200, "{}", inventory.text());
     assert_eq!(inventory.json()["data"]["accounts"][0]["account_id"], "oa_fixture");
-    assert_eq!(inventory.json()["data"]["usage"]["status"], "unavailable");
+    let data = inventory.json();
+    let usage = &data["data"]["usage"];
+    assert_eq!(usage["conversationsScanned"], 1);
+    assert_eq!(usage["accounts"]["oa_fixture"]["requests"], 1);
+    assert_eq!(usage["accounts"]["oa_fixture"]["tokens"], 16);
+    assert_eq!(usage["unknown"]["requests"], 1);
+    assert_eq!(usage["unknown"]["tokens"], 4);
+    assert!(usage["accounts"].get("oa_removed").is_none());
+    let tenant = send(
+        server.addr,
+        "GET",
+        inventory_path,
+        &[("Authorization", "Bearer tofu_admin_tenant")],
+    )
+    .await
+    .json();
+    assert_eq!(tenant["data"]["usage"]["status"], "unavailable");
+    assert!(tenant["data"]["usage"]["accounts"].is_null());
     store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]
         ["subscription_accounts"][0]["expires_at"] = json!(now - 1);
     let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await.json();

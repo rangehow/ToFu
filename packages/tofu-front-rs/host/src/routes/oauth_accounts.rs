@@ -12,12 +12,12 @@
 //! Antigravity CLI account. Remaining local providers require their own token
 //! authorities.
 //! Inventory projects durable subscription accounts at their routing revision.
-//! Account analytics include an empty history when native storage proves it.
+//! Account analytics attribute native receipts to exact current account IDs.
 //! Subscription usage aggregates native owner-scoped Turn receipts.
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id,
+    now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id,
     tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found,
     v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
@@ -62,74 +62,6 @@ fn has_host_oauth_token_files(
     }
     let oauth_dir = routes.config_dir().join("oauth");
     token_files.iter().any(|name| oauth_dir.join(name).is_file())
-}
-
-/// Return the number of owner conversations only when the complete scan
-/// fits the existing fast path and no Turn carries API rounds to attribute.
-async fn scan_zero_usage_conversations(routes: &NativeRoutes, owner: i64) -> Option<usize> {
-    const FAST_PATH_MAX_CONVS: usize = 64;
-    let now_ms = now_millis();
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("updated_at_gte".to_owned(), Value::from(0));
-    payload.insert("created_at_lt".to_owned(), Value::from(now_ms + 1));
-    payload.insert(
-        "order_by".to_owned(),
-        Value::String("updated_at_desc".to_owned()),
-    );
-    payload.insert("include_messages".to_owned(), Value::Bool(false));
-    payload.insert("settings_keys".to_owned(), json!([]));
-    payload.insert(
-        "limit".to_owned(),
-        Value::from((FAST_PATH_MAX_CONVS + 1) as i64),
-    );
-    let rows = match routes.query("conversation.list", payload).await {
-        Ok(Value::Array(arr)) => arr,
-        Ok(Value::Object(obj)) => obj
-            .get("conversations")
-            .or_else(|| obj.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Ok(Value::Null) => Vec::new(),
-        _ => return None,
-    };
-    if rows.len() > FAST_PATH_MAX_CONVS {
-        return None;
-    }
-    for row in &rows {
-        let cid = row
-            .get("id")
-            .or_else(|| row.get("metadata").and_then(|m| m.get("id")))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
-        let mut usage_payload = Map::new();
-        usage_payload.insert("user_id".to_owned(), Value::from(owner));
-        usage_payload.insert("conv_id".to_owned(), Value::String(cid.to_owned()));
-        usage_payload.insert("timestamp_gte".to_owned(), Value::from(0));
-        usage_payload.insert("timestamp_lt".to_owned(), Value::from(now_ms + 1));
-        usage_payload.insert("title_fallback_characters".to_owned(), Value::from(0));
-        match routes.query("conversation.turn_usage", usage_payload).await {
-            Ok(Value::Null) => {}
-            Ok(Value::Object(obj)) => {
-                let has_rounds = obj
-                    .get("turns")
-                    .and_then(Value::as_array)
-                    .is_some_and(|turns| {
-                        turns.iter().any(|t| {
-                            t.get("apiRounds")
-                                .and_then(Value::as_array)
-                                .is_some_and(|r| !r.is_empty())
-                        })
-                    });
-                if has_rounds {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(rows.len())
 }
 
 pub async fn handle(
@@ -284,12 +216,12 @@ pub async fn handle(
                 now_seconds(),
             );
             if matches!(access_method, "oauth" | "local_cli") {
-                let scanned = if tenant_id_str(principal).is_empty() {
-                    scan_zero_usage_conversations(routes, owner).await
+                let loaded = if tenant_id_str(principal).is_empty() {
+                    usage::load_conversation_usage(routes, owner).await
                 } else {
                     None
                 };
-                let usage = if let Some(scanned) = scanned {
+                let usage = if let Some(loaded) = loaded {
                     let account_ids: Vec<String> = inventory["accounts"]
                         .as_array()
                         .into_iter()
@@ -297,10 +229,10 @@ pub async fn handle(
                         .filter_map(|row| row["account_id"].as_str().map(str::to_owned))
                         .collect();
                     tofu_oauth::account_usage::aggregate_account_usage(
-                        &[],
+                        &loaded.compiled,
                         provider,
                         &account_ids,
-                        scanned,
+                        loaded.conversations_scanned,
                     )
                 } else {
                     json!({"source": "local_record", "provider": provider, "status": "unavailable"})
@@ -368,8 +300,15 @@ pub async fn handle(
                 })
                 .map(str::to_owned)
                 .collect();
-            let mut usage = usage::subscription_usage(routes, owner, &plan_ids)
+            let mut usage = usage::load_conversation_usage(routes, owner)
                 .await
+                .map(|loaded| {
+                    tofu_oauth::account_usage::aggregate_subscription_usage(
+                        &loaded.compiled,
+                        &plan_ids,
+                        loaded.conversations_scanned,
+                    )
+                })
                 .unwrap_or_else(|| json!({"source": "local_record", "status": "unavailable"}));
             // Check optional `pricing_cache` / `pricing` record for FX rate parity.
             let mut fx_payload = Map::new();

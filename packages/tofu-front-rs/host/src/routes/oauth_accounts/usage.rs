@@ -4,15 +4,17 @@
 use super::NativeRoutes;
 use crate::routes::now_millis;
 use serde_json::{json, Map, Value};
-use tofu_oauth::account_usage::{
-    aggregate_subscription_usage, compile_conversation_turns, MAX_CONVERSATIONS,
-};
+use tofu_oauth::account_usage::{compile_conversation_turns, MAX_CONVERSATIONS};
 
-pub(super) async fn subscription_usage(
+pub(super) struct ConversationUsage {
+    pub(super) compiled: Vec<Value>,
+    pub(super) conversations_scanned: usize,
+}
+
+pub(super) async fn load_conversation_usage(
     routes: &NativeRoutes,
     owner: i64,
-    plan_ids: &[String],
-) -> Option<Value> {
+) -> Option<ConversationUsage> {
     let end = now_millis() + 1;
     let list = Map::from_iter([
         ("user_id".to_owned(), json!(owner)),
@@ -66,9 +68,8 @@ pub(super) async fn subscription_usage(
                 .map(|turns| compile_conversation_turns(turns))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(aggregate_subscription_usage(
-        &compiled,
-        plan_ids,
-        rows.len(),
-    ))
+    Some(ConversationUsage {
+        compiled,
+        conversations_scanned: rows.len(),
+    })
 }

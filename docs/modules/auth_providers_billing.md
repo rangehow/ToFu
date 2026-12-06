@@ -995,10 +995,10 @@ cache as the Antigravity composer catalog. A leftover cache has no effect on
 the other subscriptions.
 
 The account inventory projects the owner's durable subscription accounts at
-their current routing revision. The local analytics field reports an empty
-history only when the native reader has checked the complete scope. Account
-availability and management fields remain readable when attribution is
-unavailable.
+their current routing revision. Native usage attributes receipts to exact
+account IDs. Receipts for removed accounts and those without an account ID
+appear under Unknown. Account availability and management fields remain
+readable when tenant scope or storage reads prevent attribution.
 
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation

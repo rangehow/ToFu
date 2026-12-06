@@ -40,7 +40,10 @@ impl WorkspaceExecutionReview {
         self.node_id == movement.target.node
             && self.resource_id == movement.target.resource
             && self.path == movement.target.root
-            && self.filesystem_id.as_deref() == movement.target.uses_native_bridge().then_some(movement.target.filesystem.as_str())
+            && match &self.filesystem_id {
+                Some(filesystem) => filesystem == &movement.target.filesystem,
+                None => self.node_id.as_str() == "home",
+            }
             && self.preferred_address.as_deref() == Some(binding_uri(&movement.workspace, &movement.after).as_str())
     }
 

@@ -117,6 +117,12 @@ pub type CodexRefreshFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<(StatusCode, Value), StatusCode>> + Send + 'a>,
 >;
 
+pub enum CodexDeviceRequest {
+    Start,
+    Poll { device_auth_id: String, user_code: String },
+    Exchange { form: Vec<u8> },
+}
+
 pub struct CodexTextRequest {
     pub owner: i64,
     pub endpoint: String,
@@ -373,6 +379,10 @@ pub trait TaskExecutionPort: Send + Sync {
     }
 
     fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
+        Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
+    fn codex_device_request(&self, _owner: i64, _request: CodexDeviceRequest) -> CodexRefreshFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }
 

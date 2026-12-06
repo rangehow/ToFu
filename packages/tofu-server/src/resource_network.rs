@@ -10,6 +10,9 @@ use std::{
 use tofu_front_host::routes::colab::{
     ColabBody, ColabNetworkError, ColabReply, ColabRequest, ColabTransport,
 };
+use tofu_front_host::routes::oauth_reachability::{
+    OAuthEndpoint, OAuthProbeReply, OAuthProbeResult, OAuthReachability,
+};
 use tofu_front_host::routes::resource_endpoint_probe::{
     ModelCatalogProbe, ResourceEndpointNetworkError, ResourceEndpointProbe,
 };
@@ -99,6 +102,36 @@ impl ColabTransport for ResourceNetwork {
                 Err(_) => return Err(ColabNetworkError),
             };
             Ok(ColabReply { status, body })
+        })
+    }
+}
+
+const OAUTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const OAUTH_PROBE_RESPONSE_LIMIT: usize = 64 * 1024;
+
+impl OAuthReachability for ResourceNetwork {
+    fn probe(&self, owner: u64, endpoint: OAuthEndpoint) -> OAuthProbeResult<'_> {
+        Box::pin(async move {
+            let client = self.subscription_client(owner)?;
+            let url = endpoint.url();
+            let mut reply = client
+                .send(url, |client| client.get(url).timeout(OAUTH_PROBE_TIMEOUT))
+                .await
+                .ok()?;
+            let status = reply.status().as_u16();
+            let location = reply
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let mut body = Vec::new();
+            while let Some(chunk) = reply.chunk().await.ok()? {
+                if body.len().saturating_add(chunk.len()) > OAUTH_PROBE_RESPONSE_LIMIT {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Some(OAuthProbeReply { status, location, body })
         })
     }
 }

@@ -427,7 +427,11 @@ violation that may suspend the account. Decision: Tofu runs that device grant
 itself (`lib/oauth/kimi.py`) and owns the resulting login and its refresh in the
 common token store. Every device, token, refresh and model request names Tofu
 (`User-Agent: Tofu/<version>`, `X-Msh-Platform: tofu`), with device headers that
-describe this host and a per-login device id stored with the token. The device
+describe this host and a per-login device id stored with the token.
+The Rust engine uses the shared OAuth identity builder for both refresh and
+model requests made from an existing sealed Kimi token. The saved device id
+survives token rotation and a configured header cannot substitute a different
+device id. The refresh transport sends one explicit Tofu user agent. The device
 code stays server-side; status exposes only the user code and verification URL,
 and nothing logs a token, device code or upstream body. Alternatives rejected:
 presenting as the official CLI (client-identifier tampering); borrowing the

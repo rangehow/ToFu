@@ -951,9 +951,17 @@ fn fetch_body<T>(
                 let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
                 let _ = write!(
                     wire,
-                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n",
+                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n",
                     parsed.host_header()
                 );
+                for (name, default) in [
+                    ("User-Agent", "TofuEngine/1.0"),
+                    ("Accept", "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5"),
+                ] {
+                    if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
+                        let _ = write!(wire, "{name}: {default}\r\n");
+                    }
+                }
                 for (k, v) in extra_headers {
                     if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
                         || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))

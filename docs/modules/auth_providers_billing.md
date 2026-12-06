@@ -1035,6 +1035,14 @@ dispatches cannot resolve the retired account. After commit, the storage
 authority attempts to reclaim its encrypted OAuth generation and retains it
 if another account or routing credential still references it.
 
+Existing Codex companion credit links with one bound OpenAI first-party
+connection support API key rotation. Before staging the replacement, the
+shared network authority verifies that the key lists an already authorized
+wire model at the official catalog. The routing CAS retains the account ID,
+default, connection and model grants. It reclaims the old encrypted key only
+after confirming the commit and rechecking current references. An unconfirmed
+commit keeps its staged generation available to the storage authority.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or

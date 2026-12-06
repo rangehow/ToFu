@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -264,6 +265,15 @@ pub fn resolve_overleaf_enabled_capabilities(payload: &Value) -> PaperResult<Val
         .cloned()
         .unwrap_or_default();
 
+    resolve_catalog_capabilities(server_name, catalog, &roles, &expected_shapes)
+}
+
+fn resolve_catalog_capabilities<'a>(
+    server_name: &str,
+    catalog: impl IntoIterator<Item = &'a Value>,
+    roles: &Map<String, Value>,
+    expected_shapes: &Map<String, Value>,
+) -> PaperResult<Value> {
     let prefix = format!("mcp__{server_name}__");
     let mut result = Map::new();
 
@@ -396,6 +406,124 @@ pub fn resolve_overleaf_enabled_capabilities(payload: &Value) -> PaperResult<Val
     }
 
     Ok(Value::Object(result))
+}
+
+fn paper_build_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../contracts/generated/paper_build_v1.json"
+        ))
+        .expect("valid generated paper build contract")
+    })
+}
+
+fn expected_paper_capability_shapes() -> &'static Map<String, Value> {
+    static SHAPES: OnceLock<Map<String, Value>> = OnceLock::new();
+    SHAPES.get_or_init(|| {
+        let schema = paper_build_schema();
+        let definitions = &schema["$defs"];
+        let roles = schema["x-mcp-tools"].as_object().expect("paper MCP roles");
+        roles
+            .values()
+            .flat_map(|role| [&role["input"], &role["output"]])
+            .map(|name| {
+                let name = name.as_str().expect("paper MCP definition name");
+                let mut definition = definitions[name].clone();
+                definition["$defs"] = definitions.clone();
+                let shape = shape_schema_inner(&definition).expect("valid paper MCP schema");
+                (name.to_owned(), canonical_sort_json(&shape))
+            })
+            .collect()
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct CachedOverleafDiscovery {
+    pub documents: Vec<Value>,
+    pub servers: Vec<String>,
+}
+
+/// Project saved Overleaf sources from a full cached MCP inventory. The caller
+/// supplies conversation settings and a resident snapshot from the same owner
+/// and tenant. This function has no tool or storage access.
+pub fn discover_cached_overleaf_sources(
+    settings: &Value,
+    catalog: &[Value],
+) -> PaperResult<CachedOverleafDiscovery> {
+    if !matches!(settings.get("mcpEnabled"), None | Some(Value::Bool(true))) {
+        return Ok(CachedOverleafDiscovery::default());
+    }
+    let mut catalog_by_server: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for row in catalog {
+        if let Some(server) = row["server_name"]
+            .as_str()
+            .filter(|name| !name.is_empty() && name.chars().count() <= 160)
+        {
+            catalog_by_server.entry(server).or_default().push(row);
+        }
+    }
+    if catalog_by_server.is_empty() {
+        return Ok(CachedOverleafDiscovery::default());
+    }
+    let schema = paper_build_schema();
+    let roles = schema["x-mcp-tools"].as_object().expect("paper MCP roles");
+    let expected_shapes = expected_paper_capability_shapes();
+    let capabilities: BTreeMap<&str, Value> = catalog_by_server
+        .into_iter()
+        .filter_map(|(server, rows)| {
+            resolve_catalog_capabilities(server, rows, roles, expected_shapes)
+                .ok()
+                .filter(|verified| {
+                    roles.keys().all(|role| {
+                        verified[role]["name"]
+                            .as_str()
+                            .is_some_and(|name| name.chars().count() <= 512)
+                    })
+                })
+                .map(|capabilities| (server, capabilities))
+        })
+        .collect();
+    if capabilities.is_empty() {
+        return Ok(CachedOverleafDiscovery::default());
+    }
+
+    let max_sources = schema["x-resource-limits"]["overleaf_sources"]
+        .as_u64()
+        .expect("paper Overleaf source limit") as usize;
+    let sources = validate_overleaf_sources_inner(settings, max_sources)?;
+    let mut documents = Vec::new();
+    for source in sources {
+        let entry = source.as_object().expect("checked Overleaf source");
+        let server = source["mcp_server"].as_str().unwrap_or_default();
+        let has_contract_fields = entry.len() == 4
+            && source["project_id"].as_str().is_some_and(|id| {
+                id.len() == 24
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && entry.get("main_file").is_some_and(|main| {
+                main.is_null()
+                    || main
+                        .as_str()
+                        .is_some_and(|main| main.chars().count() <= 512)
+            });
+        if has_contract_fields
+            && capabilities
+                .get(server)
+                .is_some_and(|current| source.get("capabilities") == Some(current))
+        {
+            documents.push(build_overleaf_source_document(&source)?);
+        }
+    }
+    Ok(CachedOverleafDiscovery {
+        documents,
+        servers: capabilities
+            .keys()
+            .map(|server| (*server).to_owned())
+            .collect(),
+    })
 }
 
 fn normalize_overleaf_main_file_inner(value: Option<&Value>) -> PaperResult<Option<String>> {
@@ -991,6 +1119,131 @@ pub fn build_overleaf_receipt(payload: &Value) -> PaperResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAVED_PROJECT: &str = "91b2d3207f1f24d2bd0af343";
+
+    fn paper_catalog(server: &str) -> Vec<Value> {
+        let schema = paper_build_schema();
+        let definitions = &schema["$defs"];
+        let definition = |name: &Value| {
+            let mut document = definitions[name.as_str().unwrap()].clone();
+            document["$defs"] = definitions.clone();
+            document
+        };
+        schema["x-mcp-tools"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(role, spec)| {
+                let tool = spec["name"].as_str().unwrap();
+                let name = format!("mcp__{server}__{tool}");
+                json!({
+                    "server_name":server,
+                    "namespaced_name":name,
+                    "openai_def":{"function":{"parameters":definition(&spec["input"])}},
+                    "output_schema":definition(&spec["output"]),
+                    "meta":{"tofu/paper-build":{"schema_version":1,"role":role}},
+                    "read_only_hint":role == "read",
+                    "annotations":{"readOnlyHint":role == "read"},
+                    "schema_hash":"ignored-provider-assertion",
+                })
+            })
+            .collect()
+    }
+
+    fn saved_settings(catalog: &[Value]) -> Value {
+        let capabilities = resolve_catalog_capabilities(
+            "paper",
+            catalog,
+            paper_build_schema()["x-mcp-tools"].as_object().unwrap(),
+            expected_paper_capability_shapes(),
+        )
+        .unwrap();
+        json!({"paperOverleafSources":[{
+            "project_id":SAVED_PROJECT,"mcp_server":"paper","main_file":"sections/main.tex",
+            "capabilities":capabilities,
+        }]})
+    }
+
+    #[test]
+    fn cached_discovery_requires_exact_saved_grants_and_catalog_roles() {
+        let catalog = paper_catalog("paper");
+        let mut settings = saved_settings(&catalog);
+        let mut other = settings["paperOverleafSources"][0].clone();
+        other["project_id"] = json!("bbbbbbbbbbbbbbbbbbbbbbbb");
+        other["capabilities"]["build"]["contract_hash"] = json!("0".repeat(64));
+        settings["paperOverleafSources"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        let mut with_unowned_server = catalog.clone();
+        with_unowned_server.extend(paper_catalog("another"));
+        let discovery = discover_cached_overleaf_sources(&settings, &with_unowned_server).unwrap();
+        assert_eq!(discovery.servers, ["another", "paper"]);
+        assert_eq!(
+            discovery.documents,
+            [json!({
+                "source":"overleaf","project_id":SAVED_PROJECT,"mcp_server":"paper",
+                "main_file":"sections/main.tex","label":"paper / 91b2d320 / sections/main.tex",
+            })]
+        );
+
+        let missing = discover_cached_overleaf_sources(&settings, &catalog[1..]).unwrap();
+        assert!(missing.documents.is_empty());
+        assert!(missing.servers.is_empty());
+        let mut duplicate = catalog.clone();
+        duplicate.push(catalog[0].clone());
+        assert!(discover_cached_overleaf_sources(&settings, &duplicate)
+            .unwrap()
+            .servers
+            .is_empty());
+
+        let mut schema_drift = catalog.clone();
+        schema_drift[0]["output_schema"]["title"] = json!("Different schema");
+        assert!(discover_cached_overleaf_sources(&settings, &schema_drift)
+            .unwrap()
+            .servers
+            .is_empty());
+        let mut role_drift = catalog.clone();
+        let read_only = role_drift[0]["read_only_hint"].as_bool().unwrap();
+        role_drift[0]["read_only_hint"] = json!(!read_only);
+        assert!(discover_cached_overleaf_sources(&settings, &role_drift)
+            .unwrap()
+            .servers
+            .is_empty());
+
+        let mut annotation_drift = catalog.clone();
+        annotation_drift[0]["annotations"]["idempotentHint"] = json!(true);
+        let changed = discover_cached_overleaf_sources(&settings, &annotation_drift).unwrap();
+        assert_eq!(changed.servers, ["paper"]);
+        assert!(changed.documents.is_empty());
+
+        settings["mcpEnabled"] = json!(false);
+        let disabled = discover_cached_overleaf_sources(&settings, &catalog).unwrap();
+        assert!(disabled.documents.is_empty());
+        assert!(disabled.servers.is_empty());
+    }
+
+    #[test]
+    fn cached_discovery_preserves_grant_path_and_duplicate_checks() {
+        let catalog = paper_catalog("paper");
+        let mut settings = saved_settings(&catalog);
+        let duplicate = settings["paperOverleafSources"][0].clone();
+        settings["paperOverleafSources"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(discover_cached_overleaf_sources(&settings, &catalog).is_err());
+        let mut malformed = saved_settings(&catalog);
+        malformed["paperOverleafSources"][0]["main_file"] = json!("sections/./main.tex");
+        assert!(discover_cached_overleaf_sources(&malformed, &catalog).is_err());
+        malformed["paperOverleafSources"][0]["main_file"] = Value::Null;
+        malformed["paperOverleafSources"][0]["project_id"] = json!("other-project");
+        assert!(discover_cached_overleaf_sources(&malformed, &catalog)
+            .unwrap()
+            .documents
+            .is_empty());
+    }
 
     #[test]
     fn overleaf_main_file_and_chunk_verification() {

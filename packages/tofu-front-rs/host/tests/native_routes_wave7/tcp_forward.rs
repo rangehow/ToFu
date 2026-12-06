@@ -613,7 +613,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(plan["storage"]["address"], cwd);
     assert_eq!(plan["execution"]["node"], "tcp-consumer");
     assert_eq!(plan["execution"]["run_command"], json!({
-        "cwd":cwd, "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+        "cwd":cwd, "services":{"SERVICE_ADDR":"tofu://service/fixture"}, "runtimes":[]
     }));
     let alternative = workspace_placement(&directory.0, json!({
         "workspace_candidates":["Home project", "Consumer project", cwd],
@@ -746,6 +746,8 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await;
     assert_eq!(store.records.lock().unwrap()[&config].0["grants"], grants_before);
     eprintln!("Saved workspace requirements: {} compact JSON bytes", requirements.to_string().len());
+    let by_name = json!({"execution":{"run_command":{"workspace":"Consumer project"}}});
+    check_workspace_tcp(&directory.0, &by_name, "tcp-consumer", None).await;
     let (status, _, stale) = send_raw(address, "POST", reviews, &owner,
         unblocked["review_request"].to_string().as_bytes()).await;
     assert_eq!(status, 400, "{stale}");
@@ -762,7 +764,11 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(remembered["execution"]["run_command"], json!({
         "cwd":cwd, "runtimes":["git"],"services":home_only,
     }));
-    check_workspace_tcp(&directory.0, &remembered, "tcp-provider", None).await;
+    check_workspace_tcp(&directory.0, &by_name, "tcp-provider", None).await;
+    let empty_services = workspace_command(&directory.0, &json!({"cwd":cwd,"services":{}}),
+        r#"test -z "${SERVICE_ADDR+x}""#).await;
+    assert!(matches!(&empty_services, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Finished { node, output, .. }
+        if node.as_str() == "tcp-provider" && output.exit_code == Some(0)), "{empty_services:?}");
     assert_eq!(
         std::fs::read(provider_root.join("origin.txt")).unwrap(),
         b"paired workspace"
@@ -889,6 +895,14 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         home_binding().await.unwrap().unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+    fixture_change(address, &owner, json!({
+        "operation":"revoke_tcp_service", "service_id":"home-only",
+    })).await;
+    let refused = workspace_command(&directory.0, &by_name["execution"]["run_command"],
+        "touch should-not-run-after-revoke").await;
+    assert!(matches!(&refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { .. }),
+        "{refused:?}");
+    assert!(!provider_root.join("should-not-run-after-revoke").exists());
     consumer.kill().await.unwrap();
     provider.kill().await.unwrap();
     replacement.kill().await.unwrap();
@@ -938,7 +952,7 @@ pub(super) async fn workspace_command(
     use tofu_resource_fabric::{
         command_services::CommandServices, network::relay_socket,
         workspace::WorkspaceSelector,
-        workspace_execution::WorkspaceExecRequest,
+        workspace_execution::{WorkspaceExecRequest, WorkspaceRequirementInheritance},
     };
     let services = CommandServices::from_tool(inputs.get("services")).unwrap();
     let request = WorkspaceExecRequest {
@@ -948,6 +962,10 @@ pub(super) async fn workspace_command(
         home_runtime_path: inputs["home_runtime_path"].as_str().map(str::to_owned),
         runtimes: inputs.get("runtimes")
             .map(|value| serde_json::from_value(value.clone())).transpose().unwrap().unwrap_or_default(),
+        inherit: WorkspaceRequirementInheritance {
+            runtimes: inputs.get("runtimes").is_none(),
+            services: inputs.get("services").is_none(),
+        },
         command: command.into(),
         timeout_seconds: Some(15.0),
         home_only: false,
@@ -1001,6 +1019,7 @@ async fn stop_workspace_tcp(data: &std::path::Path, cwd: &str, workspace_root: &
         workspace_candidates: None,
         home_runtime_path: None,
         runtimes: Default::default(),
+        inherit: Default::default(),
         command: script.into(),
         timeout_seconds: Some(45.0),
         home_only: false,

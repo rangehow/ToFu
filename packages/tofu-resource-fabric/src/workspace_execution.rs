@@ -3,7 +3,7 @@
 
 use crate::command_services::CommandServices;
 use crate::placement_advice::WorkspaceCandidates;
-use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceSelector};
+use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceRequirements, WorkspaceSelector};
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
     capability::{capability, WORKSPACE_EXEC},
@@ -15,6 +15,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{fmt, io};
+
+/// Legacy runners omitted empty fields. A runner that understands saved
+/// requirements requests inheritance explicitly for each omitted category.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceRequirementInheritance {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runtimes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub services: bool,
+}
+
+impl WorkspaceRequirementInheritance {
+    fn is_empty(&self) -> bool {
+        !self.runtimes && !self.services
+    }
+
+    pub fn select(&self, saved: &WorkspaceRequirements) -> WorkspaceRequirements {
+        let mut inherited = WorkspaceRequirements::default();
+        if self.runtimes {
+            inherited.runtimes.clone_from(&saved.runtimes);
+        }
+        if self.services {
+            inherited.services.clone_from(&saved.services);
+        }
+        inherited
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +57,8 @@ pub struct WorkspaceExecRequest {
     pub home_runtime_path: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub runtimes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "WorkspaceRequirementInheritance::is_empty")]
+    pub inherit: WorkspaceRequirementInheritance,
     pub command: String,
     pub timeout_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -60,6 +90,12 @@ impl WorkspaceExecRequest {
                 io::ErrorKind::InvalidInput,
                 "Use nonempty toolchain names.",
             ));
+        }
+        if (self.inherit.runtimes && !self.runtimes.is_empty())
+            || (self.inherit.services && !self.services.is_empty())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "Choose explicit command requirements or the saved defaults for each category."));
         }
         validate_command(&self.command, self.timeout_seconds)?;
         self.services.validate_request()

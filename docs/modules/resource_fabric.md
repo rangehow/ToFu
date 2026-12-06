@@ -1306,8 +1306,9 @@ review. The preflight launches no command and creates no change record.
 an unnecessary execution attempt. Drafting a grant from an inventory match
 alone can ask the owner to approve a command target that cannot run.
 
-An admitted plan returns the exact `cwd` and optional `services` in
-`execution.run_command` for the caller to use with its own command. The binding
+An admitted plan returns `cwd`, `runtimes` and `services` in
+`execution.run_command` for the caller to use with its own command. It includes
+empty requirements to pin the same categories the plan checked. The binding
 address follows a migration. Actual execution checks current access and the use of a service
 can still encounter a connection failure. The query uses reported evidence
 and does not start probes, reserve service ports, or launch commands.
@@ -1562,24 +1563,33 @@ clears them. This metadata belongs to the logical workspace and follows
 its binding through moves and rollbacks. A read-only placement for the
 workspace returns the saved requirements.
 
-Execution and migration placement fill omitted runtimes and services
-from the saved requirements. Passing a list or map overrides that category
-for that query, including an empty list or map. Placement checks current
-toolchain evidence and permission for the destination. A runnable plan
-returns exact command arguments with the dependencies it evaluated.
-Commands still use the dependencies in their own request. Saving an
-address creates no grant. A change to the saved requirements invalidates
-a handoff from an older migration preflight.
+`run_command`, execution placement and migration placement fill omitted
+runtimes and services from the saved requirements. Passing a list or map
+overrides that category for one call, including an empty list or map. For a
+direct command, specify its workspace name, binding URI or candidate list
+and use the saved environment variable in the shell. It takes one tool call
+to name the workspace and run the command. Home resolves the defaults from
+the leased binding's configuration after acquiring the migration lease and
+checks permissions for the selected node. Paired nodes receive resolved
+command service addresses through the existing execution request. The Home
+runner receives the inherited requirements with its directory and lease and
+applies its usual runtime and network checks. The private wire asks for
+inheritance explicitly so requests from earlier runners retain their stated
+requirements. Saving an address creates no grant. A change to the saved
+requirements invalidates a handoff from an older migration preflight.
 
 The paired TCP fixture stores 75 compact JSON bytes of dependency data
 inside its existing workspace registration. A move review pins the same
 profile in its existing change record. Clearing the profile removes that
-field from the workspace configuration.
+field from the workspace configuration. Direct commands add no durable
+configuration or review rows to load the profile.
 
 **Alternatives considered.** Remembering the last command could adopt
 incidental or untrusted values. Overwriting explicit request fields
-would change the scope of a one-off task. Saving the owner-reviewed
-defaults with the workspace keeps them independent of storage location.
+would change the scope of a one-off task. Requiring a placement call before
+every direct command adds a tool round and leaves the model copying bindings.
+Saving the owner-reviewed defaults with the workspace keeps them independent
+of storage location.
 
 ### Moving a registered workspace
 

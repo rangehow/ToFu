@@ -294,14 +294,9 @@ pub struct CommandAdvice {
 
 impl CommandAdvice {
     pub fn arguments(&self) -> Value {
-        let mut arguments = json!({"cwd":self.cwd});
-        if !self.services.is_empty() {
-            arguments["services"] = json!(self.services.addresses());
-        }
-        if !self.runtimes.is_empty() {
-            arguments["runtimes"] = json!(self.runtimes);
-        }
-        arguments
+        // Pin even empty requirements. A direct command inherits omitted
+        // categories, which may change between advice and execution.
+        json!({"cwd": self.cwd, "services": self.services.addresses(), "runtimes": self.runtimes})
     }
 }
 
@@ -560,14 +555,14 @@ mod tests {
 
         let one_off = AdviceRequest::parse(&json!({"workspace":"Project","execute":true,"runtimes":[]})).unwrap();
         assert_eq!(advise(&inventory, one_off, 1.0).unwrap().command.unwrap().arguments(), json!({
-            "cwd":"tofu://workspace/project/files/","services":{"DATABASE_ADDR":"tofu://service/db"}
+            "cwd":"tofu://workspace/project/files/","services":{"DATABASE_ADDR":"tofu://service/db"},"runtimes":[]
         }));
         let clean = AdviceRequest::parse(&json!({
             "workspace":"Project","execute":true,"runtimes":[],"services":{}
         })).unwrap();
         assert!(!clean.has_shared_network_requirements(&config));
         assert_eq!(advise(&inventory, clean, 1.0).unwrap().command.unwrap().arguments(),
-            json!({"cwd":"tofu://workspace/project/files/"}));
+            json!({"cwd":"tofu://workspace/project/files/","services":{},"runtimes":[]}));
         let cleared = set(json!({})).next_config(config, "").unwrap();
         assert!(cleared["workspaces"][0].get("requirements").is_none());
     }
@@ -649,6 +644,7 @@ mod tests {
         assert_eq!(plan.command.unwrap().arguments(), json!({
             "cwd":"tofu://workspace/project/files/subdir",
             "services":input["services"],
+            "runtimes":[],
         }));
         inventory.grants[0].capabilities.insert(crate::capability::capability("workspace.exec"));
         let plan = advise(&inventory, AdviceRequest::parse(&input).unwrap(), 1.0).unwrap();

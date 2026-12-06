@@ -1251,7 +1251,7 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     const TOKEN: &str =
         "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
     #[derive(Default)]
-    struct Provider(AtomicUsize);
+    struct Provider(AtomicUsize, tokio::sync::Notify);
     impl TaskExecutionPort for Provider {
         fn start_task(&self, _: i64, _: &Value) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
             unreachable!("unexpected task request during device sign-in")
@@ -1272,6 +1272,7 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
                     CodexDeviceRequest::Poll { device_auth_id, user_code } => {
                         assert_eq!(device_auth_id, "private-device-id");
                         assert_eq!(user_code, "device-code");
+                        self.1.notified().await;
                         json!({"authorization_code":"fixture-code","code_verifier":"fixture-verifier"})
                     }
                     CodexDeviceRequest::Exchange { form } => {
@@ -1314,6 +1315,7 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     assert_eq!(waiting.json()["data"]["status"], "waiting_callback");
     assert!(!waiting.text().contains("private-device-id"));
     assert_eq!(waiting.headers["cache-control"], "no-store");
+    provider.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let status = send_body(server.addr, "GET", read_path, &browser, &[]).await;

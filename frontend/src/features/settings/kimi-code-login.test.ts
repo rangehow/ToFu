@@ -86,3 +86,22 @@ it('keeps the sign-out action available for a retained OAuth login', () => {
   kimiCodeLogin.render({authenticated: false});
   expect(logout?.style.display).toBe('none');
 });
+
+it('shows the plan-key default alongside the retained OAuth default', async () => {
+  document.body.innerHTML = oauthPanel;
+  beginSettingsReadSession();
+  vi.mocked(request).mockImplementation(async path => {
+    if (path !== '/api/v4/oauth/accounts?provider=kimi') return {};
+    return {revision: 3, default_account_id: 'retained', accounts: [
+      {account_id: 'retained', alias: 'Retained OAuth', status: 'authorized',
+        method: 'oauth', credential_id: '', is_default: true, key_hint: '', expires_at: 0},
+      {account_id: 'active-key', alias: 'Work', status: 'authorized',
+        method: 'api_key', credential_id: 'work-key', is_default: true, key_hint: 'key', expires_at: 0},
+    ]};
+  });
+  setKimiAccountDetailActive(true);
+  await vi.waitFor(() => {
+    expect(document.querySelector('[data-account-id=retained] .oauth-account-default')).toBeInstanceOf(HTMLElement);
+    expect(document.querySelector('[data-account-id=active-key] .oauth-account-default')).toBeInstanceOf(HTMLElement);
+  });
+});

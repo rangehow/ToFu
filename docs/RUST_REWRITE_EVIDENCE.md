@@ -66,6 +66,11 @@ On `02a43bf34`, the six route audit cases passed for 772 indexed v4
 operations (324 reads and 448 writes) and two separate streams. The dispatch
 fixture returned 11 HTTP 500, seven HTTP 502 and four HTTP 503 responses.
 
+On `2aefd9fd4`, the six audit cases passed for 779 indexed v4 operations
+(330 reads and 449 writes) and two separately mounted streams. The dispatch
+fixture recorded no unclaimed operations and returned 11 HTTP 500, seven
+HTTP 502, four HTTP 503 and one typed HTTP 501 response.
+
 The combined server and standalone TofuDB suite on `ce50e6062` used the tree
 published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
 and one failure among 424 cases. Both execution gate tests passed. All four

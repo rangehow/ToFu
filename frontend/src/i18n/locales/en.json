@@ -7481,7 +7481,6 @@
   "devicesPage.resources.routeUsing": "Available via {node}",
   "devicesPage.resources.routeApproval": "Shared access requires approval",
   "devicesPage.resources.routeUnavailable": "Shared route unavailable",
-  "devicesPage.resources.chatCheckRoute": "Can {source} access the shared network resource {address}? Check the route and explain what is needed.",
   "devicesPage.resources.chatAboutAddress": "Help me use the shared network resource {address}.",
   "trading.portfolio": "Holdings",
   "trading.availableCash": "Available cash",

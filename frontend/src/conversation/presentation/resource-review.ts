@@ -9,13 +9,14 @@ type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'
   | 'tool.namedServiceShareApprovalRequired' | 'tool.namedServiceConsumerApprovalRequired';
 type NamedOfferRequest = Extract<CommandAccessPrerequisiteRequest, { operation: 'share_named_service' }>;
-type ResourceChoice =
-  | { endpoint: string; request: NamedOfferRequest }
-  | { label: 'tool.shareRequestedPages' | 'tool.shareEntireSite'; request: ToolResourceReviewRequest };
+type NamedOfferChoice = { endpoint: string; request: NamedOfferRequest };
+type ScopeChoice = { label: 'tool.shareRequestedPages' | 'tool.shareEntireSite'; request: ToolResourceReviewRequest };
 type ToolResourceReview =
   | { request: CommandAccessPrerequisiteRequest; label: ReviewLabel }
-  | { choices: ResourceChoice[]; address: string; label: ReviewLabel;
-      prompt: 'tool.chooseNamedServiceEndpoint' | 'tool.choosePublicWebScope' };
+  | ({ address: string; label: ReviewLabel } & (
+    { choices: NamedOfferChoice[]; prompt: 'tool.chooseNamedServiceEndpoint' }
+    | { choices: ScopeChoice[]; prompt: 'tool.choosePublicWebScope' }
+  ));
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -99,7 +100,7 @@ export function parseToolResourceReviewRequest(encoded: string | undefined): Too
 function namedOfferChoices(network: Record<string, unknown>): ToolResourceReview | null {
   if (!isNamedServiceAddress(network.target) || typeof network.consumer !== 'string' || !network.consumer
       || 'review_request' in network || !Array.isArray(network.offer_choices)) return null;
-  const choices: ResourceChoice[] = [];
+  const choices: NamedOfferChoice[] = [];
   const endpoints = new Set<string>();
   const digests = new Set<string>();
   for (const choice of network.offer_choices) {

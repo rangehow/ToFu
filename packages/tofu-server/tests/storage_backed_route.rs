@@ -75,6 +75,8 @@ mod archived_turn_read;
 #[cfg(target_os = "linux")]
 #[path = "support/trading_replay_job.rs"]
 mod trading_replay_job;
+#[path = "support/trading_sim_archive.rs"]
+mod trading_sim_archive;
 #[path = "support/conversation_diagnostic.rs"]
 mod conversation_diagnostic;
 #[path = "support/database_backend.rs"]

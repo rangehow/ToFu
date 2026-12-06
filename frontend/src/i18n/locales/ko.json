@@ -7503,5 +7503,13 @@
   "trading.refreshReplay": "상태 새로 고침",
   "trading.replayQueued": "대기 중",
   "trading.replayCancelRequested": "취소 요청됨",
-  "trading.invalidScenarioFile": "잘못된 JSON 시나리오 파일"
+  "trading.invalidScenarioFile": "잘못된 JSON 시나리오 파일",
+  "trading.simArchive": "보관된 시뮬레이션",
+  "trading.simSessionId": "시뮬레이션 세션 ID",
+  "trading.simEmpty": "보관된 시뮬레이션이 없습니다",
+  "trading.simJournal": "시뮬레이션 기록",
+  "trading.simJournalEmpty": "시뮬레이션 기록이 없습니다",
+  "trading.simProfit": "손익",
+  "trading.simTrades": "거래 건수",
+  "trading.simFees": "수수료"
 }

@@ -474,6 +474,8 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
             }
         }
         "list" => {
+            let projection = tofu_contracts::trading_sim_read::Archive::requested(&namespace, "list", payload)
+                .map_err(|message| StorageError::new("database_protocol_error", message))?;
             let limit = integer(payload, "limit", Some(100), Some(1), Some(limit_max(&spec)))?;
             let key_prefix = payload.get("key_prefix").cloned().unwrap_or(Value::String(String::new()));
             let after_key = payload.get("after_key").cloned().unwrap_or(Value::String(String::new()));
@@ -510,8 +512,8 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
             )?;
             let mut result = Vec::new();
             for row in &rows {
-                let document = codec::load(row.require("document_json")?)?;
-                let Value::Object(document_map) = &document else {
+                let mut document = codec::load(row.require("document_json")?)?;
+                let Value::Object(document_map) = &mut document else {
                     return internal("AttributeError: get");
                 };
                 if !key_prefix.is_empty() {
@@ -521,6 +523,10 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                     }
                 }
                 if filters.iter().all(|(key, value)| py_eq(document_map.get(key).unwrap_or(&Value::Null), value)) {
+                    if let Some(projection) = projection {
+                        projection.project(document_map)
+                            .map_err(|message| StorageError::new("database_protocol_error", message))?;
+                    }
                     result.push(json!({
                         "document": document,
                         "version": row.int("version")?,

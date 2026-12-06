@@ -98,11 +98,22 @@ pub(super) fn retained_row<'a>(
     Some(data)
 }
 
-/// Visit each owned record in storage key order, checking the envelope and the canonical key.
 pub(super) async fn visit_owned_rows(
     routes: &NativeRoutes,
     owner: u64,
     table: &str,
+    visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    visit_owned_projection(routes, owner, table, None, visit).await
+}
+
+/// Visit verified owned records in storage key order, with an optional
+/// storage-side projection that keeps every field of the primary key.
+pub(super) async fn visit_owned_projection(
+    routes: &NativeRoutes,
+    owner: u64,
+    table: &str,
+    projection: Option<&'static str>,
     mut visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let scope = trading_owned_table(table).ok_or(ReadError::InvalidReceipt)?;
@@ -117,6 +128,9 @@ pub(super) async fn visit_owned_rows(
         ("limit".into(), json!(limit)),
         ("user_id".into(), json!(owner)),
     ]);
+    if let Some(projection) = projection {
+        payload.insert(projection.into(), Value::Bool(true));
+    }
     let mut last = String::new();
     loop {
         let receipt = routes.query(TRADING_LIST, payload.clone()).await?;

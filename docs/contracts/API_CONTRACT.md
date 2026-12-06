@@ -46,8 +46,9 @@ When submitting a replay, an explicit null market source means the same
 thing as omitting that field. The other source must supply an array.
 
 GET `/api/v4/trading/search` and `/api/v4/trading/sim/search` read the same
-public listed-security and open-end fund catalogues through the authenticated owner's network settings. Each
-result carries its market and code. Matching listed and fund codes keep
+public listed-security and open-end fund catalogues through the authenticated
+owner's network settings. The Rust server uses the generated API types for
+these responses. Each result carries its market and code. Matching listed and fund codes keep
 their separate market identities. A partial response lists unavailable
 catalogues, and complete catalogue failure returns 503. Blank queries
 return an empty response. Search does not write to the book or archive.

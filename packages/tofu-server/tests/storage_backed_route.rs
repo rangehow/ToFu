@@ -158,6 +158,8 @@ mod response_surfaces;
 mod artifact_owner_reads;
 #[path = "support/channel_outbox_images.rs"]
 mod channel_outbox_images;
+#[path = "support/channel_outbox_workspace.rs"]
+mod channel_outbox_workspace;
 #[path = "support/artifact_pptx_preview.rs"]
 mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]

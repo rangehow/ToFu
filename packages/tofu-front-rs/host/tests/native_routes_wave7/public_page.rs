@@ -15,12 +15,16 @@ use tofu_resource_fabric::network::relay_socket;
 struct NodeListReads {
     store: Arc<Wave7MockStore>,
     count: AtomicUsize,
+    config_reads: AtomicUsize,
 }
 
 impl ApiStoragePort for NodeListReads {
     fn query(&self, operation: &str, payload: &Map<String, Value>) -> Result<Value, RouteStorageError> {
         if operation == "record.list" && payload["namespace"] == "desktop.node.v1" {
             self.count.fetch_add(1, Ordering::SeqCst);
+        }
+        if operation == "record.get" && payload["namespace"] == tofu_resource_fabric::registered::CONFIG_NAMESPACE {
+            self.config_reads.fetch_add(1, Ordering::SeqCst);
         }
         self.store.query(operation, payload)
     }
@@ -743,7 +747,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
-    let node_reads = Arc::new(NodeListReads { store: store.clone(), count: AtomicUsize::new(0) });
+    let node_reads = Arc::new(NodeListReads {
+        store: store.clone(), count: AtomicUsize::new(0), config_reads: AtomicUsize::new(0),
+    });
     let routes = NativeRoutes::with_store(node_reads.clone()).with_data_dir(directory.0.join("data"));
     let _relay = resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
         pid == std::process::id()
@@ -1095,8 +1101,28 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], scoped_service.endpoint());
         let other_peer = json!({"node_id":"file-consumer", "url":scoped_address}).to_string();
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, other_peer.as_bytes()).await.0, 404);
+        let mut batch = scoped_inputs.clone();
+        batch["services"]["REFERENCE_URL"] = json!(url);
+        let mut plan_input = batch.clone();
+        plan_input["execute"] = true.into();
+        let traffic = (heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst));
+        let before = node_reads.config_reads.load(Ordering::SeqCst);
+        let plan = workspace_placement(&directory.0, plan_input.clone()).await.unwrap();
+        assert_eq!(node_reads.config_reads.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(plan["execution"]["run_command"]["services"], batch["services"]);
+        let webpage = "https://downloads.example/docs";
+        plan_input["services"]["PUBLIC_URL"] = json!(webpage);
+        let before = node_reads.config_reads.load(Ordering::SeqCst);
+        let pending = workspace_placement(&directory.0, plan_input).await.unwrap();
+        assert_eq!(node_reads.config_reads.load(Ordering::SeqCst) - before, 1);
+        let reviews = pending["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["target"], webpage);
+        assert!(pending["execution"].get("run_command").is_none());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), traffic);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
-        let result = workspace_command(&directory.0, &scoped_inputs, r#"
+        let result = workspace_command(&directory.0, &batch, r#"
+            test -n "$REFERENCE_URL" || exit 3
             if curl --noproxy '*' --fail --silent -o ignored.bin "${DOWNLOAD_URL}/other"; then exit 2; fi
             curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" &&
                 printf '%s' "$DOWNLOAD_URL"

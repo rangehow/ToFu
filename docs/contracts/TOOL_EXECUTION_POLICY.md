@@ -148,6 +148,13 @@ every domain it auto-blocks; telling a transfer from a mere mention in shell
 text cannot be done reliably, so the hook refuses matching literal lowercase
 HTTP(S) URL tokens and is limited to the operator-ban list.
 
+The native public page reader snapshots the saved fetch-quality rules once per
+`web_fetch` call, including batches, and checks every target before making its
+HTTP request. A refusal on a redirect reports that the read encountered the
+rule after the first HTTP request. The rule is scoped to this reader. Explicit downloads, configured
+provider APIs, and approved named HTTP services use their own existing
+admission.
+
 For server-side anonymous fetches, every HTTP redirect target is checked by the
 same request adapter *before* shared route admission and network delivery.
 A banned hop terminates the page read with `skip_domain`; the host must not

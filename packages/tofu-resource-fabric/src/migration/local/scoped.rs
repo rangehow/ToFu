@@ -187,14 +187,23 @@ impl<'a> ScopedFilesystem<'a> {
     }
 
     pub fn read_edit_preimage(&self, relative: &str) -> io::Result<Vec<u8>> {
-        self.read_edit_preimage_with_limit(relative, None)
+        self.read_edit_preimage_with_limit(relative, None).map(|(bytes, _)| bytes)
     }
 
     pub fn read_edit_preimage_bounded(&self, relative: &str, bound: usize) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, Some(bound)).map(|(bytes, _)| bytes)
+    }
+
+    /// Read an edit's complete bytes and inode through the same verified parent.
+    pub fn read_edit_preimage_and_identity(
+        &self, relative: &str, bound: usize,
+    ) -> io::Result<(Vec<u8>, [u64; 2])> {
         self.read_edit_preimage_with_limit(relative, Some(bound))
     }
 
-    fn read_edit_preimage_with_limit(&self, relative: &str, bound: Option<usize>) -> io::Result<Vec<u8>> {
+    fn read_edit_preimage_with_limit(
+        &self, relative: &str, bound: Option<usize>,
+    ) -> io::Result<(Vec<u8>, [u64; 2])> {
         self.require(FileAccess::Write(relative))?;
         let (parent, name) = self.parent(relative, false)?;
         let mut file = open_regular_file(&parent, name)?;
@@ -217,7 +226,7 @@ impl<'a> ScopedFilesystem<'a> {
         if !super::mutation::same_entry(&before, &current) {
             return Err(io::Error::other("The scoped edit preimage changed"));
         }
-        Ok(bytes)
+        Ok((bytes, [before.st_dev as u64, before.st_ino as u64]))
     }
 
     pub fn replace_edit(
@@ -243,6 +252,30 @@ impl<'a> ScopedFilesystem<'a> {
         super::mutation::replace_journaled_file(
             self, relative, previous, content, stage_name, before_publish,
         )
+    }
+
+    /// Finish the same staged replacement after a process interrupted it.
+    pub fn resume_journaled_file(
+        &self,
+        relative: &str,
+        previous: &[u8],
+        content: &[u8],
+        root_identity: [u64; 2],
+        stage: &str,
+        staged_identity: [u64; 2],
+    ) -> io::Result<()> {
+        self.require_root(root_identity)?;
+        super::mutation::resume_journaled_file(self, relative, previous, content, stage, staged_identity)
+    }
+
+    /// Persist a rename verified from the evidence of an interrupted process.
+    pub fn sync_file_parent(&self, relative: &str, root_identity: [u64; 2]) -> io::Result<()> {
+        self.require_root(root_identity)?;
+        self.require(FileAccess::Write(relative))?;
+        let (directory, _) = self.parent(relative, false)?;
+        self.check_parent(relative, &directory)?;
+        rustix::fs::fsync(directory)?;
+        Ok(())
     }
 
     pub(super) fn require(&self, access: FileAccess<'_>) -> io::Result<()> {
@@ -378,6 +411,40 @@ mod tests {
             append: false,
             overwrite: true,
         }
+    }
+
+    #[test]
+    fn journaled_resume_requires_the_prepared_inode_and_current_image() {
+        use std::os::unix::fs::MetadataExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("note.txt");
+        let temporary = ".tofu_atomic_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let stage = root.join(temporary);
+        fs::write(&file, b"new").unwrap();
+        fs::write(&stage, b"old").unwrap();
+        let meta = fs::metadata(&stage).unwrap();
+        let staged = [meta.dev(), meta.ino()];
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Write("note.txt") => Ok(()),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let scoped = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let root_identity = scoped.root_identity().unwrap();
+        let resume = |expected, identity| {
+            scoped.resume_journaled_file("note.txt", expected, b"old", root_identity, temporary, identity)
+        };
+        assert!(resume(b"new", [staged[0], staged[1] + 1]).is_err());
+        assert!(resume(b"elsewhere", staged).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(fs::read(&stage).unwrap(), b"old");
+        resume(b"new", staged).unwrap();
+        assert!(matches!(fs::metadata(&stage), Err(error) if error.kind() == io::ErrorKind::NotFound));
+        assert_eq!(
+            scoped.read_edit_preimage_and_identity("note.txt", 3).unwrap(),
+            (b"old".to_vec(), staged)
+        );
     }
 
     #[test]

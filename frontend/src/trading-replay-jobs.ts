@@ -49,7 +49,7 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
     url.searchParams.set('run', job.run_id);
     url.searchParams.delete('date');
     open.href = url.href;
-    open.hidden = job.status !== 'complete';
+    open.hidden = job.status !== 'complete' && job.report_available !== true;
   };
   const perform = async (request: (signal: AbortSignal) => Promise<TradingReplayJob>): Promise<void> => {
     if (pending) return;

@@ -165,6 +165,23 @@ export interface FabricSharedResource {
   authorized: boolean;
 }
 
+export interface ResourceNetworkRouteScope {
+  network: string;
+  workspace?: string;
+}
+
+export interface ResourceNetworkRouteAdvice {
+  evidence: 'authorized_resource_placement';
+  network: {
+    consumer: string;
+    target: string;
+    mode?: 'service_relay';
+    state?: 'approval_required';
+    provider?: string;
+    protocol?: string;
+  };
+}
+
 export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
 
 export interface FabricNetworkResourceProvider {

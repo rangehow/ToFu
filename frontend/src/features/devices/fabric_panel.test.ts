@@ -363,12 +363,16 @@ it('finds a covering site share and opens the exact searched page in chat', () =
   }];
   const review = vi.fn();
   const ask = vi.fn();
+  const check = vi.fn();
   const path = 'https://docs.example.test/Guide/GettingStarted';
-  const catalog = renderResourceCatalog(center, { query: path, expanded: new Set() }, ask, review);
+  const catalog = renderResourceCatalog(center, { query: path, expanded: new Set() }, ask, review, undefined, check);
   expect(catalog.querySelector('summary')?.textContent).toContain('Documentation');
   expect(catalog.querySelector('.resource-catalog__web-review')).toBeNull();
   catalog.querySelector<HTMLButtonElement>('button')!.click();
   expect(ask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ address: path }));
+  const button = catalog.querySelector<HTMLButtonElement>('[data-focus-key^="check-resource-route:"]')!;
+  button.click();
+  expect(check).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ address: path }), button.dataset.focusKey);
   expect(review).not.toHaveBeenCalled();
 });
 

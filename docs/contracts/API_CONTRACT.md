@@ -32,6 +32,15 @@ empty curve, null equity and drawdown, and zero cumulative totals. Storage
 projects each owned run day to its equity and settlement totals. The route
 checks the terminal frontier and expected receipt count before reporting.
 
+The risk projection uses the retained backtest’s 252-observation convention
+and a 2.5% annual CNY reference for Sharpe and Sortino. It reports annualized
+return and volatility, Sharpe, Sortino, Calmar, the factor of positive to
+negative returns, and the share of closed positions that sold above their
+entry price. Absent or
+unrepresentable equity metrics stay null. An observed series with no losses
+has a null profit factor.
+
+
 
 GET `/api/v4/trading/replays/{run_id}/benchmark` compares the accepted
 equity curve with one retained index (default CSI 300). The comparison uses
@@ -48,7 +57,9 @@ individually and the final receipt remains readable through the same command.
 
 GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
 jobs from compact storage metadata in descending creation order. A suspended
-job appears as queued. The individual job route owns cancellation state.
+job appears as queued. The individual job route owns cancellation state. Inspecting a
+cancelled job also reports whether its retained replay can be opened. The
+cancellation reply remains available independently of that report lookup.
 When submitting a replay, an explicit null market source means the same
 thing as omitting that field. The other source must supply an array.
 

@@ -63,22 +63,7 @@ impl<'a> Replacement<'a> {
         {
             return Err(invalid("Invalid project change identity"));
         }
-        let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
-        let sessions = child_directory(&root, "project_sessions")?;
-        let id = md5_hex(self.root.as_bytes());
-        let session = child_directory(&sessions, &id[..12])?;
-        let locks = child_directory(&session, "file-locks")?;
-        let name = format!("{:x}.lock", Sha256::digest(self.path.as_bytes()));
-        let lock = File::from(openat(
-            &locks,
-            name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        if !lock.metadata()?.is_file() {
-            return Err(invalid("Project file history lock is not a regular file"));
-        }
-        flock(&lock, FlockOperation::LockExclusive)?;
+        let (session, lock) = lock_history_path(data_root, self.root, self.path, true)?;
         let intents = child_directory(&session, "write-intents-v1")?;
         let records = child_directory(&session, "records")?;
         let intent_name = format!("{}.json", self.change_id);
@@ -182,6 +167,54 @@ impl LockedReplacement<'_> {
     }
 }
 
+pub(super) fn lock_history_path(
+    data_root: &Path,
+    workspace: &str,
+    path: &str,
+    create: bool,
+) -> io::Result<(File, File)> {
+    let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
+    let sessions = history_directory(&root, "project_sessions", create)?;
+    let id = md5_hex(workspace.as_bytes());
+    let session = history_directory(&sessions, &id[..12], create)?;
+    let locks = history_directory(&session, "file-locks", create)?;
+    let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
+    let lock = File::from(openat(
+        &locks,
+        name,
+        OFlags::RDWR
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NONBLOCK
+            | if create {
+                OFlags::CREATE
+            } else {
+                OFlags::empty()
+            },
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    if !lock.metadata()?.is_file() {
+        return Err(invalid("Project file history lock is not a regular file"));
+    }
+    flock(
+        &lock,
+        if create {
+            FlockOperation::LockExclusive
+        } else {
+            FlockOperation::NonBlockingLockExclusive
+        },
+    )?;
+    Ok((session, lock))
+}
+
+pub(super) fn history_directory(parent: &File, name: &str, create: bool) -> io::Result<File> {
+    if create {
+        child_directory(parent, name)
+    } else {
+        Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
+    }
+}
+
 fn child_directory(parent: &File, name: &str) -> io::Result<File> {
     match mkdirat(parent, name, Mode::RWXU) {
         Ok(()) => parent.sync_all()?,
@@ -191,7 +224,12 @@ fn child_directory(parent: &File, name: &str) -> io::Result<File> {
     Ok(File::from(openat(parent, name, DIRECTORY, Mode::empty())?))
 }
 
-fn publish_json(directory: &File, name: &str, change_id: &str, value: &Value) -> io::Result<()> {
+pub(super) fn publish_json(
+    directory: &File,
+    name: &str,
+    change_id: &str,
+    value: &Value,
+) -> io::Result<()> {
     let temporary = format!(".record-{change_id}.tmp");
     if statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(invalid("The file history entry already exists"));

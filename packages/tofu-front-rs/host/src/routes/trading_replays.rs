@@ -90,9 +90,6 @@ pub(crate) async fn handle(
             request_id,
         )
     };
-    let Some(key) = trading_row_key(owner, table, &primary) else {
-        return Some(integrity());
-    };
     let index_terms = matches!(view, View::Benchmark).then(|| parse_query_pairs(query));
     let index = match index_terms.as_deref() {
         None => None,
@@ -110,48 +107,27 @@ pub(crate) async fn handle(
         }
     };
     let performance = matches!(view, View::Performance | View::Benchmark);
-    let mut query = Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]);
-    if day.is_none() {
-        let projection = if performance {
-            PERFORMANCE_HEADER
-        } else {
-            STATUS_ONLY
-        };
-        query.insert(projection.into(), json!(true));
-    }
-    let receipt = match routes.query(TRADING_GET, query).await {
-        Ok(value) => value,
-        Err(error) if error.code == PLUGIN_INCOMPATIBLE => match manifest_is_missing(routes, owner)
-            .await
-        {
-            Ok(true) => Value::Null,
-            Ok(false) => return Some(v4_storage_problem(method, &error, path, request_id, true)),
-            Err(probe_error) => {
-                return Some(v4_storage_problem(
-                    method,
-                    &probe_error,
-                    path,
-                    request_id,
-                    true,
-                ))
-            }
-        },
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, true)),
+    let projection = day.is_none().then_some(if performance {
+        PERFORMANCE_HEADER
+    } else {
+        STATUS_ONLY
+    });
+    let record = match read_receipt(routes, owner, table, &primary, projection).await {
+        Ok(Some(record)) if record.row["run_id"] == run_id => record,
+        Ok(None) => {
+            return Some(v4_not_found(
+                method,
+                "Historical replay record not found",
+                path,
+                request_id,
+            ))
+        }
+        Ok(Some(_)) | Err(ReadError::InvalidReceipt) => return Some(integrity()),
+        Err(ReadError::Storage(error)) => {
+            return Some(v4_storage_problem(method, &error, path, request_id, true))
+        }
     };
-    if receipt.is_null() {
-        return Some(v4_not_found(
-            method,
-            "Historical replay record not found",
-            path,
-            request_id,
-        ));
-    }
-    let Some(row) = retained_row(&receipt, owner, table, &key) else {
-        return Some(integrity());
-    };
-    if row["run_id"] != run_id {
-        return Some(integrity());
-    }
+    let row = &record.row;
     if performance {
         if row["state"]["status"] == "running" {
             return Some(v4_problem_with_code(
@@ -163,14 +139,11 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let Some(version) = receipt["version"].as_u64() else {
-            return Some(integrity());
-        };
         let report = match index {
-            Some(code) => benchmark::read(routes, owner, &run_id, row, version, code)
+            Some(code) => benchmark::read(routes, owner, &run_id, row, record.version, code)
                 .await
                 .map(|report| json!(report)),
-            None => performance::read(routes, owner, &run_id, row, version).await,
+            None => performance::read(routes, owner, &run_id, row, record.version).await,
         };
         return Some(match report {
             Ok(report) => v4_json_response(method, StatusCode::OK, &report, request_id),
@@ -191,6 +164,68 @@ pub(crate) async fn handle(
     })
 }
 
+struct RetainedReplay {
+    row: Value,
+    version: u64,
+}
+
+async fn read_receipt(
+    routes: &NativeRoutes,
+    owner: u64,
+    table: &str,
+    primary: &[Value],
+    projection: Option<&str>,
+) -> Result<Option<RetainedReplay>, ReadError> {
+    let key = trading_row_key(owner, table, primary).ok_or(ReadError::InvalidReceipt)?;
+    let mut query = Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]);
+    if let Some(projection) = projection {
+        query.insert(projection.into(), json!(true));
+    }
+    let mut receipt = match routes.query(TRADING_GET, query).await {
+        Ok(value) => value,
+        Err(error)
+            if error.code == PLUGIN_INCOMPATIBLE && manifest_is_missing(routes, owner).await? =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if receipt.is_null() {
+        return Ok(None);
+    }
+    retained_row(&receipt, owner, table, &key).ok_or(ReadError::InvalidReceipt)?;
+    let version = receipt["version"]
+        .as_u64()
+        .ok_or(ReadError::InvalidReceipt)?;
+    Ok(Some(RetainedReplay {
+        row: receipt["document"]["row"].take(),
+        version,
+    }))
+}
+
+pub(super) async fn has_report(
+    routes: &NativeRoutes,
+    owner: u64,
+    run_id: &str,
+) -> Result<bool, ReadError> {
+    let Some(record) = read_receipt(
+        routes,
+        owner,
+        RUN_TABLE,
+        &[json!(run_id)],
+        Some(STATUS_ONLY),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    if record.row["run_id"] != run_id {
+        return Err(ReadError::InvalidReceipt);
+    }
+    let status = retained_status(&record.row).ok_or(ReadError::InvalidReceipt)?;
+    Ok(matches!(status, "complete" | "cancelled"))
+}
+
 fn project_day(run_id: &str, date: &str, row: &Value) -> Option<Value> {
     let receipt: Value = serde_json::from_str(row["receipt"].as_str()?).ok()?;
     let request_id = receipt["request_id"].as_str()?;
@@ -208,10 +243,13 @@ fn project_day(run_id: &str, date: &str, row: &Value) -> Option<Value> {
     }))
 }
 
+fn retained_status(row: &Value) -> Option<&str> {
+    row["state"]["status"]
+        .as_str()
+        .filter(|status| matches!(*status, "running" | "complete" | "cancelled"))
+}
+
 fn project_status(run_id: &str, row: &Value) -> Option<Value> {
-    let status = row["state"]["status"].as_str()?;
-    if !matches!(status, "running" | "complete" | "cancelled") {
-        return None;
-    }
+    let status = retained_status(row)?;
     Some(json!({"run_id": run_id, "status": status}))
 }

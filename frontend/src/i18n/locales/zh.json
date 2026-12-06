@@ -7475,6 +7475,13 @@
   "devicesPage.resources.homeCommandTcp": "Home 命令 TCP 连接",
   "devicesPage.resources.pairedTcp": "获准配对节点 TCP 连接",
   "devicesPage.resources.onlineProviders": "在线出口 {n}",
+  "devicesPage.resources.checkRoute": "检查访问",
+  "devicesPage.resources.routeFrom": "访问来源",
+  "devicesPage.resources.checkingRoute": "正在检查访问…",
+  "devicesPage.resources.routeUsing": "可通过 {node} 访问",
+  "devicesPage.resources.routeApproval": "共享访问需要审批",
+  "devicesPage.resources.routeUnavailable": "共享路由不可用",
+  "devicesPage.resources.chatCheckRoute": "请检查从 {source} 能否访问共享网络资源 {address}，并说明缺什么。",
   "devicesPage.resources.chatAboutAddress": "帮我使用已共享的网络资源 {address}。",
   "trading.portfolio": "持仓",
   "trading.availableCash": "可用现金",
@@ -7556,5 +7563,12 @@
   "trading.marketShenzhen": "深交所",
   "trading.marketFund": "开放式基金",
   "trading.marketPublishedNav": "东方财富 · 发布净值",
-  "trading.marketRawClose": "东方财富 · 不复权交易所价格"
+  "trading.marketRawClose": "东方财富 · 不复权交易所价格",
+  "trading.annualizedReturn": "年化收益率",
+  "trading.annualizedVolatility": "年化波动率",
+  "trading.sharpeRatio": "夏普比率",
+  "trading.sortinoRatio": "索提诺比率",
+  "trading.calmarRatio": "卡玛比率",
+  "trading.profitFactor": "盈亏比",
+  "trading.winRate": "胜率"
 }

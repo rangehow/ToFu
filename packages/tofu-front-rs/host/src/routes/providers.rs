@@ -3,14 +3,10 @@
 //! `lib/provider/provider_probe.py:{probe_cache_path,normalize_probe_snapshot,align_probe_snapshot}`):
 //! - `GET` / `HEAD` `/api/v4/providers/{provider_id}/probe-cells/status`
 //!
-//! Dynamic fallthrough invariant:
-//! - If a `POST /api/v4/providers/{id}/probe-cells/start` was recently proxied,
-//!   or the on-disk probe cache carries `status == "running"`, returns `None` so
-//!   Python reads live `CELL_PROBE_TASKS` (and only Python terminalizes dead-process
-//!   `"running"` snapshots).
-//! - When no cache file exists (`{"status": "none"}`) or a terminal snapshot is
-//!   persisted on disk, aligns credential columns against `model_routing.get`
-//!   and serves directly in Rust.
+//! A recently proxied probe may still have an upstream owner. Otherwise,
+//! cached running probes can only be shown as interrupted, after matching
+//! the caller's current roster. Terminal snapshots align cached credential
+//! columns using model routing.
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::fernet::{
@@ -424,16 +420,41 @@ pub async fn handle(
         ));
     };
 
-    // Never terminalize a `"running"` snapshot in Rust — Python checks live
-    // `CELL_PROBE_TASKS` before deciding whether it was interrupted by restart.
-    if cached_obj.get("status").and_then(Value::as_str) == Some("running") {
-        return None;
-    }
-
-    let normalized = normalize_probe_snapshot(&cached_obj);
     let tenant = tenant_id_str(principal);
     let credential_ids =
         resolve_provider_credential_ids(routes, owner_user_id, &tenant, &provider_id).await;
+    if cached_obj.get("status").and_then(Value::as_str) == Some("running") {
+        // The legacy filename binds the account but has no tenant. Require
+        // the saved provider identity and exact credential roster from the
+        // selected owner's model-routing authority before confirming a run.
+        let saved_roster = cached_obj.get("credential_ids").and_then(Value::as_array);
+        let owned_roster = credential_ids.as_ref().filter(|ids| !ids.is_empty());
+        let same_roster = saved_roster
+            .zip(owned_roster)
+            .is_some_and(|(saved, owned)| {
+                saved
+                    .iter()
+                    .map(Value::as_str)
+                    .eq(owned.iter().map(|id| Some(id.as_str())))
+            });
+        let status = if cached_obj.get("provider_id").and_then(Value::as_str)
+            == Some(cache_key.as_str())
+            && same_roster
+        {
+            json!({
+                "status": "error",
+                "error": "The saved provider probe was interrupted and cannot be resumed.",
+                "cells": {},
+            })
+        } else {
+            json!({"status": "none"})
+        };
+        return Some(v4_conditional_read_response(
+            method, headers, &status, request_id,
+        ));
+    }
+
+    let normalized = normalize_probe_snapshot(&cached_obj);
     let aligned = match credential_ids {
         Some(ref ids) => align_probe_snapshot(&normalized, ids),
         None => normalized,
@@ -456,20 +477,6 @@ pub async fn handle(
     ))
 }
 
-fn has_local_credentials_bundles(routes: &NativeRoutes) -> bool {
-    let bundles_dir = routes.project_root().join("bundles");
-    let Ok(entries) = std::fs::read_dir(&bundles_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let lc_dir = entry.path().join("local_credentials");
-        if lc_dir.is_dir() {
-            return true;
-        }
-    }
-    false
-}
-
 async fn handle_catpaw_local_import_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -486,9 +493,6 @@ async fn handle_catpaw_local_import_status(
             request_id,
         ));
     };
-    if has_local_credentials_bundles(routes) {
-        return None;
-    }
     let tenant_id = tenant_id_str(principal);
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));

@@ -29,8 +29,9 @@ requires a renewed authority before execution because its previous budget
 is unconfirmed.
 
 An ordinary attended main Attempt with a finite token limit stops before
-opening model transport. An exhausted limit reports
-`execution_token_budget_exhausted`. A positive allowance reports
+opening model transport. An expired deadline reports
+`execution_deadline_exceeded`, and a zero token allowance reports
+`execution_token_budget_exhausted`. An unexpired positive allowance reports
 `execution_token_budget_unavailable` until the resident can bind exact input
 measurement, cumulative reservation and wallet settlement to the same sealed
 exchange. This also covers combined limits carrying a token cap. The refused

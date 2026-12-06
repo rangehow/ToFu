@@ -1,9 +1,9 @@
 //! An attended token cap must constrain the model before transport entry.
-use super::swarm_dispatch::{MODEL, connect_authority, read_request, send, start_swarm_resident};
+use super::swarm_dispatch::{connect_authority, read_request, send, start_swarm_resident, MODEL};
 use super::*;
 use tofu_core_rs::engine::storage_v2::{
-    WorkerClaim, claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record,
-    start_attempt,
+    claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record, start_attempt,
+    WorkerClaim,
 };
 
 #[test]
@@ -73,6 +73,8 @@ fn verify(
         ("zero-cap", Some(0), None, None),
         ("finite-cap", Some(1024), None, None),
         ("max-cap", Some(9_007_199_254_740_991), None, None),
+        ("no-provider", Some(1024), None, None),
+        ("expired-cap", Some(1024), None, Some(1)),
         (
             "combined-cap",
             Some(1024),
@@ -99,10 +101,15 @@ fn verify(
             .unwrap();
         let command = format!("{name}-pair");
         let limits = json!({"max_tokens":tokens,"max_tool_calls":tools,"deadline":deadline});
+        let model = if name == "no-provider" {
+            "missing-budget-fixture-model"
+        } else {
+            MODEL
+        };
         let body = json!({"conversation_id":name,"user_id":1,"command_id":command,
             "input_projection":{"content":format!("Token preflight case {name}.")},
             "dispatch_mode":"conversation_executor","dispatch_worker":true,"dispatch_principal":principal,
-            "config":{"model":MODEL,"executionLimits":limits,
+            "config":{"model":model,"executionLimits":limits,
                 "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
         });
         let pair = client
@@ -210,6 +217,7 @@ fn verify(
             .unwrap(),
     };
     let successor_id = successor["attempt"]["attemptId"].as_str().unwrap();
+    let successor_task = successor["attempt"]["taskId"].as_str().unwrap();
     let successor_config = read_attempt(&client, 1, successor_id, true).unwrap();
     assert_eq!(
         successor_config["config"]["_resumeSource"]["attemptId"],
@@ -230,7 +238,12 @@ fn verify(
     let successor_limit = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     loop {
         let saved = read_attempt(&client, 1, successor_id, false).unwrap();
-        if saved["status"] == "failed" {
+        let query = json!({"task_id":successor_task,"user_id":1});
+        let worker = client
+            .query("worker_job.get", query.as_object(), None, None)
+            .unwrap();
+        if saved["status"] == "failed" && worker["status"] == "failed" {
+            assert_eq!(worker["leaseDeadlineMs"], 0, "{worker}");
             let recovered = read_turn_record(&client, 1, "legacy-running", turn).unwrap();
             assert_eq!(
                 recovered["settlement"]["error"]["detail"], "execution_budget_resume_unavailable",
@@ -269,10 +282,10 @@ fn verify(
                 "{job}"
             );
         } else {
-            let expected = if name == "zero-cap" {
-                "execution_token_budget_exhausted"
-            } else {
-                "execution_token_budget_unavailable"
+            let expected = match name {
+                "zero-cap" => "execution_token_budget_exhausted",
+                "expired-cap" => "execution_deadline_exceeded",
+                _ => "execution_token_budget_unavailable",
             };
             assert_eq!(job["status"], "failed", "{job}");
             assert_eq!(row["status"], "failed", "{row}");

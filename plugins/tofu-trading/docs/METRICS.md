@@ -21,7 +21,8 @@ sample volatility with the 2.5% annual CNY reference used by Sharpe and
 Sortino. Downside deviation divides by the number of below-reference
 observations minus one, with a denominator of at least one. Calmar reuses
 the observed drawdown. The profit factor is null without negative observed
-returns. Win rate uses the replay ledger’s net profitable exits.
+returns. Win rate uses the replay ledger’s closed positions that sold above
+their entry price. Fees remain a separate settlement total.
 
 
 

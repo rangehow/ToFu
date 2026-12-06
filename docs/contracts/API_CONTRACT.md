@@ -35,7 +35,8 @@ checks the terminal frontier and expected receipt count before reporting.
 The risk projection uses the retained backtest’s 252-observation convention
 and a 2.5% annual CNY reference for Sharpe and Sortino. It reports annualized
 return and volatility, Sharpe, Sortino, Calmar, the factor of positive to
-negative returns, and the winning share of closed trades. Absent or
+negative returns, and the share of closed positions that sold above their
+entry price. Absent or
 unrepresentable equity metrics stay null. An observed series with no losses
 has a null profit factor.
 

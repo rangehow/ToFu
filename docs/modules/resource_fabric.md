@@ -1633,9 +1633,10 @@ preserves the registration, the explicitly approved root grant and both
 copies. The directory-selection fixture stores
 the 542-byte compact review in the existing change record. Publication adds
 one root and one grant to the existing configuration. Requesting execution
-adds a 22-byte selector field, one measured execution review in the change
-record and a 17-byte capability entry in the staged grant. It creates no
-additional configuration or approval records.
+adds a 22-byte selector field and a 17-byte capability entry to the
+staged grant. The existing change record gets one execution review,
+328 compact JSON bytes in the paired fixture including its temporary path.
+There are no additional configuration or approval records.
 
 **Alternatives considered.** Copying the source's command permissions
 automatically would authorize execution against a different storage root.

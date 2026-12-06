@@ -95,6 +95,10 @@ mod provider_settings;
 mod skill_zip;
 #[path = "support/log_digest.rs"]
 mod log_digest;
+#[path = "support/client_log_relay.rs"]
+mod client_log_relay;
+#[path = "support/mcp_settings_save.rs"]
+mod mcp_settings_save;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]
@@ -193,6 +197,8 @@ mod channel_outbox_workspace;
 mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
+#[path = "support/paper_local_discovery.rs"]
+mod paper_local_discovery;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]
@@ -225,6 +231,8 @@ mod antigravity_status;
 #[cfg(unix)]
 #[path = "support/legacy_subscription_directory.rs"]
 mod legacy_subscription_directory;
+#[path = "support/oauth_account_metadata.rs"]
+mod oauth_account_metadata;
 #[path = "support/antigravity_conversation.rs"]
 mod antigravity_conversation;
 #[cfg(unix)]

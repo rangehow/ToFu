@@ -44,6 +44,41 @@ fn tofu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tofu")
 }
 
+// Author executables in a child so concurrent libtest forks cannot inherit
+// a writable descriptor and keep the next exec from starting.
+fn write_executable_fixture(path: &Path, script: &str, mode: u32) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$2" > "$1" && /bin/chmod "$3" "$1""#,
+            "write-executable-fixture",
+        ])
+        .arg(path)
+        .arg(script)
+        .arg(format!("{mode:o}"))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "write fixture {}: {status}",
+        path.display()
+    );
+}
+
+fn copy_executable_fixture(source: &Path, destination: &Path) {
+    let status = Command::new("/bin/cp")
+        .args(["--preserve=mode", "--"])
+        .arg(source)
+        .arg(destination)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "copy fixture {}: {status}",
+        destination.display()
+    );
+}
+
 #[test]
 fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
     let temp = TempDir::new("native lifecycle");
@@ -95,8 +130,11 @@ fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
 
     let native = project.join("target/release/tofu");
     fs::create_dir_all(native.parent().unwrap()).unwrap();
-    fs::write(&native, "#!/bin/bash\nprintf '%s\\n' \"$@\"\nexit 19\n").unwrap();
-    fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_fixture(
+        &native,
+        "#!/bin/bash\nprintf '%s\\n' \"$@\"\nexit 19\n",
+        0o755,
+    );
     for (file, action, args, tail) in [
         (
             "restart_15000.sh",
@@ -140,7 +178,7 @@ fn legacy_recovery_removal_preserves_other_cron_entries_and_read_failures() {
     let temp = TempDir::new("legacy recovery");
     let project = temp.path();
     let crontab = project.join("crontab");
-    fs::write(
+    write_executable_fixture(
         &crontab,
         r#"#!/bin/bash
 case "$1:$FIXTURE_MODE" in
@@ -151,9 +189,8 @@ case "$1:$FIXTURE_MODE" in
   *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&crontab, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let current = project.join("current");
     let written = project.join("written");
     let other = "@reboot /usr/local/bin/backup\n\n@reboot tofu ctl ensure # tofu_manager\n";
@@ -251,7 +288,7 @@ fn source_install_preserves_an_initialized_empty_native_authority() {
     }
     write_fresh_frontend(project);
     let binary = project.join("tofu-db");
-    fs::write(
+    write_executable_fixture(
         &binary,
         r#"#!/bin/sh
 set -eu
@@ -262,9 +299,8 @@ printf 'owned store' > "$3/CONTROL"
 printf 'native' > "$3/store-format.v1"
 : > "$3/active.wal"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let source = || {
         Command::new(tofu_bin())
             .args(["install", "source", "--no-launch", "--project"])
@@ -402,8 +438,7 @@ fn source_installer_does_not_update_an_enclosing_git_repository() {
             "#!/bin/sh\n[ \"$1 $2 $3 $5\" = 'install source --project --no-launch' ]\n",
         ),
     ] {
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_fixture(&path, script, 0o700);
     }
     let original_path = std::env::var_os("PATH").unwrap();
     let path =
@@ -1159,7 +1194,7 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
     // Run an isolated copy so sibling binaries built beside the test executable
     // cannot satisfy the dispatch lookup.
     let isolated_tofu = scratch.path().join("tofu");
-    fs::copy(tofu_bin(), &isolated_tofu).unwrap();
+    copy_executable_fixture(Path::new(tofu_bin()), &isolated_tofu);
 
     // Missing `tofu-fabric` in isolated PATH and temp project -> fail closed (exit 127).
     let missing = Command::new(&isolated_tofu)
@@ -1179,8 +1214,11 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
     let release_dir = scratch.path().join("target/release");
     fs::create_dir_all(&release_dir).unwrap();
     let fake_bin = release_dir.join("tofu-fabric");
-    fs::write(&fake_bin, "#!/bin/sh\nprintf 'exec-ok:%s\\n' \"$*\"\n").unwrap();
-    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_fixture(
+        &fake_bin,
+        "#!/bin/sh\nprintf 'exec-ok:%s\\n' \"$*\"\n",
+        0o755,
+    );
 
     let dispatched = Command::new(&isolated_tofu)
         .args(["fabric", "alpha", "--beta"])
@@ -1201,7 +1239,7 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
 
     let project_dir = scratch.path().join("packages/tofu-project/target/release");
     fs::create_dir_all(&project_dir).unwrap();
-    fs::copy(&fake_bin, project_dir.join("tofu-project-cli")).unwrap();
+    copy_executable_fixture(&fake_bin, &project_dir.join("tofu-project-cli"));
     let prepared = Command::new(&isolated_tofu)
         .args(["project", "prepare-folder", "folder with spaces"])
         .current_dir(scratch.path())
@@ -2154,8 +2192,7 @@ fn bootstrap_starts_the_native_server_without_probing_a_python_interpreter() {
             "#!/bin/sh\nprintf probed > \"$TOFU_TEST_PYTHON_PROBE\"\n",
         ),
     ] {
-        fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_fixture(path, script, 0o700);
     }
     fs::write(
         dir.path().join(".tofu_env.json"),
@@ -2220,7 +2257,7 @@ fn bootstrap_reports_the_native_failure_and_restarts_with_saved_config() {
     )
     .unwrap();
     let server = dir.path().join("tofu-server");
-    fs::write(
+    write_executable_fixture(
         &server,
         r#"#!/bin/sh
 if [ "$LLM_API_KEYS" = "new-bootstrap-key" ] && [ "$LLM_MODEL" = "fixture-model" ]; then
@@ -2229,9 +2266,8 @@ fi
 printf 'startup fixture: %s\n' "$LLM_API_KEY" >&2
 exit 47
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let start = || {
         BootstrapChild(
             Command::new(tofu_bin())

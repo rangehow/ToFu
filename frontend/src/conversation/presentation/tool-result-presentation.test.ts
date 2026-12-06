@@ -193,6 +193,53 @@ it('only opens a service-access review for its inspected recipient', () => {
   });
 });
 
+it('opens the checked migration and only shows service approvals for its destination', () => {
+  const address = 'tofu://workspace/reports/files/';
+  const move = { operation: 'move_workspace', selection: {
+    workspace: address, destination_node: 'backup', destination_directory: 'backup.reports',
+    placement_digest: 'a'.repeat(64), workspace_exec: true,
+  } };
+  const dependency = (consumer: string) => {
+    const request = { operation: 'extend_named_service_access', service_id: 'tofu://service/reports',
+      consumer, grant: 'b'.repeat(64) };
+    return { state: 'approval_required', reason: 'consumer_access_missing',
+      target: request.service_id, consumer, review_request: request };
+  };
+  const matching = dependency('backup');
+  const preview = {
+    workspace_name: 'Reports <2026>', address, source: { name: 'Primary' },
+    destination: { node: 'backup', name: 'Backup' }, review_request: move,
+    network: { state: 'approval_required', service_reviews: [dependency('source'), matching, matching] },
+  };
+  const render = (workspace_move: object, status = 'done') => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status, roundNum: 3, _deferToolResultBody: true,
+    toolContent: JSON.stringify({ evidence: 'proposed_workspace_move', workspace_move }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(`<div data-turn-id="turn-1">${render(preview)}</div>`, document => {
+    expect(document.querySelector('summary')?.textContent).toContain('Reports <2026> · Primary → Backup');
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>(selector)];
+    expect(buttons.map(button => parseToolResourceReviewRequest(button.dataset.toolResourceReview)))
+      .toEqual([matching.review_request, move]);
+    const open = vi.fn().mockResolvedValue(undefined);
+    handleToolCardClick({
+      target: buttons[1], preventDefault: vi.fn(), stopPropagation: vi.fn(),
+    } as unknown as Event, vi.fn(), open, 'conversation-1');
+    expect(open).toHaveBeenCalledWith(move, expect.any(Function), {
+      conversation_id: 'conversation-1', turn_id: 'turn-1', round: 3,
+    });
+  });
+  inspect(render({ ...preview, destination: { node: 'wrong', name: 'Wrong' } }), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+  inspect(render(preview, 'error'), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+  expect(parseToolResourceReviewRequest(JSON.stringify({
+    operation: 'approve_command_access', changes: [move, matching.review_request],
+  }))).toBeNull();
+});
+
 it('groups distinct workspace and service reviews into one approval from a preflight', () => {
   const workspaceRequest = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
   const pageReview = (target: string) => ({ state: 'approval_required', reason: 'share_missing', target,

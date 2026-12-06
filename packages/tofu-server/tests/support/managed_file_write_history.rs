@@ -1,7 +1,7 @@
 //! Live managed write receipt through HTTP, a resident, and the selected authority.
 use super::checkpoint_continue::wait_for_resident_attempt;
 use super::knowledge_batch_upload::json_response;
-use super::plan_execution::start_plan_resident;
+use super::plan_execution::{start_plan_resident, start_plan_resident_with};
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -86,6 +86,50 @@ fn tofudb_managed_single_file_redo_reconciles_after_api_restart() {
     verify(false, Confirmation::RedoRestart);
 }
 
+#[test]
+fn sqlite_managed_create_requires_ack_before_publication() {
+    verify(true, Confirmation::Create);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_requires_ack_before_publication() {
+    verify(false, Confirmation::Create);
+}
+
+#[test]
+fn sqlite_managed_create_preserves_concurrent_target() {
+    verify(true, Confirmation::CreateConflict);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_preserves_concurrent_target() {
+    verify(false, Confirmation::CreateConflict);
+}
+
+#[test]
+fn sqlite_managed_create_cancelled_before_ack_stays_absent() {
+    verify(true, Confirmation::CreateCancelled);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_cancelled_before_ack_stays_absent() {
+    verify(false, Confirmation::CreateCancelled);
+}
+
+#[test]
+fn sqlite_managed_create_releases_acknowledged_intent_on_late_conflict() {
+    verify(true, Confirmation::CreatePreparedConflict);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_releases_acknowledged_intent_on_late_conflict() {
+    verify(false, Confirmation::CreatePreparedConflict);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -95,10 +139,26 @@ enum Confirmation {
     UndoRestart,
     Redo,
     RedoRestart,
+    Create,
+    CreateConflict,
+    CreatePreparedConflict,
+    CreateCancelled,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
-    let cancel_before_ack = confirmation == Confirmation::Cancelled;
+    let cancel_before_ack = matches!(
+        confirmation,
+        Confirmation::Cancelled | Confirmation::CreateCancelled
+    );
+    let creates = matches!(
+        confirmation,
+        Confirmation::Create
+            | Confirmation::CreateConflict
+            | Confirmation::CreatePreparedConflict
+            | Confirmation::CreateCancelled
+    );
+    let prepared_conflict = confirmation == Confirmation::CreatePreparedConflict;
+    let create_conflict = confirmation == Confirmation::CreateConflict || prepared_conflict;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
         if confirmation == Confirmation::Lost {
@@ -170,7 +230,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         let _request = read_request(&mut wire);
         started.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         let args = json!({
-            "path":"synthetic-notes.txt","overwrite":true,"content":"updated fixture line\n"
+            "path":"synthetic-notes.txt","overwrite":!creates || create_conflict,"content":"updated fixture line\n"
         });
         send(
             &mut wire,
@@ -186,14 +246,21 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             .unwrap();
         let mut wire = BufReader::new(wire);
         let result = read_request(&mut wire);
-        send(
-            &mut wire,
-            json!({"content":"Updated the synthetic note."}),
-            "stop",
-        );
+        let content = if create_conflict {
+            "The name was taken, so I preserved the other file. [END_TURN: blocked]"
+        } else {
+            "Updated the synthetic note."
+        };
+        send(&mut wire, json!({"content":content}), "stop");
         reported.send(result).unwrap();
     });
-    let (mut resident, log) = start_plan_resident(&root, address);
+    let (mut resident, log) = if let Some(executable) =
+        std::env::var_os("TOFU_MANAGED_FILE_RESIDENT_CERTIFICATION_BIN")
+    {
+        start_plan_resident_with(&PathBuf::from(executable), &root, address, "resident")
+    } else {
+        start_plan_resident(&root, address)
+    };
     let conversation = "managed-file-history";
     let reply = request_with_body(
         server.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"), Some(token),
@@ -213,7 +280,15 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         .unwrap();
     assert!(workspace.starts_with(root.join("data")), "{workspace:?}");
     let file = workspace.join("synthetic-notes.txt");
-    std::fs::write(&file, b"original fixture line\n").unwrap();
+    let session =
+        tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
+    let journal = root.join("data/project_sessions").join(&session[..12]);
+    let mut unpublished_intent = None;
+    if creates {
+        assert!(!file.exists());
+    } else {
+        std::fs::write(&file, b"original fixture line\n").unwrap();
+    }
     let (observed, waiting) = mpsc::channel();
     let (release, permit) = mpsc::channel();
     *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
@@ -229,7 +304,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let (ack_preceded_write, model) = loop {
         if let Ok(command) = waiting.try_recv() {
             assert!(command.is_some());
-            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            if creates {
+                assert!(!file.exists());
+            } else {
+                assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            }
             if cancel_before_ack {
                 let stopped = request_with_body(
                     server.address,
@@ -240,7 +319,56 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 );
                 json_response(&stopped, 200);
             }
-            release.send(()).unwrap();
+            if prepared_conflict {
+                let pause_claim = || {
+                    let (arrived, awaiting) = mpsc::channel();
+                    let (release, permit) = mpsc::channel();
+                    *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+                        operation: "worker_job.claim_state",
+                        kind: None,
+                        disconnect: false,
+                        arrived,
+                        release: permit,
+                    });
+                    (awaiting, release)
+                };
+                let (mut awaiting, mut permit) = pause_claim();
+                release.send(()).unwrap();
+                loop {
+                    awaiting.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                    let intents = journal.join("write-intents-v1");
+                    let prepared = std::fs::read_dir(&intents).ok().and_then(|entries| {
+                        entries.filter_map(Result::ok).find(|entry| {
+                            entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                        })
+                    });
+                    if let Some(prepared) = prepared {
+                        let bytes = std::fs::read(prepared.path()).unwrap();
+                        let record: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(record["state"], "prepared");
+                        assert_eq!(record["taskId"], task_id);
+                        assert!(record["original"].is_null());
+                        assert!(workspace
+                            .join(record["stageName"].as_str().unwrap())
+                            .is_file());
+                        assert!(!file.exists());
+                        std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
+                        unpublished_intent =
+                            Some((record["changeId"].as_str().unwrap().to_owned(), bytes));
+                        permit.send(()).unwrap();
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    let next = pause_claim();
+                    permit.send(()).unwrap();
+                    (awaiting, permit) = next;
+                }
+            } else {
+                if create_conflict {
+                    std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
+                }
+                release.send(()).unwrap();
+            }
             if cancel_before_ack {
                 break (true, Value::Null);
             }
@@ -278,7 +406,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             );
             thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        if creates {
+            assert!(!file.exists());
+        } else {
+            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        }
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         return;
@@ -318,6 +450,63 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     }
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
     provider.join().unwrap();
+    if create_conflict {
+        assert!(
+            ack_preceded_write,
+            "The creation did not acknowledge the absent target"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"concurrent synthetic file\n"
+        );
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
+        assert!(std::fs::read_dir(journal.join("records"))
+            .unwrap()
+            .next()
+            .is_none());
+        let intents = journal.join("write-intents-v1");
+        if let Some((change, bytes)) = unpublished_intent {
+            assert!(
+                !intents.join(format!("{change}.json")).exists(),
+                "Known-unpublished creation remains in the recovery queue"
+            );
+            assert_eq!(
+                std::fs::read(intents.join(format!("{change}.unpublished"))).unwrap(),
+                bytes
+            );
+            let events = read_all_task_events(&client, task_id).unwrap();
+            assert!(events.iter().any(|row| {
+                let effect = &row["event"]["executionEffect"];
+                effect["operationId"] == change && effect["state"] == "not_started"
+            }));
+            let root_identity = std::fs::metadata(&workspace).unwrap();
+            let later = tofu_project::file_write_journal::Replacement {
+                change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                root: workspace.to_str().unwrap(),
+                root_identity: [root_identity.dev(), root_identity.ino()],
+                path: "synthetic-notes.txt",
+                conversation,
+                task: task_id,
+                previous: Some(b"concurrent synthetic file\n"),
+                content: b"a different write",
+            };
+            let data = root.join("data");
+            assert!(later.lock(&data).is_ok());
+            assert!(
+                tofu_project::file_write_journal::Replacement {
+                    change_id: &change,
+                    ..later
+                }
+                .lock(&data)
+                .is_err(),
+                "The same archived operation was readmitted"
+            );
+        } else {
+            assert!(std::fs::read_dir(intents).unwrap().next().is_none());
+        }
+        return;
+    }
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"updated fixture line\n",
@@ -372,6 +561,12 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if creates {
+        assert_eq!(record["existed"], false, "{record}");
+        assert!(record["originalContent"].is_null(), "{record}");
+        assert_eq!(file["action"], "created", "{block}");
+        assert_eq!(block["undoAvailable"], false, "{block}");
+    }
     if matches!(
         confirmation,
         Confirmation::Undo

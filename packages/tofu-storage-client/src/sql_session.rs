@@ -366,7 +366,10 @@ fn paper_library_read(operation: &str) -> bool {
 }
 
 fn paper_cache_read(operation: &str) -> bool {
-    matches!(operation, "paper.report.reopen" | "paper.library.identity" | "paper.podcast.get")
+    matches!(
+        operation,
+        "paper.report.reopen" | "paper.library.identity" | "paper.podcast.get" | "paper.document.resolve"
+    )
 }
 
 fn paper_library_write(operation: &str) -> bool {

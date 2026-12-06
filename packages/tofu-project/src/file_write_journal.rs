@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustix::fs::{
-    flock, linkat, mkdirat, open, openat, statat, unlinkat, AtFlags, Dir, FlockOperation, Mode,
-    OFlags,
+    flock, linkat, mkdirat, open, openat, renameat_with, statat, unlinkat, AtFlags, Dir,
+    FlockOperation, Mode, OFlags, RenameFlags,
 };
 use rustix::io::Errno;
 use serde_json::{json, Value};
@@ -36,7 +36,7 @@ pub struct Replacement<'a> {
     pub path: &'a str,
     pub conversation: &'a str,
     pub task: &'a str,
-    pub previous: &'a [u8],
+    pub previous: Option<&'a [u8]>,
     pub content: &'a [u8],
 }
 
@@ -52,7 +52,11 @@ impl<'a> Replacement<'a> {
 
     pub fn lock(self, data_root: &Path) -> io::Result<LockedReplacement<'a>> {
         wi_validate_relative_path(&json!(self.path)).map_err(io::Error::other)?;
-        if self.previous.len() > MAX_IMAGE_BYTES || self.content.len() > MAX_IMAGE_BYTES {
+        if self
+            .previous
+            .is_some_and(|bytes| bytes.len() > MAX_IMAGE_BYTES)
+            || self.content.len() > MAX_IMAGE_BYTES
+        {
             return Err(invalid("File exceeds the project history byte limit"));
         }
         if self.change_id.len() != 32
@@ -67,6 +71,12 @@ impl<'a> Replacement<'a> {
         let intents = child_directory(&session, "write-intents-v1")?;
         let records = child_directory(&session, "records")?;
         let intent_name = format!("{}.json", self.change_id);
+        let unpublished = format!("{}.unpublished", self.change_id);
+        match statat(&intents, unpublished.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(invalid("The creation operation was already refused")),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
         let suffix = format!("-{}", intent_name);
         let mut rows = Dir::read_from(&records)?;
         while let Some(row) = rows.read() {
@@ -125,11 +135,27 @@ impl LockedReplacement<'_> {
             "version":1,"state":"prepared","changeId":write.change_id,
             "basePath":write.root,"rootPath":write.root,"path":write.path,
             "stageName":stage_name,"rootIdentity":write.root_identity,"stagedIdentity":staged_identity,
-            "original":STANDARD.encode(write.previous),"postBytes":write.content.len(),
+            "original":write.previous.map(|bytes| STANDARD.encode(bytes)),"postBytes":write.content.len(),
             "postDigest":blake2b_256_hex(write.content),"convId":write.conversation,"taskId":write.task,
         });
         wi_validate_record(&intent).map_err(io::Error::other)?;
         publish_json(&self.intents, &self.intent_name, write.change_id, &intent)
+    }
+
+    /// Preserve the prepared record of a creation the kernel refused to link.
+    pub fn archive_unpublished_creation(&self) -> io::Result<()> {
+        if self.replacement.previous.is_some() {
+            return Err(invalid("Only an unpublished creation can be archived here"));
+        }
+        let unpublished = format!("{}.unpublished", self.replacement.change_id);
+        renameat_with(
+            &self.intents,
+            self.intent_name.as_str(),
+            &self.intents,
+            unpublished.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        self.intents.sync_all()
     }
 
     pub fn commit(mut self) -> io::Result<()> {
@@ -152,11 +178,12 @@ impl LockedReplacement<'_> {
         let key = next["key"]
             .as_str()
             .ok_or_else(|| invalid("Invalid project journal key"))?;
+        let existed = write.previous.is_some();
         let record = json!({
             "type":"write_file","path":write.path,"basePath":write.root,"changeId":write.change_id,
             "journalKey":key,"timestamp":now.as_secs_f64(),"convId":write.conversation,
-            "taskId":write.task,"existed":true,"action":"written",
-            "originalContent":STANDARD.encode(write.previous),"originalContentB64":true,
+            "taskId":write.task,"existed":existed,"action":if existed {"written"} else {"created"},
+            "originalContent":write.previous.map(|bytes| STANDARD.encode(bytes)),"originalContentB64":existed,
             "postImage":{"kind":"content","bytes":write.content.len(),"digest":blake2b_256_hex(write.content),"root":write.root_identity},
         });
         mc_validate_records(std::slice::from_ref(&record)).map_err(io::Error::other)?;

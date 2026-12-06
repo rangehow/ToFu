@@ -1023,12 +1023,28 @@ account IDs. Receipts for removed accounts and those without an account ID
 appear under Unknown. Account availability and management fields remain
 readable when tenant scope or storage reads prevent attribution.
 
+Owned durable OAuth and local CLI account rows support `rename` and `default`
+through `/api/v4/oauth/accounts/commands`. Both commands commit the existing
+owner/tenant's routing document with the submitted `expected_revision`. The
+response carries the committed revision. Alias and default changes preserve
+other providers, credential references and account generations.
+
+`remove` retires the exact owned OAuth or local CLI account at the submitted
+revision and leaves the default unset when that account was selected. New
+dispatches cannot resolve the retired account. After commit, the storage
+authority attempts to reclaim its encrypted OAuth generation and retains it
+if another account or routing credential still references it.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or
 storage reads cannot establish a result. Subscription pricing combines the
 published catalog with the owner's selected tiers and the recorded exchange
-rate.
+rate. Selecting or clearing a published tier uses the owner's routing revision.
+A revision conflict leaves prior selections intact. Repeating the current
+selection at its current revision leaves that revision intact. A clear is
+stored explicitly so the pricing projection can distinguish it from a plan
+that has never been selected.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 

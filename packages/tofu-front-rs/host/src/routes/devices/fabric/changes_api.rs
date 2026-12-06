@@ -236,8 +236,8 @@ pub(in crate::routes::devices) async fn create(
                 | DraftRequest::Exact(ChangeIntent::SetPublicWebAudience {
                     scope: tofu_resource_fabric::network::public_page::PublicWebScope::Page, paired_nodes: true, ..
                 })
-        ) {
-            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites.", path, request_id);
+        ) && !matches!(&request, DraftRequest::MoveWorkspace(selection) if selection.placement_digest.is_some()) {
+            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites and preflighted workspace moves.", path, request_id);
         }
         match origin.open(routes, user as u64).await {
             Ok(Ok(review_origin::ReviewSlot::Existing(record))) => return response(
@@ -316,7 +316,11 @@ pub(in crate::routes::devices) async fn create(
         }
     };
     let now = crate::routes::now_millis() as f64 / 1000.0;
-    let workspace_execution_review = match intent.review_workspace_execution(&config, now) {
+    let execution_review = match &workspace_move_review {
+        Some(review) => review.destination_execution_review(&config, now),
+        None => intent.review_workspace_execution(&config, now),
+    };
+    let workspace_execution_review = match execution_review {
         Ok(review) => review,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
@@ -507,6 +511,15 @@ pub(in crate::routes::devices) async fn confirm(
         &record.intent,
         ChangeIntent::MoveWorkspace { .. } | ChangeIntent::RollbackWorkspace { .. }
     ) {
+        if record.settlement == Settlement::AwaitingConfirmation
+            && record.workspace_move_review.as_ref().is_some_and(|review| review.selection.workspace_exec)
+            && !serde_json::from_slice::<Value>(body).is_ok_and(|value| value["workspace_exec"] == true)
+        {
+            return v4_bad_request(
+                method, "Confirm the reviewed command execution permission on the destination.",
+                path, request_id,
+            );
+        }
         #[cfg(unix)]
         {
             return workspace_migration::confirm(

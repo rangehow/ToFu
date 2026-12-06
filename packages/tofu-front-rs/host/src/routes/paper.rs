@@ -5151,12 +5151,6 @@ async fn handle_document_discover(
         }
     };
 
-    // Only serve natively when MCP is explicitly disabled for this conversation,
-    // guaranteeing zero discrepancy with live MCP bridge Overleaf discovery.
-    if settings.get("mcpEnabled") != Some(&Value::Bool(false)) {
-        return None;
-    }
-
     let settings_for_scan = settings.clone();
     let req_root_clone = req_root.clone();
     let req_path_clone = req_path.clone();
@@ -5220,6 +5214,7 @@ async fn handle_document_discover(
     if !documents.is_empty() {
         let mut rq = Map::new();
         rq.insert("user_id".to_owned(), Value::from(owner_id));
+        rq.insert("tenant_id".to_owned(), Value::String(super::tenant_id_str(principal)));
         rq.insert("sources".to_owned(), Value::Array(documents.clone()));
         match routes.query("paper.document.resolve", rq).await {
             Ok(Value::Array(identities)) if identities.len() == documents.len() => {

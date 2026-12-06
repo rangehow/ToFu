@@ -1,8 +1,16 @@
 /** Read reviewed resource intents from Home tool results and delegated clicks. */
 import { toolEffectOutcome } from './tool-effect-presentation';
-import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest } from '../../features/devices/model';
+import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest, WorkspaceMoveReviewRequest } from '../../features/devices/model';
 
-export type ToolResourceReviewRequest = CommandAccessPrerequisiteRequest | CommandAccessReviewRequest;
+type AccessReviewRequest = CommandAccessPrerequisiteRequest | CommandAccessReviewRequest;
+export type ToolResourceReviewRequest = AccessReviewRequest | WorkspaceMoveReviewRequest;
+
+interface WorkspaceMovePresentation {
+  workspace: string;
+  source: string;
+  destination: string;
+  request: WorkspaceMoveReviewRequest;
+}
 export type { ResourceReviewOrigin } from '../../features/devices/model';
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
@@ -10,7 +18,7 @@ type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.namedServiceShareApprovalRequired' | 'tool.namedServiceConsumerApprovalRequired';
 type NamedOfferRequest = Extract<CommandAccessPrerequisiteRequest, { operation: 'share_named_service' }>;
 type NamedOfferChoice = { endpoint: string; request: NamedOfferRequest };
-type ScopeChoice = { label: 'tool.shareRequestedPages' | 'tool.shareEntireSite'; request: ToolResourceReviewRequest };
+type ScopeChoice = { label: 'tool.shareRequestedPages' | 'tool.shareEntireSite'; request: AccessReviewRequest };
 type ToolResourceReview =
   | { request: CommandAccessPrerequisiteRequest; label: ReviewLabel }
   | ({ address: string; label: ReviewLabel } & (
@@ -81,6 +89,24 @@ function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null 
   return null;
 }
 
+function moveReviewRequest(value: unknown): WorkspaceMoveReviewRequest | null {
+  if (!value || typeof value !== 'object') return null;
+  const { operation, selection } = value as Record<string, unknown>;
+  if (operation !== 'move_workspace' || !selection || typeof selection !== 'object') return null;
+  const { workspace, destination_node, destination_directory, placement_digest, workspace_exec } =
+    selection as Record<string, unknown>;
+  const isId = (id: unknown): id is string => typeof id === 'string'
+    && /^[A-Za-z0-9_.-]{1,128}$/u.exec(id)?.[0] === id && id !== '.' && id !== '..';
+  if (!isWorkspaceBindingAddress(workspace) || !isId(destination_node) || !isId(destination_directory)
+      || typeof placement_digest !== 'string' || !/^[a-f0-9]{64}$/u.test(placement_digest)
+      || placement_digest.length !== 64 || (workspace_exec !== undefined && workspace_exec !== true)
+      || Object.keys(selection).length !== (workspace_exec ? 5 : 4) || Object.keys(value).length !== 2) return null;
+  return { operation, selection: {
+    workspace, destination_node, destination_directory, placement_digest,
+    ...(workspace_exec ? { workspace_exec: true } : {}),
+  } };
+}
+
 export function parseToolResourceReviewRequest(encoded: string | undefined): ToolResourceReviewRequest | null {
   if (!encoded) return null;
   try {
@@ -91,7 +117,7 @@ export function parseToolResourceReviewRequest(encoded: string | undefined): Too
       if (!changes.every((request: CommandAccessPrerequisiteRequest | null) => request !== null)) return null;
       return { operation: 'approve_command_access', changes };
     }
-    return reviewRequest(value);
+    return moveReviewRequest(value) ?? reviewRequest(value);
   } catch {
     return null;
   }
@@ -161,7 +187,7 @@ export function resolveToolResourceOfferReview(
       const request = entry === null
         ? parseToolResourceReviewRequest(selections[selected++])
         : reviewRequest(entry);
-      if (!request) return null;
+      if (!request || request.operation === 'move_workspace') return null;
       if (request.operation === 'approve_command_access') {
         if (!request.changes.every(change => change.operation === 'share_public_page_from_site')) return null;
         changes.push(...request.changes);
@@ -214,7 +240,7 @@ export function parseNetworkResourceReview(value: unknown): ToolResourceReview |
 
 export function toolResourceReviewPresentation(
   toolName: unknown, status: string, executionEffect: unknown, content: unknown,
-): { reviews: ToolResourceReview[]; resultText?: string } {
+): { reviews: ToolResourceReview[]; resultText?: string; move?: WorkspaceMovePresentation } {
   const placement = toolName === 'resource_query' && (status === 'done' || status === 'completed');
   const effect = toolEffectOutcome(executionEffect, status);
   const refused = toolName === 'run_command' && effect === 'not_started';
@@ -225,9 +251,6 @@ export function toolResourceReviewPresentation(
   }
   try {
     const result = JSON.parse(content);
-    if (placement && result?.evidence !== 'authorized_resource_placement') return { reviews: [] };
-    const execution = placement ? result.execution : result;
-    if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return { reviews: [] };
     const reviews = new Map<string, ToolResourceReview>();
     const add = (review: ToolResourceReview | null) => {
       if (!review) return;
@@ -240,6 +263,30 @@ export function toolResourceReviewPresentation(
       }
       reviews.set('request' in review ? JSON.stringify(review.request) : review.address, review);
     };
+    if (placement && result?.evidence === 'proposed_workspace_move') {
+      const preview = result.workspace_move;
+      const request = moveReviewRequest(preview?.review_request);
+      if (!request || request.selection.workspace !== preview.address
+          || request.selection.destination_node !== preview.destination?.node
+          || typeof preview.workspace_name !== 'string' || !preview.workspace_name.trim()
+          || typeof preview.source?.name !== 'string' || !preview.source.name.trim()
+          || typeof preview.destination.name !== 'string' || !preview.destination.name.trim()) return { reviews: [] };
+      if (preview.network?.state === 'approval_required' && Array.isArray(preview.network.service_reviews)) {
+        for (const item of preview.network.service_reviews) {
+          if (item?.consumer === request.selection.destination_node) add(parseNetworkResourceReview(item));
+        }
+      }
+      return {
+        reviews: [...reviews.values()],
+        move: {
+          workspace: preview.workspace_name, source: preview.source.name,
+          destination: preview.destination.name, request,
+        },
+      };
+    }
+    if (placement && result?.evidence !== 'authorized_resource_placement') return { reviews: [] };
+    const execution = placement ? result.execution : result;
+    if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return { reviews: [] };
     if (webRead) {
       const includesNamedServices = result?.code === 'web_read_approval_required';
       if ((!includesNamedServices && result?.code !== 'public_web_approval_required') || result.state !== 'approval_required'

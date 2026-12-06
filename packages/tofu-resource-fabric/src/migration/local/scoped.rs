@@ -194,6 +194,28 @@ impl<'a> ScopedFilesystem<'a> {
         self.read_edit_preimage_with_limit(relative, Some(bound)).map(|(bytes, _)| bytes)
     }
 
+    /// Return absence only for the target of an existing, verified parent.
+    pub fn read_write_preimage_bounded(
+        &self,
+        relative: &str,
+        bound: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        match self.read_edit_preimage_bounded(relative, bound) {
+            Ok(previous) => Ok(Some(previous)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.require(FileAccess::Write(relative))?;
+                let (directory, name) = self.parent(relative, false)?;
+                self.check_parent(relative, &directory)?;
+                match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => Ok(None),
+                    Err(error) => Err(error.into()),
+                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Read an edit's complete bytes and inode through the same verified parent.
     pub fn read_edit_preimage_and_identity(
         &self, relative: &str, bound: usize,
@@ -250,7 +272,22 @@ impl<'a> ScopedFilesystem<'a> {
     ) -> io::Result<String> {
         self.require_root(root_identity)?;
         super::mutation::replace_journaled_file(
-            self, relative, previous, content, stage_name, before_publish,
+            self, relative, Some(previous), content, stage_name, before_publish,
+        )
+    }
+
+    /// Publish a prepared creation only while the target still has no entry.
+    pub fn create_journaled_file(
+        &self,
+        relative: &str,
+        content: &[u8],
+        root_identity: [u64; 2],
+        stage_name: &str,
+        before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
+    ) -> io::Result<String> {
+        self.require_root(root_identity)?;
+        super::mutation::replace_journaled_file(
+            self, relative, None, content, stage_name, before_publish,
         )
     }
 
@@ -411,6 +448,39 @@ mod tests {
             append: false,
             overwrite: true,
         }
+    }
+
+    #[test]
+    fn journaled_creation_never_replaces_a_concurrent_entry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("created.txt");
+        let temporary = ".tofu_atomic_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Write("created.txt" | "missing-parent/created.txt") => Ok(()),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let scoped = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let identity = scoped.root_identity().unwrap();
+        assert_eq!(scoped.read_write_preimage_bounded("created.txt", 30).unwrap(), None);
+        assert!(matches!(scoped.read_write_preimage_bounded("missing-parent/created.txt", 30),
+            Err(error) if error.kind() == io::ErrorKind::NotFound));
+
+        let result = scoped.create_journaled_file(
+            "created.txt", b"candidate", identity, temporary,
+            &mut |_| fs::write(&file, b"concurrent user file"),
+        );
+        assert!(matches!(result, Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && error.get_ref().is_some_and(|cause| cause.is::<super::super::FileCreationConflict>())));
+        assert_eq!(fs::read(&file).unwrap(), b"concurrent user file");
+        assert!(!root.join(temporary).exists());
+
+        fs::remove_file(&file).unwrap();
+        scoped.create_journaled_file(
+            "created.txt", b"candidate", identity, temporary, &mut |_| Ok(()),
+        ).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"candidate");
     }
 
     #[test]

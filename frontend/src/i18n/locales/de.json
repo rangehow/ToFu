@@ -7494,6 +7494,7 @@
   "devicesPage.resources.moveIncludeExecution": "Ausführungsfreigabe einbeziehen",
   "devicesPage.resources.moveReady": "Ziel zur Prüfung bereit",
   "devicesPage.resources.moveUnavailable": "Umzugsanforderungen nicht erfüllt",
+  "devicesPage.resources.movePlacementChanged": "Quelle oder Ziel hat sich geändert. Prüfe den neuen Standort.",
   "devicesPage.resources.chatAboutAddress": "Hilf mir, die freigegebene Netzwerkressource {address} zu nutzen.",
   "trading.portfolio": "Bestände",
   "trading.availableCash": "Verfügbares Guthaben",

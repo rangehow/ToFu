@@ -38,6 +38,11 @@ const catalog = serveHttps({key: readFileSync(path('tls-key.pem')), cert: readFi
       res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [
         {id: 'k3.1-pro'}, {id: 'unregistered-kimi-plan-model'}
       ]}));
+    } else if (k === 'Bearer kimi-plan-wrong-wire-synthetic-only') {
+      appendFileSync(path('calls'), 'kimi-wrong-wire\n');
+      res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [
+        {id: 'unregistered-kimi-plan-model'}
+      ]}));
     } else {
       appendFileSync(path('calls'), 'kimi-rejected\n');
       res.writeHead(401).end();

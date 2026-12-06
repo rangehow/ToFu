@@ -714,6 +714,29 @@ fn verify_kimi_code_key(
     assert_eq!(inventory(&server)["accounts"], json!([]));
     let body = json!({"action":"add","provider":"kimi","method":"api_key","api_key":KEY,
         "alias":"Kimi Code membership","expected_revision":0});
+    let scope = json!({"owner_user_id":1,"tenant_id":tenant});
+    let post = |payload: &Value| {
+        request_with_body(
+            server.address,
+            "POST",
+            ACTIONS,
+            Some(ADMIN),
+            &payload.to_string(),
+        )
+    };
+    let mut wrong_origin = body.clone();
+    wrong_origin["base_url"] = json!("https://api.moonshot.ai/v1");
+    json_response(&post(&wrong_origin), 400);
+    assert_eq!(catalog.calls(), "");
+    let mut wrong_key = body.clone();
+    wrong_key["api_key"] = json!("kimi-plan-invalid-synthetic-only");
+    json_response(&post(&wrong_key), 400);
+    let mut wrong_wire = body.clone();
+    wrong_wire["api_key"] = json!("kimi-plan-wrong-wire-synthetic-only");
+    json_response(&post(&wrong_wire), 400);
+    assert_eq!(catalog.calls(), "kimi-rejected\nkimi-wrong-wire\n");
+    assert_eq!(query("model_routing.get", scope.clone()), Value::Null);
+    assert_eq!(query("model_routing.secret.list", scope.clone()), json!([]));
     let reply = request_with_body(
         server.address,
         "POST",
@@ -724,7 +747,6 @@ fn verify_kimi_code_key(
     assert!(!reply.contains(KEY));
     let added = json_response(&reply, 200)["data"].clone();
     assert_eq!(added["revision"], 1);
-    let scope = json!({"owner_user_id":1,"tenant_id":tenant});
     let snapshot = query("model_routing.get", scope.clone());
     let document = &snapshot["document"];
     assert_eq!(document["providers"][0]["provider_id"], "kimi_code");
@@ -754,7 +776,10 @@ fn verify_kimi_code_key(
     let secret = query("model_routing.secret.get", reference);
     assert!(secret["ciphertext"].as_str().unwrap().starts_with("gAAAA"));
     assert!(!secret.to_string().contains(KEY));
-    assert_eq!(catalog.calls(), "kimi-first\n");
+    assert_eq!(
+        catalog.calls(),
+        "kimi-rejected\nkimi-wrong-wire\nkimi-first\n"
+    );
 
     drop(server);
     let restarted = start();
@@ -775,6 +800,9 @@ fn verify_kimi_code_key(
         ),
         409,
     );
-    assert_eq!(catalog.calls(), "kimi-first\n");
+    assert_eq!(
+        catalog.calls(),
+        "kimi-rejected\nkimi-wrong-wire\nkimi-first\n"
+    );
     assert_eq!(query("model_routing.get", scope), snapshot);
 }

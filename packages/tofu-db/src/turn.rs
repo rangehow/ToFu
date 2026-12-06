@@ -12283,8 +12283,11 @@ pub(crate) fn attempt_dispatch_worker(
         database, transaction, &loaded.document, &loaded.conversation_id, request,
     )?;
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
+    let actor = turn.document.get("actor").and_then(Value::as_str)
+        .ok_or_else(|| invalid_data("worker Turn actor is missing"))?;
+    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(actor);
     let job_payload = json!({
-        "contract": "tofu.conversation-attempt-job/v1",
+        "contract": job_contract,
         "conversationId": loaded.conversation_id,
         "turnId": loaded.document.get("turnId").and_then(Value::as_str)
             .ok_or_else(|| invalid_data("attempt Turn identity is malformed"))?,
@@ -12307,7 +12310,7 @@ pub(crate) fn attempt_dispatch_worker(
     }
     let digest_input = serde_json::to_vec(&json!({
         "tenantId": request.tenant_label,
-        "taskKind": "conversation-attempt",
+        "taskKind": job_kind,
         "payload": job_payload,
     }))
     .map_err(|_| invalid_data("conversation worker digest cannot be encoded"))?;
@@ -12347,7 +12350,7 @@ pub(crate) fn attempt_dispatch_worker(
             task_id: task_id.clone(),
             user_id: request.user_id,
             tenant_id: request.tenant_label.clone(),
-            task_kind: "conversation-attempt".to_owned(),
+            task_kind: job_kind.to_owned(),
             payload: job_payload,
             idempotency_key: task_id.clone(),
             request_digest,

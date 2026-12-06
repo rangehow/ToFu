@@ -39826,6 +39826,10 @@ paths:
                     type: string
                     format: uri
                     description: Exact advertised endpoint if several destinations use the same ID.
+                  offer_digest:
+                    type: string
+                    pattern: '^[a-f0-9]{64}$'
+                    description: Exact endpoint selection from a verified command placement. Copy the value from its review request when present.
                   paired_nodes:
                     type: boolean
                     default: false

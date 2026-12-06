@@ -1,18 +1,18 @@
 //! Undo and redo evidence for a managed replacement in the existing project journal.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rustix::fs::{openat, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::file_write_journal::{
-    history_directory, history_session, lock_history_path, publish_json, MAX_IMAGE_BYTES,
+    history_directory, history_session, lock_history_path, publish_json, read_json, MAX_IMAGE_BYTES,
 };
 use crate::undo_intents_core::{blake2b_256_hex, wi_validate_record, wi_validate_relative_path};
 
@@ -448,25 +448,6 @@ fn operation_id(value: &str) -> bool {
 
 fn redo_image_name(write_id: &str) -> String {
     format!("{write_id}.redo-image.json")
-}
-
-fn read_json(directory: &File, name: &str) -> io::Result<Option<Value>> {
-    let file = match openat(
-        directory,
-        name,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(file) => File::from(file),
-        Err(Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(invalid());
-    }
-    serde_json::from_reader(file.take((MAX_IMAGE_BYTES * 2) as u64))
-        .map(Some)
-        .map_err(io::Error::other)
 }
 
 fn invalid() -> io::Error {

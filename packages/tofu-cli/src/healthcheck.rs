@@ -1212,12 +1212,22 @@ mod tests {
     }
 
     fn fake_browser(root: &Path, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let dir = root.join("chromium_headless_shell-9999/chrome-headless-shell-linux64");
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("chrome-headless-shell");
-        fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        // Author the executable in a child so another test's concurrent fork
+        // cannot inherit a writer and leave the script temporarily unexecutable.
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s\n' '#!/bin/sh' "$2" > "$1" && chmod 755 "$1""#,
+                "write-browser-fixture",
+            ])
+            .arg(&bin)
+            .arg(script)
+            .status()
+            .expect("launch fixture writer");
+        assert!(status.success(), "fixture writer exited with {status}");
         bin
     }
 

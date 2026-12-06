@@ -34,8 +34,13 @@ holding editor. Public catalogue results distinguish Shanghai, Shenzhen,
 and open-end funds. Selecting a result fills the holding draft. The usual
 holding form confirms and saves it.
 
-Open **归档行情** on the trading page to read the same historical observations
-used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
+Open **历史行情** and select a source. The local archive reads the same
+observations used by the replay runner. Selecting Shanghai, Shenzhen or an
+open-end fund reads historical observations from Eastmoney for the supplied
+dates. The page identifies unadjusted exchange prices and published fund NAV.
+The provider view reads directly and does not write to the simulation archive.
+
+`GET /api/v4/trading/nav_history` takes a symbol and
 a pair of inclusive dates, or the legacy `days` range ending on the server’s
 local calendar date. It returns the observed close or NAV in date order.
 An unavailable opening price appears as an empty cell.

@@ -7496,7 +7496,7 @@
   "trading.assetName": "Name der Anlage",
   "trading.holdingActions": "Aktionen",
   "trading.confirmRemoveHolding": "Diese Position entfernen und einen Verkauf im Journal erfassen?",
-  "trading.marketHistory": "Kursarchiv",
+  "trading.marketHistory": "Historische Kurse",
   "trading.startDate": "Startdatum",
   "trading.endDate": "Enddatum",
   "trading.navOrClose": "Schlusskurs oder Nettoinventarwert",
@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "Endwert",
   "trading.replayReturn": "Gesamtrendite",
   "trading.replayDrawdown": "Maximaler Rückgang",
-  "trading.replayDailyEquity": "Portfoliowert"
+  "trading.replayDailyEquity": "Portfoliowert",
+  "trading.marketSource": "Kursquelle",
+  "trading.marketArchive": "Lokales Archiv",
+  "trading.marketShanghai": "Börse Shanghai",
+  "trading.marketShenzhen": "Börse Shenzhen",
+  "trading.marketFund": "Offene Fonds",
+  "trading.marketPublishedNav": "Eastmoney · veröffentlichter Nettoinventarwert",
+  "trading.marketRawClose": "Eastmoney · unbereinigte Börsenkurse"
 }

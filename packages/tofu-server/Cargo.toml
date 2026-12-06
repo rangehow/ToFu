@@ -29,6 +29,7 @@ tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-execution-host = { path = "../tofu-execution-host" }
 fs2 = "0.4"
 http = "1"
+reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
@@ -50,7 +51,6 @@ tempfile = "=3.27.0"
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"
-reqwest = { version = "0.13", default-features = false }
 tar = "0.4"
 tofu-oauth = { path = "../tofu-oauth" }
 

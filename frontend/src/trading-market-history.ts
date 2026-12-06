@@ -1,4 +1,4 @@
-/** Read the archived market history through the active trading API endpoint. */
+/** Read archived or provider market history on explicit demand. */
 
 import { t } from './i18n';
 import type { PluginHostV1 } from './plugins/ports';
@@ -11,6 +11,13 @@ export function mountTradingMarketHistory(root: HTMLElement, host: PluginHostV1)
   const content = details?.querySelector<HTMLElement>('#tradingMarketHistoryContent');
   const rows = content?.querySelector<HTMLTableSectionElement>('#tradingMarketHistoryRows');
   if (!details || !form || !submit || !status || !content || !rows) return;
+  const market = form.querySelector<HTMLSelectElement>('select[name="market"]');
+  const startDate = form.querySelector<HTMLInputElement>('input[name="start_date"]');
+  const endDate = form.querySelector<HTMLInputElement>('input[name="end_date"]');
+  market?.addEventListener('change', () => {
+    if (startDate) startDate.required = market.value !== '';
+    if (endDate) endDate.required = market.value !== '';
+  });
   let pending: AbortController | null = null;
 
   const load = async (): Promise<void> => {
@@ -19,13 +26,18 @@ export function mountTradingMarketHistory(root: HTMLElement, host: PluginHostV1)
     const code = String(controls.get('code') ?? '').trim();
     const start = String(controls.get('start_date') ?? '');
     const end = String(controls.get('end_date') ?? '');
+    const venue = controls.get('market');
+    const listed = venue === 'SH' || venue === 'SZ' || venue === 'fund' ? venue : null;
     const controller = new AbortController();
     pending = controller;
     submit.disabled = true;
     content.hidden = true;
     status.textContent = t('compactionViewer.loading');
     try {
-      const { history } = await host.api.trading.marketHistory(code, start, end, controller.signal);
+      const report = listed
+        ? await host.api.trading.providerMarketHistory(code, listed, start, end, controller.signal)
+        : await host.api.trading.marketHistory(code, start, end, controller.signal);
+      const { history } = report;
       if (controller.signal.aborted) return;
       const doc = rows.ownerDocument;
       const fragment = doc.createDocumentFragment();
@@ -40,7 +52,12 @@ export function mountTradingMarketHistory(root: HTMLElement, host: PluginHostV1)
       }
       rows.replaceChildren(fragment);
       content.hidden = history.length === 0;
-      status.textContent = history.length ? '' : t('trading.historyEmpty');
+      if (history.length === 0) status.textContent = t('trading.historyEmpty');
+      else if (report.source === 'eastmoney') {
+        status.textContent = t(report.price_basis === 'published_nav'
+          ? 'trading.marketPublishedNav'
+          : 'trading.marketRawClose');
+      } else status.textContent = '';
     } catch (error) {
       if (!controller.signal.aborted) {
         status.textContent = error instanceof Error ? error.message : t('context.loadFailed');

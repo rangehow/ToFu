@@ -30,6 +30,19 @@ uses the stored prices even if the market provider changes or becomes unavailabl
 Index values are excluded by the catalogue. Fund NAV lacks an exchange opening
 print and is outside this acquisition mode.
 
+For prices reused across scenarios, `POST /api/v4/trading/sim/fetch-data`
+stores an owner-scoped UUID, the exact asset list and the inclusive dates
+before contacting the same price provider. Each validated series and its
+small progress receipt commit together. `GET /api/v4/trading/sim/fetch-progress/{snapshot_id}`
+returns the committed counts. Repeating the POST with the original selection
+fetches only missing series. A concurrent retry cannot replace data that has
+already committed. A replay can reference a ready snapshot using
+`price_snapshot_id` with the same dates. The browser's reusable price option
+uses the uploaded scenario's `run_id` as its snapshot ID. Replay acceptance
+freezes the bars and catalogue-backed fees independently of later provider
+availability. Existing prices, indices, macro data and intelligence from the
+historical import continue to use the retained archive.
+
 Final liquidation uses the last available mark. `make test-trading` proves
 these boundaries with fixed local bars and with both storage authorities,
 including an overnight gap that reverses the stop or target outcome, a restored

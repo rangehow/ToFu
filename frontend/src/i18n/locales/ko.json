@@ -7517,6 +7517,7 @@
   "trading.openPrice": "시가",
   "trading.historyEmpty": "이 기간에 기록된 시세가 없습니다",
   "trading.startReplay": "과거 재현 실행",
+  "trading.saveProviderPrices": "재사용할 수 있는 가격 스냅샷 저장",
   "trading.replayProviderHint": "선택한 기간의 가격을 받으려면 provider_assets에 거래소와 종목 코드를 입력하세요. 의사 결정에는 SH.600000 같은 기호를 사용합니다.",
   "trading.scenarioFile": "시나리오 파일(JSON)",
   "trading.refreshReplay": "상태 새로 고침",

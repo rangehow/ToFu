@@ -84,6 +84,38 @@ it('lists active owned replay IDs on demand and links them to their durable stat
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+it('saves the requested listed prices before submitting a replay that reuses them', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const run = '00000000-0000-0000-0000-000000000009';
+  const config = {start_date: '2024-01-05', end_date: '2024-01-09'};
+  const assets = [{market: 'SH', code: '600519'}];
+  const requests: Array<[string, unknown]> = [];
+  const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+    expect(init?.method).toBe('POST');
+    requests.push([String(path), JSON.parse(String(init?.body))]);
+    const data = String(path).endsWith('/sim/fetch-data')
+      ? {snapshot_id: run, status: 'ready', assets: [{symbol: 'SH.600519', bar_count: 3}], ...config}
+      : {run_id: run, status: 'queued', cancel_requested: false};
+    return Response.json({data, meta: {requestId: 'price-snapshot-browser'}});
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplayJob(document.getElementById('tradingReplay')!, createPluginHost(document));
+  const form = document.querySelector<HTMLFormElement>('#tradingManagedReplayForm')!;
+  const file = form.querySelector<HTMLInputElement>('input[type=file]')!;
+  Object.defineProperty(file, 'files', {value: [{text: async () => JSON.stringify({
+    run_id: run, config, provider_assets: assets, zero_cost: false,
+  })}]});
+  form.querySelector<HTMLInputElement>('input[name=save_prices]')!.checked = true;
+  form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+  await vi.waitFor(() => expect(new URLSearchParams(window.location.search).get('job')).toBe(run));
+  expect(requests).toEqual([
+    ['/proxy/15000/api/v4/trading/sim/fetch-data', {snapshot_id: run, assets, ...config}],
+    ['/proxy/15000/api/v4/trading/replays', {run_id: run, config, price_snapshot_id: run, zero_cost: false}],
+  ]);
+});
+
 it('opens the retained report from an inspected cancelled job', async () => {
   const run = '00000000-0000-0000-0000-000000000007';
   window.history.replaceState(null, '', `/proxy/15000/trading.html?job=${run}`);

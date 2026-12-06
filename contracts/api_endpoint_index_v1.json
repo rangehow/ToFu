@@ -13109,6 +13109,42 @@
       "handler": "handle"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/trading/sim/fetch-data",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Acquire a reusable snapshot of listed trading prices",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/fetch-progress/{snapshot_id}",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read progress for a trading price snapshot",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+      "handler": "handle"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/trading/sim/journal/<session_id>",
       "transport": "http",

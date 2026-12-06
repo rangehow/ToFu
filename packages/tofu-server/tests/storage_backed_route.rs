@@ -25,6 +25,11 @@ use tofu_db::semantic_executor::execute_admitted_request;
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const FIXTURE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded hang guard for fixture responses, not a product latency target:
+/// heavy storage/resident cases can exceed ten seconds under parallel load.
+/// Keep it separate from `HTTP_RESPONSE_TIMEOUT`, which some tests use as a
+/// semantic execution deadline.
+const HTTP_FIXTURE_RESPONSE_GUARD: Duration = Duration::from_secs(120);
 const PAUSED_STORAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct PausedStorageCommand {
@@ -678,7 +683,7 @@ fn request_with_body_bytes(
     token: Option<&str>,
     body: &str,
 ) -> Vec<u8> {
-    request_with_body_bytes_timeout(address, method, path, token, body, HTTP_RESPONSE_TIMEOUT)
+    request_with_body_bytes_timeout(address, method, path, token, body, HTTP_FIXTURE_RESPONSE_GUARD)
 }
 
 fn request_with_body_bytes_timeout(

@@ -7525,5 +7525,7 @@
   "trading.coverageFirst": "Première date",
   "trading.coverageLast": "Dernière date",
   "trading.coverageIntel": "Informations datées",
-  "trading.coverageIntelDays": "Des informations sont disponibles pour {covered} jours sur {days} ({percentage} %)."
+  "trading.coverageIntelDays": "Des informations sont disponibles pour {covered} jours sur {days} ({percentage} %).",
+  "trading.activeReplayJobs": "Relectures en cours",
+  "trading.activeReplayEmpty": "Aucune relecture en cours"
 }

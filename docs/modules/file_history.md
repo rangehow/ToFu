@@ -1,5 +1,10 @@
 # File history
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain owns bounded, per-project copy backups and round snapshots used by
 undo, redo, external-edit detection, and commit-round file attribution. It does
 not choose a project or authorize a browser path: callers must first resolve an

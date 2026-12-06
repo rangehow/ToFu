@@ -27,6 +27,12 @@ Never promote these diagnostic cohorts into a search leadership claim.
 `web_search` at deep depth without a model and records exact tool receipts; it
 is a delivery inspection, not a new cohort or a ranking score.
 
+`free-depth-cases.json` freezes `free-depth-cases-v1`.
+`free-depth-compare.mjs` reads one JSONL tool-output set per arm and reports
+literal facts, authority-host hints, latency, errors and declared cost;
+`free-depth-compare.md` defines the arm contract and limits. It never invokes a
+provider or model, and its output is not a leaderboard.
+
 `source_corpus.py` pins external source annotations; `source_probe.py` reuses
 the disposable workers for a separate model-free coverage probe. Read
 `source-probe.md`; reference-URL hits are not answer or relevance grades.

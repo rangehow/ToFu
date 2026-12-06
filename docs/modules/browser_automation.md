@@ -1,4 +1,9 @@
 # Browser automation
+
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
 This domain lets an authenticated owner use one connected Chromium extension for page reads and approved mutations. It owns devices, protocol, routing, leases, consent, adapters and redacted audit. Server fetching/rendering are adjacent transports, not alternate browser authorities.
 
 ## Ownership

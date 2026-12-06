@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust storage codecs, offline migration planner/transforms/verifiers, capability probes, boundary/manifest/connection-file/projection/fastpath/supervisor/runtime helpers, and persistent JSONL CLI daemon for Tofu (Phase 5)"
+description = "First-party storage operations: codecs, offline migration planner/transforms/verifiers, capability probes, and boundary/manifest/connection-file/projection/fastpath helpers."
 publish = false
 
 # Standalone workspace: never joins the root Cargo workspace.

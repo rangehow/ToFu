@@ -4,7 +4,10 @@ import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { installWorkspaceNavigation, showWorkspace } from '../../application-shell/page-host';
 import { jumpToSetting } from '../settings/setting-jump';
-import { projectFleet, type FabricSnapshot, type FleetSources, type ResourceChange } from './model';
+import {
+  projectFleet, type FabricSnapshot, type FleetSources, type ResourceChange, type ResourceWorkspaceMoveAdvice,
+  type ResourceWorkspaceMoveScope,
+} from './model';
 import type { DevicesSnapshot, DevicesStore } from './live';
 
 const fixture = vi.hoisted(() => ({ store: null as DevicesStore | null }));
@@ -37,6 +40,7 @@ afterEach(() => {
 function mountedFixture(catalog?: {
   fabric: FabricSnapshot; create: NonNullable<DevicesStore['client']['createResourceChange']>;
   confirm?: NonNullable<DevicesStore['client']['confirmResourceChange']>;
+  preflight?: NonNullable<DevicesStore['client']['resourceWorkspaceMove']>;
 }) {
   const sources: FleetSources = {
     nodes: { state: 'ok', value: [] }, permissions: { state: 'absent' }, defaults: { state: 'absent' },
@@ -59,7 +63,7 @@ function mountedFixture(catalog?: {
     refresh: catalog?.confirm ? async () => publish?.(snapshot) : mutation,
     setCeilingTier: mutation, setCeiling: mutation, confirmCeilingReview: mutation,
     discardCeilingReview: mutation, client: new Proxy({
-      createResourceChange: catalog?.create, confirmResourceChange: catalog?.confirm,
+      createResourceChange: catalog?.create, confirmResourceChange: catalog?.confirm, resourceWorkspaceMove: catalog?.preflight,
     }, {
       get: (target, key) => Reflect.get(target, key) ?? mutation,
     }) } as unknown as DevicesStore;
@@ -186,6 +190,95 @@ it('reviews a pasted site through the owner dialog and returns focus to search a
     expect(document.activeElement).toBe(search());
     expect(search().value).toBe(endpoint);
     expect(document.querySelector('.resource-catalog summary')?.textContent).toContain(endpoint);
+  } finally { mounted.restore(); }
+});
+
+it.each([false, true])('resumes the exact move only if its approval route is still active (left early: %s)', async leftEarly => {
+  const workspace = 'tofu://workspace/reports/files/';
+  const archive = 'tofu://workspace/reports/archive/';
+  const service = 'tofu://service/reporting';
+  const draft: ResourceChange = {
+    id: 'rch-' + 'd'.repeat(32), state: 'awaiting_confirmation', base_revision: 1, revision: null,
+    can_confirm: true, preview: { intent: {
+      operation: 'share_http_service', service_id: 'reporting', endpoint: 'http://reports.example.test/',
+      paired_nodes: true,
+    } },
+  };
+  const create = vi.fn(async () => draft);
+  let settle!: (receipt: ResourceChange) => void;
+  const confirm = vi.fn(() => new Promise<ResourceChange>(resolve => { settle = resolve; }));
+  const pinnedMove = { operation: 'move_workspace', selection: {
+    workspace: archive, destination_node: 'compute', destination_directory: 'target',
+    placement_digest: 'a'.repeat(64), workspace_exec: true,
+  } };
+  const preflight = vi.fn(async (scope: ResourceWorkspaceMoveScope, _signal: AbortSignal): Promise<ResourceWorkspaceMoveAdvice> => ({
+    evidence: 'proposed_workspace_move',
+    workspace_move: {
+      address: scope.workspace, workspace_name: 'Reports',
+      source: { node: 'office', name: 'Office', path: '/reports' },
+      destination: { node: 'compute', name: 'Compute', path: '/jobs/reports' },
+      execution: { state: 'approval_required' },
+      network: scope.destination_node ? { state: 'authorized' } : { state: 'approval_required', service_reviews: [{
+        state: 'approval_required', target: service, consumer: 'compute', reason: 'share_missing',
+        review_request: { operation: 'share_named_service', service_id: service, paired_nodes: true },
+      }] },
+      ...(scope.destination_node ? { review_request: pinnedMove } : {}),
+    },
+  }));
+  const fabric: FabricSnapshot = {
+    available: true, can_manage: true, change_drafts: true, rev: 1, graph: null,
+    config: { home_roots: [], ssh_hosts: [], service_nodes: [], grants: [], workspaces: [], services: [],
+      network_exports: [], task_network_grants: [], ssh_manifests: [] },
+    resource_center: {
+      counts: { nodes: 2, nodes_online: 2, resources: 2, model_services: 0, workspaces: 1, services: 0 },
+      services: [],
+      nodes: ['office', 'compute'].map(id => ({ id, name: id, online: true, roles: [], labels: [],
+        access: ['native'], resources: [] })),
+      workspaces: [{
+        id: 'reports', name: 'Reports', bindings: [
+          { alias: 'files', node_id: 'office', resource_id: 'files', mode: 'read_write', uri: workspace, primary: true },
+          { alias: 'archive', node_id: 'office', resource_id: 'archive', mode: 'read_write', uri: archive },
+        ],
+      }],
+    },
+  };
+  const mounted = mountedFixture({ fabric, create, confirm, preflight });
+  const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('dialog[open] button')]
+    .find(item => item.textContent === label);
+  const clickWhenReady = async (label: string) => {
+    await vi.waitFor(() => expect(button(label)).toBeDefined());
+    button(label)!.click();
+  };
+  try {
+    document.querySelector<HTMLButtonElement>('[data-focus-key^="check-workspace-move:"]')!.click();
+    const binding = document.querySelector<HTMLSelectElement>('dialog[open] select')!;
+    binding.value = archive;
+    binding.dispatchEvent(new Event('change'));
+    await clickWhenReady(t('devicesPage.resources.moveIncludeExecution'));
+    await clickWhenReady(t('devicesPage.change.review'));
+    await vi.waitFor(() => expect(location.hash).toBe('#/devices/changes/' + draft.id));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    await clickWhenReady(t('devicesPage.wizard.confirm'));
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id);
+    expect(preflight.mock.calls.map(([scope]) => scope)).toEqual([
+      { workspace }, { workspace: archive }, { workspace: archive, workspace_exec: true },
+    ]);
+    if (leftEarly) mounted.deliverBack();
+    settle({ ...draft, state: 'applied', can_confirm: false, revision: 2 });
+    if (leftEarly) {
+      await Promise.resolve();
+      expect(mounted.back).not.toHaveBeenCalled();
+      expect(preflight).toHaveBeenCalledTimes(3);
+      expect(document.querySelector('dialog[open]')).toBeNull();
+    } else {
+      await vi.waitFor(() => expect(mounted.back).toHaveBeenCalledOnce());
+      expect(preflight).toHaveBeenCalledTimes(3);
+      mounted.deliverBack();
+      await vi.waitFor(() => expect(button(t('devicesPage.change.moveWorkspace'))).toBeDefined());
+      expect(preflight.mock.calls[3][0]).toEqual({ workspace: archive, destination_node: 'compute', workspace_exec: true });
+      expect(preflight).toHaveBeenCalledTimes(4);
+    }
+    expect(create).toHaveBeenCalledExactlyOnceWith({ operation: 'share_named_service', service_id: service, paired_nodes: true });
   } finally { mounted.restore(); }
 });
 

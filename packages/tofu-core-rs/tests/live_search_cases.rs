@@ -91,6 +91,7 @@ fn live_search_depth_cases() {
     // resident execution host rather than paying first-call latency every time.
     let client = McpHostClient::with_native_network(binary.clone(), 7, config_dir);
     let mut summary = String::new();
+    let mut records = String::new();
     for case in cases()
         .into_iter()
         .filter(|case| filter.as_deref().is_none_or(|id| id == case.id))
@@ -145,6 +146,18 @@ fn live_search_depth_cases() {
         let archived = output.matches("Source: Internet Archive").count();
         let cached = output.matches("Source: cache").count();
         fs::write(case_root.join("receipt.md"), &output).unwrap();
+        records.push_str(
+            &serde_json::to_string(&json!({
+                "case_id": case.id,
+                "elapsed_ms": elapsed_ms,
+                "output": &output,
+                "error": is_error,
+                "provider": "tofu-free",
+                "cost_usd": 0,
+            }))
+            .unwrap(),
+        );
+        records.push('\n');
         let line = format!(
             "CASE {} error={} elapsed_ms={} chars={} sources={} official={} archived={} cached={} expected={}/{} {}\n",
             case.id,
@@ -164,5 +177,6 @@ fn live_search_depth_cases() {
     }
     client.close();
     fs::write(root.join("summary.txt"), summary).unwrap();
+    fs::write(root.join("results.jsonl"), records).unwrap();
     eprintln!("receipts: {}", root.display());
 }

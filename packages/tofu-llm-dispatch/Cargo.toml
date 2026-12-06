@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust LLM dispatch planning, slot scoring, contention, retry, cache-settle, quota, discovery, and CLI engine (Phase 5)"
+description = "First-party LLM dispatch engine: planning, slot scoring, contention, retry, cache settle, quota and discovery."
 publish = false
 
 [workspace]

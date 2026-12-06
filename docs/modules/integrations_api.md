@@ -1,5 +1,10 @@
 # Integrations and API delivery
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain exposes application services through native HTTP/SSE/WebSocket
 interfaces and explicit compatibility adapters. The API constitution is
 [`../API_CONTRACT.md`](../contracts/API_CONTRACT.md); external usage starts at

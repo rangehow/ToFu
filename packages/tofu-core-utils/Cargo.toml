@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Standalone pure-Rust 17-domain core utilities engine with CLI and persistent JSONL daemon for ToFu (Phase 5)"
+description = "First-party shared utilities: artifacts, design-system data, cost experiments, durable workers, error envelopes, file history, key stats, model catalog, pricing and related helpers."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Standalone pure-Rust MCP domain, provider profiles/probing/catalogs, tool-input repair, model info, tool results, and token counter engine with CLI & persistent JSONL daemon for Tofu (Phase 5)"
+description = "First-party MCP and tooling engine: provider profiles/probing/catalogs, tool-input repair, model info, tool results and token counting."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

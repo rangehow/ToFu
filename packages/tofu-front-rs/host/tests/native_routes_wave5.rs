@@ -1344,6 +1344,16 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     let browser = [("Sec-Fetch-Site", "same-origin")];
     let post_path = "/api/v4/oauth/device-login";
     let read_path = "/api/v4/oauth/device-login?provider=codex";
+    let kimi = send_body(server.addr, "POST", post_path, &post_headers, br#"{"provider":"kimi"}"#).await;
+    assert_eq!(kimi.status, 501);
+    assert_eq!(kimi.json()["code"], "device_login_unavailable");
+    assert!(kimi.json()["detail"].as_str().unwrap().contains("Kimi Code API key"));
+    let directory = send(server.addr, "GET", "/api/v4/oauth/subscriptions", &[ADMIN]).await.json();
+    let kimi = directory["data"]["subscriptions"].as_array().unwrap().iter()
+        .find(|entry| entry["provider"] == "kimi").unwrap();
+    let methods = kimi["access_methods"].as_array().unwrap();
+    assert!(methods.iter().any(|method| method["method"] == "oauth" && method["availability"] == "planned"));
+    assert!(methods.iter().any(|method| method["method"] == "plan_key" && method["availability"] == "available"));
     let body = br#"{"provider":"codex"}"#;
     let foreign = send_body(server.addr, "POST", post_path, &[post_headers[0], post_headers[1], AUTH2], body).await;
     assert_eq!(foreign.status, 403);

@@ -973,6 +973,141 @@ fn sentence_chunks(chars: &[char], start: usize, end: usize) -> Vec<(usize, usiz
     chunks
 }
 
+/// One addressable section of an extracted document. Offsets are character
+/// indices into the page text without the Page Links inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSection {
+    /// 1-based section number used by the fetch tool.
+    pub index: usize,
+    pub heading: String,
+    pub start: usize,
+    pub end: usize,
+    pub chars: usize,
+    pub preview: String,
+}
+
+/// Split extracted Markdown/text into an addressable section map. The preamble
+/// before the first heading is section 1; a document with no headings has one
+/// `Document` section.
+pub fn document_sections(text: &str) -> Vec<DocumentSection> {
+    let body = text.split(LINKS_HEADER).next().unwrap_or(text);
+    let chars: Vec<char> = body.chars().collect();
+    let mut headings: Vec<(usize, usize, String)> = Vec::new();
+    let mut index = 0;
+    while index <= chars.len() {
+        let line_end = chars[index..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(chars.len(), |offset| index + offset);
+        let line = &chars[index..line_end];
+        let trimmed = chars::strip(line);
+        if trimmed.first() == Some(&'#') {
+            let content: Vec<char> = trimmed.iter().skip_while(|&&c| c == '#').copied().collect();
+            let heading = chars::strip(&content).iter().collect();
+            headings.push((index, line_end, heading));
+        }
+        if line_end >= chars.len() {
+            break;
+        }
+        index = line_end + 1;
+    }
+
+    if headings.is_empty() {
+        let (start, end) = trim_section(&chars, 0, chars.len());
+        return if start < end {
+            vec![section(1, "Document".into(), &chars, start, end)]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let mut sections = Vec::new();
+    let mut next_index = 1;
+    let (first_start, _, _) = &headings[0];
+    let (start, end) = trim_section(&chars, 0, *first_start);
+    if start < end {
+        sections.push(section(next_index, "Preamble".into(), &chars, start, end));
+        next_index += 1;
+    }
+    for (position, (_, heading_end, heading)) in headings.iter().enumerate() {
+        let body_start = if *heading_end < chars.len() {
+            heading_end + 1
+        } else {
+            *heading_end
+        };
+        let body_end = headings
+            .get(position + 1)
+            .map_or(chars.len(), |(next_start, _, _)| *next_start);
+        let (start, end) = trim_section(&chars, body_start, body_end);
+        let label = if heading.is_empty() {
+            format!("Section {next_index}")
+        } else {
+            heading.clone()
+        };
+        sections.push(section(next_index, label, &chars, start, end));
+        next_index += 1;
+    }
+    sections
+}
+
+fn section(
+    index: usize,
+    heading: String,
+    chars: &[char],
+    start: usize,
+    end: usize,
+) -> DocumentSection {
+    let body = &chars[start..end];
+    let collapsed = chars::collapse_whitespace(body);
+    let preview: String = collapsed.chars().take(160).collect();
+    DocumentSection {
+        index,
+        heading,
+        start,
+        end,
+        chars: end.saturating_sub(start),
+        preview,
+    }
+}
+
+fn trim_section(chars: &[char], start: usize, end: usize) -> (usize, usize) {
+    let mut start = start.min(chars.len());
+    let mut end = end.min(chars.len());
+    while start < end && chars::is_space(chars[start]) {
+        start += 1;
+    }
+    while end > start && chars::is_space(chars[end - 1]) {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Render only the requested sections, preserving their exact extracted text.
+pub fn select_document_sections(text: &str, indices: &[usize]) -> Option<String> {
+    if indices.is_empty() {
+        return None;
+    }
+    let body = text.split(LINKS_HEADER).next().unwrap_or(text);
+    let chars: Vec<char> = body.chars().collect();
+    let sections = document_sections(text);
+    let mut out = String::new();
+    for section in &sections {
+        if !indices.contains(&section.index) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("## [{}] {}\n\n", section.index, section.heading));
+        out.extend(chars[section.start..section.end].iter());
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Format the dossier as a compact model-facing block. It deliberately never
 /// uses the word "verified" for a lexical match.
 pub fn format_dossier(dossier: &Dossier) -> String {
@@ -1247,6 +1382,29 @@ mod tests {
             }),
             "{dossier:?}"
         );
+    }
+
+    #[test]
+    fn document_sections_are_addressable_and_exact() {
+        let text = "Lead paragraph.\n\n# Alpha\n\nAlpha body.\n\n## Beta\n\nBeta body.\n\n# Gamma\n\nGamma body.";
+        let sections = document_sections(text);
+        assert_eq!(sections.len(), 4, "{sections:?}");
+        assert_eq!(sections[0].heading, "Preamble");
+        assert_eq!(sections[1].heading, "Alpha");
+        assert_eq!(sections[2].heading, "Beta");
+        assert_eq!(sections[3].heading, "Gamma");
+        for section in &sections {
+            let quoted: String = text
+                .chars()
+                .skip(section.start)
+                .take(section.end - section.start)
+                .collect();
+            assert!(!quoted.trim().is_empty());
+        }
+        let selected = select_document_sections(text, &[1, 4]).unwrap();
+        assert!(selected.contains("Lead paragraph."), "{selected}");
+        assert!(selected.contains("Gamma body."), "{selected}");
+        assert!(!selected.contains("Beta body."), "{selected}");
     }
 
     #[test]

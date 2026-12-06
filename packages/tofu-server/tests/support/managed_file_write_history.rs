@@ -145,6 +145,14 @@ fn verify(sqlite: bool, cancel_before_ack: bool) {
             }
             break (true, result.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap());
         }
+        if cancel_before_ack {
+            assert!(
+                Instant::now() < deadline,
+                "waiting for the file publication gate"
+            );
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         match result.recv_timeout(Duration::from_millis(20)) {
             Ok(model) => break (false, model),
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}

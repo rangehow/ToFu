@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tofu_project::file_write_journal::{Replacement, MAX_IMAGE_BYTES};
-use tofu_resource_fabric::migration::local::{FileAccess, ScopedFilesystem};
+use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
 
 use super::super::ports::{ToolEventPublisher, FILE_WRITE_PREPARED};
 use super::super::storage_v2::{
@@ -139,7 +139,7 @@ impl Binding {
         );
         if let Err(error) = result {
             if error.get_ref().is_some_and(|error| {
-                error.is::<tofu_resource_fabric::migration::local::FileDurabilityError>()
+                error.is::<tofu_resource_fabric::migration::FileDurabilityError>()
             }) {
                 return Some(ToolRun::LostAfterEntry {
                     detail: error.to_string(),

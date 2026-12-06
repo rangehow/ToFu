@@ -7495,5 +7495,11 @@
   "trading.endDate": "Enddatum",
   "trading.navOrClose": "Schlusskurs oder Nettoinventarwert",
   "trading.openPrice": "Eröffnungskurs",
-  "trading.historyEmpty": "Keine archivierten Kurse in diesem Zeitraum"
+  "trading.historyEmpty": "Keine archivierten Kurse in diesem Zeitraum",
+  "trading.startReplay": "Historische Simulation starten",
+  "trading.scenarioFile": "Szenariodatei (JSON)",
+  "trading.refreshReplay": "Status aktualisieren",
+  "trading.replayQueued": "In der Warteschlange",
+  "trading.replayCancelRequested": "Abbruch angefordert",
+  "trading.invalidScenarioFile": "Ungültige JSON-Szenariodatei"
 }

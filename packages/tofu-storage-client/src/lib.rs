@@ -40,6 +40,7 @@ mod session;
 mod sql_session;
 pub mod swarm_archive;
 pub mod trading_archive;
+pub mod trading_replay_job;
 mod timed_lock;
 
 pub use cancel::Cancellation;

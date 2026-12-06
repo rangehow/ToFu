@@ -10,29 +10,48 @@ use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_
 
 #[test]
 fn sqlite_managed_write_requires_ack_before_publication() {
-    verify(true, false);
+    verify(true, Confirmation::Normal);
 }
 
 #[test]
 #[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_requires_ack_before_publication() {
-    verify(false, false);
+    verify(false, Confirmation::Normal);
 }
 
 #[test]
 fn sqlite_managed_write_cancelled_before_ack_keeps_original() {
-    verify(true, true);
+    verify(true, Confirmation::Cancelled);
 }
 
 #[test]
 #[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_cancelled_before_ack_keeps_original() {
-    verify(false, true);
+    verify(false, Confirmation::Cancelled);
 }
 
-fn verify(sqlite: bool, cancel_before_ack: bool) {
+#[test]
+fn sqlite_managed_write_lost_ack_replays_only_confirmation() {
+    verify(true, Confirmation::Lost);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Normal,
+    Cancelled,
+    Lost,
+}
+
+fn verify(sqlite: bool, confirmation: Confirmation) {
+    let cancel_before_ack = confirmation == Confirmation::Cancelled;
     let root = scratch("managed-file-write-history");
-    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let sql = sqlite.then(|| {
+        if confirmation == Confirmation::Lost {
+            manual_compaction_sql::Sidecar::start_losing_managed_file_ack(&root)
+        } else {
+            manual_compaction_sql::Sidecar::start(&root)
+        }
+    });
     let native = (!sqlite).then(|| start_native_authority(&root, false));
     let relay = native
         .as_ref()
@@ -237,6 +256,24 @@ fn verify(sqlite: bool, cancel_before_ack: bool) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if confirmation == Confirmation::Lost {
+        let seen = authority.seen.lock().unwrap();
+        let commands = seen
+            .iter()
+            .filter(|(operation, payload)| {
+                operation == "turn.event.record"
+                    && payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
+                    && payload["task_event"]["event"]["executionEffect"]["reconciliation"]
+                        == *prepared
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands.len(),
+            2,
+            "Exact confirmation requests: {commands:?}"
+        );
+        assert_eq!(commands[0], commands[1]);
+    }
     assert!(std::fs::read_dir(journal.join("write-intents-v1"))
         .unwrap()
         .next()

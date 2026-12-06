@@ -34,10 +34,17 @@ impl Sidecar {
     }
 
     pub(super) fn start_losing_command_reply(directory: &Path, operation: &'static str) -> Self {
-        Self::start_relay(Config::for_data_dir(directory.join("sql")), Some(operation))
+        Self::start_relay(Config::for_data_dir(directory.join("sql")), Some((operation, None)))
     }
 
-    fn start_relay(config: Config, lose_once: Option<&'static str>) -> Self {
+    pub(super) fn start_losing_managed_file_ack(directory: &Path) -> Self {
+        Self::start_relay(
+            Config::for_data_dir(directory.join("sql")),
+            Some(("turn.event.record", Some("project_file_write"))),
+        )
+    }
+
+    fn start_relay(config: Config, lose_once: Option<(&'static str, Option<&'static str>)>) -> Self {
         let backend = Arc::new(Backend::start(config).unwrap());
         let server = Server::new(backend.clone(), TOKEN.to_owned(), false);
         let listener = Server::bind().unwrap();
@@ -116,7 +123,13 @@ impl Sidecar {
                             if disconnect {
                                 break;
                             }
-                            if requests.send(lose_once == Some(operation)).is_err()
+                            let drop_response = lose_once.is_some_and(|(candidate, file_kind)| {
+                                candidate == operation && file_kind.is_none_or(|kind| {
+                                    payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
+                                        && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
+                                })
+                            });
+                            if requests.send(drop_response).is_err()
                                 || authority.write_all(&request).is_err()
                                 || observed.recv().is_err()
                             {

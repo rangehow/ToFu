@@ -7483,7 +7483,6 @@
   "devicesPage.resources.routeUsing": "Accessible via {node}",
   "devicesPage.resources.routeApproval": "L’accès partagé nécessite une approbation",
   "devicesPage.resources.routeUnavailable": "Route partagée indisponible",
-  "devicesPage.resources.chatCheckRoute": "Est-ce que {source} peut accéder à la ressource réseau partagée {address} ? Vérifie la route et indique ce qui manque.",
   "devicesPage.resources.chatAboutAddress": "Aide-moi à utiliser la ressource réseau partagée {address}.",
   "trading.portfolio": "Positions",
   "trading.availableCash": "Liquidités disponibles",

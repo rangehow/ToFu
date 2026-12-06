@@ -248,6 +248,17 @@ pub trait ApiStoragePort: Send + Sync {
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError>;
 
+    fn query_many(
+        &self,
+        operation: &str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Value>, RouteStorageError> {
+        payloads
+            .iter()
+            .map(|payload| self.query(operation, payload))
+            .collect()
+    }
+
     fn command(
         &self,
         operation: &str,
@@ -286,6 +297,22 @@ impl ApiStoragePort for StorageV2ApiPort {
         self.client
             .query(operation, Some(payload), None, None)
             .map_err(RouteStorageError::from_storage_error)
+    }
+
+    fn query_many(
+        &self,
+        operation: &str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Value>, RouteStorageError> {
+        let requests: Vec<_> = payloads
+            .into_iter()
+            .map(|payload| (operation.to_owned(), Some(payload)))
+            .collect();
+        self.client
+            .query_many(&requests, None)
+            .into_iter()
+            .map(|result| result.map_err(RouteStorageError::from_storage_error))
+            .collect()
     }
 
     fn command(
@@ -1153,6 +1180,25 @@ impl NativeRoutes {
         &self, operation: &'static str, payload: Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
         self.store.query(operation, payload).await
+    }
+
+    pub(crate) async fn query_many(
+        &self,
+        operation: &'static str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Value>, RouteStorageError> {
+        let store = Arc::clone(&self.store.0);
+        tokio::task::spawn_blocking(move || store.query_many(operation, payloads))
+            .await
+            .map_err(|error| {
+                RouteStorageError::new(
+                    "database_unavailable",
+                    format!("storage worker task failed: {error}"),
+                    true,
+                    Some(100),
+                    None,
+                )
+            })?
     }
 
     pub(crate) async fn command(

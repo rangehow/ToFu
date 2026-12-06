@@ -113,6 +113,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         Arc::new(TestValidator {
             tokens: HashMap::from([
                 ("owner-token".into(), principal("owner", &["admin"])),
+                ("route-viewer-token".into(), principal("route-viewer", &["capabilities"])),
                 (
                     "tcp-provider-token".into(),
                     principal("provider-key", &["agents:bridge"]),
@@ -442,7 +443,21 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(review["consumer"], "tcp-consumer");
     assert!(review.get("review_request").is_none());
     assert!(multi["execution"].get("run_command").is_none());
-    let choices = review["offer_choices"].as_array().unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("network", "tofu://service/multi-route")
+        .append_pair("workspace", "Consumer project")
+        .finish();
+    let uri = format!("/api/v4/resources/network-route?{query}");
+    let (status, _, catalog_advice) = send_raw(address, "GET", &uri, &owner, b"").await;
+    assert_eq!(status, 200, "{catalog_advice}");
+    assert_eq!(catalog_advice["data"]["network"], *review);
+    let (status, _, viewer) = send_raw(address, "GET", &uri,
+        &[("Authorization", "Bearer route-viewer-token")], b"").await;
+    assert_eq!(status, 200, "{viewer}");
+    assert_eq!(viewer["data"]["network"]["state"], "approval_required");
+    assert!(viewer["data"]["network"].get("offer_choices").is_none());
+    assert!(!viewer.to_string().contains(&alternate_endpoint));
+    let choices = catalog_advice["data"]["network"]["offer_choices"].as_array().unwrap();
     assert_eq!(choices.len(), 2);
     assert!(choices.iter().any(|offer| offer["endpoint"] == endpoint));
     let chosen = choices.iter().find(|offer| offer["endpoint"] == alternate_endpoint).unwrap();

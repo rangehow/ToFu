@@ -10376,12 +10376,14 @@
       "tags": [
         "project"
       ],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/api_v1/project.py",
-      "handler": "project_redo"
+      "owner": "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",
@@ -10456,12 +10458,14 @@
       "tags": [
         "project"
       ],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/api_v1/project.py",
-      "handler": "project_undo"
+      "owner": "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",

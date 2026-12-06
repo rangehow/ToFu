@@ -1529,6 +1529,20 @@ pub(crate) async fn coordinator_conversation_id(
         .then_some(binding.conversation_id)
 }
 
+pub(super) async fn registered_folder_project(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path: &str,
+) -> Result<bool, ProjectRouteError> {
+    if canonical_abs_project_path(project_path).is_err()
+        || normalize_project_path(project_path) != project_path
+    {
+        return Ok(false);
+    }
+    let binding = read_coordination_binding(routes, owner, project_path).await?;
+    Ok(binding.availability == "available")
+}
+
 pub(super) async fn coordinator_turn_scope(
     routes: &NativeRoutes,
     owner: i64,

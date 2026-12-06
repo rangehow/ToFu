@@ -12,15 +12,33 @@ use tofu_project::file_undo_journal::{UndoJournal, UndoQuote};
 use tofu_project::file_write_journal::MAX_IMAGE_BYTES;
 use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
 
-pub(super) enum UndoError {
+pub(in crate::routes) enum UndoError {
     Stale,
     Changed,
     Journal(io::Error),
     Storage(RouteStorageError),
 }
 
+impl UndoError {
+    pub(in crate::routes) fn into_problem(self, method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+        let (code, detail) = match self {
+            Self::Storage(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            Self::Stale => ("stale_projection", "The Turn projection revision has changed"),
+            Self::Changed => ("file_history_image_changed", "The current file or retained write evidence has changed"),
+            Self::Journal(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                ("file_history_busy", "A project file operation is still running")
+            }
+            Self::Journal(error) => {
+                eprintln!("Managed file history reconciliation failed: {:?}", error.kind());
+                ("file_history_reconciliation_required", "The retained file change could not be reconciled")
+            }
+        };
+        v4_problem_with_code(method, StatusCode::CONFLICT, code, detail, path, request_id)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn apply(
+pub(in crate::routes) async fn apply(
     routes: &NativeRoutes,
     principal: &AuthContext,
     owner: i64,

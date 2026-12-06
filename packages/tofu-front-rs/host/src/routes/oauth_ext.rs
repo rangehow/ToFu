@@ -858,8 +858,8 @@ pub(crate) async fn handle(
                 return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
                     .await;
             }
-            if action == "add" && provider == "kimi" && parsed["method"] == "api_key" {
-                return Some(kimi_plan_key::enroll(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
+            if matches!(action, "add" | "reauth") && provider == "kimi" && parsed["method"] == "api_key" {
+                return Some(kimi_plan_key::manage(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
             if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
                 return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);

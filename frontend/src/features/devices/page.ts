@@ -236,7 +236,6 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
             if (!disposed) focus(focusKey);
           },
           review ? request => { if (!disposed) review(request, focusKey); } : undefined,
-          resource => { if (!disposed) ask(resource); },
         );
         closeRouteCheck = close;
       });

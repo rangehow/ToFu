@@ -7481,7 +7481,6 @@
   "devicesPage.resources.routeUsing": "可通过 {node} 访问",
   "devicesPage.resources.routeApproval": "共享访问需要审批",
   "devicesPage.resources.routeUnavailable": "共享路由不可用",
-  "devicesPage.resources.chatCheckRoute": "请检查从 {source} 能否访问共享网络资源 {address}，并说明缺什么。",
   "devicesPage.resources.chatAboutAddress": "帮我使用已共享的网络资源 {address}。",
   "trading.portfolio": "持仓",
   "trading.availableCash": "可用现金",

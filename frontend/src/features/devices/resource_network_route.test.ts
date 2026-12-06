@@ -81,3 +81,69 @@ it('shows the placement failure and rechecks the same source on retry', async ()
   expect(load.mock.calls[1][0]).toEqual(load.mock.calls[0][0]);
   close();
 });
+
+const endpointChoices = ['https://reports.example/read', 'tcp://reports.example:5432'];
+function availableOffers(consumer: string) {
+  return {
+    evidence: 'authorized_resource_placement',
+    network: {
+      state: 'approval_required',
+      reason: 'service_offer_choice_required',
+      consumer,
+      target: resource.address,
+      offer_choices: endpointChoices.map((endpoint, index) => ({
+        endpoint,
+        review_request: {
+          operation: 'share_named_service',
+          service_id: resource.address,
+          offer_digest: String(index + 1).repeat(64),
+          ...(consumer !== 'home' && { paired_nodes: true }),
+        },
+      })),
+    },
+  };
+}
+
+it('opens a pinned review from the displayed choices and discards the previous source selection', async () => {
+  const home = availableOffers('home');
+  const workspace = availableOffers('node-a');
+  const load = vi.fn().mockResolvedValueOnce(home).mockResolvedValueOnce(workspace);
+  const review = vi.fn();
+  const closed = vi.fn();
+  openResourceRouteCheck(load, center, resource, closed, review);
+  const reviewButton = () => Array.from(document.querySelectorAll('button')).find(item =>
+    item.textContent === t('devicesPage.change.review'))!;
+  await vi.waitFor(() => expect(document.querySelectorAll('select')).toHaveLength(2));
+  const [source, firstChoice] = document.querySelectorAll('select');
+  expect(Array.from(firstChoice.options).slice(1).map(option => option.text)).toEqual(endpointChoices);
+  const oldButton = reviewButton();
+  expect(oldButton.disabled).toBe(true);
+  oldButton.click();
+  expect(review).not.toHaveBeenCalled();
+  firstChoice.selectedIndex = 1;
+  firstChoice.dispatchEvent(new Event('change'));
+  expect(oldButton.disabled).toBe(false);
+
+  source.value = uri;
+  source.dispatchEvent(new Event('change'));
+  oldButton.click();
+  expect(review).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(document.querySelectorAll('select')).toHaveLength(2));
+  expect(reviewButton().disabled).toBe(true);
+  const newChoice = document.querySelectorAll('select')[1];
+  expect(newChoice.value).toBe('');
+  newChoice.selectedIndex = 2;
+  newChoice.dispatchEvent(new Event('change'));
+  reviewButton().click();
+  await vi.waitFor(() => expect(review).toHaveBeenCalledExactlyOnceWith(workspace.network.offer_choices[1].review_request));
+  expect(closed).toHaveBeenCalledOnce();
+});
+
+it('renders the approval status without a selector when review access is absent', async () => {
+  const load = vi.fn().mockResolvedValue(availableOffers('home'));
+  const close = openResourceRouteCheck(load, center, resource, vi.fn());
+  await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.resources.routeApproval')));
+  expect(document.querySelectorAll('select')).toHaveLength(1);
+  expect(document.body.textContent).not.toContain(endpointChoices[0]);
+  close();
+});

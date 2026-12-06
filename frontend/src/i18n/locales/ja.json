@@ -7481,7 +7481,6 @@
   "devicesPage.resources.routeUsing": "{node} 経由でアクセス可能",
   "devicesPage.resources.routeApproval": "共有アクセスには承認が必要です",
   "devicesPage.resources.routeUnavailable": "共有ルートを利用できません",
-  "devicesPage.resources.chatCheckRoute": "{source} から共有ネットワークリソース {address} にアクセスできるか確認し、必要な対応を説明してください。",
   "devicesPage.resources.chatAboutAddress": "共有ネットワークリソース {address} の利用を手伝ってください。",
   "trading.portfolio": "保有銘柄",
   "trading.availableCash": "利用可能な現金",

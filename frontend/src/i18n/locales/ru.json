@@ -7481,7 +7481,6 @@
   "devicesPage.resources.routeUsing": "Доступно через {node}",
   "devicesPage.resources.routeApproval": "Для общего доступа нужно одобрение",
   "devicesPage.resources.routeUnavailable": "Общий маршрут недоступен",
-  "devicesPage.resources.chatCheckRoute": "Проверь, доступен ли общий сетевой ресурс {address} из {source}, и объясни, чего не хватает.",
   "devicesPage.resources.chatAboutAddress": "Помоги мне использовать общий сетевой ресурс {address}.",
   "trading.portfolio": "Позиции",
   "trading.availableCash": "Доступные средства",

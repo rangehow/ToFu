@@ -47,8 +47,10 @@ The Turn revision CAS then admits the exact pending command. The file's
 replacement uses the existing no-follow descriptor and staged-inode intent.
 A retry can resume the verified stage or recognize its completed rename.
 The journal records a successful inverse before settling the Turn. Once
-recorded, retrying the same command returns its outcome without touching a
-later user edit. The original replacement record remains available to verify
+settled, retrying the same command reads the immutable receipt against the
+authorized Turn projection. The receipt remains available while a later
+operation holds the path lock. A pending or new command still needs that lock
+to reconcile or touch the file. The original replacement record remains available to verify
 the source change. The temporary inverse write intent is removed after its
 committed outcome is durable. The original file bytes stay in the retained
 write journal. An undo also retains the exact post-write bytes observed

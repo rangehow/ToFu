@@ -117,6 +117,16 @@ pub(super) async fn apply(
         revision,
         redo_of: redo_of.clone(),
     };
+    if matches_state(turn, &quote, target_state) {
+        let receipt = quote
+            .read_settled_receipt(&routes.data_dir(), &reference)
+            .map_err(UndoError::Journal)?;
+        if let Some(effect) = receipt.filter(|effect| *effect == block["effect"]) {
+            return reply(routes, owner, conversation, turn.clone(), effect, true)
+                .await
+                .map(Some);
+        }
+    }
     let journal = match UndoJournal::open(&routes.data_dir(), quote, &reference) {
         Ok(Some(journal)) => journal,
         Ok(None) => return Ok(None),
@@ -130,7 +140,7 @@ pub(super) async fn apply(
         return Err(UndoError::Changed);
     }
     if resuming
-        && matches_state(turn, &journal, target_state)
+        && matches_state(turn, &journal.quote, target_state)
         && turn["projection"]["fileChanges"]["effect"] == json!(applied)
     {
         let Some(effect) = applied else {
@@ -147,7 +157,7 @@ pub(super) async fn apply(
     }
     let pending_revision = revision.checked_add(1).ok_or(UndoError::Stale)?;
     let pending = if resuming
-        && matches_state(turn, &journal, pending_state)
+        && matches_state(turn, &journal.quote, pending_state)
         && turn["projectionRevision"] == pending_revision
         && reservation.as_ref() == Some(&turn["projection"]["fileChanges"])
     {
@@ -207,7 +217,7 @@ pub(super) async fn apply(
     let fresh = refresh(routes, owner, &journal).await?;
     if fresh["projectionRevision"] != pending_revision
         || fresh["status"] != "completed"
-        || !matches_state(&fresh, &journal, pending_state)
+        || !matches_state(&fresh, &journal.quote, pending_state)
         || fresh["projection"]["fileChanges"] != pending["projection"]["fileChanges"]
     {
         return Err(UndoError::Stale);
@@ -239,7 +249,7 @@ pub(super) async fn apply(
     )
     .await;
     let settled = refresh(routes, owner, &journal).await?;
-    if !matches_state(&settled, &journal, target_state)
+    if !matches_state(&settled, &journal.quote, target_state)
         || settled["projectionRevision"].as_u64() != pending_revision.checked_add(1)
         || settled["projection"]["fileChanges"]["effect"] != effect
     {
@@ -332,15 +342,15 @@ fn pair(value: &Value) -> Option<[u64; 2]> {
     Some([device.as_u64()?, inode.as_u64()?])
 }
 
-fn matches_state(turn: &Value, journal: &UndoJournal, state: &str) -> bool {
+fn matches_state(turn: &Value, quote: &UndoQuote, state: &str) -> bool {
     let block = &turn["projection"]["fileChanges"];
-    turn["currentAttemptId"] == journal.quote.attempt
-        && block["taskId"] == journal.quote.task
+    turn["currentAttemptId"] == quote.attempt
+        && block["taskId"] == quote.task
         && block["state"] == state
-        && block["commandId"] == journal.quote.command
-        && block["files"][0]["changeId"] == journal.quote.write_id
-        && block["files"][0]["path"] == journal.quote.path
-        && block["files"][0]["rootPath"] == journal.quote.workspace
+        && block["commandId"] == quote.command
+        && block["files"][0]["changeId"] == quote.write_id
+        && block["files"][0]["path"] == quote.path
+        && block["files"][0]["rootPath"] == quote.workspace
 }
 
 async fn proof(

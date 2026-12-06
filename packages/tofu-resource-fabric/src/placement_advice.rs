@@ -4,7 +4,7 @@ use crate::{
     command_services::CommandServices,
     error::{codes, FabricError, Result},
     joint_placement::{check_runtime_requirements, place_joint, JointPlacementRequest},
-    migration::selection::WorkspaceMoveSelection,
+    migration::selection::{WorkspaceMoveSearch, WorkspaceMoveSelection},
     network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
@@ -17,6 +17,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 pub fn schema() -> Value {
+    let mut workspace_move = WorkspaceMoveSelection::schema(
+        "Check a move and its execution prerequisites. Omit destination_node to find a different node that meets all required runtimes and services. The automatic search accepts workspace, alias and workspace_exec. Use workspace_move.review_request to open the move review.",
+    );
+    workspace_move["required"] = json!(["workspace"]);
     json!({
         "type":"object",
         "description":"Plan where registered resources can be used. Returns logical addresses and approved command arguments without running anything.",
@@ -24,7 +28,7 @@ pub fn schema() -> Value {
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "workspace_candidates":WorkspaceCandidates::schema("With execute, find a runnable workspace. Omit workspace, workspace_id and path."),
-            "workspace_move":WorkspaceMoveSelection::schema("Check a proposed workspace move and its destination execution prerequisites. Use on its own or with services and runtimes. When the owner requests the move, pass the returned workspace_move.review_request to resource_change."),
+            "workspace_move":workspace_move,
 
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},
@@ -55,7 +59,7 @@ pub struct AdviceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_candidates: Option<WorkspaceCandidates>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    workspace_move: Option<WorkspaceMoveSelection>,
+    workspace_move: Option<WorkspaceMovePlacement>,
     #[serde(default)]
     execute: bool,
     services: Option<Value>,
@@ -86,8 +90,15 @@ pub enum WorkspaceCandidateScope {
     Registered,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum WorkspaceMovePlacement {
+    Selected(WorkspaceMoveSelection),
+    Search(WorkspaceMoveSearch),
+}
+
 pub struct WorkspaceMoveRequirements<'a> {
-    pub selection: &'a WorkspaceMoveSelection,
+    pub selection: &'a WorkspaceMovePlacement,
     pub runtimes: &'a BTreeSet<String>,
     pub services: CommandServices,
 }
@@ -466,10 +477,22 @@ mod tests {
         });
         let request = AdviceRequest::parse(&input).unwrap();
         let movement = request.workspace_move().unwrap().unwrap();
-        assert_eq!(movement.selection.destination_node, "Build node");
-        assert_eq!(movement.selection.alias.as_deref(), Some("files"));
+        let WorkspaceMovePlacement::Selected(selection) = movement.selection else {
+            panic!("a named destination uses the exact move selector");
+        };
+        assert_eq!(selection.destination_node, "Build node");
+        assert_eq!(selection.alias.as_deref(), Some("files"));
         assert!(movement.runtimes.contains("git"));
         assert_eq!(movement.services.service_ids(), [ServiceId::parse("db").unwrap()].into());
+
+        let search = AdviceRequest::parse(&json!({
+            "workspace_move":{"workspace":"Project","workspace_exec":true},"runtimes":["git"]
+        })).unwrap();
+        assert!(matches!(search.workspace_move().unwrap().unwrap().selection,
+            WorkspaceMovePlacement::Search(search) if search.workspace_exec));
+        assert!(AdviceRequest::parse(&json!({
+            "workspace_move":{"workspace":"Project","destination_path":"/ambiguous"}
+        })).is_err());
 
         for field in [
             json!({"workspace":"Project"}),

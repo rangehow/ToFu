@@ -26,7 +26,7 @@ reload are deterministic.
 
 The architecture contract is
 `contracts/frontend_conversation_architecture_v1.json`; the sync wire contract
-is [`contracts/CONVERSATION_SYNC_V3.md`](contracts/CONVERSATION_SYNC_V3.md).
+is [CONVERSATION_SYNC_V3.md](contracts/CONVERSATION_SYNC_V3.md).
 
 ## Two-zone geometry
 

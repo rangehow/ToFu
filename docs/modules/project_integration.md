@@ -128,11 +128,11 @@ before changing the checkout.
 ### Rust publication and recovery
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.
-The binary is built from `packages/tofu-project/target/release/tofu-project-cli`;
-build it with `cargo build --release --manifest-path
-packages/tofu-project/Cargo.toml` when absent. The preview binary is
-`packages/tofu-workspace/target/release/tofu-land`. `--into <checkout>` selects
-the target explicitly from another directory.
+Build it with `cargo build --release --manifest-path
+packages/tofu-project/Cargo.toml` when absent; the executable is under that
+crate's `target/release/` directory. The preview binary is built from
+`packages/tofu-workspace/` the same way. `--into <checkout>` selects the target
+explicitly from another directory.
 
 The publisher plans the committed merge and local carry-forward outside the
 index lock. Under `index.lock` it rechecks `HEAD`, the affected index entries
@@ -213,8 +213,8 @@ lease. Green Spine verification retains its separate ref and state.
 The native replacement for a lane is an ordinary Git worktree on fast local
 storage, plus the landing publisher. Each sustained change gets its own
 worktree and branch; the shared checkout is a read-only reference while other
-writers are active. The old `scripts/lane.py` placement/recycling tool was
-retired with the Python tree. Use `git worktree add <dir> -b <branch>` and
+writers are active. The old Python lane placement/recycling tool was retired
+with the Python tree. Use `git worktree add <dir> -b <branch>` and
 remove the worktree after its verified commit lands. The source branch is
 retained by the publisher.
 

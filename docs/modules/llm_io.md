@@ -146,6 +146,6 @@ make test-engine
 make test-contracts
 ```
 
-Recorded provider/tool wire fixtures live under `packages/tofu-llm/tests/` and
+Recorded provider/tool wire fixtures live beside their modules and under
 `packages/tofu-core-rs/tests/`. Re-record an intended wire change; never teach
 a normalizer a special case to keep a stale fixture green.

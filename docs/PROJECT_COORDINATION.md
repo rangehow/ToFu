@@ -20,7 +20,7 @@ owns the current pause, archive, admission and execution policy.
 | Native project routes | `packages/tofu-front-rs/host/src/routes/projects.rs` |
 | Router/lead behavior | `packages/tofu-channels-router/src/router/` |
 | Durable segmented persistence | `packages/tofu-db/src/semantic_project_dispatch.rs`; `packages/tofu-sql-authority/` |
-| Browser project surfaces | `frontend/src/features/project-coordination/`, `project-dispatch/`, `lead-office/`, `lead-deliverables/` |
+| Browser project surfaces | `frontend/src/features/project-coordination.ts`, `project-dispatch.ts`, `project-message-receipts.ts`, `lead-office/`, `lead-deliverables/` |
 | Contracts | `contracts/project_coordination_v1.schema.json`, `contracts/project_dispatch_storage_v2.json`, `contracts/project_messages_v1.json`, `contracts/project_dispatch_v1.schema.json` |
 
 The Router layer builds on this owner without a second binding or worker loop.

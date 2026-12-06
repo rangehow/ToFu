@@ -28,6 +28,10 @@ missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
 The composed server fixture closes its in-process storage listener at the end
 of each case. Subsequent cases do not inherit those blocked accept threads.
+The SQLite fault relay forwards idle upstream socket closure to the client.
+The Worker can discard the closed connection before its next storage read,
+including when it takes over an expired claim. Pausing requests and dropping
+a committed reply still happen at the frame boundary.
 The paid Research client-tool fixture uses the process fixture deadline
 for durable terminal events. Individual HTTP polls keep their request
 deadline. The workspace cancellation fixture waits for the inherited lock

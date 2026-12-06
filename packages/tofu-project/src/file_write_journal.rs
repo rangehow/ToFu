@@ -194,6 +194,123 @@ impl LockedReplacement<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationEvidence {
+    Committed,
+    UnpublishedCreation,
+}
+
+/// Inspect the journal for an exact, already authorized writer reference.
+pub fn retained_publication(
+    data_root: &Path,
+    conversation: &str,
+    reference: &Value,
+) -> io::Result<Option<PublicationEvidence>> {
+    let (Some(change), Some(workspace), Some(relative), Some(task), Some(digest), Some(bytes)) = (
+        reference["changeId"].as_str(),
+        reference["basePath"].as_str(),
+        reference["path"].as_str(),
+        reference["taskId"].as_str(),
+        reference["postDigest"].as_str(),
+        reference["postBytes"].as_u64(),
+    ) else {
+        return Err(invalid("Invalid project write reference"));
+    };
+    let root = &reference["rootIdentity"];
+    let hex = |value: &str, length| {
+        value.len() == length
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if reference["kind"] != "project_file_write"
+        || !hex(change, 32)
+        || !hex(digest, 64)
+        || bytes > MAX_IMAGE_BYTES as u64
+        || !root
+            .as_array()
+            .is_some_and(|pair| pair.len() == 2 && pair.iter().all(Value::is_u64))
+    {
+        return Err(invalid("Invalid project write reference"));
+    }
+    wi_validate_relative_path(&json!(relative)).map_err(|error| invalid(&error.to_string()))?;
+
+    let (session, _lock) = lock_history_path(data_root, workspace, relative, false)?;
+    let records = history_directory(&session, "records", false)?;
+    let intents = history_directory(&session, "write-intents-v1", false)?;
+    let matches = |record: &Value| {
+        record["changeId"] == change
+            && record["convId"] == conversation
+            && record["taskId"] == task
+            && record["basePath"] == workspace
+            && record["path"] == relative
+    };
+    let suffix = format!("-{change}.json");
+    let mut committed = false;
+    let mut entries = Dir::read_from(&records)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        if !entry.file_name().to_bytes().ends_with(suffix.as_bytes()) {
+            continue;
+        }
+        let name = entry.file_name().to_str().map_err(io::Error::other)?;
+        let Some(record) = read_json(&records, name)? else {
+            continue;
+        };
+        if committed
+            || !matches(&record)
+            || record["type"] != "write_file"
+            || !name
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|key| !key.is_empty() && record["journalKey"] == key)
+            || record["postImage"]["kind"] != "content"
+            || record["postImage"]["bytes"] != bytes
+            || record["postImage"]["digest"] != digest
+            || record["postImage"]["root"] != *root
+        {
+            return Err(invalid("Conflicting project write journal record"));
+        }
+        committed = true;
+    }
+    if let Some(intent) = read_json(&intents, &format!("{change}.unpublished"))? {
+        wi_validate_record(&intent).map_err(|error| invalid(&error.to_string()))?;
+        if committed
+            || read_json(&intents, &format!("{change}.json"))?.is_some()
+            || !matches(&intent)
+            || intent["state"] != "prepared"
+            || intent.get("original") != Some(&Value::Null)
+            || intent["stageName"] != format!(".tofu_atomic_{change}")
+            || intent["rootPath"] != workspace
+            || intent["rootIdentity"] != *root
+            || intent["postBytes"] != bytes
+            || intent["postDigest"] != digest
+        {
+            return Err(invalid("Conflicting unpublished creation evidence"));
+        }
+        return Ok(Some(PublicationEvidence::UnpublishedCreation));
+    }
+    Ok(committed.then_some(PublicationEvidence::Committed))
+}
+
+pub(super) fn read_json(directory: &File, name: &str) -> io::Result<Option<Value>> {
+    let file = match openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => File::from(file),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    serde_json::from_reader(file.take((MAX_IMAGE_BYTES * 2) as u64))
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
 pub(super) fn lock_history_path(
     data_root: &Path,
     workspace: &str,

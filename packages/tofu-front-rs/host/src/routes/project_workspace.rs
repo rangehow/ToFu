@@ -31,6 +31,8 @@
 //! - `POST` `/api/v4/project/coordination/batches/dispatch`
 
 mod consultation;
+#[cfg(unix)]
+mod file_actions;
 mod integration;
 pub(super) use consultation::{read_assignment_history, read_batch_receipt, read_router_worker_summary};
 
@@ -397,14 +399,14 @@ pub(crate) async fn handle(
         (&Method::POST, "/api/v4/project/write-approval") => {
             handle_write_approval(routes, method, path, headers, body, principal, request_id)
         }
-        (&Method::POST, "/api/v4/project/undo") => {
-            handle_project_undo(method, path, headers, body, principal, request_id)
+        (&Method::POST, "/api/v4/project/undo" | "/api/v4/project/redo") => {
+            #[cfg(unix)]
+            return Some(file_actions::handle(routes, method, path, headers, body, principal, request_id).await);
+            #[cfg(not(unix))]
+            return Some(file_history_mutation_unsupported(method, path, request_id));
         }
         (&Method::POST, "/api/v4/project/undo-all") => {
             handle_project_undo_all(method, path, headers, body, principal, request_id)
-        }
-        (&Method::POST, "/api/v4/project/redo") => {
-            handle_project_redo(method, path, headers, body, principal, request_id)
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/gitignore/suggestions") => {
             handle_gitignore_suggestions(method, path, query, headers, principal, request_id)
@@ -1062,61 +1064,6 @@ pub(super) fn file_history_mutation_unsupported(
     )
 }
 
-fn handle_project_undo(
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let parsed = match parse_json_body(
-        body,
-        headers,
-        false,
-        false,
-        Some(&["convId", "projectPath", "taskId"]),
-    ) {
-        Ok(m) => m,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-    };
-    let task_id = parsed
-        .get("taskId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let conv_id = parsed
-        .get("convId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let explicit = parsed
-        .get("projectPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if active_project_path_opt(explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No active project",
-            path,
-            request_id,
-        ));
-    }
-    if task_id.is_empty() && conv_id.is_empty() {
-        return Some(v4_bad_request(
-            method,
-            "Provide taskId or convId",
-            path,
-            request_id,
-        ));
-    }
-    Some(file_history_mutation_unsupported(method, path, request_id))
-}
-
 fn handle_project_undo_all(
     method: &Method,
     path: &str,
@@ -1132,56 +1079,6 @@ fn handle_project_undo_all(
         Ok(m) => m,
         Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
     };
-    let explicit = parsed
-        .get("projectPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if active_project_path_opt(explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No active project",
-            path,
-            request_id,
-        ));
-    }
-    Some(file_history_mutation_unsupported(method, path, request_id))
-}
-
-fn handle_project_redo(
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let parsed = match parse_json_body(
-        body,
-        headers,
-        false,
-        false,
-        Some(&["projectPath", "taskId"]),
-    ) {
-        Ok(m) => m,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-    };
-    let task_id = parsed
-        .get("taskId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if task_id.is_empty() {
-        return Some(v4_bad_request(
-            method,
-            "taskId is required",
-            path,
-            request_id,
-        ));
-    }
     let explicit = parsed
         .get("projectPath")
         .and_then(Value::as_str)

@@ -26,7 +26,12 @@ the corresponding `detached: false` or `renewed: false` response. Renewal requir
 an attached subscriber and an active build in the current server instance.
 An expired subscription cannot renew. Detachment or expiry stops local
 source acquisition and compilation. The resident Overleaf build checks the
-durable browser subscription before starting its export. For both targets,
+durable browser subscription before starting its export. The API closes the
+request's write half on detach or expiry, which wakes the resident's cancel
+token for the exact MCP request. The response half remains open through
+settlement. The resident releases any verified export lease independently of
+the cancellation. An Overleaf compile already submitted to the remote service
+can continue there. For both targets,
 final publication checks that subscription inside the document's storage
 transaction, which also handles a detach that commits while the resident
 transfers artifacts. A revoked subscription settles the build as `aborted`

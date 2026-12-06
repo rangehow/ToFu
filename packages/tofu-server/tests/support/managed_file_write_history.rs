@@ -35,6 +35,12 @@ fn sqlite_managed_write_lost_ack_replays_only_confirmation() {
     verify(true, Confirmation::Lost);
 }
 
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_write_lost_ack_replays_only_confirmation() {
+    verify(false, Confirmation::Lost);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -55,7 +61,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let native = (!sqlite).then(|| start_native_authority(&root, false));
     let relay = native
         .as_ref()
-        .map(|server| relay_native_authority(server.address));
+        .map(|server| relay_native_authority(server.address, confirmation == Confirmation::Lost));
     let authority = sql
         .as_ref()
         .map(|sql| &sql.authority)
@@ -280,12 +286,13 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         .is_none());
 }
 
-fn relay_native_authority(address: SocketAddr) -> FakeAuthority {
+fn relay_native_authority(address: SocketAddr, drop_commit_ack: bool) -> FakeAuthority {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let pause = Arc::new(Mutex::new(None));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let stopping = Arc::new(AtomicBool::new(false));
+    let lost_ack = Arc::new(AtomicBool::new(false));
     let accept = {
         let pause = pause.clone();
         let seen = seen.clone();
@@ -298,18 +305,47 @@ fn relay_native_authority(address: SocketAddr) -> FakeAuthority {
                 let Ok(socket) = socket else { break };
                 let pause = pause.clone();
                 let seen = seen.clone();
+                let lost_ack = lost_ack.clone();
                 thread::spawn(move || {
                     let mut upstream = TcpStream::connect(address).unwrap();
-                    let mut upstream_read = upstream.try_clone().unwrap();
+                    let mut upstream_read = BufReader::new(upstream.try_clone().unwrap());
                     let mut downstream = socket.try_clone().unwrap();
-                    let replies = thread::spawn(move || {
-                        let _ = std::io::copy(&mut upstream_read, &mut downstream);
-                        let _ = downstream.shutdown(Shutdown::Both);
-                    });
+                    let lose_reply = Arc::new(Mutex::new(None));
+                    let replies = {
+                        let lose_reply = lose_reply.clone();
+                        let lost_ack = lost_ack.clone();
+                        thread::spawn(move || {
+                            while let Ok(message) = read_frame(&mut upstream_read) {
+                                if let Message::Response(response) = &message {
+                                    if response.status == 0
+                                        && *lose_reply.lock().unwrap()
+                                            == Some(response.correlation_id)
+                                        && !lost_ack.swap(true, Ordering::AcqRel)
+                                    {
+                                        break;
+                                    }
+                                }
+                                if write_frame(&mut downstream, &message).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = downstream.shutdown(Shutdown::Both);
+                        })
+                    };
                     let mut reader = BufReader::new(socket);
                     while let Ok(message) = read_frame(&mut reader) {
                         if let Message::Request(request) = &message {
                             let payload: Value = serde_json::from_slice(&request.payload).unwrap();
+                            if drop_commit_ack
+                                && request.operation == "turn.event.record"
+                                && payload["task_event"]["event"]["executionEffect"]["state"]
+                                    == "entered"
+                                && payload["task_event"]["event"]["executionEffect"]
+                                    ["reconciliation"]["kind"]
+                                    == "project_file_write"
+                            {
+                                *lose_reply.lock().unwrap() = Some(request.correlation_id);
+                            }
                             seen.lock()
                                 .unwrap()
                                 .push((request.operation.clone(), payload.clone()));

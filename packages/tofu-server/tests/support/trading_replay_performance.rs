@@ -181,6 +181,14 @@ fn execute(native: bool) {
     assert_eq!(report["total_fees"], 3.0);
     assert_eq!(report["closed_trades"], 1);
     assert_eq!(report["winning_trades"], 1);
+    assert_eq!(report["risk"]["win_rate_pct"], 100.0);
+    assert_eq!(report["risk"]["profit_factor"], 1.6);
+    assert!(
+        report["risk"]["annualized_volatility_pct"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
     assert_eq!(
         report["drawdown"],
         json!({

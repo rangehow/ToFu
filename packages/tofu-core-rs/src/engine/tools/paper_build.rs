@@ -35,6 +35,17 @@ impl OverleafMcp for HostMcp<'_> {
             .call_tool(self.owner, tool, payload.clone(), self.cancel)
             .map_err(|error| format!("{error:?}"))
     }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    fn release(&self, tool: &str, payload: &Value) -> Result<Value, String> {
+        let cleanup = CancelToken::new();
+        self.client
+            .call_tool(self.owner, tool, payload.clone(), &cleanup)
+            .map_err(|error| format!("{error:?}"))
+    }
 }
 
 struct StorageStore<'a> {
@@ -248,6 +259,9 @@ impl ProductionToolPort {
                 reason: "paper_build needs the selected Overleaf project_id, mcp_server and main_file; select the project or pass them explicitly.".into(),
             };
         }
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: false };
+        }
         match run_for_owner(
             mcp,
             storage,
@@ -263,6 +277,7 @@ impl ProductionToolPort {
                 let (output, is_error) = verdict(&outcome);
                 ToolRun::Finished { output, is_error }
             }
+            Err(_) if cancel.is_cancelled() => ToolRun::Cancelled { entered: true },
             Err(error) => ToolRun::Finished {
                 output: format!("Overleaf build failed: {error}"),
                 is_error: true,

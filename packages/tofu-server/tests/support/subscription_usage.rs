@@ -34,7 +34,7 @@ fn sqlite_subscription_usage_deduplicates_owned_receipts() {
         .iter()
         .filter(|(operation, _)| operation == "conversation.turn_usage")
         .collect();
-    assert_eq!(reads.len(), 2);
+    assert_eq!(reads.len(), 4);
     assert!(reads.iter().all(|(_, payload)| payload["user_id"] == 1));
 }
 
@@ -54,6 +54,18 @@ fn tofudb_subscription_usage_deduplicates_owned_receipts() {
 }
 
 fn seed_receipts(seed: impl Fn(&str, Value, &str) -> Value) {
+    seed(
+        "model_routing.commit",
+        json!({
+            "owner_user_id":1,"tenant_id":"","expected_revision":0,"updated_at":1,
+            "document":{"contract_version":"tofu.model-routing/v2","revision":1,
+                "subscription_accounts":[{"provider":"antigravity","method":"local_cli",
+                    "account_id":"oa_fixture","subject_fingerprint":"a".repeat(64),
+                    "expires_at":1000,"is_default":true}]
+            }
+        }),
+        "subscription-account-fixture",
+    );
     for id in ["subscription-first", "subscription-second"] {
         seed(
             "conversation.create",
@@ -70,6 +82,10 @@ fn seed_receipts(seed: impl Fn(&str, Value, &str) -> Value) {
                     "usageReceiptId":"shared-subscription-receipt",
                     "usage":{"input_tokens":10,"output_tokens":7},"cost":{"costUsd":0.125},
                     "requestTimestampMs":1000
+                },{
+                    "providerId":"antigravity","subscriptionProvider":"antigravity","accountId":"oa_fixture",
+                    "usageReceiptId":"shared-account-receipt",
+                    "usage":{"input_tokens":2,"output_tokens":1},"requestTimestampMs":1000
                 }]},
                 "settlement":{"outcome":"completed","cause":"fixture","resumeOptions":[]}
             }),
@@ -88,4 +104,15 @@ fn assert_subscription_usage(root: PathBuf, connection: Value) {
     assert_eq!(data["providers"]["codex"]["requests"], 1, "{data}");
     assert_eq!(data["providers"]["codex"]["tokens"], 17, "{data}");
     assert_eq!(data["providers"]["codex"]["costUsd"], 0.125, "{data}");
+    let inventory = json_response(
+        &get(
+            server.address,
+            "/api/v4/oauth/accounts?provider=antigravity",
+        ),
+        200,
+    );
+    assert_eq!(inventory["revision"], 1, "{inventory}");
+    let account = &inventory["usage"]["accounts"]["oa_fixture"];
+    assert_eq!(account["requests"], 1, "{inventory}");
+    assert_eq!(account["tokens"], 3, "{inventory}");
 }

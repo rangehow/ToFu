@@ -559,6 +559,11 @@ status filter and limit. Details include the latest saved action receipt, when
 present, with the recorded metrics. Reads use the signed owner and the selected
 storage tenant. SQLite binds them to its configured owner in the default tenant.
 
+`POST /api/v4/optimizer/run-now` requires an administrator and validates the
+requested window and dry-run mode. It returns `optimizer_execution_unavailable`
+until the Rust runtime can collect the evidence, run the proposer and record
+the action outcomes.
+
 ## Claude effort and prompt cache
 
 Anthropic's [effort](https://platform.claude.com/docs/en/build-with-claude/effort) and [thinking/cache](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-and-prompt-caching) contracts render resolved effort/thinking configuration into the prompt: changing effort changes the prefix, not necessarily deleting an entry. Message breakpoints miss; tool/system breakpoints may also miss. Omitted versus explicit default high is not an effort change. Keep effort stable when cache reuse matters.

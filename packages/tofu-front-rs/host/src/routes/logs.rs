@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use tofu_server_platform::logging_pkg::{fingerprint_text, replay_log_lines_slice};
+use tofu_server_platform::logging_pkg::{fingerprint_text, incident_fingerprint, replay_log_lines_slice};
 
 const VALID_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 const VALID_SORTS: [&str; 3] = ["count", "last_seen", "level"];
@@ -3238,7 +3238,7 @@ fn diagnose_logs_native(
             break;
         };
         for line in lines {
-            let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&line) else {
+            let Ok(Value::Object(mut entry)) = serde_json::from_str::<Value>(&line) else {
                 invalid += 1;
                 continue;
             };
@@ -3261,10 +3261,14 @@ fn diagnose_logs_native(
                     continue;
                 }
             }
-            let fp = val_str(entry.get("fingerprint"));
-            if fp.is_empty() {
-                // Needs Python's `fingerprint_text` template normalizer.
-                return None;
+            let (fp, recovered_template) = incident_fingerprint(&entry);
+            if let Some(template) = recovered_template {
+                if val_str(entry.get("sample")).is_empty()
+                    && val_str(entry.get("template")).is_empty()
+                {
+                    return None;
+                }
+                entry.insert("template".to_owned(), Value::String(template));
             }
             let delta = val_i64(entry.get("occurrence_delta")).clamp(1, 1_000_000_000);
             add_entry(&mut buckets, &fp, &entry, ts, delta);

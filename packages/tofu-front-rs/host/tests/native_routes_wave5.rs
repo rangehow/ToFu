@@ -1362,6 +1362,10 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     assert_eq!(inventory.status, 200, "{}", inventory.text());
     assert_eq!(inventory.json()["data"]["accounts"][0]["account_id"], "oa_fixture");
     assert_eq!(inventory.json()["data"]["usage"]["status"], "unavailable");
+    store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]
+        ["subscription_accounts"][0]["expires_at"] = json!(now - 1);
+    let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await.json();
+    assert_eq!(expired_inventory["data"]["accounts"][0]["status"], "needs_reauth");
     let foreign_directory = send(
         server.addr,
         "GET",

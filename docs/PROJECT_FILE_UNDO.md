@@ -52,7 +52,9 @@ conversation makes that exact request available for an explicit Resume click.
 A changed request or projection needs another refresh. The server still
 validates the original private reservation and current workspace before
 performing any reconciliation. The public pending request disappears when the
-Turn settles.
+Turn settles. The journal keeps the original quote with its existing reservation.
+For the live fixture, projecting the request adds 101 bytes to the Undo
+reservation and 90 bytes to the Redo reservation.
 The journal records a successful inverse before settling the Turn. Once
 settled, retrying the same command reads the immutable receipt against the
 authorized Turn projection. The receipt remains available while a later

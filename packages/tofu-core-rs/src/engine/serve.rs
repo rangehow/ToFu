@@ -2845,6 +2845,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
         return;
     }
+    if let Some(reason) = limits.as_ref().and_then(|limits| {
+        attended_limits::model_preflight_refusal(limits, now_unix_ms() as f64 / 1000.0)
+    }) {
+        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        return;
+    }
     let tool_limit = limits.as_ref().and_then(|limits| limits.max_tool_calls);
     let deadline = limits.as_ref().and_then(attended_deadline::Deadline::from_limits);
     if deadline.as_ref().is_some_and(attended_deadline::Deadline::expired) {
@@ -3831,8 +3837,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     }
                 }
             }
-            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
-                finish_deadline_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
+            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
+                || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
+            {
+                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
             } else {
                 finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
             }
@@ -3969,8 +3977,8 @@ fn settle_attempt_refusal(
     })();
     if let Some((status, error)) = settled {
         ctx.registry.set_status(&identity.task_id, status);
-        if cause == attended_deadline::EXCEEDED {
-            finish_deadline_worker_job(ctx, &identity.task_id, claim, status, error);
+        if code == "budget_exceeded" {
+            finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
         } else {
             finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
         }
@@ -3982,7 +3990,7 @@ fn settle_attempt_refusal(
     }
 }
 
-fn finish_deadline_worker_job(
+fn finish_budget_worker_job(
     ctx: &ServeContext,
     task: &str,
     claim: &WorkerClaim,

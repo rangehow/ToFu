@@ -2456,6 +2456,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "zune-jpeg",
 ]
 
 [[package]]

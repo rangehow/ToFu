@@ -57,6 +57,11 @@ The dispatch inventory on `400436909` matched 764 indexed v4 operations
 returned 13 HTTP 500, three HTTP 502 and four HTTP 503 responses and counted
 both separately mounted streams.
 
+On `b589025c2`, the inventory fixture used the native paginated array shapes
+for Router instructions, applications and portfolio records. The instructions
+and portfolio routes returned HTTP 200. All six audit cases passed and the
+inventory registered 11 HTTP 500 responses.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

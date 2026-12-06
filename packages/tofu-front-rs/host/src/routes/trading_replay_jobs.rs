@@ -8,7 +8,8 @@ use tofu_storage_client::contract::canonical_trading_run_id;
 use tofu_storage_client::trading_replay_job as replay_job;
 
 use super::execution::DurableJobAvailability;
-use super::trading::require_trading_owner;
+use super::trading::{require_trading_owner, ReadError};
+use super::trading_replays;
 use super::{
     now_millis, parse_json_body, percent_decode_segment, random_hex, tenant_id_str, v4_bad_request,
     v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
@@ -129,9 +130,7 @@ pub(super) async fn handle(
             let result = if *method == Method::POST {
                 request_cancellation(routes, &owner_job).await
             } else {
-                get_job(routes, &owner_job)
-                    .await
-                    .and_then(|job| owner_job.project(&job))
+                inspect_job(routes, &owner_job).await
             };
             (StatusCode::OK, result)
         }
@@ -284,6 +283,20 @@ async fn get_job(routes: &NativeRoutes, job: &OwnedJob<'_>) -> Result<Value, Job
         .query("worker_job.get", job.selector())
         .await
         .map_err(Into::into)
+}
+
+async fn inspect_job(routes: &NativeRoutes, job: &OwnedJob<'_>) -> Result<Value, JobError> {
+    let mut view = job.project(&get_job(routes, job).await?)?;
+    if view["status"] == "cancelled" {
+        let available = trading_replays::has_report(routes, job.owner, job.run)
+            .await
+            .map_err(|error| match error {
+                ReadError::Storage(error) => JobError::Storage(error),
+                ReadError::InvalidReceipt => JobError::Integrity,
+            })?;
+        view["report_available"] = Value::Bool(available);
+    }
+    Ok(view)
 }
 
 async fn submit(

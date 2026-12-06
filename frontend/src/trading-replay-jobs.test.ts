@@ -80,3 +80,25 @@ it('lists active owned replay IDs on demand and links them to their durable stat
   expect(new URL(link.href).searchParams.get('job')).toBe(run);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it('opens the retained report from an inspected cancelled job', async () => {
+  const run = '00000000-0000-0000-0000-000000000007';
+  window.history.replaceState(null, '', `/proxy/15000/trading.html?job=${run}`);
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (path: RequestInfo | URL) => {
+    expect(String(path)).toBe(`/proxy/15000/api/v4/trading/replay-jobs/${run}`);
+    return Response.json({
+      data: {run_id: run, status: 'cancelled', cancel_requested: true, report_available: true},
+      meta: {requestId: 'retained-cancelled-replay'},
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplayJob(document.getElementById('tradingReplay')!, createPluginHost(document));
+  const anchor = document.querySelector<HTMLAnchorElement>('#tradingManagedReplayOpen')!;
+  await vi.waitFor(() => expect(anchor.hidden).toBe(false));
+  const url = new URL(anchor.href);
+  expect(url.pathname).toBe('/proxy/15000/trading.html');
+  expect(url.searchParams.get('run')).toBe(run);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

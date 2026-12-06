@@ -5,17 +5,22 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
+use tofu_contracts::trading_replay_read::{RUN_TABLE, STATUS_ONLY};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     DurableJobAvailability, TaskExecutionFailure, TaskExecutionPort,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_storage_client::contract::{trading_row_key, TRADING_GET};
 use tofu_storage_client::trading_replay_job as replay_job;
 
 const RUN: &str = "00000000-0000-0000-0000-000000000007";
 
 #[derive(Default)]
-struct Store(Mutex<Value>);
+struct Store {
+    job: Mutex<Value>,
+    report: Mutex<Value>,
+}
 
 impl ApiStoragePort for Store {
     fn bound_sqlite_owner(&self) -> Option<u64> {
@@ -27,10 +32,19 @@ impl ApiStoragePort for Store {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        if operation == TRADING_GET {
+            assert_eq!(payload["user_id"], 7);
+            assert_eq!(payload[STATUS_ONLY], true);
+            assert_eq!(
+                payload["key"],
+                trading_row_key(7, RUN_TABLE, &[json!(RUN)]).unwrap()
+            );
+            return Ok(self.report.lock().unwrap().clone());
+        }
         assert_eq!(operation, "worker_job.get");
         assert_eq!(payload["task_id"], replay_job::task_id(7, RUN).unwrap());
         assert_eq!(payload["user_id"], 7);
-        Ok(self.0.lock().unwrap().clone())
+        Ok(self.job.lock().unwrap().clone())
     }
 
     fn command(
@@ -39,7 +53,7 @@ impl ApiStoragePort for Store {
         payload: &Map<String, Value>,
         command: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
-        let mut job = self.0.lock().unwrap();
+        let mut job = self.job.lock().unwrap();
         assert_eq!(payload["user_id"], 7);
         assert!(command.is_some());
         match operation {
@@ -140,7 +154,7 @@ async fn a_replay_job_accepts_an_owner_scenario_once_and_keeps_its_cancel_receip
         .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert!(store.0.lock().unwrap().is_null());
+    assert!(store.job.lock().unwrap().is_null());
 
     let (status, accepted) =
         request(&routes, Method::POST, "/api/v4/trading/replays", 7, &input).await;
@@ -190,5 +204,22 @@ async fn a_replay_job_accepts_an_owner_scenario_once_and_keeps_its_cancel_receip
         json!({"run_id":RUN,"status":"cancelled","cancel_requested":true})
     );
     let (_, fetched) = request(&routes, Method::GET, &path, 7, &Value::Null).await;
-    assert_eq!(fetched["data"], stopped["data"]);
+    assert_eq!(fetched["data"]["report_available"], false);
+    let owned_report = json!({
+        "version":2, "document":{
+            "key":trading_row_key(7, RUN_TABLE, &[json!(RUN)]).unwrap(),
+            "owner_user_id":7, "logical_table":RUN_TABLE, "schema_version":1,
+            "row":{"run_id":RUN,"state":{"status":"cancelled"}},
+        }
+    });
+    *store.report.lock().unwrap() = owned_report.clone();
+    let (status, available) = request(&routes, Method::GET, &path, 7, &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(available["data"]["report_available"], true);
+    let mut corrupt = owned_report;
+    corrupt["document"]["row"]["run_id"] = "other".into();
+    *store.report.lock().unwrap() = corrupt;
+    let (status, invalid) = request(&routes, Method::GET, &path, 7, &Value::Null).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(invalid["code"], "trading_replay_job_integrity");
 }

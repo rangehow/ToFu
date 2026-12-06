@@ -89,6 +89,7 @@ export interface TradingReplayJob {
   run_id: string;
   status: 'queued' | 'running' | 'complete' | 'failed' | 'cancelled';
   cancel_requested: boolean;
+  report_available?: boolean;
 }
 
 interface TradingStrategyRecord {

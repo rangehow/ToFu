@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
+use tofu_contracts::paper_build_viewer;
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -142,6 +143,11 @@ impl Request {
                         text(p, "request_key", 64)?;
                     }
                     Operation::Finish => {
+                        if p.get(paper_build_viewer::TASK_ID_FIELD).is_some_and(|id| {
+                            !id.as_str().is_some_and(paper_build_viewer::valid_task_id)
+                        }) {
+                            return Err(invalid("invalid paper viewer task"));
+                        }
                         integer(p, "generation", 1)?;
                         validate_definition(
                             p.get("receipt").unwrap_or(&Value::Null),
@@ -561,7 +567,16 @@ pub fn execute(
                     )?;
                     json!({"generation":row.generation,"request_key":row.request_key})
                 }
-                Operation::Finish => finish(db, tx, p, key, row, now)?,
+                Operation::Finish => {
+                    if let Some(task_id) = p.get(paper_build_viewer::TASK_ID_FIELD).and_then(Value::as_str) {
+                        let lease_key = paper_build_viewer::task_key(owner, task_id);
+                        let lease = get(db, tx, paper_build_viewer::TASK_NAMESPACE, &lease_key)?;
+                        if !lease.is_some_and(|lease| paper_build_viewer::is_attached(&lease, owner, task_id, now)) {
+                            return Ok(Some(encode_bounded(&paper_build_viewer::revoked_result(), MAX_LEGACY_DOCUMENT_BYTES)?));
+                        }
+                    }
+                    finish(db, tx, p, key, row, now)?
+                }
                 Operation::Abandon => {
                     if integer(p, "generation", 1)? == row.generation
                         && row.status == Status::Pending

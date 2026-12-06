@@ -250,7 +250,7 @@ async fn schedule_build(
     });
     let worker = std::thread::Builder::new().spawn(move || {
         let result = match execution {
-            BuildExecution::Overleaf(request) => port.run_paper_build(&request),
+            BuildExecution::Overleaf(request) => port.run_paper_build(&request, &task),
             BuildExecution::Local(request) => {
                 let control = &local.as_ref().expect("local build registered").control;
                 port.run_local_paper_build(&request, control)

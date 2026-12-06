@@ -705,12 +705,13 @@ impl ApiStoragePort for Wave4MockStore {
                     .to_owned();
                 let mut guard = self.optimizer_proposals.lock().unwrap();
                 let Some(entry) = guard.get_mut(&(owner, pid)) else {
-                    return Ok(Value::Null);
+                    return Ok(json!({"changed":false}));
                 };
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("status".to_owned(), Value::String(status));
+                if payload.get("expected_status").is_some_and(|status| entry["status"] != *status) {
+                    return Ok(json!({"changed":false}));
                 }
-                Ok(entry.clone())
+                entry["status"] = json!(status);
+                Ok(json!({"changed":true}))
             }
             "conversation.settings.update" => {
                 let conv_id = payload

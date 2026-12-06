@@ -356,6 +356,16 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
             "workspace_move":request["selection"], "runtimes":["git"],
         })).await.unwrap();
         assert_eq!(advice["evidence"], "proposed_workspace_move");
+        let mut query = request["selection"].clone();
+        query.as_object_mut().unwrap().remove("destination_node");
+        query["workspace_exec"] = json!(true);
+        let automatic = super::tcp_forward::workspace_placement(&data, json!({
+            "workspace_move":query, "runtimes":["git"],
+        })).await.unwrap();
+        let automatic = &automatic["workspace_move"];
+        assert_eq!(automatic["destination"]["node"], "fixture-native");
+        assert_eq!(automatic["register_destination"], true);
+        assert_eq!(automatic["review_request"]["selection"]["workspace_exec"], true);
         let proposed = &advice["workspace_move"];
         assert_eq!(proposed["address"], "tofu://workspace/fixture-project/files/");
         assert_eq!(proposed["source"]["node"], "home");

@@ -238,7 +238,9 @@ impl TaskExecutionPort for FakeExecution {
     fn run_paper_build(
         &self,
         request: &PaperBuildExecutionRequest,
+        viewer_task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
+        assert!(tofu_contracts::paper_build_viewer::valid_task_id(viewer_task_id));
         if let Some(release) = &self.release_build {
             release.lock().unwrap().recv().unwrap();
         }

@@ -563,6 +563,11 @@ storage tenant. SQLite binds them to its configured owner in the default tenant.
 requested window and dry-run mode. It returns `optimizer_execution_unavailable`
 until the Rust runtime can collect the evidence, run the proposer and record
 the action outcomes.
+Approval can replay a saved application with its matching, unreverted action
+receipt. An applied status with missing or reverted evidence yields
+`optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
+`optimizer_action_unavailable` until the native configuration executor can
+prove who owns the change and record its effect.
 
 ## Claude effort and prompt cache
 

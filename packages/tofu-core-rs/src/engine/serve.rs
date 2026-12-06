@@ -817,6 +817,8 @@ struct ProjectionAccumulator {
     tool_rounds: Vec<Value>,
     file_changes: BTreeMap<String, Value>,
     file_task: Option<String>,
+    file_undo_operation: Option<String>,
+    file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
 }
@@ -829,6 +831,7 @@ impl LiveProjection {
         initial_thinking: String,
         initial_tool_rounds: Vec<Value>,
     ) -> Self {
+        let file_undo_exclusive = initial_tool_rounds.is_empty();
         Self {
             planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
@@ -839,6 +842,8 @@ impl LiveProjection {
                 tool_rounds: initial_tool_rounds,
                 file_changes: BTreeMap::new(),
                 file_task: None,
+                file_undo_operation: None,
+                file_undo_exclusive,
                 rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
             }),
@@ -926,6 +931,16 @@ impl StorageProjection for LiveProjection {
                 let state = effect["state"].as_str().unwrap_or("");
                 let reference = &effect["reconciliation"];
                 let journaled = event["toolName"] == "write_file" && reference["kind"] == "project_file_write";
+                if effect["recovery"] != "read_only" {
+                    let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
+                    if event["toolName"] != "write_file" || operation.is_none()
+                        || guard.file_undo_operation.as_deref().is_some_and(|known| Some(known) != operation)
+                    {
+                        guard.file_undo_exclusive = false;
+                    } else if let Some(operation) = operation {
+                        guard.file_undo_operation.get_or_insert_with(|| operation.to_owned());
+                    }
+                }
                 if journaled && state == "entered" {
                     guard.tool_rounds.push(json!({
                         "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":"write_file",
@@ -1007,6 +1022,14 @@ impl StorageProjection for LiveProjection {
                 Some("error") => "failed",
                 _ => "completed",
             };
+            if status == "completed" && guard.file_undo_exclusive && guard.file_changes.len() == 1
+                && guard.file_changes.values().next().and_then(|file| file["changeId"].as_str())
+                    == guard.file_undo_operation.as_deref()
+            {
+                if let Some(file_changes) = projection.get_mut("fileChanges") {
+                    file_changes["undoAvailable"] = json!(true);
+                }
+            }
             let finish_reason = event
                 .get("finishReason")
                 .or_else(|| summary.get("finishReason"))

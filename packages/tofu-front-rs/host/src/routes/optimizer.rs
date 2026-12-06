@@ -463,6 +463,14 @@ async fn handle_approve_proposal(
             request_id,
         ));
     }
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return Some(v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        ));
+    }
     if !optimizer_enabled(&routes.data_dir()) {
         return Some(v4_forbidden(
             method,
@@ -477,12 +485,32 @@ async fn handle_approve_proposal(
         "proposal_id".to_owned(),
         Value::String(proposal_id.to_owned()),
     );
-    let prop = match routes.query("optimizer.proposal.get", get_payload).await {
+    let prop = match routes.query("optimizer.proposal.get", get_payload.clone()).await {
         Ok(Value::Object(obj)) if !obj.is_empty() => obj,
         Ok(_) => return Some(v4_not_found(method, "Proposal not found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     if prop.get("status").and_then(Value::as_str) == Some("applied") {
+        let receipt = match routes.query("optimizer.action.for_proposal", get_payload).await {
+            Ok(receipt) => receipt,
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
+        if receipt["user_id"].as_i64() != Some(owner_id)
+            || receipt["proposal_id"].as_str() != Some(proposal_id)
+            || receipt["reverted_at"].as_str() != Some("")
+            || ["id", "applied_at"].into_iter().any(|field| {
+                receipt[field].as_str().is_none_or(|value| value.trim().is_empty())
+            })
+        {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "optimizer_action_unconfirmed",
+                "The applied proposal has no matching saved application receipt.",
+                path,
+                request_id,
+            ));
+        }
         return Some(v4_json_response(
             method,
             StatusCode::OK,
@@ -495,30 +523,12 @@ async fn handle_approve_proposal(
         .and_then(Value::as_str)
         .unwrap_or("");
     if action_type == "block_search_domain" {
-        let mut update_payload = Map::new();
-        update_payload.insert("user_id".to_owned(), Value::from(owner_id));
-        update_payload.insert(
-            "proposal_id".to_owned(),
-            Value::String(proposal_id.to_owned()),
-        );
-        update_payload.insert("status".to_owned(), Value::String("applied".to_owned()));
-        update_payload.insert(
-            "reason".to_owned(),
-            Value::String("manual approve".to_owned()),
-        );
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("optimizer.proposal.update:{s}"));
-        if let Err(err) = routes
-            .command("optimizer.proposal.update", update_payload, cmd_id)
-            .await
-        {
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
-        return Some(v4_json_response(
+        return Some(v4_problem_with_code(
             method,
-            StatusCode::OK,
-            &json!({"status": "applied", "proposal_id": proposal_id}),
+            StatusCode::NOT_IMPLEMENTED,
+            "optimizer_action_unavailable",
+            "Applying an Optimizer search-domain action requires a native configuration executor.",
+            path,
             request_id,
         ));
     }
@@ -569,6 +579,14 @@ async fn handle_revert_proposal(
             request_id,
         ));
     }
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return Some(v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        ));
+    }
     if !optimizer_enabled(&routes.data_dir()) {
         return Some(v4_forbidden(
             method,
@@ -602,30 +620,12 @@ async fn handle_revert_proposal(
         .and_then(Value::as_str)
         .unwrap_or("");
     if action_type == "block_search_domain" {
-        let mut update_payload = Map::new();
-        update_payload.insert("user_id".to_owned(), Value::from(owner_id));
-        update_payload.insert(
-            "proposal_id".to_owned(),
-            Value::String(proposal_id.to_owned()),
-        );
-        update_payload.insert("status".to_owned(), Value::String("reverted".to_owned()));
-        update_payload.insert(
-            "reason".to_owned(),
-            Value::String("manual revert".to_owned()),
-        );
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("optimizer.proposal.update:{s}"));
-        if let Err(err) = routes
-            .command("optimizer.proposal.update", update_payload, cmd_id)
-            .await
-        {
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
-        return Some(v4_json_response(
+        return Some(v4_problem_with_code(
             method,
-            StatusCode::OK,
-            &json!({"status": "reverted", "proposal_id": proposal_id}),
+            StatusCode::NOT_IMPLEMENTED,
+            "optimizer_action_unavailable",
+            "Reverting an Optimizer search-domain action requires a native configuration executor.",
+            path,
             request_id,
         ));
     }

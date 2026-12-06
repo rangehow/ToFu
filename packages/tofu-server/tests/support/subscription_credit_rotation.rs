@@ -940,7 +940,7 @@ fn verify_kimi_code_key(
     different_account["action"] = json!("reauth");
     different_account["expected_revision"] = json!(2);
     different_account["api_key"] = json!("kimi-plan-unused-synthetic-only");
-    different_account["account_id"] = json!("oa_0123456789abcdef0123456789abcde");
+    different_account["account_id"] = json!("oa_0123456789abcdef0123456789abcdef");
     json_response(&call(&different_account), 404);
     assert_eq!(
         catalog.calls(),

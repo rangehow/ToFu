@@ -230,7 +230,8 @@ it('opens the checked migration and only shows service approvals for its destina
     });
   });
   const { review_request: _moveRequest, ...candidate } = preview;
-  const pending = { ...candidate, source: { node: 'primary', name: 'Primary' }, state: 'network_approval_required' };
+  const recheck = { workspace_move: move.selection, runtimes: [], services: { REPORTS: 'tofu://service/reports' } };
+  const pending = { ...candidate, source: { node: 'primary', name: 'Primary' }, state: 'network_approval_required', recheck };
   inspect(`<div data-turn-id="turn-1">${render(pending)}</div>`, document => {
     expect(document.querySelector('summary')?.textContent).toContain('Reports <2026> · Primary → Backup');
     const actions = [...document.querySelectorAll<HTMLButtonElement>(selector)];
@@ -242,8 +243,13 @@ it('opens the checked migration and only shows service approvals for its destina
     } as unknown as Event, vi.fn(), open, 'conversation-1');
     expect(open).toHaveBeenCalledWith(matching.review_request, expect.any(Function), {
       conversation_id: 'conversation-1', turn_id: 'turn-1', round: 3,
-    });
+    }, recheck);
   });
+  inspect(render({ ...pending, recheck: { ...recheck, workspace_move: { ...move.selection, destination_node: 'elsewhere' } } }),
+    document => {
+      expect(document.querySelector(selector)).not.toBeNull();
+      expect(document.querySelector('[data-tool-workspace-move-recheck]')).toBeNull();
+    });
   for (const inconsistent of [
     { ...pending, review_request: move },
     { ...pending, destination: { node: 'wrong', name: 'Wrong' } },

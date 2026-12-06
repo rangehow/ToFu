@@ -1659,8 +1659,13 @@ grant may be included in the reviewed move. If no destination passes and
 one candidate only needs reviewable service access, the result reports
 `workspace_move.state: network_approval_required` with that destination's
 existing service review actions. The same chat review can continue from the
-saved approval receipt. Repeat placement with the original requirements
-after approval. The move action appears only after the new placement passes.
+saved approval receipt. If network access is the remaining prerequisite,
+the result includes `workspace_move.recheck` with the exact checked
+placement and any explicit runtime or service overrides. The browser of the
+originating conversation uses it to read current placement after approval.
+It can also reopen the check from an already applied receipt. This path
+adds no conversation Turn. The move action appears only after the new
+placement passes and opens a separate owner review.
 If no candidate qualifies even for a service review, the error reports the
 candidate reasons, including ambiguous directories and missing toolchains.
 The search reserves no storage. Confirmation still verifies the real
@@ -1679,9 +1684,16 @@ Confirmation still verifies the actual directory, transport, and copy.
 The paired-directory fixture adds a 273-byte handoff object to the tool
 result and 86 bytes for its digest field in a draft that uses the handoff.
 Both follow the existing recorded tool result and change lifecycles.
-The paired TCP fixture’s pending placement occupies 1,098 compact JSON
-bytes with its fixture paths. It is retained with the existing tool result
-and creates no resource change record before opening a review.
+`POST /api/v4/resources/workspace-move` accepts the pending placement's
+recheck object and calls the same read-only planner. It keeps omitted
+categories inherited and explicit empty lists or maps as overrides.
+The digest covers both root identities, the execution choice and saved
+workspace requirements. If any of those change, Home asks for a new
+preflight. The recheck object is retained in the existing tool result.
+The chat-card fixture adds 316 compact JSON bytes to the pending
+result, including the field name, the empty toolchain override and one
+service binding. It creates no resource change record before the owner
+opens a review.
 
 **Alternatives considered.** Checking current placement would use the wrong
 consumer identity. Running a command against the proposed binding would
@@ -1689,6 +1701,8 @@ conflict with the binding and migration lease. An in-memory projection can
 reuse the command and relay checks while preserving the live address.
 Reconstructing a second move from names can select a changed directory.
 The handoff carries the checked identities into the ordinary move confirmation.
+Sending a new conversation Turn after the network receipt repeats an exact
+placement lookup and can change the original requirements.
 
 From chat, ask to move a registered workspace to a named destination node.
 `resource_change` accepts `move_workspace` with a `selection` containing the

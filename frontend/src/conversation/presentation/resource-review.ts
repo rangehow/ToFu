@@ -1,6 +1,6 @@
 /** Read reviewed resource intents from Home tool results and delegated clicks. */
 import { toolEffectOutcome } from './tool-effect-presentation';
-import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest, WorkspaceMoveReviewRequest } from '../../features/devices/model';
+import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest, WorkspaceMoveRecheck, WorkspaceMoveReviewRequest } from '../../features/devices/model';
 
 type AccessReviewRequest = CommandAccessPrerequisiteRequest | CommandAccessReviewRequest;
 export type ToolResourceReviewRequest = AccessReviewRequest | WorkspaceMoveReviewRequest;
@@ -10,6 +10,7 @@ interface WorkspaceMovePresentation {
   source: string;
   destination: string;
   request?: WorkspaceMoveReviewRequest;
+  recheck?: WorkspaceMoveRecheck;
 }
 export type { ResourceReviewOrigin } from '../../features/devices/model';
 
@@ -108,6 +109,28 @@ export function parseWorkspaceMoveReviewRequest(value: unknown): WorkspaceMoveRe
     workspace, destination_node, destination_directory, placement_digest,
     ...(workspace_exec ? { workspace_exec: true } : {}),
   } };
+}
+
+export function parseWorkspaceMoveRecheck(value: unknown): WorkspaceMoveRecheck | null {
+  if (!value || typeof value !== 'object') return null;
+  const fields = new Set(['workspace_move', 'runtimes', 'services']);
+  if (!Object.keys(value).every(key => fields.has(key))) return null;
+  const { workspace_move, runtimes, services } = value as Record<string, unknown>;
+  const move = parseWorkspaceMoveReviewRequest({ operation: 'move_workspace', selection: workspace_move });
+  if (!move) return null;
+  const recheck: WorkspaceMoveRecheck = { workspace_move: move.selection };
+  if (runtimes !== undefined) {
+    if (!Array.isArray(runtimes) || !runtimes.every(runtime => typeof runtime === 'string')) return null;
+    recheck.runtimes = runtimes;
+  }
+  if (services !== undefined) {
+    if (!services || typeof services !== 'object' || Array.isArray(services)) return null;
+    const entries = Object.entries(services);
+    if (!entries.every(([name, address]) => /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)
+      && (isNamedServiceAddress(address) || isPublicPageAddress(address)))) return null;
+    recheck.services = Object.fromEntries(entries);
+  }
+  return recheck;
 }
 
 export function parseToolResourceReviewRequest(encoded: string | undefined): ToolResourceReviewRequest | null {
@@ -285,11 +308,15 @@ export function toolResourceReviewPresentation(
         }
       }
       if (networkPending && !reviews.size) return { reviews: [] };
+      const recheck = reviews.size ? parseWorkspaceMoveRecheck(preview.recheck) : null;
+      const canRecheck = recheck && recheck.workspace_move.workspace === preview.address
+        && recheck.workspace_move.destination_node === preview.destination.node;
       return {
         reviews: [...reviews.values()],
         move: {
           workspace: preview.workspace_name, source: preview.source.name,
           destination: preview.destination.name, request: request ?? undefined,
+          ...(canRecheck ? { recheck } : {}),
         },
       };
     }

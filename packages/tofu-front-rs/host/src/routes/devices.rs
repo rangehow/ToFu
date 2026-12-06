@@ -242,6 +242,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | DevicesRoute::DesktopToken
             | DevicesRoute::ClientDiag
             | DevicesRoute::FabricPeerPublicPage
+            | DevicesRoute::FabricWorkspaceMove
             | DevicesRoute::FabricSshDiscover(_)
             | DevicesRoute::FabricChangeCreate
             | DevicesRoute::FabricChangeConfirm(_)
@@ -294,8 +295,9 @@ pub(crate) async fn handle(
             Some(fabric::get_network_route(routes, method, path, query, principal, request_id).await)
         }
         DevicesRoute::FabricNetworkRoute => None,
-        DevicesRoute::FabricWorkspaceMove if matches!(method, &Method::GET | &Method::HEAD) => {
-            Some(fabric::get_workspace_move(routes, method, path, query, principal, request_id).await)
+        DevicesRoute::FabricWorkspaceMove if matches!(method, &Method::GET | &Method::HEAD | &Method::POST) => {
+            let input = (method == Method::POST).then_some((headers, body));
+            Some(fabric::workspace_move_preflight(routes, method, path, query, input, principal, request_id).await)
         }
         DevicesRoute::FabricWorkspaceMove => None,
         DevicesRoute::FabricConfig => {

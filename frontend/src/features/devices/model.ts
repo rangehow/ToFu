@@ -651,6 +651,12 @@ export interface WorkspaceMoveReviewRequest {
   };
 }
 
+export interface WorkspaceMoveRecheck {
+  workspace_move: WorkspaceMoveReviewRequest['selection'];
+  runtimes?: string[];
+  services?: Record<string, string>;
+}
+
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';
   changes: CommandAccessPrerequisiteRequest[];

@@ -7,6 +7,18 @@ pub const NAMESPACE: &str = "optimizer.run.v1";
 pub const SQLITE_SCOPE: &str = "_nativeOptimizerRunOwner";
 pub const DEFAULT_WINDOW_HOURS: u16 = 24;
 pub const MAX_WINDOW_HOURS: u16 = 336;
+pub const DAILY_OPTIMIZER_KEY: &str = "daily-optimizer";
+pub const BUILTIN_FIELD: &str = "native_optimizer_builtin";
+pub const DAILY_OPTIMIZER_COMMAND: &str = "optimizer.run";
+pub const DAILY_OPTIMIZER_TASK_TYPE: &str = "optimizer";
+
+pub fn builtin_ensure(payload: &Map<String, Value>) -> bool {
+    payload.get(BUILTIN_FIELD).and_then(Value::as_bool) == Some(true)
+        && payload.get("system_key").and_then(Value::as_str) == Some(DAILY_OPTIMIZER_KEY)
+        && payload.get("command").and_then(Value::as_str) == Some(DAILY_OPTIMIZER_COMMAND)
+        && payload.get("task_type").and_then(Value::as_str) == Some(DAILY_OPTIMIZER_TASK_TYPE)
+        && payload.get("reconcile_enabled").and_then(Value::as_bool) == Some(false)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

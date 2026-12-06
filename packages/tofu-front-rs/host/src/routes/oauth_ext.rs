@@ -26,9 +26,11 @@ use std::collections::HashSet;
 use tofu_oauth::flow_manager::project_oauth_status;
 use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
+mod account_key_storage;
 mod account_metadata;
 mod credit_registration;
 mod credit_rotation;
+mod kimi_plan_key;
 
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
@@ -855,6 +857,9 @@ pub(crate) async fn handle(
             if matches!(action, "rename" | "default" | "remove") {
                 return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
                     .await;
+            }
+            if action == "add" && provider == "kimi" && parsed["method"] == "api_key" {
+                return Some(kimi_plan_key::enroll(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
             if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
                 return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);

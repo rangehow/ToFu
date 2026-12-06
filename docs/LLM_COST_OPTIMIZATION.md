@@ -553,6 +553,18 @@ Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_at
 
 ## Daily Optimizer proposal history
 
+The Rust server evaluates the built-in Daily Optimizer at 03:30 in the host's
+local timezone. The storage authority adopts a single legacy built-in
+in place and preserves its history and pause state. A date identifies one
+model invocation and one scheduler result. The schedule uses a verified
+zero-priced route from the owner's low-cost catalog. Wallet-backed models
+remain available through the administrator's Run now command. Nightly
+proposals enter the same review queue and require approval before taking
+effect. Missed nights leave the last completed run visible. The fixture
+records one 145-byte JSON scheduler result for the successful occurrence on
+each authority, before storage overhead. Replaying the occurrence leaves its
+history count unchanged.
+
 Settings saves the Daily Optimizer switch in `config/features.json`. Feature
 discovery and optimizer write routes resolve the same setting on each request.
 `TOFU_OPTIMIZER_ENABLED` and the historical `OPTIMIZER_ENABLED` are deployment

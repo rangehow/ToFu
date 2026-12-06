@@ -637,3 +637,172 @@ fn verify_first_link(
     json_response(&duplicate, 409);
     assert_eq!(catalog.calls(), "first-link\n");
 }
+
+#[test]
+#[ignore = "requires Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn sqlite_kimi_code_key_enrollment() {
+    let root = scratch("sqlite-kimi-code-key-enrollment");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    verify_kimi_code_key(
+        root,
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
+        "",
+        |op, payload, id| sidecar.seed(op, payload, id),
+        |op, payload| sidecar.query_fixture(op, payload),
+    );
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn tofudb_kimi_code_key_enrollment() {
+    let root = scratch("tofudb-kimi-code-key-enrollment");
+    let authority = start_native_authority(&root, false);
+    let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+    "ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify_kimi_code_key(
+        root,
+        connection,
+        "1",
+        |op, payload, id| {
+            client
+                .command(op, payload.as_object(), Some(id), None)
+                .unwrap()
+        },
+        |op, payload| client.query(op, payload.as_object(), None, None).unwrap(),
+    );
+}
+
+fn verify_kimi_code_key(
+    root: PathBuf,
+    connection: Value,
+    tenant: &str,
+    commit: impl Fn(&str, Value, &str) -> Value,
+    query: impl Fn(&str, Value) -> Value,
+) {
+    const KEY: &str = "kimi-plan-first-synthetic-only";
+    const INVENTORY: &str = "/api/v4/oauth/accounts?provider=kimi";
+    seed_operator(tenant, &commit);
+    let catalog = LocalCatalog::start(&root);
+    let config = root.join("data/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("server_config.json"), "{}").unwrap();
+    let start = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            catalog.configure(command);
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env(
+                    "TOFU_PROJECT_PATH",
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .canonicalize()
+                        .unwrap(),
+                );
+        })
+    };
+    let inventory = |server: &RunningServer| {
+        json_response(
+            &request_with_token(server.address, "GET", INVENTORY, Some(ADMIN)),
+            200,
+        )["data"]
+            .clone()
+    };
+    let server = start();
+    assert_eq!(inventory(&server)["accounts"], json!([]));
+    let body = json!({"action":"add","provider":"kimi","method":"api_key","api_key":KEY,
+        "alias":"Kimi Code membership","expected_revision":0});
+    let scope = json!({"owner_user_id":1,"tenant_id":tenant});
+    let post = |payload: &Value| {
+        request_with_body(
+            server.address,
+            "POST",
+            ACTIONS,
+            Some(ADMIN),
+            &payload.to_string(),
+        )
+    };
+    let mut wrong_origin = body.clone();
+    wrong_origin["base_url"] = json!("https://api.moonshot.ai/v1");
+    json_response(&post(&wrong_origin), 400);
+    assert_eq!(catalog.calls(), "");
+    let mut wrong_key = body.clone();
+    wrong_key["api_key"] = json!("kimi-plan-invalid-synthetic-only");
+    json_response(&post(&wrong_key), 400);
+    let mut wrong_wire = body.clone();
+    wrong_wire["api_key"] = json!("kimi-plan-wrong-wire-synthetic-only");
+    json_response(&post(&wrong_wire), 400);
+    assert_eq!(catalog.calls(), "kimi-rejected\nkimi-wrong-wire\n");
+    assert_eq!(query("model_routing.get", scope.clone()), Value::Null);
+    assert_eq!(query("model_routing.secret.list", scope.clone()), json!([]));
+    let reply = request_with_body(
+        server.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    assert!(!reply.contains(KEY));
+    let added = json_response(&reply, 200)["data"].clone();
+    assert_eq!(added["revision"], 1);
+    let snapshot = query("model_routing.get", scope.clone());
+    let document = &snapshot["document"];
+    assert_eq!(document["providers"][0]["provider_id"], "kimi_code");
+    assert_eq!(
+        document["connections"][0]["base_url"],
+        "https://api.kimi.com/coding/v1"
+    );
+    assert_eq!(document["models"][0]["registration_state"], "ready");
+    assert_eq!(document["models"][0]["creator_id"], "moonshot");
+    assert_eq!(document["models"][0]["context_window"], 1048576);
+    assert_eq!(document["offerings"][0]["context_window"], 262144);
+    assert_eq!(document["deployments"].as_array().unwrap().len(), 1);
+    assert_eq!(document["deployments"][0]["wire_model_id"], "k3.1-pro");
+    assert_eq!(document["deployments"][0]["probe_status"], "unprobed");
+    assert_eq!(
+        document["credentials"][0]["authorization"]["models"],
+        json!([
+            {"creator_id":"moonshot","model_id":"kimi-k3.1-pro"}
+        ])
+    );
+    assert_eq!(
+        document["subscription_accounts"][0]["provider"],
+        "kimi_code"
+    );
+    let mut reference = scope.clone();
+    reference["secret_reference"] = document["credentials"][0]["secret_reference"].clone();
+    let secret = query("model_routing.secret.get", reference);
+    assert!(secret["ciphertext"].as_str().unwrap().starts_with("gAAAA"));
+    assert!(!secret.to_string().contains(KEY));
+    assert_eq!(
+        catalog.calls(),
+        "kimi-rejected\nkimi-wrong-wire\nkimi-first\n"
+    );
+
+    drop(server);
+    let restarted = start();
+    let cold = inventory(&restarted);
+    assert_eq!(cold["revision"], 1);
+    assert_eq!(cold["accounts"][0]["account_id"], added["account_id"]);
+    assert_eq!(cold["accounts"][0]["method"], "api_key");
+    assert_eq!(cold["accounts"][0]["status"], "authorized");
+    let mut duplicate = body.clone();
+    duplicate["expected_revision"] = json!(1);
+    json_response(
+        &request_with_body(
+            restarted.address,
+            "POST",
+            ACTIONS,
+            Some(ADMIN),
+            &duplicate.to_string(),
+        ),
+        409,
+    );
+    assert_eq!(
+        catalog.calls(),
+        "kimi-rejected\nkimi-wrong-wire\nkimi-first\n"
+    );
+    assert_eq!(query("model_routing.get", scope), snapshot);
+}

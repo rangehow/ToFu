@@ -17,6 +17,11 @@
   `tofu-project`, `tofu-channels-router`, `tofu-search-native`,
   `tofu-media-studio`, `tofu-tasks-handlers`, `tofu-core-lib`,
   `tofu-core-utils` and `tofu-lib-tail`.
+- `make package-map-check` ratchets the gap: a **new** crate without an owner
+  guide fails. The 19 legacy gaps are listed in
+  [`crate_guides_baseline.json`](crate_guides_baseline.json); remove an entry
+  when its crate gains a guide. Adding a guide for a legacy crate is a baseline
+  shrink, not a regression.
 - The largest Rust owners by tracked source lines are `tofu-db` (~424k),
   `tofu-runtime` (~366k), `tofu-front-host` (~214k), `tofu-core-rs` (~114k),
   `tofu-sql-authority` (~100k), `tofu-contracts` (~97k) and

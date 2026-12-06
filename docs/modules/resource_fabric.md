@@ -1,9 +1,8 @@
 # Resource Fabric 2.0: unified cluster resource & network topology
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 The Rust front host now serves the resource catalog from the Resource Fabric
 crate and the selected storage authority. The Resources workspace uses that
@@ -33,8 +32,8 @@ authority.
   location, file storage location, and service runtime location are decoupled.
 - **One authority per concept**: all new backend authority lives in Rust
   (`packages/tofu-resource-fabric/` and `packages/tofu-node/`). Python files
-  under `lib/desktop/`, `lib/model_routing/`, `lib/tasks_pkg/`, `lib/network_routes.py`,
-  and `routes/api_v1/devices.py` stay thin boundary glue only.
+  under `packages/tofu-runtime-ops/`, `packages/tofu-model-routing/`, `packages/tofu-tasks-core/`, `packages/tofu-core-lib/src/network_auth.rs`,
+  and `packages/tofu-front-rs/host/src/routes/` stay thin boundary glue only.
 - **Observation is never authorization**: a node reporting hardware, runtimes,
   services, or reachable endpoints in its manifest never grants Home or any
   other node permission to use them.
@@ -52,7 +51,7 @@ authority.
 | Node identity, pairing, confirmation, credentials | `packages/tofu-front-rs/host/src/routes/devices.rs`, `contracts/desktop_node_registry_v1.schema.json` |
 | Node communication, command journal, at-most-once side effects, protocol negotiation | `packages/tofu-desktop/`, `packages/tofu-node/`, `contracts/desktop_bridge_v3.schema.json`, `contracts/desktop_node_v1.schema.json` |
 | Native Rust node auto-discovery (7-dimension manifest & delta) | `packages/tofu-node/src/inventory/{mod,hardware,runtime,network,resources}.rs` |
-| Model registration, credentials, candidate routing, connection `location` | `lib/model_routing/`, `contracts/model_routing_v2.schema.json` |
+| Model registration, credentials, candidate routing, connection `location` | `packages/tofu-model-routing/`, `contracts/model_routing_v2.schema.json` |
 | Outbound HTTP transport, proxies, route health observations | [Outbound network authority](../NETWORK.md) |
 | Turn execution, resource discovery in chat, approvals | `packages/tofu-execution-host/`, `packages/tofu-core-rs/src/engine/tools/resource_tools.rs`, `packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs` |
 | Resource Fabric 2.0 Rust authority (inventory, 7-dim manifest/delta, Network Fabric, Resource Graph, 5D joint placement, `tofu://` resolution, SSH execution & discovery, service topology, version & receipt decisions) | `packages/tofu-resource-fabric/` (`tofu-fabric`) and the 8 schemas in `contracts/{resource_fabric_v1,distributed_workspace_v1,service_resource_v1,node_manifest_v1,network_observation_v1,network_service_export_v1,resource_capability_v1,resource_graph_v1}.schema.json` |
@@ -89,7 +88,6 @@ tool is introduced.
 
 Resource capabilities follow:
 
-```text
 C_effective = C_declared ∩ C_granted ∩ C_available
 ```
 
@@ -100,7 +98,6 @@ are never permissions.
 
 Cross-node network access follows four-way bidirectional authorization:
 
-```text
 P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task
 ```
 
@@ -572,7 +569,6 @@ Contract: `contracts/resource_graph_v1.schema.json` (`tofu.resource-graph/v1`).
 
 ## Distributed workspace & Home tool wiring
 
-```text
 Workspace: MyProject (binding: workspace:<id>)
 ├── backend/    -> node backend-server (ssh), resource backend
 ├── frontend/   -> node frontend-server (native), resource frontend
@@ -582,7 +578,6 @@ Workspace: MyProject (binding: workspace:<id>)
 
 Logical addresses and their physical counterparts:
 
-```text
 tofu://workspace/<workspace-id>/<alias>/<relative>
 tofu://node/<node>/workspace/<resource>/<relative>
 tofu://home/workspace/<resource>/<relative>
@@ -866,8 +861,8 @@ Deployment, Credential}` (`contracts/model_routing_v2.schema.json`).
 
 - `$defs/connection` now supports optional `location: {node_id, service_id,
   transport}` (`direct | node_service | egress`), validated in
-  `lib/model_routing/domain.py`.
-- `lib/model_routing/candidate_compiler.py` enforces
+  `packages/tofu-model-routing/`.
+- `packages/tofu-model-routing/` enforces
   `RoutePolicy.location_reachability` on both the native wheel and Python oracle
   paths, rejecting unreachable cross-node connections with reason code
   `remote_model_service_unreachable`.
@@ -1664,8 +1659,13 @@ grant may be included in the reviewed move. If no destination passes and
 one candidate only needs reviewable service access, the result reports
 `workspace_move.state: network_approval_required` with that destination's
 existing service review actions. The same chat review can continue from the
-saved approval receipt. Repeat placement with the original requirements
-after approval. The move action appears only after the new placement passes.
+saved approval receipt. If network access is the remaining prerequisite,
+the result includes `workspace_move.recheck` with the exact checked
+placement and any explicit runtime or service overrides. The browser of the
+originating conversation uses it to read current placement after approval.
+It can also reopen the check from an already applied receipt. This path
+adds no conversation Turn. The move action appears only after the new
+placement passes and opens a separate owner review.
 If no candidate qualifies even for a service review, the error reports the
 candidate reasons, including ambiguous directories and missing toolchains.
 The search reserves no storage. Confirmation still verifies the real
@@ -1684,9 +1684,16 @@ Confirmation still verifies the actual directory, transport, and copy.
 The paired-directory fixture adds a 273-byte handoff object to the tool
 result and 86 bytes for its digest field in a draft that uses the handoff.
 Both follow the existing recorded tool result and change lifecycles.
-The paired TCP fixture’s pending placement occupies 1,098 compact JSON
-bytes with its fixture paths. It is retained with the existing tool result
-and creates no resource change record before opening a review.
+`POST /api/v4/resources/workspace-move` accepts the pending placement's
+recheck object and calls the same read-only planner. It keeps omitted
+categories inherited and explicit empty lists or maps as overrides.
+The digest covers both root identities, the execution choice and saved
+workspace requirements. If any of those change, Home asks for a new
+preflight. The recheck object is retained in the existing tool result.
+The chat-card fixture adds 316 compact JSON bytes to the pending
+result, including the field name, the empty toolchain override and one
+service binding. It creates no resource change record before the owner
+opens a review.
 
 **Alternatives considered.** Checking current placement would use the wrong
 consumer identity. Running a command against the proposed binding would
@@ -1694,6 +1701,8 @@ conflict with the binding and migration lease. An in-memory projection can
 reuse the command and relay checks while preserving the live address.
 Reconstructing a second move from names can select a changed directory.
 The handoff carries the checked identities into the ordinary move confirmation.
+Sending a new conversation Turn after the network receipt repeats an exact
+placement lookup and can change the original requirements.
 
 From chat, ask to move a registered workspace to a named destination node.
 `resource_change` accepts `move_workspace` with a `selection` containing the
@@ -1914,7 +1923,6 @@ pending registration retains the candidate config.
 
 ## Verification and limits
 
-```sh
 cargo test --locked --offline -p tofu-resource-fabric
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
 cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
@@ -1939,7 +1947,7 @@ successful rollback.
 
 ## Alternatives considered
 
-- **A second Python cluster manager (`lib/resource_fabric/`) beside Tofu.**
+- **A second Python cluster manager (lib/resource_fabric/) beside Tofu.**
   Rejected: violates the 2026-11-30 Rust-first backend policy and would duplicate
   tools, model routing, task orchestration, and permissions.
 - **A real distributed filesystem (NFS/FUSE/full sync) first.** Rejected:

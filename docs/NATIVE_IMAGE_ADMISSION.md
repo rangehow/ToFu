@@ -68,7 +68,7 @@ read ownership. Path replacement after open cannot substitute different bytes.
 Source and image descriptors close on every refused admission. No cache, worker
 or retained data is added. Verify the real no-writer FIFO in a disposable joined
 process, path replacement, byte-budget/digest failures and normal sealed-image
-lifetime in `tests/agent_core/test_native_executable_source.py`.
+lifetime in the owning crate's test suite.
 
 
 Installed executable admission separates one-time distribution validation from

@@ -24,7 +24,7 @@ Historically, four structural defects blocked commercial conversion:
 2. **Dead first-minute surfaces.** A brand-new user landing on `#/world` saw an
    empty room with static copy and no action buttons; switching to `#welcome` showed
    six generic chat pills that hid ToFu's flagship capabilities.
-3. **No commercial entitlement authority.** `lib/billing/` handled token-relay
+3. **No commercial entitlement authority.** `packages/tofu-business-domains/` handled token-relay
    wallets, but desktop and self-hosted Pro / Research Lab deployments lacked an
    offline-verifiable license and tier-entitlement boundary.
 4. **Unbounded engineering drift.** Rewriting working Python paths into Rust
@@ -43,8 +43,8 @@ Deliverable Studio**:
   companion API credit overflow), and logged-in browser automation. High visual
   shareability keeps customer acquisition cost near zero.
 - **Primary revenue wedge (first cash-flow engine):** the **Paper & Research
-  Studio** (`lib/longform/documents/`, `lib/paper/`, `lib/research/`,
-  `lib/pdf_translate/`, `lib/slides/`, `lib/motion_video/`). Academic researchers,
+  Studio** (`lib/longform/documents/`, `packages/tofu-paper/`, `packages/tofu-research/`,
+  lib/pdf_translate/, `lib/slides/`, `lib/motion_video/`). Academic researchers,
   PhD students, faculty, and R&D teams worldwide share one English-first, high-urgency
   workflow where hallucinated numbers or fabricated citations are fatal — a vertical
   frontier model vendors will not maintain per venue year.
@@ -60,7 +60,7 @@ Deliverable Studio**:
 |---|---|---|
 | **Community (Open Core)** | Public repository (MIT) | `tofu-agent` runtime & SDKs, `tofu-search`, single-node workspace, local chat, single-provider routing, **full audit summaries & watermarked/limited previews** of deliverable pipelines |
 | **Pro Studio** | Commercial license (`$29/mo`, `$199/yr` · `¥129/mo`, `¥899/yr`; launch Early Bird `$199` / `¥799`) | Clean watermark-free export across Paper/PDF/Slides/Video pipelines, full Office World customization, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK = >90% software margin) |
-| **Zero-Config Credit Packs (optional add-on)** | Top-up packs (`$15/$49/$99` · `¥49/¥199/¥499`) via existing `lib/billing/` wallet + Stripe/Alipay/redeem codes | Instant model access for non-technical users with no API key setup |
+| **Zero-Config Credit Packs (optional add-on)** | Top-up packs (`$15/$49/$99` · `¥49/¥199/¥499`) via existing `packages/tofu-business-domains/` wallet + Stripe/Alipay/redeem codes | Instant model access for non-technical users with no API key setup |
 | **Research Lab / Team** | Annual license (`$2,900–$5,900/yr` · `¥19,800–¥49,800/yr`) | Air-gapped / intranet multi-user deployment (`AuthContext` + PostgreSQL), unlimited GPU/SSH Resource Fabric nodes, shared lab templates & citation corpora, 10–50 seats, priority support |
 | **Enterprise Overlay** | Annual contract (`¥50k–¥300k/yr` or custom USD) | Private IM/SSO/gateway overlay bundle (`tofu.bundles`), custom compliance & SLA |
 
@@ -176,7 +176,7 @@ live exclusively in Rust with schema authority at
   scripts, export CSV code pools, monitor estimated ARR, and revoke/restore keys
   with zero CLI or coding required.
 - **Zero-code Deployment Kit:** GitHub Pages auto-deploy workflow
-  (`.github/workflows/deploy-site.yml`), Vercel/Cloudflare Pages configs
+  (`.github/workflows/`), Vercel/Cloudflare Pages configs
   (`site/vercel.json`, `site/wrangler.toml`), and 1-command HTTPS self-hosted /
   university lab cluster stack (`deploy/docker-compose.commercial.yml`,
   `deploy/Caddyfile`, `deploy/DEPLOY_GUIDE.md`).
@@ -210,6 +210,6 @@ live exclusively in Rust with schema authority at
 - Settings Edition & License panel, Setting-Jump, Studio Launchpad, Vendor lazy grammar, and Office World unit tests:
   `npx vitest run frontend/src/features/settings/edition.test.ts frontend/src/features/settings/setting-jump.test.ts frontend/src/application-shell/studio-launchpad.test.ts frontend/src/vendor-runtime.test.ts frontend/src/features/world/app.test.ts`
 - Settings panels parity & hardware-policy meta gates:
-  `PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q tests/frontend/test_settings_panels_parity.py tests/meta/test_hardware_never_limits_work.py`
+  `PYTHONPATH=$PWD .venv/bin/python3 -m the test suite -q tests/ tests/`
 - Strict production bundle budget (`<= 628 KiB` gzip) + Playwright Chromium boot canary:
   `npm run build:frontend`

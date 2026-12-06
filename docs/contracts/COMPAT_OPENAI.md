@@ -2,7 +2,6 @@
 
 Use any OpenAI SDK or downstream tool with Tofu by changing two lines:
 
-```python
 from openai import OpenAI
 client = OpenAI(
     api_key="tofu_live_…",                 # ← Tofu API key

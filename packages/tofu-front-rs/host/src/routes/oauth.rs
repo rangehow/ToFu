@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tofu_agent_runtime::{
     acp::AcpRuntime, process::CancelHandle, RuntimeBinding, RuntimeError, TurnStatus,
 };
-use tofu_core_utils::antigravity::find_cli;
+use tofu_oauth::antigravity::find_cli;
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
@@ -95,7 +95,7 @@ pub(super) async fn antigravity_runtime_catalog(
         principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))?;
     let boundary = super::model_routing::model_routing_boundary(ctx.owner_user_id?, "");
     let routing = routes.query("model_routing.get", boundary).await.ok()?;
-    tofu_core_utils::antigravity::verified_account(&routing)?;
+    tofu_oauth::antigravity::verified_account(&routing)?;
     let available = antigravity_turn_ready(routes).await;
 
     let models = read_cached_antigravity_models(&routes.data_dir()).await;

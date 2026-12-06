@@ -16,12 +16,16 @@
 //! `tofu-xtask retired-tests [--git]` verifies the deleted-Python-test
 //! coverage ledger and, with `--git`, recomputes its owner inventory from the
 //! boundary commit.
-//! `tofu-xtask package-map [--check]` renders `docs/PACKAGE_MAP.md` from the
-//! first-party Cargo manifests.
+//! `tofu-xtask package-map [--check|--write-guides-baseline]` renders
+//! `docs/PACKAGE_MAP.md` from the first-party Cargo manifests and ratchets the
+//! set of crates that still lack an `AGENTS.md`/`README.md` owner guide.
+//! `tofu-xtask docs-paths [--check|--write-baseline]` reports stale repository
+//! paths in tracked Markdown and validates `docs/catalog.json`.
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
 
 mod api_v1;
+mod docs_paths;
 mod events;
 mod json;
 mod names;
@@ -40,9 +44,20 @@ use std::process::ExitCode;
 use output::Output;
 
 enum Command {
-    Contracts { check: bool },
-    RetiredTests { git: bool },
-    PackageMap { check: bool },
+    Contracts {
+        check: bool,
+    },
+    RetiredTests {
+        git: bool,
+    },
+    PackageMap {
+        check: bool,
+        write_guides_baseline: bool,
+    },
+    DocsPaths {
+        check: bool,
+        write_baseline: bool,
+    },
 }
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
@@ -125,12 +140,18 @@ fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut check = false;
     let mut git = false;
+    let mut write_baseline = false;
+    let mut write_guides_baseline = false;
     let mut command = None;
     for arg in args {
         match arg.as_str() {
-            "contracts" | "retired-tests" | "package-map" => command = Some(arg.as_str()),
+            "contracts" | "retired-tests" | "package-map" | "docs-paths" => {
+                command = Some(arg.as_str())
+            }
             "--check" => check = true,
             "--git" => git = true,
+            "--write-baseline" => write_baseline = true,
+            "--write-guides-baseline" => write_guides_baseline = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -138,8 +159,15 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("contracts") => Ok(Command::Contracts { check }),
         Some("retired-tests") if check => Err("retired-tests always verifies; drop --check".into()),
         Some("retired-tests") => Ok(Command::RetiredTests { git }),
-        Some("package-map") => Ok(Command::PackageMap { check }),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|native-proof|server-test-authority>".into()),
+        Some("package-map") => Ok(Command::PackageMap {
+            check,
+            write_guides_baseline,
+        }),
+        Some("docs-paths") => Ok(Command::DocsPaths {
+            check,
+            write_baseline,
+        }),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|native-proof|server-test-authority>".into()),
     }
 }
 
@@ -168,7 +196,14 @@ fn run() -> Result<ExitCode, String> {
                 }
             };
         }
-        Command::PackageMap { check } => return package_map::run(&root, check),
+        Command::PackageMap {
+            check,
+            write_guides_baseline,
+        } => return package_map::run(&root, check, write_guides_baseline),
+        Command::DocsPaths {
+            check,
+            write_baseline,
+        } => return docs_paths::run(&root, check, write_baseline),
         Command::Contracts { check } => check,
     };
     let outputs = contract_outputs(&root)?;

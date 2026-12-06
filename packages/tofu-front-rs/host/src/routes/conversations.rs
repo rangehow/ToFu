@@ -7208,7 +7208,8 @@ async fn handle_turn_tool_effect(
         let effect = row.get("executionEffect").and_then(Value::as_object)?;
         let reference = effect.get("reconciliation").and_then(Value::as_object);
         if effect.get("scope").and_then(Value::as_str) != Some("attempt")
-            || row.get("toolName").and_then(Value::as_str) != Some("write_file")
+            || !row.get("toolName").and_then(Value::as_str)
+                .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
             || reference.is_none()
         {
             ("unknown", "unsupported")

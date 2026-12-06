@@ -1,7 +1,7 @@
 # Artifact and ordinary Turn owner review
 
 Wire authority: `contracts/artifact_review_v1.schema.json`. Entry points are
-`lib/artifacts/review.py` and authenticated GET/POST
+`packages/tofu-front-rs/host/` and authenticated GET/POST
 `/api/v4/artifacts/{artifact_id}/review`. The existing artifact panel mounts
 `frontend/src/rich-response/artifact-review.ts`; no second execution loop or
 task status owner exists.
@@ -162,14 +162,14 @@ selected fact measured medians 7.48 ms (SQLite) / 5.84 ms (native), 13,175 respo
 bytes, one fact-record read and one source resolution; 31 unrelated facts were
 not resolved. These are local view costs, not task correctness or token savings.
 
-Run `tests/artifacts/test_artifact_review.py` against SQLite/native storage,
+Run the owning crate's test suite against SQLite/native storage,
 neighboring artifact ownership/version/publication tests, the generated DTO
-check (`scripts/gen_artifact_review_contract.py --check`), frontend unit tests
-and `tests/visual/test_visual_artifact_review.py` on the real application.
+check (`scripts/ --check`), frontend unit tests
+and the owning crate's test suite on the real application.
 The browser test covers owner decisions, version navigation, targeted stale
 judgments and an actual HTTP CAS conflict at desktop/mobile widths.
-Dependency cases live in `tests/artifacts/test_artifact_review_dependencies.py`
-and `tests/visual/test_visual_artifact_review_dependencies.py`: both stores,
+Dependency cases live in the owning crate's test suite
+and the owning crate's test suite: both stores,
 restart then physical file change, transitive corrections, racing CAS, source
 failure, ownership/tenant fences, recursion avoidance and English/Chinese UI.
 
@@ -179,7 +179,7 @@ Problem: accepting one artifact cannot establish that the answer and all
 intended deliverables have been checked. Decision: an authenticated owner may
 configure a main-lane assistant Turn through GET/POST
 `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`. The additive
-`Turn*` definitions live in the same wire schema. `lib/acceptance/review.py`
+`Turn*` definitions live in the same wire schema. lib/acceptance/review.py
 owns the shared requirement generations, evidence admission/projection and CAS;
 `turns.py` supplies Turn/output identity. The artifact adapter preserves its
 existing keys and write identities. There is no second execution state machine.
@@ -284,7 +284,7 @@ Alternatives rejected: inferring completeness from an artifact list can omit
 unattached outputs or include another task's files; invalidating every output
 on any file change discards independent evidence; extending proof integrity
 into correctness would misrepresent what was verified. Specs are
-`tests/artifacts/test_turn_review.py` on SQLite and native TofuDB, alongside the
+the owning crate's test suite on SQLite and native TofuDB, alongside the
 unchanged artifact review tests and endpoint/DTO drift checks.
 
 A local ten-read probe with 16 criteria and one artifact slot measured median
@@ -372,9 +372,8 @@ still fails under heavier load; resubmitting after each deadline multiplies
 reads while storage is starved; the previous snapshot would admit stale scope; a
 bounded retry budget only moves the fatal error later; a private wait loop would
 fork the phase, beacon and explained-wait publication. Specs:
-`tests/artifacts/test_turn_requirements_context.py`,
-`tests/artifacts/test_turn_requirement_read_cost.py` and
-`tests/tasks_pkg/test_agent_persistence_wait.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 Delegated invocations carry a frozen, read-only source identity from the common
 child factory in `tasks_pkg/requirement_source.py`. Descendants share the same
@@ -463,7 +462,7 @@ raising the deadline masks read amplification; silently using stale/empty
 requirements weakens admission. No new cache, worker, storage authority or
 review state is introduced.
 
-`tests/artifacts/test_turn_requirement_read_cost.py` grows a real running Turn
+the owning crate's test suite grows a real running Turn
 from 0 to 256 KiB and 2 MiB, then checks unchanged requirements and bounded
 metadata bytes. One local SQL probe returned 480 metadata JSON bytes at all
 three sizes; complete admission samples took 1.49, 1.46 and 1.67 ms respectively.
@@ -475,9 +474,9 @@ projection source in an uncommitted transaction: metadata still reads while a
 full projection correctly refuses. They also cover malformed legacy JSON,
 owner/tenant isolation and real delete/restore execution-epoch fences.
 
-Specs: `tests/artifacts/test_turn_requirements_context.py`, shared presenter and
-mount tests, and `tests/visual/test_visual_turn_review.py` on desktop/mobile.
-`tests/tasks_pkg/test_native_delivery_rehearsal.py` combines real ROOT process
+Specs: the owning crate's test suite, shared presenter and
+mount tests, and the owning crate's test suite on desktop/mobile.
+the owning crate's test suite combines real ROOT process
 death after file publication, pending-effect reconciliation, a revised criterion,
 preserved acceptance of unchanged output and explicit final owner review. Both
 same-executor continuation and accepted executor takeover retain the logical

@@ -52,9 +52,11 @@ Never hand-edit generated artifacts. Edit their source and run the owner:
 | Vendor browser assets | `scripts/frontend_vendor_assets.mjs` | `npm run generate:vendor` |
 | Rust HTTP/event types, endpoint index, wire fixtures, event TypeScript | `contracts/api_v1.yaml`, `contracts/events_v1.json`, `contracts/conversation_sync_v3.yaml` | `make contracts` |
 | `docs/PACKAGE_MAP.md` | `packages/**/Cargo.toml` | `make package-map` |
+| `docs/crate_guides_baseline.json` | current crates without an owner guide | `make package-map-baseline` |
+| `docs/stale_paths_baseline.json` | current stale-path report | `make docs-paths-baseline` |
 
 Checks use the corresponding `check:*` command or `make contracts-check` /
-`make package-map-check` and fail on stale output.
+`make package-map-check` / `make docs-paths-check` and fail on stale output.
 
 Generated Rust lives beside its consumer as
 `packages/*/src/generated_*.rs` (or `*_generated.rs` where the name predates

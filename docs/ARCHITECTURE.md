@@ -47,7 +47,6 @@ The agent kernel has a second composition boundary, not a second execution
 implementation. Embedded callers and the lightweight sidecar create explicitly
 owned transient tasks and bypass persistence entirely:
 
-```text
 tofu_agent embed / sidecar
   → explicit PrincipalContext
   → transient TaskRuntime
@@ -60,7 +59,6 @@ survive restart. See
 [DEVELOPER_RUNTIME.md](DEVELOPER_RUNTIME.md). The durable application topology
 is:
 
-```mermaid
 flowchart LR
   Browser[Browser / SDK] --> Auth[Auth middleware]
   Auth --> Routes[Stateless routes]
@@ -96,13 +94,13 @@ Personal mode is one `all` process plus its selected SQLite or native authority.
 Distributed mode uses explicit
 `api`, `worker`, and `scheduler` roles; every Pod's Sidecar connects to the same
 external PostgreSQL authority, while Redis carries only ephemeral leases and
-wake hints. `lib/process_roles.py` is the single lifecycle ownership table.
+wake hints. lib/process_roles.py is the single lifecycle ownership table.
 
 ### Rust-only server composition (`tofu-server`)
 
 **Problem:** the HTTP surface is claimed by `packages/tofu-front-rs/host` and
 the domain owners are Rust crates, but the production entrypoint is still
-`server.py` plus `routes/`. A Rust front that silently proxies to Python cannot
+`server.py` plus `packages/tofu-front-rs/host/src/routes/`. A Rust front that silently proxies to Python cannot
 be used to judge cutover readiness, and a Rust binary that quietly spawns a
 Python worker is the same hidden fallback in a different place.
 
@@ -110,7 +108,6 @@ Python worker is the same hidden fallback in a different place.
 (`#![forbid(unsafe_code)]`, own workspace/lockfile, binary `tofu-server`). It
 builds one process from the existing owners:
 
-```text
 tofu-server
   ├─ tofu-front-host      HTTP transport, auth gate, native routes, conversation SSE
   ├─ tofu-storage-client  one loopback storage.v2 client shared by auth/SSE/routes
@@ -264,7 +261,6 @@ live job, a nonempty store, or a WebSocket upgrade. The server's
 `execution_gate_audit` test applies the composed native gate to indexed
 routes and prints each typed refusal. Run both locally with:
 
-```sh
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml \
   --test native_routes_wave8 audit_wave8_100pct_endpoint_coverage_v4_and_total -- --nocapture
 cargo test --locked --offline --manifest-path packages/tofu-server/Cargo.toml \
@@ -342,7 +338,6 @@ more processes does not establish routing or takeover correctness.
 
 ### Graph and authority map
 
-```mermaid
 flowchart TD
   Human[Human command] --> Turn[Conversation command / Turn and Attempt]
   Turn --> Coordinator[Coordinator invocation]
@@ -369,12 +364,12 @@ lifetime policies. See [project coordination](PROJECT_COORDINATION.md),
 
 | Plane | Existing owners | Scaling boundary to inspect |
 |---|---|---|
-| Coordination | `lib/project_dispatch/`, `lib/conversations/`, `lib/swarm/`, graph domain owners | Assignment, dependency and completion work per actual edge; repeated roster/context reads; accepted versus unknown dispatch |
-| Execution | `lib/tasks_pkg/invocation.py`, `child_invocation.py`, `lib/agent_core/execution_session.py`, `tofu_workers/` | Active execution versus waiting carriers, driver and cancellation threads, parallel tools, subprocess lifetimes |
+| Coordination | `packages/tofu-project/`, `packages/tofu-turn-lifecycle/`, `packages/tofu-swarm/`, graph domain owners | Assignment, dependency and completion work per actual edge; repeated roster/context reads; accepted versus unknown dispatch |
+| Execution | `packages/tofu-tasks-core/`, `child_invocation.py`, `packages/tofu-agent-core/`, `packages/tofu-execution-host/` | Active execution versus waiting carriers, driver and cancellation threads, parallel tools, subprocess lifetimes |
 | Context and accounting | `context_composer/`, request-budget/accounting owners, provider adapters | Immutable shared inputs versus per-child copies; actual provider request bytes; attributable paid usage across descendants |
-| Live state and projection | `lib/tasks_pkg/segments/`, `lib/turn_lifecycle.py`, `lib/conversation_sync/settled_rows.py` | Work per new event against retained history; identity and ordering indexes; duplicate graphs and serialization |
-| Durable delivery | `lib/tasks_pkg/event_delivery.py`, semantic storage client and selected authority | Task FIFO debt, producer capture versus commit latency, atomic barriers, write/read amplification, retry ownership |
-| Observation | `lib/conversation_sync/`, committed hints, browser sync coordinator and Turn reducer | Work per subscribed scope, change replay versus full materialization, reconnect and slow-reader isolation |
+| Live state and projection | `packages/tofu-tasks-handlers/`, `packages/tofu-turn-lifecycle/`, `packages/tofu-conversation-sync/` | Work per new event against retained history; identity and ordering indexes; duplicate graphs and serialization |
+| Durable delivery | `packages/tofu-tasks-core/`, semantic storage client and selected authority | Task FIFO debt, producer capture versus commit latency, atomic barriers, write/read amplification, retry ownership |
+| Observation | `packages/tofu-conversation-sync/`, committed hints, browser sync coordinator and Turn reducer | Work per subscribed scope, change replay versus full materialization, reconnect and slow-reader isolation |
 | Recovery and shutdown | Existing task, dispatch, Swarm and graph journals; application lifespan | Exact effect and accounting evidence, owner fencing, physical joins, release only after required durable ACK |
 
 This is a map of responsibilities, not seven new services. Domain receipts keep
@@ -531,7 +526,7 @@ The delivery dependencies and completion evidence are:
    watch on all three backends. Empty-queue wake, subscribe/probe gaps, remote
    Stop, COMMIT acknowledgement loss and joined shutdown have executable
    specifications. Resident-process ownership now lives in
-   `serverctl_pkg/resident_service.py`; storage and headless execution share its
+   `packages/tofu-manager/`; storage and headless execution share its
    PID/start identity, inherited launch lease and manager EOF channel. The
    `execution` role combines worker/recovery/scheduler ownership without HTTP
    watchdogs. Headless execution awaits the existing BootRunner and application
@@ -546,10 +541,10 @@ The delivery dependencies and completion evidence are:
    across API-only restarts. Host recovery shares the manager failure budget;
    default admission now uses the common worker. Item 5 records the first
    whole-system qualification. The execution host is itself the manager of
-   on-demand `execution_shard` processes (`serverctl_pkg/execution_shards.py`):
+   on-demand `execution_shard` processes (`packages/tofu-manager/`):
    same generation (its frozen pins, exported once), process-bound claims of
    the same durable jobs, one job per shard, command controls fanned out from
-   the host, MCP servers only in the host (shards relay, `lib/mcp/bridge_relay.py`),
+   the host, MCP servers only in the host (shards relay, `packages/tofu-mcp/`),
    idle retirement after `TOFU_EXECUTOR_IDLE_SECONDS`.
 4. **Execution facts and read projections.** Keep committed execution facts and
    their accounting authoritative while projection/delivery can drain and
@@ -575,7 +570,7 @@ The delivery dependencies and completion evidence are:
    loss, delayed acknowledgements and slow readers while checking identical
    durable effects and costs. Only then claim capacity or enable distributed
    placement; the existing distributed preview gate remains in force.
-   `tests/server/test_execution_plane_qualification.py` (opt-in `slow`) is the
+   the owning crate's test suite (opt-in `slow`) is the
    first equal-work run: eight public Goals (writer and reviewer Flow children,
    one file publication each) through real HTTP, the SQL authority, file tools
    and a loopback provider, once all-in-one and once with resident storage and
@@ -598,20 +593,20 @@ remain useful evidence, but are not the completion criteria for this migration.
 ### Whole-graph verification
 
 Existing component evidence remains useful but has explicit limits:
-`benchmarks/turn_projection_incremental.py` excludes storage and browser work;
-`benchmarks/live_pipeline.py` measures the persisted-to-browser path;
-`benchmarks/native_agent_root_measure.py` measures selected ROOT compositions.
+`benchmarks/` excludes storage and browser work;
+`benchmarks/` measures the persisted-to-browser path;
+`benchmarks/` measures selected ROOT compositions.
 The [system performance contract](../benchmarks/system_performance_contract.json)
 covers component domains; passing it alone does not establish nested delegation
 capacity. Its existing parity and regression requirements are not weakened here.
 
-`tests/goals/test_nested_agent_runtime.py` drives eight concurrent graph children
+the owning crate's test suite drives eight concurrent graph children
 that each delegate again through the actual child/model/tool runtime, with
 controlled provider and tool transports. Completion checks exact effects and
 usage; concurrent Stop checks cancellation and full registry/observer release.
 It is a transient execution test. Durable event batching and unknown-ACK retry
 are separately exercised against SQLite and native TofuDB in
-`tests/turn_lifecycle/test_turn_event_record_batch.py`, including frozen note
+the owning crate's test suite, including frozen note
 history while the producer advances. These tests do not substitute for deployed
 browser latency, process-loss recovery or capacity measurements.
 
@@ -1023,7 +1018,7 @@ and tool `llmRound` values 0/1 without an external round counter.
 ### Native application tool gateway
 
 **Problem:** native host callbacks alone do not enter the application's admitted
-registered-tool pipeline. **Decision:** `lib/tasks_pkg/native_gateway.py` binds
+registered-tool pipeline. **Decision:** `packages/tofu-tasks-core/` binds
 one explicit task, principal, prepared catalog, factual model-round source and
 borrowed executor to the existing parser and `execute_tool_pipeline`. Current
 project/Git admission, hooks, resolver, budgets and finalization remain canonical.
@@ -1095,7 +1090,7 @@ Native commands and current limits live in the [crate guide](../packages/tofu-ru
 The native `session/` owner now implements composition-scoped identity,
 monotonic execution phases, deadline/cancellation signals, binding rollback and
 one terminal resource receipt. Its labels/order derive from the retained Python
-owner via `scripts/gen_rust_execution_contract.py`; six actual Python receipt
+owner via `scripts/`; six actual Python receipt
 fixtures verify settlement semantics. Callbacks run outside state locks and
 concurrent terminalizers await the same receipt. Native abandonment releases
 resources as cancellation; durable task status and event publication remain
@@ -1105,7 +1100,7 @@ The native `task.rs` driver now owns execution callbacks and frozen terminal
 candidates over explicit persistence/publication ports. Resource settlement
 precedes persistence, which precedes terminal delivery. Failed acknowledgements
 retain retry debt without restarting execution or cleanup; adapters must preserve
-owner/task idempotency. Terminal replay vocabulary derives from `lib/task_replay/task_replay.py`.
+owner/task idempotency. Terminal replay vocabulary derives from lib/task_replay/task_replay.py.
 **Alternatives:** publishing before commit exposes uncommitted outcomes; retrying
 the execution callback duplicates provider/tool effects. Production provider,
 storage and SSE adapters remain pending; native tests certify this boundary only.
@@ -1565,35 +1560,35 @@ adapters remain pending; the trusted mint API is not an approval decision engine
 
 | Layer | Owners | May depend on |
 |---|---|---|
-| Delivery | `frontend/src/`, `routes/`, `tofu_agent/server.py`, SDKs | generated contracts, application services |
-| Access boundary | auth/request middleware, `routes/common.py` | identity and policy services |
+| Delivery | `frontend/src/`, `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-agent-runtime/`, SDKs | generated contracts, application services |
+| Access boundary | auth/request middleware, `packages/tofu-front-rs/host/src/routes/` | identity and policy services |
 | Application | domain packages under `lib/` | repository protocols, execution ports |
-| Execution | `lib/tasks_pkg/`, `lib/agent_core/`, `tofu_agent/runtime.py`, tools, LLM dispatch | application contracts; semantic storage only for durable composition |
-| Persistence | `lib/storage/`, `lib/storage_authority_sql/`, `packages/tofu-db/` | schema and backend adapters only |
+| Execution | `packages/tofu-tasks-core/`, `packages/tofu-agent-core/`, `packages/tofu-agent-runtime/`, tools, LLM dispatch | application contracts; semantic storage only for durable composition |
+| Persistence | `packages/tofu-storage-client/`, `lib/storage_authority_sql/`, `packages/tofu-db/` | schema and backend adapters only |
 | Operations | `tofu ctl` (the retired `serverctl.py` is an exec shim), lifecycle modules, health and maintenance | public service/storage ports |
 
 Dependencies point down this table. A lower layer never imports a route or
 browser owner. Core never imports private company overlay code: overlays contribute
 data through `tofu_extensions` bundle discovery and code through entry points
 ([`PUBLIC_CORE.md`](PUBLIC_CORE.md), enforced by
-`tests/meta/test_public_core_boundary.py`). Cross-domain behavior is expressed as an explicit protocol or
+the owning crate's test suite). Cross-domain behavior is expressed as an explicit protocol or
 committed event, not a call into another domain's private module.
 
 Process startup, shutdown and restart have no delivery-layer exceptions.
 `routes.register_all()` only mounts blueprints. The process service owner in
-`lib/server/server_background_services.py` starts and joins role-scoped workers;
-`lib/app/plugin_registry.py` discovers plugin contributions for both HTTP and
-headless callers. Restart requests converge on `lib/server/server_reexec.py`.
+lib/server/server_background_services.py starts and joins role-scoped workers;
+`packages/tofu-server/` discovers plugin contributions for both HTTP and
+headless callers. Restart requests converge on lib/server/server_reexec.py.
 Problem: lifecycle code reached upward into routes, coupling headless services
 to HTTP imports and giving route registration worker side effects. Decision:
 move these responsibilities into their existing process/application owners and
 remove the reverse-import exemptions. Alternative rejected: retaining route
 facades or injecting callbacks would preserve a second lifecycle entry point.
 
-High-coupling Python seams live in `lib/protocols.py` (`LLMService`,
+High-coupling Python seams live in lib/protocols.py (`LLMService`,
 `FetchService`, `TaskEventSink`, `ConversationStore`, `ToolHandler`,
 `BodyBuilder`). Application and plugin code takes those ports as parameters.
-The production LLM adapter is `lib/llm_dispatch/service.py`; call
+The production LLM adapter is `packages/tofu-llm-dispatch/`; call
 `resolve_llm_service(llm)` at the function entry instead of branching on
 `llm.chat` versus `lib.llm_dispatch.smart_chat`. Committed routing mutations
 call `lib.llm_dispatch.reset_dispatcher` so the next pick rebuilds slots from
@@ -1602,10 +1597,10 @@ helpers such as `health_local._rebuild_dispatcher_slots`.
 
 ## Code structure: single owners and measured baseline
 
-`scripts/code_structure_metrics.py` measures the tree (tracked plus untracked
+`scripts/` measures the tree (tracked plus untracked
 non-ignored files; `--json` for the full report): non-blank Python LOC by
 package, the largest modules and functions, module-level import cycles among
-`lib/` and `routes/` (strongly connected components of load-time imports;
+`lib/` and `packages/tofu-front-rs/host/src/routes/` (strongly connected components of load-time imports;
 function-level, `TYPE_CHECKING` and submodule-only `from pkg import sub`
 imports excluded), duplicate implementations (identical normalized function
 bodies across modules, and private helper names defined in three or more
@@ -1615,10 +1610,10 @@ evidence for a decision, never deleted automatically: dynamic loaders such as
 `storage_authority_sql/operation_registry.py` import `operation_domains/*` by
 computed name, and tests may patch a module attribute by string.
 
-`scripts/check_architecture.py` keeps the cleaned structure from regressing:
+`scripts/` keeps the cleaned structure from regressing:
 
 - **One registered-project owner.** "Is this a registered project root?" is
-  answered only by `lib/router/registered_projects.py` (folder roots and
+  answered only by `packages/tofu-channels-router/src/router/` (folder roots and
   coordination bindings; never the router home, the Watchdog or the
   recent-project navigation history). `get_recent_projects` and
   `owner_folders` may appear only in their listed owners
@@ -1637,22 +1632,21 @@ computed name, and tests may patch a module attribute by string.
 - **One tool-schema-name reader.** `lib.tools.contracts.tool_schema_name`
   reads a provider schema's name in either wire dialect; Swarm routing, paper
   and research executors, MCP exposure, direct-call retention and background
-  guidance call it (`tests/tools/test_tool_schema_name.py`).
+  guidance call it (the owning crate's test suite).
 
-Specs: `tests/meta/test_architecture_structure_owners.py`,
-`tests/router/test_registered_projects.py`.
+Specs: the owning crate's test suite.
 
 Baseline and cleanup, 2026-11-17 (measured at `68e87e704b`, before the cleanup):
 
 | Measure | Before | After |
 |---|---|---|
-| Python files / non-blank LOC (whole tree) | 9,155 / 2,008,955 | cleanup diff: `lib/` +171 −716, `routes/` +4 −11 (net −552 production lines); `scripts/` +438 (metrics and gates), `tests/` +176 −11 |
+| Python files / non-blank LOC (whole tree) | 9,155 / 2,008,955 | cleanup diff: `lib/` +171 −716, `packages/tofu-front-rs/host/src/routes/` +4 −11 (net −552 production lines); `scripts/` +438 (metrics and gates), the owning crate's test suite +176 −11 |
 | Largest LOC packages | tests 1,013,121; lib 677,411 (tasks_pkg 112,419; storage_authority_sql 63,315; lib root files 48,199; project_mod 46,316) | unchanged order |
 | Largest modules | `storage_authority_sql/migration/tofudb_migration_import.py` 7,108; `project_mod/command_analysis.py` 5,986; `turn_lifecycle.py` 4,336 | unchanged |
-| Largest functions | `tofu_search ... _perform_web_search_impl` 660; `tasks_pkg/manager/_stream.py:stream_llm_response` 648 (budgets in `scripts/check_function_sizes.py`) | unchanged |
+| Largest functions | `tofu_search ... _perform_web_search_impl` 660; `tasks_pkg/manager/_stream.py:stream_llm_response` 648 (budgets in `scripts/`) | unchanged |
 | Module-level import cycles | 2 (35 modules) | 2 (35 modules), frozen |
 | Identical function bodies across modules | 20 groups | 13 groups |
-| Dead modules (static, excluding dynamically loaded `operation_domains`) | 1 (`lib/provider/provider_balance.py`) | 0 |
+| Dead modules (static, excluding dynamically loaded `operation_domains`) | 1 (lib/provider/provider_balance.py) | 0 |
 | Dead top-level functions | 24 (+4 second-order after deletion) | 5, all in hot-path packages below |
 | Registered-project resolvers | 3 (attachments: folders+bindings; Feishu: recent projects; get_router_projects: bindings) | 1 owner, gated |
 | Tool-schema-name readers outside `tasks_pkg` | 6 | 1 |
@@ -1665,7 +1659,7 @@ Remaining findings, left for their owners: dead
 three `tasks_pkg/compaction` `_human_size` copies and the
 `tasks_pkg` tool-name readers (agent-loop hot path); and about 25 module-local
 bounded environment-number readers (`_env_int`, `_env_float`, `_env_seconds`).
-Those stay local because `scripts/check_config_knobs.py` infers env knobs from
+Those stay local because `scripts/` infers env knobs from
 module-local adapters only; one shared reader needs that scanner to recognise
 it (as it does `proc_env_value`) in the same change. The deleted
 `message_queue.drain_idle_peer_messages` (a steady-state idle drain for peer
@@ -1674,7 +1668,6 @@ an idle conversation relies on the remaining drain paths.
 
 ## Request lifecycle
 
-```text
 request
   → request ID / authentication / authorization / rate policy
   → schema decode at the route boundary
@@ -1707,7 +1700,6 @@ there is no shared deployment secret or unauthenticated bridge mode. See
 
 Conversation state uses the turn-native v3 protocol only:
 
-```text
 generated command
   → ConversationTurnCommandService
   → atomic turn/attempt/change transaction
@@ -1783,7 +1775,6 @@ change.
 Use the smallest relevant test, then neighboring contract tests, then broad
 gates. The common architecture checks are:
 
-```bash
 npm run check:frontend
 make suite-health
 make test-unit
@@ -1823,7 +1814,7 @@ The import cost is deferred to PDF use, not eliminated; this is not a PDF throug
 or whole-system admission claim.
 
 Performance admission uses [the system contract](../benchmarks/system_performance_contract.json)
-and [its executable gate](../benchmarks/system_performance.py). Six domains and
+and its executable gate. Six domains and
 30 cases remain required; absent measurements are incomplete, never a pass.
 Compare identical fixtures/runtime/hardware with three independent process pairs
 and 100 uninstrumented samples per variant. Record P50/P95/P99, throughput,
@@ -1838,7 +1829,7 @@ edges. **Decision:** index physical lines with AST UTF-8 offsets, reuse one
 admitted source read, and aggregate exact edge multiplicities before PageRank.
 **Alternatives:** retaining repeated reads wastes I/O; dropping repeated edges
 without weights changes ranking; sampled file identities cannot prove freshness.
-The [paired pipeline](../benchmarks/repository_pipeline.py) checks exact output,
+The paired pipeline checks exact output,
 independent-process timing and separate-process memory. It proves repository-tool
 performance only; no persistent index/cache or new background worker is added.
 The retained measurement
@@ -1875,7 +1866,7 @@ path, and legacy mapping consumers retain detached reads. Admission, dispatch
 marking, retry, cancellation and budget settlement keep their existing ports.
 **Alternatives:** retaining a mutable wire envelope permits later edits; replacing
 the shared client bypasses TLS, pooling and fault-injection behavior. The paired
-offline HTTP benchmark [HTTP benchmark](../benchmarks/sealed_request_transport.py) verifies equivalent
+offline HTTP benchmark HTTP benchmark verifies equivalent
 JSON and separates client CPU/RSS from its owned upstream process. Its scope is
 dispatch encoding, not model latency or incremental context compilation. The `system_sealed_transport_20261007.json`
 records the paired results and baseline verification gaps.

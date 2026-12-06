@@ -1,7 +1,7 @@
 # Native session lifecycle
 
-Owner: `lib/storage/v2_client.py` owns application reservations and retry policy;
-`tofu_db/wire.py` owns an authenticated socket's framing and idle liveness.
+Owner: `packages/tofu-storage-client/` owns application reservations and retry policy;
+`packages/tofu-db/` owns an authenticated socket's framing and idle liveness.
 The selected authority, wire schemas and receipt rules remain in
 [Storage](STORAGE.md). Sessions are reconstructible transport state.
 
@@ -47,8 +47,8 @@ handling remains the authority for ambiguous outcomes.
 
 Verification: demand bursts, mixed long/short requests, slow probe/create/close,
 close during probe/handshake, post-probe deadlines, BaseException cleanup and
-idle shrink in `tests/storage/test_storage_v2_{client,deadlines,pool_handoff}.py`;
-real socket EOF/pending-byte checks in `tests/tofudb/test_tofudb_v2_client.py`.
+idle shrink in `tests/{client,deadlines,pool_handoff}.py`;
+real socket EOF/pending-byte checks in the owning crate's test suite.
 
 ## Recovery and interrupted ownership
 

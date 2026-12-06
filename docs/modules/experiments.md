@@ -1,13 +1,12 @@
 # Module map — experiments
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 ## Responsibility and entry points
 
-`lib/experiments/` owns the versioned capability boundary for controlled
+lib/experiments/ owns the versioned capability boundary for controlled
 experiments. Its public entry points are `resolve_experiment_spec`,
 `assign_experiment`, `apply_experiment`, `compile_experiment_application`,
 `compile_metric_extractor`, and
@@ -16,12 +15,11 @@ registry; it does not import routes, task managers, or a database backend.
 
 The machine-readable durable definition is
 [`contracts/experiments_v1.schema.json`](../../contracts/experiments_v1.schema.json).
-`lib/cost_experiments/cost_experiments.py` is the product adapter for the maintained context-cost
+lib/cost_experiments/cost_experiments.py is the product adapter for the maintained context-cost
 experiment. It owns compatibility fields and diagnostic rollups, but delegates
 strategy resolution, assignment, metric extraction, and the final decision to
 the generic capability layer.
 
-```text
 authored definition
   -> resolve installed providers + freeze versions/digests
   -> immutable spec + specDigest
@@ -52,7 +50,7 @@ benchmark also rejects retired working-set arms and cannot promote their knobs.
 | `cost_experiments.py` | context-cost adapter, outcome diagnostics, legacy settings/report shape | provider discovery or generic assignment algorithms |
 | `cost_experiment_repository.py` | owner-scoped cursor resumption, source-scan and result bounds | SQL, backend paths, or statistical decisions |
 | storage semantic operation | bounded legacy-record walk, owner/exact-window filtering, compact outcome projection | statistical decisions |
-| `routes/config.py` | HTTP parsing, off-loop storage call, response envelope | SQL, bucketing, or inference |
+| `packages/tofu-front-rs/host/src/routes/` | HTTP parsing, off-loop storage call, response envelope | SQL, bucketing, or inference |
 
 This split is deliberate: adding a strategy does not require changing the
 assignment kernel, and changing storage does not require reimplementing the
@@ -221,12 +219,12 @@ registry, assignment service, or decision vocabulary.
 
 ## Tests
 
-- `tests/experiments/test_experiment_framework.py`: registry rollback/version coexistence,
+- the owning crate's test suite: registry rollback/version coexistence,
   immutable specs, owner-scoped assignment, drift/failure behavior, schema, and
   compiled metric/analyzer dispatch.
-- `tests/cost/test_cost_experiments.py`: product adapter, persistence outcome,
+- the owning crate's test suite: product adapter, persistence outcome,
   repository cursor resumption, report, and HTTP capability/report surfaces.
-- `tests/storage/test_storage_authority_sql_contract.py::test_task_results_cost_experiment_scan_projects_only_outcomes`:
+- `tests/::test_task_results_cost_experiment_scan_projects_only_outcomes`:
   compact owner/experiment projection and post-filter cap semantics.
-- `tests/context/test_context_efficiency_audit.py::test_benchmark_jsonl_budget_public_price_and_acceptance`:
+- `tests/::test_benchmark_jsonl_budget_public_price_and_acceptance`:
   benchmark non-inferiority release gate.

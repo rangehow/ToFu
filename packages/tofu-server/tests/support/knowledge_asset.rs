@@ -323,3 +323,137 @@ fn seed_activity_document(
     ).unwrap();
     assert_eq!(result["document"]["id"], id);
 }
+
+#[test]
+fn serves_native_visual_enrichment_through_sqlite() {
+    let root = scratch("knowledge-vision-worker-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    verify_native_visual_worker(root, json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    }));
+}
+
+#[test]
+fn serves_native_visual_enrichment_through_tofu_db() {
+    let root = scratch("knowledge-vision-worker-tofudb");
+    let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&root.join("authority")).unwrap()));
+    let authority = authority_with_database(Some(database));
+    verify_native_visual_worker(root, json!({
+        "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
+    }));
+}
+
+fn verify_native_visual_worker(root: PathBuf, connection: Value) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQcwAAAAASUVORK5CYII=";
+    const DESCRIPTION: &str = "A single blue square from the local vision fixture.";
+    let client = fixture_storage(&root.join("vision-storage.json"), &connection);
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", port.local_addr().unwrap());
+    let model = json!({"creator_id":"local","model_id":"fixture-vision"});
+    let routing = json!({
+        "contract_version":"tofu.model-routing/v2","revision":1,
+        "creators":[{"creator_id":"local","name":"Local"}],
+        "models":[{"creator_id":"local","model_id":"fixture-vision","display_name":"Vision","capabilities":["vision"],"context_window":16384}],
+        "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
+        "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
+        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,"protocol":"local_serve","priority":1,"enabled":true}],
+        "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity",
+            "enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[model]},"quota_policy":{}}],
+        "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed",
+            "model":model,"capabilities":["vision"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
+            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":0}}],
+        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"fixture-vision-wire",
+            "priority":1,"max_output_tokens":256,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history":[]
+    });
+    client.command("model_routing.commit", json!({
+        "owner_user_id":1,"tenant_id":"","expected_revision":0,"document":routing,"updated_at":11.0,
+    }).as_object(), Some("vision-test-catalog"), None).unwrap();
+
+    let image = STANDARD.decode(PNG).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&image));
+    let assets = root.join("data/knowledge-files/1/assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("local-vision.png"), &image).unwrap();
+    let document = json!({
+        "user_id":1,"document_id":"vision-document","document":{
+            "id":"vision-document","name":"Vision document","kind":"image","stored_name":"vision-original.png",
+            "sha256":sha,"size_bytes":image.len(),"method":"fixture","text_chars":6,"chunk_count":1,"scope":"library",
+            "created_at":100,"updated_at":100,
+            "chunks":[{"ordinal":0,"content":"image","search_text":"image","assets":[{"id":"local-vision","relation":"primary"}]}],
+            "assets":[{"id":"local-vision","ordinal":0,"kind":"image","mime_type":"image/png",
+                "stored_name":"local-vision.png","size_bytes":image.len(),"sha256":sha,"page":1,
+                "enrichment_status":"pending","created_at":100,"updated_at":100}],
+        }
+    });
+    client.command("knowledge.document.create", document.as_object(), Some("vision-document-fixture"), None).unwrap();
+    std::fs::create_dir_all(root.join("data/config")).unwrap();
+    std::fs::write(root.join("data/config/server_config.json"), "{}").unwrap();
+    let server = start_server_at_connection(root, connection, |_, _| {});
+    port.set_nonblocking(true).unwrap();
+    assert!(matches!(port.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    let provider = thread::spawn(move || {
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+        let mut reader = loop {
+            match port.accept() {
+                Ok((socket, _)) => {
+                    socket.set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT)).unwrap();
+                    break BufReader::new(socket);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(error) => panic!("No native vision request: {error}"),
+            }
+        };
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" { break; }
+            if let Some((field, value)) = line.split_once(':') {
+                if field.eq_ignore_ascii_case("content-length") {
+                    size = value.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["model"], "fixture-vision-wire");
+        assert!(request["messages"][0]["content"].as_array().unwrap().iter().any(|part| {
+            part["image_url"]["url"] == format!("data:image/png;base64,{PNG}")
+        }), "{request}");
+        let delta = json!({"choices":[{"index":0,"delta":{"content":DESCRIPTION},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":16,"completion_tokens":12,"total_tokens":28}});
+        let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
+        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        port
+    });
+
+    let enabled = json_response(&request_with_body(server.address, "POST", SETTINGS, None,
+        r#"{"visual_enrichment":true}"#), 200);
+    assert_eq!(enabled["data"]["visual_enrichment"], true);
+    let asset = json!({"user_id":1,"asset_id":"local-vision"});
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let ready = loop {
+        let row = client.query("knowledge.asset.get", asset.as_object(), None, None).unwrap();
+        if row["enrichment_status"] == "ready" { break row; }
+        assert_ne!(row["enrichment_status"], "failed", "{row}");
+        assert!(Instant::now() < deadline, "Awaiting the native vision worker: {row}");
+        thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(ready["description"], DESCRIPTION);
+    let index = json!({"user_id":1,"document_id":"vision-document","tokens":["blue"],"limit":4});
+    let candidates = client.query("knowledge.search.candidates", index.as_object(), None, None).unwrap();
+    assert!(candidates.to_string().contains("vision-document"), "{candidates}");
+    let mut stale = asset;
+    stale["expected_claim_updated_at"] = ready["updated_at"].clone();
+    stale["updates"] = json!({"description":"stale overwrite","enrichment_status":"ready"});
+    let conflict = client.command("knowledge.asset.update", stale.as_object(), Some("stale-vision-holder"), None).unwrap_err();
+    assert_eq!(conflict.code, "database_conflict");
+    let port = provider.join().unwrap();
+    assert!(matches!(port.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+}

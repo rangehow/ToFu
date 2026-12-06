@@ -14,7 +14,6 @@ resident task owner, `tofu-core-rs` executes one agent round, `tofu-db` is the
 native storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu`
 (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
 
-```text
 tofu (CLI) ──> tofu-manager ──> tofu-server
                                   ├─ tofu-front-host      HTTP / SSE / WS
                                   ├─ tofu-execution-host   task start/steer/abort
@@ -31,7 +30,8 @@ listed in the repository `Makefile`.
 1. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for process and dependency
    boundaries.
 2. Find the crate in [`PACKAGE_MAP.md`](PACKAGE_MAP.md), then read its
-   `AGENTS.md` or `README.md`.
+   `AGENTS.md` or `README.md`. [`CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md) records
+   the crate census and the mixed-tail extraction policy.
 3. Read the one authority document or machine-readable contract that owns the
    change.
 4. Run the smallest focused test named by that crate guide, then the composed
@@ -53,24 +53,29 @@ listed in the repository `Makefile`.
 | Lifecycle manager and operator CLI | `packages/tofu-manager/`, `packages/tofu-cli/` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`RUST_BUILDS.md`](RUST_BUILDS.md) | `cargo test -p tofu-manager -p tofu-cli` |
 | Models, routing, providers, OAuth | `packages/tofu-llm/`, `tofu-model-routing/`, `tofu-llm-dispatch/`, `tofu-oauth/` | [`MODEL_REGISTRATION.md`](MODEL_REGISTRATION.md), `contracts/model_routing_v2.schema.json` | `cargo test --manifest-path packages/tofu-model-routing/Cargo.toml` |
 | Tools, MCP and Tool Search | `packages/tofu-tools/`, `tofu-mcp/`, `packages/tofu-core-rs/src/engine/tools/` | [`TOOL_EXECUTION_POLICY.md`](contracts/TOOL_EXECUTION_POLICY.md) | `make test-mcp` |
-| Conversations, Turns and sync | `packages/tofu-turn-lifecycle/`, `tofu-conversation-sync/`, `frontend/src/core/conversation-sync.ts` | [`CONVERSATION_SYNC_V3.md`](contracts/CONVERSATION_SYNC_V3.md), `contracts/conversation_sync_v3.yaml` | `cargo test --manifest-path packages/tofu-conversation-sync/Cargo.toml` |
+| Conversations, Turns and sync | `packages/tofu-turn-lifecycle/`, `packages/tofu-conversation-sync/`, `frontend/src/core/conversation-sync.ts` | [`CONVERSATION_SYNC_V3.md`](contracts/CONVERSATION_SYNC_V3.md), `contracts/conversation_sync_v3.yaml` | `cargo test --manifest-path packages/tofu-conversation-sync/Cargo.toml` |
 | Compaction and context budget | `packages/tofu-compaction/`, `packages/tofu-core-rs/src/engine/compaction.rs` | [`CONTEXT_COMPACTION.md`](CONTEXT_COMPACTION.md), [`CONTEXT_BUDGET_POLICY.md`](CONTEXT_BUDGET_POLICY.md) | `cargo test --manifest-path packages/tofu-compaction/Cargo.toml` |
 | Project coordination, Git landing, workspaces | `packages/tofu-project/`, `packages/tofu-workspace/` | [`project_integration.md`](modules/project_integration.md), [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) | `make test-project` |
 | Project-dispatch DAG and autonomy routing | `packages/tofu-channels-router/src/router/`, `packages/tofu-project/src/`, `packages/tofu-front-rs/host/src/project_dispatch_service.rs` | [`PROJECT_DISPATCH_DAG.md`](PROJECT_DISPATCH_DAG.md), `contracts/project_dispatch_storage_v2.json` | `make test-project`, `make test-server` |
 | Global/Project Router, channels | `packages/tofu-channels-router/`, `packages/tofu-channel-stdio/` | [`ROUTER.md`](ROUTER.md), [`CHANNELS.md`](CHANNELS.md) | `make test-channel-stdio` |
 | Native and hybrid search | `packages/tofu-search/`, `packages/tofu-harness-index/`, `packages/tofu-db/src/turn_search_projection.rs` | [`TOFUDB_SEARCH_POSTINGS.md`](TOFUDB_SEARCH_POSTINGS.md) | `make test-harness-index` |
-| Paper, research and document pipeline | `packages/tofu-paper/`, `tofu-research/`, `tofu-paper-build/` | [`DOCUMENT_PIPELINE.md`](DOCUMENT_PIPELINE.md), [`PAPER_QUALITY.md`](PAPER_QUALITY.md) | `cargo test --manifest-path packages/tofu-research/Cargo.toml` |
+| Paper, research and document pipeline | `packages/tofu-paper/`, `packages/tofu-research/`, `packages/tofu-paper-build/` | [`DOCUMENT_PIPELINE.md`](DOCUMENT_PIPELINE.md), [`PAPER_QUALITY.md`](PAPER_QUALITY.md) | `cargo test --manifest-path packages/tofu-research/Cargo.toml` |
 | Slides, motion and media | `packages/tofu-media-studio/` | [`production.md`](modules/production.md), [`SLIDE_MOTION.md`](SLIDE_MOTION.md) | `cargo test --manifest-path packages/tofu-media-studio/Cargo.toml` |
 | Browser UI and generated assets | `frontend/src/`, `frontend/scripts/` | [`FRONTEND_ARCHITECTURE.md`](FRONTEND_ARCHITECTURE.md), [`RENDER_CONTRACT.md`](RENDER_CONTRACT.md) | `make test-frontend` |
 | Wire contracts and generated clients | `contracts/`, `packages/tofu-contracts/`, `packages/tofu-xtask/` | `contracts/api_v1.yaml`, `contracts/events_v1.json` | `make contracts-check` |
-| Environments, devices and Resource Fabric | `packages/tofu-environments/`, `tofu-node/`, `tofu-desktop/`, `tofu-resource-fabric/` | [`remote_execution.md`](modules/remote_execution.md), [`resource_fabric.md`](modules/resource_fabric.md) | `make test-environment-runner` |
-| Packaging, release and licensing | `packages/tofu-ops-tools/`, `tofu-runtime-ops/`, `tofu-licensing/` | [`MONOREPO.md`](MONOREPO.md), [`COMMERCIALIZATION.md`](COMMERCIALIZATION.md) | `make test-ops-tools`, `make test-runtime-ops` |
+| Environments, devices and Resource Fabric | `packages/tofu-environments/`, `packages/tofu-node/`, `packages/tofu-desktop/`, `packages/tofu-resource-fabric/` | [`remote_execution.md`](modules/remote_execution.md), [`resource_fabric.md`](modules/resource_fabric.md) | `make test-environment-runner` |
+| Packaging, release and licensing | `packages/tofu-ops-tools/`, `packages/tofu-runtime-ops/`, `packages/tofu-licensing/` | [`MONOREPO.md`](MONOREPO.md), [`COMMERCIALIZATION.md`](COMMERCIALIZATION.md) | `make test-ops-tools`, `make test-runtime-ops` |
 
 `PACKAGE_MAP.md` lists every first-party crate with its manifest path, binaries,
 workspace mode, owner guide and copy-paste verification command. Use it instead
 of enumerating `packages/` by hand.
 
+<a id="source-generated-output-and-retained-data"></a>
 ## Source, generated output and retained data
+
+See [`WORKSPACE_HYGIENE.md`](WORKSPACE_HYGIENE.md) for the current source trees,
+retained data under `lib/`, the live lib/.project_sessions undo store, local
+caches and the 2026-12-07 archive location.
 
 - Edit browser behavior in `frontend/src/`; edit styles in
   `frontend/src/styles/`. `frontend/src/runtime/app-runtime.js`,
@@ -82,8 +87,8 @@ of enumerating `packages/` by hand.
   capability taxonomy, design-system bibles, longform calibration, token
   vocabularies). The untracked Python-era tree around them is not source; see
   "Historical path warning" below.
-- `designs/`, `evaluations/`, `benchmarks/` and `docs/evidence/` are design,
-  evaluation and evidence inputs, not runtime owners.
+- `designs/`, `evaluations/` and `benchmarks/` are design/evaluation inputs, not
+  runtime owners. `docs/evidence/` retains only the retirement ledger.
 - `data/`, `logs/`, `uploads/`, `output/` and `target/` are runtime or build
   state and are never edited as source.
 
@@ -91,7 +96,7 @@ of enumerating `packages/` by hand.
 
 The Python application was retired on 2026-12-04. Some deep authority and
 evidence documents still name its files (`lib/**/*.py`, `routes/*.py`,
-`scripts/*.py`, `tests/**/*.py`) or its commands (`pytest`, `make test-deps`).
+`scripts/*.py`, `tests/**/*.py`) or its commands (`the test suite`, `make test-deps`).
 Treat those references as historical unless `git ls-files` lists the exact
 path. Current owners are the crates in `PACKAGE_MAP.md`, the contracts under
 `contracts/`, and the `make` targets above. Migration rationale and retained

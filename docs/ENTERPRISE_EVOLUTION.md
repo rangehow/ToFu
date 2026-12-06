@@ -90,8 +90,7 @@ If an answer is “the only process/user knows”, the design is incomplete.
 
 ## Verification owners
 
-- Storage boundaries: `tests/storage_authority_sql/test_storage_process_boundary.py`,
-  `tests/meta/test_database_access_boundary.py`, and storage certification tests.
+- Storage boundaries: the owning crate's test suite, and storage certification tests.
 - Request identity: auth, owner-isolation, bridge, upload, task, and push tests.
 - Replica safety: runtime guard, lease, committed-event, and push-bus tests.
 - Conversation isolation: [CONVERSATION_SYNC_V3.md](contracts/CONVERSATION_SYNC_V3.md)

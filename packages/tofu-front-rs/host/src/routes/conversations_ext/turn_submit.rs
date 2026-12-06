@@ -20,7 +20,7 @@ use tofu_conversation_sync::workspace::resolve_workspace_config;
 use super::turn_references::owned_references;
 use super::*;
 use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
-use tofu_core_utils::antigravity;
+use tofu_oauth::antigravity;
 
 fn identity_contract() -> &'static IdentityContract {
     static CONTRACT: OnceLock<IdentityContract> = OnceLock::new();

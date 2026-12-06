@@ -33,7 +33,7 @@ kit.
 - [ ] (Sanity) the zip's `manifest.json` declares fewer permissions than the
       dev manifest, and **includes `downloads` and `webRequest`** — download
       waiting and scoped response capture throw without them.
-      `tests/release/test_chrome_store_manifest_parity.py` checks this automatically;
+      the owning crate's test suite checks this automatically;
       run it rather than counting by hand.
 
 ## 3. Host the privacy policy **[you]**

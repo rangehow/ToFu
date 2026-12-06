@@ -2,7 +2,6 @@
 
 Use the Anthropic SDK or any tool that speaks the Messages API:
 
-```python
 from anthropic import Anthropic
 client = Anthropic(
     api_key="tofu_live_…",
@@ -49,7 +48,6 @@ msg = client.messages.create(
 
 Standard Anthropic named events:
 
-```
 event: message_start
 data: {"type":"message_start","message":{…}}
 

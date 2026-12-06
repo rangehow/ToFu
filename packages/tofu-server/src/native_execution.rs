@@ -108,7 +108,7 @@ impl NativeExecution {
         self
     }
 
-    fn compaction_transport(&self) -> Option<Arc<dyn StreamingTransportPort>> {
+    pub(crate) fn compaction_transport(&self) -> Option<Arc<dyn StreamingTransportPort>> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         Some(Arc::new(self.outbound_network()?.provider_transport(runtime, None)))
     }
@@ -780,7 +780,7 @@ impl TaskExecutionPort for NativeExecution {
         };
         let Some(endpoint) = ControlEndpoint::current_service_with_capability(
             path,
-            tofu_core_utils::antigravity::RESIDENT_CAPABILITY,
+            tofu_oauth::antigravity::RESIDENT_CAPABILITY,
         ) else {
             return false;
         };

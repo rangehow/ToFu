@@ -9,14 +9,29 @@
 //! Third-party vendored trees (`packages/vendor/`, `*/vendor/`) are excluded;
 //! they are dependencies, not Tofu owners.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use serde_json::{json, Value};
+
 use crate::output::{self, Output};
 
 const OUTPUT: &str = "docs/PACKAGE_MAP.md";
+const GUIDE_BASELINE: &str = "docs/crate_guides_baseline.json";
+const GUIDE_FORMAT: &str = "tofu.crate-guides/v1";
 const MAX_DEPTH: usize = 5;
+
+const MIXED_TAIL: &[&str] = &[
+    "tofu-business-domains",
+    "tofu-core-lib",
+    "tofu-core-utils",
+    "tofu-lib-tail",
+    "tofu-tasks-core",
+    "tofu-tasks-handlers",
+    "tofu-tasks-runtime",
+];
 
 #[derive(Default)]
 struct Manifest {
@@ -24,21 +39,36 @@ struct Manifest {
     name: String,
     description: String,
     binaries: Vec<String>,
+    modules: Vec<String>,
     standalone: bool,
 }
 
-pub fn run(root: &Path, check: bool) -> Result<ExitCode, String> {
-    let mapping = render(root)?;
+pub fn run(root: &Path, check: bool, write_guides_baseline: bool) -> Result<ExitCode, String> {
+    let (mapping, missing_guides, manifests) = render(root)?;
     let changed = output::publish(root, &[Output::borrowed(OUTPUT, mapping)], check)?;
+    if write_guides_baseline {
+        write_guide_baseline(root, &missing_guides)?;
+        println!(
+            "wrote {GUIDE_BASELINE} for {} crates without a guide",
+            missing_guides.len()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     if check {
-        if changed.is_empty() {
+        let mut errors = Vec::new();
+        for path in changed {
+            errors.push(format!("{path} is stale"));
+        }
+        errors.extend(guide_errors(root, &missing_guides)?);
+        errors.extend(module_owner_errors(root, &manifests)?);
+        if errors.is_empty() {
             println!("package map fresh: {OUTPUT}");
             return Ok(ExitCode::SUCCESS);
         }
-        for path in changed {
-            eprintln!("{path} is stale");
+        for error in errors {
+            eprintln!("{error}");
         }
-        eprintln!("run: make package-map");
+        eprintln!("run: make package-map (and add the missing owner guide)");
         return Ok(ExitCode::FAILURE);
     }
     for path in changed {
@@ -47,7 +77,7 @@ pub fn run(root: &Path, check: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn render(root: &Path) -> Result<String, String> {
+fn render(root: &Path) -> Result<(String, Vec<String>, Vec<Manifest>), String> {
     let mut manifests = Vec::new();
     collect_manifests(root, &root.join("packages"), 0, &mut manifests)?;
     manifests.sort_by(|left, right| left.name.cmp(&right.name));
@@ -64,7 +94,8 @@ fn render(root: &Path) -> Result<String, String> {
     text.push_str("First-party crates only. Vendored dependencies are omitted. `Workspace` is\n");
     text.push_str("`root` for a member of the root Cargo workspace and `standalone` for a crate\n");
     text.push_str("with its own `[workspace]` and lockfile.\n\n");
-    text.push_str("See [README.md](README.md) for the task-oriented owner map and [ARCHITECTURE.md](ARCHITECTURE.md) for process boundaries.\n\n");
+    text.push_str("See [README.md](README.md) for the task-oriented owner map and [ARCHITECTURE.md](ARCHITECTURE.md) for process boundaries.\n");
+    text.push_str("See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-tail extraction policy.\n\n");
     text.push_str("| Crate | Path | Role | Binaries | Workspace | Owner guide | Verify |\n");
     text.push_str("|---|---|---|---|---|---|---|\n");
     for manifest in &manifests {
@@ -88,7 +119,76 @@ fn render(root: &Path) -> Result<String, String> {
         "\n{} crates. `Role` is the manifest description; `Owner guide` prefers\n`AGENTS.md` over `README.md`.\n",
         manifests.len()
     ));
-    Ok(text)
+    let with_guide = manifests
+        .iter()
+        .filter(|manifest| guide(root, &manifest.path) != "—")
+        .count();
+    text.push_str(&format!(
+        "{} crates name an owner guide; {} do not yet.\n\n",
+        with_guide,
+        manifests.len() - with_guide
+    ));
+    text.push_str("## Key modules\n\n");
+    text.push_str("Up to the first eight `pub mod` declarations from the crate's `lib.rs`.\n\n");
+    text.push_str("| Crate | Modules |\n|---|---|\n");
+    for manifest in &manifests {
+        text.push_str(&format!(
+            "| `{}` | {} |\n",
+            manifest.name,
+            modules(&manifest.modules)
+        ));
+    }
+    let missing = manifests
+        .iter()
+        .filter(|manifest| guide(root, &manifest.path) == "—")
+        .map(|manifest| manifest.name.clone())
+        .collect();
+    Ok((text, missing, manifests))
+}
+
+fn write_guide_baseline(root: &Path, missing: &[String]) -> Result<(), String> {
+    let document = json!({ "format": GUIDE_FORMAT, "missing": missing });
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|error| format!("{GUIDE_BASELINE}: {error}"))?
+        + "\n";
+    fs::write(root.join(GUIDE_BASELINE), text).map_err(|error| format!("{GUIDE_BASELINE}: {error}"))
+}
+
+fn guide_errors(root: &Path, missing: &[String]) -> Result<Vec<String>, String> {
+    let path = root.join(GUIDE_BASELINE);
+    if !path.is_file() {
+        return Ok(vec![format!(
+            "{GUIDE_BASELINE} is missing; run: make package-map-baseline"
+        )]);
+    }
+    let text = fs::read_to_string(&path).map_err(|error| format!("{GUIDE_BASELINE}: {error}"))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{GUIDE_BASELINE}: invalid JSON: {error}"))?;
+    if document.get("format").and_then(Value::as_str) != Some(GUIDE_FORMAT) {
+        return Err(format!("{GUIDE_BASELINE}: format must be {GUIDE_FORMAT}"));
+    }
+    let baseline: BTreeSet<String> = document
+        .get("missing")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .ok_or_else(|| format!("{GUIDE_BASELINE}: missing array"))?;
+    let current: BTreeSet<String> = missing.iter().cloned().collect();
+    let mut errors = Vec::new();
+    for name in current.difference(&baseline) {
+        errors.push(format!(
+            "{name} is a first-party crate without AGENTS.md/README.md; add its owner guide"
+        ));
+    }
+    for name in baseline.difference(&current) {
+        println!("tighten {GUIDE_BASELINE}: {name} now has an owner guide");
+    }
+    Ok(errors)
 }
 
 fn collect_manifests(
@@ -169,7 +269,33 @@ fn parse_manifest(path: &Path, relative: &Path) -> Result<Option<Manifest>, Stri
     if manifest.name.is_empty() {
         return Err(format!("{}: no [package] name", path.display()));
     }
+    manifest.modules = crate_modules(path)?;
     Ok(Some(manifest))
+}
+
+fn crate_modules(manifest: &Path) -> Result<Vec<String>, String> {
+    let directory = manifest.parent().unwrap_or_else(|| Path::new("."));
+    let candidates = [directory.join("src/lib.rs"), directory.join("lib.rs")];
+    let Some(source) = candidates.iter().find(|candidate| candidate.is_file()) else {
+        return Ok(Vec::new());
+    };
+    let text =
+        fs::read_to_string(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let mut modules = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("pub mod ") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        if !name.is_empty() && !modules.contains(&name) {
+            modules.push(name);
+        }
+    }
+    Ok(modules)
 }
 
 fn string_field(line: &str, field: &str) -> Option<String> {
@@ -197,6 +323,43 @@ fn binaries(binaries: &[String]) -> String {
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn modules(modules: &[String]) -> String {
+    if modules.is_empty() {
+        return "—".to_string();
+    }
+    let mut text = modules
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if modules.len() > 8 {
+        text.push_str(", …");
+    }
+    text
+}
+
+fn module_owner_errors(root: &Path, manifests: &[Manifest]) -> Result<Vec<String>, String> {
+    let mut errors = Vec::new();
+    for manifest in manifests {
+        if !MIXED_TAIL.contains(&manifest.name.as_str()) {
+            continue;
+        }
+        let guide = root.join(&manifest.path).join("AGENTS.md");
+        let text = fs::read_to_string(&guide).unwrap_or_default();
+        for module in &manifest.modules {
+            if !text.contains(&format!("`{module}`")) {
+                errors.push(format!(
+                    "{}: mixed-tail module `{module}` is not named in {}",
+                    manifest.name,
+                    guide.display()
+                ));
+            }
+        }
+    }
+    Ok(errors)
 }
 
 fn guide(root: &Path, path: &str) -> String {
@@ -244,10 +407,15 @@ mod tests {
             "[package]\nname = \"third-party\"\ndescription = \"Vendored\"\n",
         );
 
-        let map = render(root.path()).expect("render map");
+        let (map, missing, _) = render(root.path()).expect("render map");
         assert!(map.contains("`tofu-one`"));
         assert!(map.contains("| `tofu-one` | [`packages/tofu-one`]"));
         assert!(!map.contains("third-party"));
+        assert_eq!(missing, ["tofu-one"]);
+        fs::write(root.path().join("packages/tofu-one/AGENTS.md"), "owner")
+            .expect("write owner guide");
+        let (_, missing, _) = render(root.path()).expect("render map again");
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -289,5 +457,79 @@ mod tests {
             guide(root.path(), "packages/tofu-three"),
             "[AGENTS.md](../packages/tofu-three/AGENTS.md)"
         );
+    }
+
+    #[test]
+    fn a_new_crate_without_an_owner_guide_fails_the_ratchet() {
+        let root = tempfile::tempdir().expect("temp root");
+        fs::create_dir_all(root.path().join("docs")).expect("create docs dir");
+        fs::write(
+            root.path().join(GUIDE_BASELINE),
+            "{\"format\":\"tofu.crate-guides/v1\",\"missing\":[\"tofu-legacy\"]}",
+        )
+        .expect("write baseline");
+        let errors = guide_errors(
+            root.path(),
+            &["tofu-legacy".to_string(), "tofu-new".to_string()],
+        )
+        .expect("guide check");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("tofu-new"));
+        let errors = guide_errors(root.path(), &["tofu-legacy".to_string()])
+            .expect("guide check after removing new crate");
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn mixed_tail_modules_must_be_named_in_the_owner_guide() {
+        let root = tempfile::tempdir().expect("temp root");
+        let directory = root.path().join("packages/tofu-core-utils");
+        fs::create_dir_all(&directory).expect("create crate dir");
+        let manifest = Manifest {
+            path: "packages/tofu-core-utils".to_string(),
+            name: "tofu-core-utils".to_string(),
+            modules: vec!["alpha".to_string(), "beta".to_string()],
+            ..Manifest::default()
+        };
+        fs::write(directory.join("AGENTS.md"), "`alpha`").expect("write guide");
+        let errors = module_owner_errors(root.path(), &[manifest]).expect("module check");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("beta"));
+        fs::write(directory.join("AGENTS.md"), "`alpha`, `beta`").expect("write guide");
+        let errors = module_owner_errors(
+            root.path(),
+            &[Manifest {
+                path: "packages/tofu-core-utils".to_string(),
+                name: "tofu-core-utils".to_string(),
+                modules: vec!["alpha".to_string(), "beta".to_string()],
+                ..Manifest::default()
+            }],
+        )
+        .expect("module check");
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn crate_modules_lists_public_modules_in_order() {
+        let root = tempfile::tempdir().expect("temp root");
+        write_manifest(
+            root.path(),
+            "packages/tofu-four/Cargo.toml",
+            "[package]\nname = \"tofu-four\"\n",
+        );
+        fs::create_dir_all(root.path().join("packages/tofu-four/src")).expect("create src");
+        fs::write(
+            root.path().join("packages/tofu-four/src/lib.rs"),
+            "pub mod alpha;\npub mod beta;\nmod private;\npub mod gamma;\n",
+        )
+        .expect("write lib");
+        let manifest = parse_manifest(
+            &root.path().join("packages/tofu-four/Cargo.toml"),
+            Path::new("packages/tofu-four/Cargo.toml"),
+        )
+        .expect("parse manifest")
+        .expect("first-party manifest");
+        assert_eq!(manifest.modules, ["alpha", "beta", "gamma"]);
+        assert_eq!(modules(&manifest.modules), "`alpha`, `beta`, `gamma`");
     }
 }

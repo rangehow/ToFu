@@ -365,6 +365,7 @@ pub struct NativeRoutes {
     desktop_commands: Arc<devices::DesktopCommands>,
     trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
     trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
+    knowledge_enrichment_wake: Option<(i64, Arc<tokio::sync::Notify>)>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
     plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
@@ -498,6 +499,7 @@ impl NativeRoutes {
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
             trading_asset_search: None,
             trading_provider_history: None,
+            knowledge_enrichment_wake: None,
             colab_transport: None,
             oauth_reachability: None,
             plan_quota_network: None,
@@ -553,6 +555,22 @@ impl NativeRoutes {
 
     pub fn restart_supervisor_port(&self) -> Option<u16> {
         self.restart_supervisor_port.get().copied()
+    }
+
+    /// Attach the queue wake for the storage owner's native vision worker.
+    pub fn with_knowledge_enrichment_wake(
+        mut self: Arc<Self>, owner: i64, wake: Arc<tokio::sync::Notify>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("the vision queue wake attaches before NativeRoutes is shared")
+            .knowledge_enrichment_wake = Some((owner, wake));
+        self
+    }
+
+    fn knowledge_enrichment_wake(&self, owner: i64) -> Option<&tokio::sync::Notify> {
+        self.knowledge_enrichment_wake.as_ref()
+            .filter(|(selected, _)| *selected == owner)
+            .map(|(_, wake)| wake.as_ref())
     }
 
     /// Attach the native `/api/push` hub so native write mutations broadcast
@@ -1231,7 +1249,16 @@ impl NativeRoutes {
     pub(crate) async fn command(
         &self, operation: &'static str, payload: Map<String, Value>, command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
-        self.store.command(operation, payload, command_id).await
+        let queue_owner = matches!(operation,
+            "knowledge.settings.patch" | "knowledge.document.create" | "knowledge.document.replace"
+                | "knowledge.document.patch" | "model_routing.commit"
+        ).then(|| payload.get("user_id").or_else(|| payload.get("owner_user_id")))
+            .flatten().and_then(Value::as_i64);
+        let result = self.store.command(operation, payload, command_id).await?;
+        if let Some(wake) = queue_owner.and_then(|owner| self.knowledge_enrichment_wake(owner)) {
+            wake.notify_one();
+        }
+        Ok(result)
     }
 
     /// Maximum request body bytes collected for a claimed mutation route.

@@ -20,12 +20,12 @@ copy.
 
 Site- and company-specific logic historically lived in four unrelated shapes:
 
-- `lib/tools/browser.py` hardcoded per-site hints in the `browser_site` tool
+- `packages/tofu-tools/` hardcoded per-site hints in the `browser_site` tool
   description, leaking them into every user's every agent prompt.
-- `lib/auth_sources.py` hardcoded `DEFAULT_SOURCES` in Python.
-- `lib/browser/adapters.py` hardcoded built-in adapters (URLs, login flows,
+- lib/auth_sources.py hardcoded `DEFAULT_SOURCES` in Python.
+- `packages/tofu-browser/` hardcoded built-in adapters (URLs, login flows,
   extraction JS) behind `_register_builtins()`.
-- `static/provider_templates/meituan.json` shipped company models to everyone.
+- static/provider_templates/meituan.json shipped company models to everyone.
 
 The opensource export scrubbed these file-by-file (`export_pkg/_sanitize.py`),
 which treated symptoms: any new hardcoded reference silently became a scrub
@@ -73,7 +73,6 @@ Decision: successful `json_payload` inputs contain literal `ok: true`, an intege
 2xx `status`, the declared data field, and a `source` object governed by
 `content_contract.JSON_READ_SOURCE_SCHEMA` / `JsonReadSource`:
 
-```json
 {
   "ok": true,
   "status": 200,
@@ -154,7 +153,7 @@ Alternatives rejected: interpreter-only refusal can occur after earlier writes;
 rewriting supplied values changes the requested operation; independently copied
 numeric limits drift between tool descriptions and execution; a new preflight
 hook would duplicate the adapter's existing JSON-schema admission boundary.
-Verify `tests/site_packs/`, `test_browser_adapter_schema_ownership.py`, the public
+Verify the owning crate's test suite, `test_browser_adapter_schema_ownership.py`, the public
 site-pack API, native adapter/auth contracts and shipped bundle pipelines.
 
 ### Invocation scope and terminal failures
@@ -166,7 +165,7 @@ waits and `try` groups also treated revoked access and task cancellation as an
 ordinary missing element, allowing an earlier payload to be returned as success.
 
 Decision: `invoke_adapter` binds the declared domains through
-`BrowserPage.site_scope`. `lib/browser/site_scope.py` owns domain matching for
+`BrowserPage.site_scope`. `packages/tofu-browser/` owns domain matching for
 input admission, page authorization and the shared read pipeline. Scope checks
 run before a requested navigation/research target, before each page action on
 its refreshed URL, and on returned page/research URLs. They grant no access:
@@ -190,8 +189,8 @@ Alternatives rejected: checks in every interpreter branch would duplicate the
 browser boundary and omit native code adapters; requiring `ensure_auth` would
 still miss later redirects; permanently narrowing a borrowed page would leak
 one site's restriction into the next workflow operation. Verify the real-page
-domain and terminal-failure tests in `tests/site_packs/` and native/workflow tests
-in `tests/browser/`.
+domain and terminal-failure tests in the owning crate's test suite and native/workflow tests
+in the owning crate's test suite.
 
 ### Search result relevance
 
@@ -214,7 +213,7 @@ Alternatives rejected: term-splitting the query cannot segment CJK compounds
 and still second-guesses the site's ranking; dropping the filter everywhere
 would let a redirected feed masquerade as results; a per-pack relevance flag
 would be an authored knob for a fact the page URL already states. Verify
-`tests/browser/test_browser_search_records.py` and the pack pipeline tests.
+the owning crate's test suite and the pack pipeline tests.
 
 Deep research additionally requires the common `research_origin_guard` browser
 capability. The extension enforces the requested origin throughout collection;
@@ -252,7 +251,6 @@ Three source layers, later layers overriding by pack id, all hot-reloaded on
 read (the `provider_templates` semantics: a malformed drop-in is skipped with
 a warning and never takes the registry down):
 
-```
 lib/site_packs/data/            core public packs, shipped with the package
 bundles/<name>/site_packs/      release-tiered bundles, present per export mode
 <config_path>/site_packs/       user-tier drop-ins, no source checkout needed
@@ -265,9 +263,8 @@ directories of a source checkout, then roots that installed distributions
 contribute through the `tofu.bundles` entry-point group
 ([`PUBLIC_CORE.md`](PUBLIC_CORE.md) D2). Kinds are `site_packs/`,
 `provider_templates/`, `search_gateways/` and `gateway_profiles/`
-(declared gateway quirks, `lib/provider/gateway_profiles.py`):
+(declared gateway quirks, lib/provider/gateway_profiles.py):
 
-```
 bundles/meituan/
   site_packs/{modelplaza,friday}.json
   provider_templates/meituan.json
@@ -295,7 +292,7 @@ Adjacent loaders adopt the same three-layer shape:
   (new user tier). `meituan.json` moves into the bundle.
 - **Search gateways.** `bundles/*/search_gateways/*.json` ←
   `<config_path>/search_gateways/*.json`, merged by gateway `id` in
-  `lib/search/search_gateway.py`. The core tier ships none, so the Settings →
+  `packages/tofu-search/rust/`. The core tier ships none, so the Settings →
   搜索 API card stays hidden until a bundle or drop-in describes a gateway;
   its key lives in the credentials vault entry `search_gateway_key`.
 - **Tool descriptions.** Model-facing descriptions (e.g. `browser_site`) are
@@ -356,7 +353,7 @@ Adjacent loaders adopt the same three-layer shape:
   empty; the auth catalog is fully pack-projected.
 - **P3 — user tier (landed).** `<config_path>/site_packs/` and
   `<config_path>/provider_templates/` load as the top override layers;
-  `routes/api_v1/site_packs.py` validates/installs/removes user packs over
+  `packages/tofu-front-rs/host/src/routes/` validates/installs/removes user packs over
   HTTP; the Settings UI renders the pack registry, a manifest import form,
   and a custom-site connection form (domain + login URL + cookie fields).
 - **P4 — mutation steps (landed).** `access: "write"` operations run

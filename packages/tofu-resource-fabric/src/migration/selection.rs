@@ -10,7 +10,7 @@ use crate::{
     error::{codes, FabricError, Result},
     path::RootPath,
     registered::{config_list, declared_workspace_roots},
-    workspace::{binding_uri, parse_workspace_uri, DistributedWorkspace, WORKSPACE_URI_PREFIX},
+    workspace::{binding_uri, parse_workspace_uri, DistributedWorkspace, WorkspaceBinding, WORKSPACE_URI_PREFIX},
     Inventory, NodeId, ResourceId,
 };
 use serde::{Deserialize, Serialize};
@@ -242,91 +242,20 @@ impl WorkspaceMoveSelection {
         inventory: &Inventory,
         now: f64,
     ) -> Result<(ChangeIntent, WorkspaceMoveReview)> {
-        let source = self.workspace.trim();
-        let (reference, address_alias) = if source.starts_with(WORKSPACE_URI_PREFIX) {
-            let (id, alias, relative) = parse_workspace_uri(source)?;
-            if !relative.is_empty() || self.alias.as_ref().is_some_and(|value| value != &alias) {
-                return Err(FabricError::invalid(
-                    "Specify one workspace binding address at its root.",
-                ));
-            }
-            (id.to_string(), Some(alias))
-        } else {
-            (source.to_owned(), None)
-        };
-        let workspace_missing = || {
-            FabricError::new(
-                codes::UNKNOWN_WORKSPACE,
-                "Use a registered workspace name or binding address.",
-            )
-        };
-        let workspace = if let Some(workspace) = inventory
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.id.as_str() == reference)
-        {
-            workspace
-        } else if address_alias.is_some() {
-            return Err(workspace_missing());
-        } else {
-            let folded = reference.to_lowercase();
-            unique(
-                inventory
-                    .workspaces
-                    .iter()
-                    .filter(|workspace| workspace.name.to_lowercase() == folded),
-                workspace_missing(),
-                "Several workspaces have that name. Choose the workspace ID.",
-                |workspace| workspace.id.to_string(),
-            )?
-        };
-        let binding = if let Some(alias) = address_alias.as_ref().or(self.alias.as_ref()) {
-            workspace.binding_for_alias(alias).ok_or_else(|| {
-                FabricError::new(
-                    codes::UNKNOWN_ALIAS,
-                    "Choose one of this workspace's bindings.",
-                )
-                .with_reasons(
-                    workspace
-                        .bindings
-                        .iter()
-                        .map(|binding| binding_uri(&workspace.id, binding)),
-                )
-            })?
-        } else {
-            unique(
-                &workspace.bindings,
-                FabricError::new(
-                    codes::UNKNOWN_ALIAS,
-                    "The workspace has no registered binding.",
-                ),
-                "Choose the binding to move.",
-                |binding| binding_uri(&workspace.id, binding),
-            )?
-        };
-        let (source_node, source_resource) = inventory
-            .resource(&binding.resource_id)
-            .filter(|(node, resource)| {
-                node.id == binding.node_id
-                    && inventory
-                        .granted_capabilities_for_path(resource, "", now)
-                        .is_ok_and(|grants| grants.contains(&capability(WORKSPACE_READ)))
-            })
-            .ok_or_else(|| {
-                FabricError::new(
-                    codes::CAPABILITY_MISSING,
-                    "The source binding needs a read grant at its root.",
-                )
-            })?;
-        let source =
-            ReviewedRoot::from_resource(source_node, source_resource).ok_or_else(|| {
-                FabricError::new(
-                    codes::UNKNOWN_RESOURCE,
-                    "The source binding has no registered storage root.",
-                )
-            })?;
-
+        let (workspace, binding, source) = resolve_source(inventory, &self.workspace, self.alias.as_deref(), now)?;
         let node = self.destination_node(inventory)?;
+        self.resolve_destination(inventory, workspace, binding, &source, node, now)
+    }
+
+    fn resolve_destination(
+        &self,
+        inventory: &Inventory,
+        workspace: &DistributedWorkspace,
+        binding: &WorkspaceBinding,
+        source: &ReviewedRoot,
+        node: &Node,
+        now: f64,
+    ) -> Result<(ChangeIntent, WorkspaceMoveReview)> {
         if self.destination_directory.is_some() && self.destination_path.is_some() {
             return Err(FabricError::invalid(
                 "Choose a destination directory name, ID, or path.",
@@ -438,7 +367,7 @@ impl WorkspaceMoveSelection {
             selection: self.clone(),
             workspace_name: workspace.name.clone(),
             address: binding_uri(&workspace.id, binding),
-            source,
+            source: source.clone(),
             destination,
             destination_share,
         };
@@ -449,6 +378,150 @@ impl WorkspaceMoveSelection {
             ));
         }
         Ok((intent, review))
+    }
+}
+
+fn resolve_source<'a>(
+    inventory: &'a Inventory,
+    workspace: &str,
+    selected_alias: Option<&str>,
+    now: f64,
+) -> Result<(&'a DistributedWorkspace, &'a WorkspaceBinding, ReviewedRoot)> {
+    let source = workspace.trim();
+    let (reference, address_alias) = if source.starts_with(WORKSPACE_URI_PREFIX) {
+        let (id, alias, relative) = parse_workspace_uri(source)?;
+        if !relative.is_empty() || selected_alias.is_some_and(|value| value != alias) {
+            return Err(FabricError::invalid(
+                "Specify one workspace binding address at its root.",
+            ));
+        }
+        (id.to_string(), Some(alias))
+    } else {
+        (source.to_owned(), None)
+    };
+    let workspace_missing = || {
+        FabricError::new(
+            codes::UNKNOWN_WORKSPACE,
+            "Use a registered workspace name or binding address.",
+        )
+    };
+    let workspace = if let Some(workspace) = inventory
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id.as_str() == reference)
+    {
+        workspace
+    } else if address_alias.is_some() {
+        return Err(workspace_missing());
+    } else {
+        let folded = reference.to_lowercase();
+        unique(
+            inventory
+                .workspaces
+                .iter()
+                .filter(|workspace| workspace.name.to_lowercase() == folded),
+            workspace_missing(),
+            "Several workspaces have that name. Choose the workspace ID.",
+            |workspace| workspace.id.to_string(),
+        )?
+    };
+    let binding = if let Some(alias) = address_alias.as_deref().or(selected_alias) {
+        workspace.binding_for_alias(alias).ok_or_else(|| {
+            FabricError::new(
+                codes::UNKNOWN_ALIAS,
+                "Choose one of this workspace's bindings.",
+            )
+            .with_reasons(
+                workspace
+                    .bindings
+                    .iter()
+                    .map(|binding| binding_uri(&workspace.id, binding)),
+            )
+        })?
+    } else {
+        unique(
+            &workspace.bindings,
+            FabricError::new(
+                codes::UNKNOWN_ALIAS,
+                "The workspace has no registered binding.",
+            ),
+            "Choose the binding to move.",
+            |binding| binding_uri(&workspace.id, binding),
+        )?
+    };
+    let (source_node, source_resource) = inventory
+        .resource(&binding.resource_id)
+        .filter(|(node, resource)| {
+            node.id == binding.node_id
+                && inventory
+                    .granted_capabilities_for_path(resource, "", now)
+                    .is_ok_and(|grants| grants.contains(&capability(WORKSPACE_READ)))
+        })
+        .ok_or_else(|| {
+            FabricError::new(
+                codes::CAPABILITY_MISSING,
+                "The source binding needs a read grant at its root.",
+            )
+        })?;
+    let source =
+        ReviewedRoot::from_resource(source_node, source_resource).ok_or_else(|| {
+            FabricError::new(
+                codes::UNKNOWN_RESOURCE,
+                "The source binding has no registered storage root.",
+            )
+        })?;
+    Ok((workspace, binding, source))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMoveSearch {
+    workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_exec: bool,
+}
+
+pub struct WorkspaceMoveCandidates {
+    pub placements: Vec<(ChangeIntent, WorkspaceMoveReview)>,
+    pub unresolved: Vec<String>,
+}
+
+impl WorkspaceMoveSearch {
+    pub fn candidates(&self, inventory: &Inventory, now: f64) -> Result<WorkspaceMoveCandidates> {
+        let (workspace, binding, source) = resolve_source(inventory, &self.workspace, self.alias.as_deref(), now)?;
+        let address = binding_uri(&workspace.id, binding);
+        let mut placements = Vec::new();
+        let mut unresolved = Vec::new();
+        for node in &inventory.nodes {
+            if node.id == source.node || !(node.resources.iter().any(|resource| resource.workspace.is_some())
+                || inventory.manifest(&node.id).is_some_and(|manifest| !declared_workspace_roots(manifest, now).is_empty()))
+            {
+                continue;
+            }
+            let selection = WorkspaceMoveSelection {
+                workspace: address.clone(),
+                destination_node: node.id.to_string(),
+                destination_path: None,
+                destination_directory: None,
+                alias: None,
+                placement_digest: None,
+                workspace_exec: self.workspace_exec,
+            };
+            match selection.resolve_destination(inventory, workspace, binding, &source, node, now) {
+                Ok(candidate) => placements.push(candidate),
+                Err(error) => unresolved.push(format!("{}: {error}", node.id)),
+            }
+        }
+        placements.sort_unstable_by(|(_, left), (_, right)| {
+            let rank = |review: &WorkspaceMoveReview| (
+                review.destination_offer().is_some(),
+                review.destination.node != inventory.home.node_id,
+            );
+            rank(left).cmp(&rank(right)).then_with(|| left.destination.node.cmp(&right.destination.node))
+        });
+        Ok(WorkspaceMoveCandidates { placements, unresolved })
     }
 }
 
@@ -513,6 +586,15 @@ mod tests {
             placement_digest: None,
             workspace_exec: false,
         };
+        let search = WorkspaceMoveSearch {
+            workspace: selection.workspace.clone(), alias: None, workspace_exec: false,
+        };
+        let candidates = search.candidates(&inventory, 2.0).unwrap();
+        assert!(candidates.placements.is_empty());
+        assert_eq!(candidates.unresolved.len(), 1);
+        assert!(candidates.unresolved[0].contains("backup.reports"));
+        assert!(candidates.unresolved[0].contains("backup.other"));
+
         let error = selection.resolve(&inventory, 2.0).unwrap_err();
         assert_eq!(error.code, codes::INVALID);
         assert_eq!(error.reasons.len(), 2);

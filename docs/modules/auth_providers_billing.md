@@ -35,6 +35,12 @@ The personal administrator's Antigravity status route opens a temporary
 session through the Rust ACP adapter. A verified session supplies the model
 catalog to the response and refreshes the owner-scoped runtime cache.
 
+CatPaw Settings reads the saved connection and model count from the signed
+owner and tenant’s model-routing document. The read does not inspect installed
+bundles or start a provider. Local import and interactive login still lack a
+native owner, so the status reports local import and CLI onboarding as
+unavailable.
+
 ## Ownership
 
 | Concern | Owner |

@@ -145,7 +145,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         }).to_string(),
     )
     .unwrap();
-    for id in ["fixture", "home-only", "unshared"] {
+    for id in ["fixture", "home-only", "unshared", "multi-route"] {
         let offer = Command::new(&binary)
             .args(["config", "share-tcp", id, &endpoint, "--json"])
             .env("TOFU_DESKTOP_CONFIG", &provider_config)
@@ -168,6 +168,13 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         .env("TOFU_DESKTOP_CONFIG", &provider_config)
         .output().await.unwrap();
     assert!(competing_offer.status.success(), "{}", String::from_utf8_lossy(&competing_offer.stderr));
+
+    let (alternate_endpoint, alternate_server) = tcp_origin(b"other").await;
+    let alternate = Command::new(&binary)
+        .args(["config", "share-tcp", "multi-route", &alternate_endpoint, "--json"])
+        .env("TOFU_DESKTOP_CONFIG", &provider_config)
+        .output().await.unwrap();
+    assert!(alternate.status.success(), "{}", String::from_utf8_lossy(&alternate.stderr));
     let delegation = Command::new(&binary)
         .args(["config", "delegate-public-web", "fixture-provider", "--json"])
         .env("TOFU_DESKTOP_CONFIG", &provider_config)
@@ -424,6 +431,39 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(approval.refusal()["review_request"], *workspace_request);
     assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *pending_reviews);
     assert!(!consumer_root.join("unapproved-dependencies-ran").exists());
+
+
+    let multi_services = json!({"SERVICE_ADDR":"tofu://service/multi-route"});
+    let multi = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":multi_services
+    })).await.unwrap();
+    let review = &multi["execution"]["service_reviews"][0];
+    assert_eq!(review["reason"], "service_offer_choice_required");
+    assert_eq!(review["consumer"], "tcp-consumer");
+    assert!(review.get("review_request").is_none());
+    assert!(multi["execution"].get("run_command").is_none());
+    let choices = review["offer_choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert!(choices.iter().any(|offer| offer["endpoint"] == endpoint));
+    let chosen = choices.iter().find(|offer| offer["endpoint"] == alternate_endpoint).unwrap();
+    let choice = &chosen["review_request"];
+    assert_eq!(choice["operation"], "share_named_service");
+    assert_eq!(choice["paired_nodes"], true);
+    assert_eq!(choice["offer_digest"].as_str().unwrap().len(), 64);
+    let refused = workspace_command(&directory.0, &json!({
+        "workspace":"Consumer project", "services":multi_services
+    }), "touch ambiguous-command-ran").await;
+    let tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { service_reviews, .. } = refused
+        else { panic!("The paired command entered before the owner chose its destination."); };
+    assert_eq!(service_reviews[0].advice(), *review);
+    assert!(!consumer_root.join("ambiguous-command-ran").exists());
+    let select = json!({"operation":"approve_command_access", "changes":[
+        multi["execution"]["review_request"], choice,
+    ]});
+    let (status, _, selected) = send_raw(address, "POST", reviews, &owner, select.to_string().as_bytes()).await;
+    assert_eq!(status, 201, "{selected}");
+    let selected = &selected["data"]["preview"]["intent"]["changes"][1]["preview"]["intent"];
+    assert_eq!(selected["endpoint"], alternate_endpoint);
 
     let group = json!({"operation":"approve_command_access", "changes":[
         workspace_request, pending_reviews[1]["review_request"], pending_reviews[0]["review_request"],
@@ -736,6 +776,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     stop.send(()).unwrap();
     front.await.unwrap();
     server.abort();
+    alternate_server.abort();
     replacement_server.abort();
 }
 

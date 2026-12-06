@@ -4833,6 +4833,7 @@
   "tool.notStarted": "未启动",
   "tool.resourcesRequireApproval": "这些资源需要审批。",
   "tool.namedServiceConsumerApprovalRequired": "这个配对节点需要审批才能使用此服务。",
+  "tool.chooseNamedServiceEndpoint": "选择服务地址",
   "tool.namedServiceShareApprovalRequired": "共享此服务需要审批。",
   "tool.publicWebShareApprovalRequired": "共享此公开网页需要审批。",
   "tool.publicWebAudienceApprovalRequired": "配对网络需要审批才能使用此公开网页。",

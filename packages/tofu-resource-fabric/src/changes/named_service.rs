@@ -36,6 +36,22 @@ pub struct NamedServiceRequest {
     pub paired_nodes: bool,
 }
 
+/// An eligible canonical destination, independent of the provider serving it.
+pub struct NamedServiceOffer {
+    pub intent: ChangeIntent,
+    pub digest: String,
+}
+
+impl NamedServiceOffer {
+    pub fn endpoint(&self) -> &str {
+        match &self.intent {
+            ChangeIntent::ShareHttpService { endpoint, .. }
+            | ChangeIntent::ShareTcpService { endpoint, .. } => endpoint,
+            _ => unreachable!("named offers only resolve to exact service shares"),
+        }
+    }
+}
+
 impl NamedServiceRequest {
     pub fn resolve<'a>(
         &self,
@@ -51,6 +67,30 @@ impl NamedServiceRequest {
         now: f64,
         selectable: impl Fn(&NodeManifest, &crate::discovery::ExportedServiceDecl) -> bool,
     ) -> Result<ChangeIntent, String> {
+        let offers = self.selectable_offers(manifests, now, selectable)?;
+        match offers.len() {
+            0 if self.offer_digest.is_some() => {
+                Err("The service endpoint selected by placement is unavailable. Check placement again.".into())
+            }
+            0 => Err(format!(
+                "No current paired node advertises service {} at the requested scope.",
+                service_id(&self.service_id)?,
+            )),
+            1 => Ok(offers.into_iter().next().expect("one offer").intent),
+            _ => Err(format!(
+                "Service {} advertises several endpoints. Choose the exact endpoint for the review: {}",
+                service_id(&self.service_id)?,
+                offers.iter().map(NamedServiceOffer::endpoint).collect::<Vec<_>>().join(", "),
+            )),
+        }
+    }
+
+    pub fn selectable_offers<'a>(
+        &self,
+        manifests: impl IntoIterator<Item = &'a NodeManifest>,
+        now: f64,
+        selectable: impl Fn(&NodeManifest, &crate::discovery::ExportedServiceDecl) -> bool,
+    ) -> Result<Vec<NamedServiceOffer>, String> {
         let id = service_id(&self.service_id)?;
         if self.offer.as_ref().is_some_and(|offer| !matches!(offer.protocol.as_str(), "http" | "https" | "tcp")) {
             return Err("Choose an offered HTTP, HTTPS, or TCP protocol.".into());
@@ -93,36 +133,27 @@ impl NamedServiceRequest {
                 }
             }
         }
-        if destinations.len() > 1 {
-            return Err(format!(
-                "Service {id} advertises several endpoints. Choose the exact endpoint for the review: {}",
-                destinations.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        let Some((endpoint, offer)) = destinations.into_iter().next() else {
-            if self.offer_digest.is_some() {
-                return Err("The service endpoint selected by placement is unavailable. Check placement again.".into());
-            }
-            return Err(format!(
-                "No current paired node advertises service {id} at the requested scope."
-            ));
-        };
-        Ok(match offer {
-            ServiceOffer::Http(_) => ChangeIntent::ShareHttpService {
-                service_id: id,
-                endpoint,
-                paired_nodes: self.paired_nodes,
-            },
-            ServiceOffer::Tcp(_) => ChangeIntent::ShareTcpService {
-                service_id: id,
-                endpoint,
-                audience: if self.paired_nodes {
-                    Audience::HomeAndPairedNodes
-                } else {
-                    Audience::HomeCommands
+        Ok(destinations.into_iter().map(|(endpoint, offer)| {
+            let id = id.clone();
+            let digest = offer.digest();
+            let intent = match offer {
+                ServiceOffer::Http(_) => ChangeIntent::ShareHttpService {
+                    service_id: id,
+                    endpoint,
+                    paired_nodes: self.paired_nodes,
                 },
-            },
-        })
+                ServiceOffer::Tcp(_) => ChangeIntent::ShareTcpService {
+                    service_id: id,
+                    endpoint,
+                    audience: if self.paired_nodes {
+                        Audience::HomeAndPairedNodes
+                    } else {
+                        Audience::HomeCommands
+                    },
+                },
+            };
+            NamedServiceOffer { intent, digest }
+        }).collect())
     }
 }
 

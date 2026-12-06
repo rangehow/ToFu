@@ -1,7 +1,5 @@
-//! Pure-Rust tool schema normalization, MFJS wire projection, contracts
-//! validation, local Tool Search gateway, result envelopes, surfaces, UI
-//! metadata, todo snapshots, PTC contracts, and CLI daemon engine for Tofu
-//! (Phase 5, zero `libpython` / CPython linkage).
+//! First-party tool engine: schema normalization, wire projection, contract
+//! validation, Tool Search gateway, result envelopes/surfaces and UI metadata.
 
 pub mod background_guidance;
 pub mod code_api;

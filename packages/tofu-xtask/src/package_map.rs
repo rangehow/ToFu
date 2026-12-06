@@ -24,6 +24,7 @@ struct Manifest {
     name: String,
     description: String,
     binaries: Vec<String>,
+    modules: Vec<String>,
     standalone: bool,
 }
 
@@ -64,7 +65,8 @@ fn render(root: &Path) -> Result<String, String> {
     text.push_str("First-party crates only. Vendored dependencies are omitted. `Workspace` is\n");
     text.push_str("`root` for a member of the root Cargo workspace and `standalone` for a crate\n");
     text.push_str("with its own `[workspace]` and lockfile.\n\n");
-    text.push_str("See [README.md](README.md) for the task-oriented owner map and [ARCHITECTURE.md](ARCHITECTURE.md) for process boundaries.\n\n");
+    text.push_str("See [README.md](README.md) for the task-oriented owner map and [ARCHITECTURE.md](ARCHITECTURE.md) for process boundaries.\n");
+    text.push_str("See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-tail extraction policy.\n\n");
     text.push_str("| Crate | Path | Role | Binaries | Workspace | Owner guide | Verify |\n");
     text.push_str("|---|---|---|---|---|---|---|\n");
     for manifest in &manifests {
@@ -88,6 +90,25 @@ fn render(root: &Path) -> Result<String, String> {
         "\n{} crates. `Role` is the manifest description; `Owner guide` prefers\n`AGENTS.md` over `README.md`.\n",
         manifests.len()
     ));
+    let with_guide = manifests
+        .iter()
+        .filter(|manifest| guide(root, &manifest.path) != "—")
+        .count();
+    text.push_str(&format!(
+        "{} crates name an owner guide; {} do not yet.\n\n",
+        with_guide,
+        manifests.len() - with_guide
+    ));
+    text.push_str("## Key modules\n\n");
+    text.push_str("Up to the first eight `pub mod` declarations from the crate's `lib.rs`.\n\n");
+    text.push_str("| Crate | Modules |\n|---|---|\n");
+    for manifest in &manifests {
+        text.push_str(&format!(
+            "| `{}` | {} |\n",
+            manifest.name,
+            modules(&manifest.modules)
+        ));
+    }
     Ok(text)
 }
 
@@ -169,7 +190,36 @@ fn parse_manifest(path: &Path, relative: &Path) -> Result<Option<Manifest>, Stri
     if manifest.name.is_empty() {
         return Err(format!("{}: no [package] name", path.display()));
     }
+    manifest.modules = crate_modules(path)?;
     Ok(Some(manifest))
+}
+
+fn crate_modules(manifest: &Path) -> Result<Vec<String>, String> {
+    let directory = manifest.parent().unwrap_or_else(|| Path::new("."));
+    let candidates = [directory.join("src/lib.rs"), directory.join("lib.rs")];
+    let Some(source) = candidates.iter().find(|candidate| candidate.is_file()) else {
+        return Ok(Vec::new());
+    };
+    let text =
+        fs::read_to_string(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let mut modules = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("pub mod ") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        if !name.is_empty() && !modules.contains(&name) {
+            modules.push(name);
+        }
+        if modules.len() == 8 {
+            break;
+        }
+    }
+    Ok(modules)
 }
 
 fn string_field(line: &str, field: &str) -> Option<String> {
@@ -193,6 +243,17 @@ fn binaries(binaries: &[String]) -> String {
         return "—".to_string();
     }
     binaries
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn modules(modules: &[String]) -> String {
+    if modules.is_empty() {
+        return "—".to_string();
+    }
+    modules
         .iter()
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
@@ -289,5 +350,29 @@ mod tests {
             guide(root.path(), "packages/tofu-three"),
             "[AGENTS.md](../packages/tofu-three/AGENTS.md)"
         );
+    }
+
+    #[test]
+    fn crate_modules_lists_public_modules_in_order() {
+        let root = tempfile::tempdir().expect("temp root");
+        write_manifest(
+            root.path(),
+            "packages/tofu-four/Cargo.toml",
+            "[package]\nname = \"tofu-four\"\n",
+        );
+        fs::create_dir_all(root.path().join("packages/tofu-four/src")).expect("create src");
+        fs::write(
+            root.path().join("packages/tofu-four/src/lib.rs"),
+            "pub mod alpha;\npub mod beta;\nmod private;\npub mod gamma;\n",
+        )
+        .expect("write lib");
+        let manifest = parse_manifest(
+            &root.path().join("packages/tofu-four/Cargo.toml"),
+            Path::new("packages/tofu-four/Cargo.toml"),
+        )
+        .expect("parse manifest")
+        .expect("first-party manifest");
+        assert_eq!(manifest.modules, ["alpha", "beta", "gamma"]);
+        assert_eq!(modules(&manifest.modules), "`alpha`, `beta`, `gamma`");
     }
 }

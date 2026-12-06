@@ -103,10 +103,10 @@ async function _refreshOptimizerPanel() {
       return;
     }
     const data = await Api.optimizer.proposals(60);
-    if (!data || !data.ok) return;
+    if (!Array.isArray(data?.proposals)) return;
     _optimizerLastRefresh = Date.now();
 
-    const proposals = data.proposals || [];
+    const proposals = data.proposals;
 
     // Filter to "today" (server-local TZ matches client TZ closely enough for a badge count)
     const todayStart = new Date();
@@ -138,7 +138,7 @@ async function _refreshOptimizerPanel() {
 
     if (proposals.length === 0) {
       content.innerHTML = '<div class="optimizer-panel-empty">' + t('optimizer.empty') + '</div>' +
-        '<div style="margin-top:10px;text-align:center"><button class="opt-run-btn" data-tofu-action="_optimizerRunNow()">' + t('optimizer.runNow') + '</button></div>';
+        '<div class="opt-toolbar"><button class="opt-run-btn" data-tofu-action="_optimizerRunNow(this)">' + t('optimizer.runNow') + '</button></div>' + _optimizerEvidenceControl();
       return;
     }
 
@@ -153,7 +153,7 @@ async function _refreshOptimizerPanel() {
     // Header: last run time + manual-run button
     html += `<div class="opt-toolbar">
       <span class="opt-toolbar-info">${t('optimizer.lastRefresh')}${new Date(_optimizerLastRefresh).toLocaleTimeString()}</span>
-      <button class="opt-run-btn" data-tofu-action="_optimizerRunNow()" title="${t('optimizer.runNowTitle')}">${t('optimizer.runNow')}</button>
+      <button class="opt-run-btn" data-tofu-action="_optimizerRunNow(this)" title="${t('optimizer.runNowTitle')}">${t('optimizer.runNow')}</button>
     </div>`;
 
     for (const sec of sections) {
@@ -177,9 +177,41 @@ async function _refreshOptimizerPanel() {
       html += '</div>';
     }
 
-    content.innerHTML = html;
+    content.innerHTML = html + _optimizerEvidenceControl();
   } catch (e) {
     console.warn("[Optimizer] Panel refresh failed:", e);
+  }
+}
+
+function _optimizerEvidenceControl() {
+  return `<section>
+    <button class="opt-run-btn" type="button" data-tofu-action="_optimizerReadEvidence(this)">${t('optimizer.evidenceButton')}</button>
+    <p class="opt-toolbar-info" role="status" hidden></p>
+  </section>`;
+}
+
+async function _optimizerReadEvidence(button) {
+  const status = button.parentElement?.querySelector('[role="status"]');
+  if (!status || button.disabled) return;
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = t('compactionViewer.loading');
+  try {
+    const data = await Api.optimizer.evidence();
+    if (!data?.source_coverage || !Array.isArray(data.failing_scheduled_tasks)
+        || !Array.isArray(data.idle_proactive_tasks) || !Array.isArray(data.prior_actions)) {
+      throw new Error(t('context.loadFailed'));
+    }
+    status.textContent = t('optimizer.evidenceSummary', {
+      failing: data.failing_scheduled_tasks.length,
+      idle: data.idle_proactive_tasks.length,
+      date: data.source_coverage.latest_cost_date || '—',
+      actions: data.prior_actions.length,
+    });
+  } catch (error) {
+    status.textContent = error instanceof Error ? error.message : t('context.loadFailed');
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -193,7 +225,9 @@ function _optToggleHistory() {
 }
 
 function _renderOptimizerRow(p) {
-  const sev = p.severity || "low";
+  const sev = ["low", "med", "high"].includes(p.severity) ? p.severity : "low";
+  const status = ["applied", "pending_review", "rejected", "expired", "reverted"].includes(p.status) ? p.status : "unknown";
+  const id = escapeHtml(p.id || "");
   const conf = typeof p.confidence === "number" ? Math.round(p.confidence * 100) : 50;
   const rationale = (p.rationale || "").slice(0, 260);
   const reasonText = _optStatusReasonText((p.status_reason || "").slice(0, 200));
@@ -202,14 +236,14 @@ function _renderOptimizerRow(p) {
   let actions = "";
   if (p.status === "pending_review") {
     actions = `
-      <button class="opt-btn opt-btn-approve" data-tofu-action="_optApprove('${p.id}')" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
-      <button class="opt-btn opt-btn-reject" data-tofu-action="_optReject('${p.id}')" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
+      <button class="opt-btn opt-btn-approve" data-proposal-id="${id}" data-tofu-action="_optApprove(this.dataset.proposalId)" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
+      <button class="opt-btn opt-btn-reject" data-proposal-id="${id}" data-tofu-action="_optReject(this.dataset.proposalId)" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
     `;
   } else if (p.status === "applied") {
-    actions = `<button class="opt-btn opt-btn-revert" data-tofu-action="_optRevert('${p.id}')" title="${t('optimizer.revertTitle')}">${t('optimizer.revert')}</button>`;
+    actions = `<button class="opt-btn opt-btn-revert" data-proposal-id="${id}" data-tofu-action="_optRevert(this.dataset.proposalId)" title="${t('optimizer.revertTitle')}">${t('optimizer.revert')}</button>`;
   }
 
-  return `<div class="opt-row opt-status-${p.status || 'unknown'}">
+  return `<div class="opt-row opt-status-${status}">
     <div class="opt-row-head">
       <span class="opt-status-icon">${_optStatusIcon(p.status)}</span>
       <span class="opt-action-summary">${_optRenderAction(p)}</span>
@@ -228,7 +262,7 @@ function _renderOptimizerRow(p) {
 async function _optApprove(id) {
   try {
     const data = await Api.optimizer.approve(id);
-    if (data && data.ok) {
+    if (data?.status === "applied") {
       debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} approved & applied`, "success");
     } else {
       debugLog(`🧭 Approve failed: ${(data && data.error) || "unknown"}`, "error");
@@ -241,9 +275,10 @@ async function _optApprove(id) {
 
 async function _optReject(id) {
   const reason = await showPrompt(t('optimizer.rejectPrompt'), { defaultValue: "" });
+  if (reason == null) return;
   try {
     const data = await Api.optimizer.reject(id, reason || "");
-    if (data && data.ok) debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} rejected`, "info");
+    if (data?.status === "rejected") debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} rejected`, "info");
     else debugLog(`🧭 Reject failed: ${(data && data.error) || "unknown"}`, "error");
   } catch (e) {
     debugLog(`🧭 Reject error: ${e.message}`, "error");
@@ -255,7 +290,7 @@ async function _optRevert(id) {
   if (!await showConfirm(t('optimizer.revertConfirm'), { danger: true })) return;
   try {
     const data = await Api.optimizer.revert(id);
-    if (data && data.ok) debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
+    if (data?.status === "reverted") debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
     else debugLog(`🧭 Revert failed: ${(data && data.error) || "unknown"}`, "error");
   } catch (e) {
     debugLog(`🧭 Revert error: ${e.message}`, "error");
@@ -263,13 +298,12 @@ async function _optRevert(id) {
   _refreshOptimizerPanel();
 }
 
-async function _optimizerRunNow() {
-  const btn = event && event.target;
+async function _optimizerRunNow(btn) {
   if (btn) { btn.disabled = true; btn.textContent = t('optimizer.running'); }
   try {
     const data = await Api.optimizer.runNow({ dry_run: false, window_hours: 24 });
-    if (data && data.ok) {
-      const s = data.summary || {};
+    if (data?.summary) {
+      const s = data.summary;
       debugLog(
         `🧭 Optimizer: produced=${(s.proposals || []).length} applied=${(s.applied || []).length} pending=${(s.pending_review || []).length} reverts=${(s.reverts || []).length}`,
         "success"

@@ -150,6 +150,9 @@ impl ApiStoragePort for Wave5MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
+            "conversation.turn_usage" if payload["conv_id"] == "fixture-account-usage" => {
+                Ok(json!({"turns":[{"apiRounds":[{"providerId":"oauth_codex"}]}]}))
+            }
             "conversation.turn_usage" => Ok(json!({"turns": []})),
             "conversation.list" => {
                 let guard = self.conversations.lock().unwrap();
@@ -1431,6 +1434,11 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
             .unwrap()
     };
     assert_eq!(cached_models(&directory.json()), 0);
+    let inventory_path = "/api/v4/oauth/accounts?provider=codex";
+    let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
+    assert_eq!(inventory.status, 200, "{}", inventory.text());
+    assert_eq!(inventory.json()["data"]["accounts"], json!([]));
+    assert_eq!(inventory.json()["data"]["usage"]["source"], "local_record");
 
     record["expire"] = json!(now - 1);
     std::fs::write(&token_file, record.to_string()).unwrap();
@@ -1462,6 +1470,7 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
         "account_id": "oa_fixture",
         "is_default": true,
         "expires_at": now + 1800,
+        "secret_reference": "fixture-private-reference",
     });
     let cli_account = json!({
         "provider": "antigravity",
@@ -1481,6 +1490,26 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     assert_eq!(directory["data"]["revision"], 9);
     assert_eq!(codex_subscription(&directory), (true, 1, 1));
     assert_eq!(cached_models(&directory), 1);
+    let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
+    assert_eq!(inventory.status, 200, "{}", inventory.text());
+    let data = &inventory.json()["data"];
+    assert_eq!(data["revision"], 9);
+    assert_eq!(data["default_account_id"], "oa_fixture");
+    assert_eq!(data["accounts"][0]["status"], "authorized");
+    assert_eq!(data["usage"]["accounts"]["oa_fixture"]["requests"], 0);
+    assert!(!inventory.text().contains("fixture-private-reference"));
+    store.conversations.lock().unwrap().insert(
+        (1, "fixture-account-usage".to_owned()),
+        json!({"id": "fixture-account-usage", "updated_at": now}),
+    );
+    let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
+    assert_eq!(inventory.status, 200, "{}", inventory.text());
+    assert_eq!(inventory.json()["data"]["accounts"][0]["account_id"], "oa_fixture");
+    assert_eq!(inventory.json()["data"]["usage"]["status"], "unavailable");
+    store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]
+        ["subscription_accounts"][0]["expires_at"] = json!(now - 1);
+    let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await.json();
+    assert_eq!(expired_inventory["data"]["accounts"][0]["status"], "needs_reauth");
     let foreign_directory = send(
         server.addr,
         "GET",
@@ -1491,6 +1520,15 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     .json();
     assert_eq!(codex_subscription(&foreign_directory), (false, 0, 0));
     assert_eq!(cached_models(&foreign_directory), 0);
+    let foreign_inventory = send(
+        server.addr,
+        "GET",
+        inventory_path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await
+    .json();
+    assert_eq!(foreign_inventory["data"]["accounts"], json!([]));
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

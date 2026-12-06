@@ -267,6 +267,13 @@ selection or singleton candidate in all three cases. Discovery reads no MCP
 credentials and starts no remote calls for local results.
 The SQL Sidecar resolves existing paper identities only for the configured
 owner and its supported tenant scope. Discovery never creates an identity.
+Native Overleaf discovery can recover the conversation's existing selection
+when its registered document and all three retained capability fingerprints
+match the cached MCP catalog of the same owner and tenant. The catalog read
+does not start or relist a server. If a role or its schemas change, the saved
+selection is reported stale and the grant remains stored. The browser can
+open a recovered document through its owned identity. Creating or switching
+Overleaf selections and running Overleaf builds remain separate capabilities.
 
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,

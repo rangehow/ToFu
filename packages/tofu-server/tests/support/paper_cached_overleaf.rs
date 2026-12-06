@@ -13,6 +13,7 @@ const DISCOVER: &str = "/api/v4/paper/documents/discover";
 const OPEN: &str = "/api/v4/paper/documents/open";
 const PROJECT: &str = "91b2d3207f1f24d2bd0af343";
 const BEARER: &str = "tofu_live_paper_cached_overleaf_fixture";
+const FOREIGN_TENANT_BEARER: &str = "tofu_live_paper_cached_overleaf_wrong_tenant";
 
 #[test]
 #[ignore = "requires native tofu-mcp-host in TOFU_MCP_CERTIFICATION_BIN and Node fixture"]
@@ -90,15 +91,20 @@ fn verify(sqlite: bool) {
                 .unwrap()
         }
     };
-    seed(
-        "credential.create",
-        json!({
-            "credential_id":"paper-overleaf","owner_user_id":1,"name":"paper-overleaf",
-            "prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest(BEARER)),
-            "scopes":["tasks","usage"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
-        }),
-        "paper-overleaf",
-    );
+    for (key, token, tenant) in [
+        ("paper-overleaf", BEARER, if sqlite { "" } else { "1" }),
+        ("paper-overleaf-foreign", FOREIGN_TENANT_BEARER, "2"),
+    ] {
+        seed(
+            "credential.create",
+            json!({
+                "credential_id":key,"owner_user_id":1,"name":key,"tenant_id":tenant,
+                "prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest(token)),
+                "scopes":["tasks","usage"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+            }),
+            key,
+        );
+    }
     let source = json!({
         "source":"overleaf","mcp_server":"paper","project_id":PROJECT,
         "main_file":"sections/main.tex","label":"paper / 91b2d320 / sections/main.tex",
@@ -118,6 +124,8 @@ fn verify(sqlite: bool) {
     stale_grant["capabilities"]["build"]["contract_hash"] = json!("0".repeat(64));
     let mut selected = source.clone();
     selected["document_id"] = json!(document_id);
+    let mut unresolved = selected.clone();
+    unresolved["project_id"] = other_grant["project_id"].clone();
     for (conv, settings) in [
         (
             "overleaf-current",
@@ -140,6 +148,10 @@ fn verify(sqlite: bool) {
         (
             "overleaf-no-choice",
             json!({"paperOverleafSources":[grant]}),
+        ),
+        (
+            "overleaf-unresolved",
+            json!({"paperDocument":unresolved,"paperOverleafSources":[other_grant]}),
         ),
     ] {
         client
@@ -169,7 +181,8 @@ fn verify(sqlite: bool) {
     )
     .unwrap();
     let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
-    handler.bind_storage_client(Arc::new(client));
+    let client = Arc::new(client);
+    handler.bind_storage_client(Arc::clone(&client));
     let mcp = PathBuf::from(std::env::var_os("TOFU_MCP_CERTIFICATION_BIN").unwrap())
         .canonicalize()
         .unwrap();
@@ -235,11 +248,63 @@ fn verify(sqlite: bool) {
     );
     assert_eq!(opened["document"]["source"], selected);
     assert_eq!(opened["document"]["can_compile"], false);
-    for conv in ["overleaf-stale", "overleaf-disabled", "overleaf-no-choice"] {
+    let foreign_discovery = request_with_body(
+        server.address,
+        "POST",
+        DISCOVER,
+        Some(FOREIGN_TENANT_BEARER),
+        &json!({"conv_id":"overleaf-current"}).to_string(),
+    );
+    assert!(json_response(&foreign_discovery, 200)["data"]["selected"].is_null());
+    let foreign_open = request_with_body(
+        server.address,
+        "POST",
+        OPEN,
+        Some(FOREIGN_TENANT_BEARER),
+        &json!({"conv_id":"overleaf-current","document_id":document_id}).to_string(),
+    );
+    assert!(!foreign_open.contains(document_id), "{foreign_open}");
+    let forged_open = request_with_body(
+        server.address,
+        "POST",
+        OPEN,
+        Some(BEARER),
+        &json!({"conv_id":"overleaf-no-choice","document_id":document_id}).to_string(),
+    );
+    assert_eq!(
+        json_response(&forged_open, 404)["code"],
+        "document_not_found"
+    );
+    if sqlite {
+        for wrong_scope in [json!({"user_id":2}), json!({"user_id":1,"tenant_id":"2"})] {
+            let mut wrong_scope = wrong_scope.as_object().unwrap().clone();
+            wrong_scope.insert("document_id".into(), json!(document_id));
+            let denied = client
+                .query("paper.document.get", Some(&wrong_scope), None, None)
+                .unwrap_err();
+            assert_eq!(denied.code, "database_forbidden");
+        }
+    }
+    for conv in [
+        "overleaf-stale",
+        "overleaf-disabled",
+        "overleaf-no-choice",
+        "overleaf-unresolved",
+    ] {
         let result = discover(conv);
         assert!(result["selected"].is_null(), "{result}");
         assert_eq!(result["documents"], json!([]));
         assert_eq!(result["overleaf_servers"], json!([]));
+        if conv != "overleaf-no-choice" {
+            assert!(
+                result["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["code"] == "selection_stale"),
+                "{result}"
+            );
+        }
     }
     assert_eq!(
         std::fs::read(&wire).unwrap(),

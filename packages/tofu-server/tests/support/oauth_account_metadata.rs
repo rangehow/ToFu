@@ -70,7 +70,7 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         seed("model_routing.commit", routing, "oauth-metadata-fixture")["revision"],
         1
     );
-    let server = start_server_at_connection(root, connection, |_, command| {
+    let server = start_server_at_connection(root.clone(), connection.clone(), |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
     let read = |path| json_response(&get(server.address, path), 200)["data"].clone();
@@ -106,4 +106,33 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         claude["default_account_id"],
         "oa_33333333333333333333333333333333"
     );
+    json_response(
+        &command(
+            json!({"action":"default", "provider":"codex", "account_id":FIRST,
+        "expected_revision":2}),
+        ),
+        409,
+    );
+    json_response(
+        &command(
+            json!({"action":"default", "provider":"claude", "account_id":SECOND,
+        "expected_revision":3}),
+        ),
+        404,
+    );
+    json_response(
+        &command(
+            json!({"action":"rename", "provider":"codex", "account_id":SECOND,
+        "expected_revision":3, "alias":null}),
+        ),
+        400,
+    );
+    assert_eq!(read(ACCOUNTS), final_inventory);
+    drop(server);
+
+    let cold = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let restored = json_response(&get(cold.address, ACCOUNTS), 200)["data"].clone();
+    assert_eq!(restored, final_inventory);
 }

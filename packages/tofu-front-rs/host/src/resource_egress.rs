@@ -246,15 +246,18 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 }
             };
             let reply = match result {
-                Ok(WorkspaceDispatch::Local(command)) => {
-                    let sent = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
-                    if sent.is_ok() {
-                        if let Some(address) = command.workspace_address() {
-                            let _ = stream.write_all(address.as_bytes()).await;
+                Ok(WorkspaceDispatch::Local(command)) => match command.reply_payload() {
+                    Ok(payload) => {
+                        let sent = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                        if sent.is_ok() {
+                            let _ = stream.write_all(&payload).await;
                         }
+                        return;
                     }
-                    return;
-                }
+                    Err(error) => WorkspaceExecReply::Refused {
+                        detail: error.to_string(), approval: None, service_reviews: Vec::new(),
+                    },
+                },
                 Ok(WorkspaceDispatch::Remote(reply)) => reply,
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
                     WorkspaceExecReply::Unknown { detail: error.to_string() },

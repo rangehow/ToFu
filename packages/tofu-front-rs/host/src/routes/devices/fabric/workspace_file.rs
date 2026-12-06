@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeSet, io, os::fd::{AsRawFd, OwnedFd}, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
+    command_services::CommandServices,
     joint_placement::check_runtime_requirements,
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
     network::relay_socket::{HomeWorkspaceCommand, WorkspaceDispatch},
@@ -64,6 +65,7 @@ enum PreparedWorkspaceCommand {
         root: String,
         link: desktop_workspace::Link,
         http: BTreeSet<tofu_resource_fabric::ServiceId>,
+        inherited_services: Option<CommandServices>,
     },
 }
 
@@ -305,6 +307,12 @@ impl NativeRoutes {
         let (target, approval) = self.workspace_command_target(
             owner, inventory, &leased.uri, now, request.home_only,
         ).await?;
+        let workspace = inventory.workspace(&leased.workspace).ok_or_else(workspace_inventory_unavailable)?;
+        let inherited = request.inherit.select(&workspace.requirements);
+        let runtimes = if inherited.runtimes.is_empty() { &request.runtimes } else { &inherited.runtimes };
+        let inherited_services = (!inherited.services.is_empty())
+            .then(|| inherited.command_services()).transpose().map_err(io::Error::other)?;
+        let services = inherited_services.as_ref().unwrap_or(&request.services);
         let directory = match &target {
             WorkspaceCommandTarget::Local(path) => {
                 Some(self.open_home_workspace(inventory, path).await?)
@@ -315,11 +323,11 @@ impl NativeRoutes {
             (WorkspaceCommandTarget::Local(_), Some(directory)) if flexible => {
                 let directory_path = format!("/proc/self/fd/{}", directory.as_raw_fd());
                 tofu_resource_fabric::toolchain_discovery::check_home(
-                    &request.runtimes, Path::new(&directory_path), request.home_runtime_path.as_deref(),
+                    runtimes, Path::new(&directory_path), request.home_runtime_path.as_deref(),
                 ).map_err(io::Error::other)?;
             }
             (WorkspaceCommandTarget::Paired { path, .. }, _) => {
-                check_runtime_requirements(inventory, &path.node_id, &request.runtimes, now)
+                check_runtime_requirements(inventory, &path.node_id, runtimes, now)
                     .map_err(io::Error::other)?;
             }
             _ => {}
@@ -329,8 +337,8 @@ impl NativeRoutes {
             BTreeSet::new()
         } else {
             let network = self.workspace_command_network(
-                owner, inventory, config, &target, &request.services,
-                flexible || check_tcp || approval.is_some(),
+                owner, inventory, config, &target, services,
+                flexible || check_tcp || approval.is_some() || inherited_services.is_some(),
                 None,
             ).await?;
             if approval.is_some() || !network.reviews.is_empty() {
@@ -341,13 +349,14 @@ impl NativeRoutes {
         let accepted = match target {
             WorkspaceCommandTarget::Local(_) => {
                 let directory = directory.expect("a Home command already has an open directory");
-                let command = HomeWorkspaceCommand::new(directory, leased.lease);
+                let command = HomeWorkspaceCommand::new(directory, leased.lease)
+                    .with_inherited_requirements(inherited);
                 PreparedWorkspaceCommand::Local(if flexible { command.with_workspace_address(leased.uri) } else { command })
             }
             WorkspaceCommandTarget::Paired { path, link } => {
                 let root = inventory.resource(&path.resource_id).and_then(|(_, resource)| resource.workspace_root())
                     .ok_or_else(workspace_inventory_unavailable)?.root.path.clone();
-                PreparedWorkspaceCommand::Paired { workspace: leased, path, root, link, http }
+                PreparedWorkspaceCommand::Paired { workspace: leased, path, root, link, http, inherited_services }
             }
         };
         Ok(CommandAdmission::Accepted(accepted))
@@ -360,13 +369,17 @@ impl NativeRoutes {
         if *stop.borrow() {
             return Ok(unentered_workspace_stop());
         }
-        let (workspace, path, root, link, http) = match prepared {
+        let (workspace, path, root, link, http, inherited_services) = match prepared {
             PreparedWorkspaceCommand::Local(command) => return Ok(WorkspaceDispatch::Local(command)),
-            PreparedWorkspaceCommand::Paired { workspace, path, root, link, http } => (workspace, path, root, link, http),
+            PreparedWorkspaceCommand::Paired { workspace, path, root, link, http, inherited_services } =>
+                (workspace, path, root, link, http, inherited_services),
         };
         let LeasedCommandWorkspace { workspace, alias, lease, uri } = workspace;
         let selected = flexible.then(|| uri.clone());
         request.uri = uri;
+        if let Some(services) = inherited_services {
+            request.services = services;
+        }
         request.services.resolve_http(&http)?;
         let node = path.node_id.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };

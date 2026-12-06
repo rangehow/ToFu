@@ -155,6 +155,17 @@ fn tofudb_managed_single_file_redo_recovers_pre_upgrade_pending_request() {
 }
 
 #[test]
+fn sqlite_managed_single_file_edit_undoes_an_acknowledged_replacement() {
+    verify(true, Confirmation::EditUndo);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_edit_undoes_an_acknowledged_replacement() {
+    verify(false, Confirmation::EditUndo);
+}
+
+#[test]
 fn sqlite_managed_file_effect_reports_committed_evidence() {
     verify(true, Confirmation::InspectCommitted);
 }
@@ -206,6 +217,7 @@ enum Confirmation {
     Undo,
     UndoRestart,
     UndoUpgrade,
+    EditUndo,
     Redo,
     RedoRestart,
     RedoUpgrade,
@@ -220,6 +232,7 @@ enum Confirmation {
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
+    let edit = confirmation == Confirmation::EditUndo;
     let legacy = matches!(
         confirmation,
         Confirmation::UndoUpgrade | Confirmation::RedoUpgrade
@@ -332,13 +345,26 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         let mut wire = BufReader::new(wire);
         let _request = read_request(&mut wire);
         started.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
-        let args = json!({
-            "path":"synthetic-notes.txt","overwrite":!creates || create_conflict,"content":"updated fixture line\n"
-        });
+        let (tool, args) = if edit {
+            (
+                "edit_file",
+                json!({
+                    "path":"synthetic-notes.txt",
+                    "edits":[{"anchor":"original fixture line","content":"updated fixture line"}],
+                }),
+            )
+        } else {
+            (
+                "write_file",
+                json!({
+                    "path":"synthetic-notes.txt","overwrite":!creates || create_conflict,"content":"updated fixture line\n"
+                }),
+            )
+        };
         send(
             &mut wire,
             json!({"tool_calls":[{"index":0,"id":"synthetic-file-edit","type":"function",
-                "function":{"name":"write_file","arguments":args.to_string()}}]}),
+                "function":{"name":tool,"arguments":args.to_string()}}]}),
             "tool_calls",
         );
         if cancel_before_ack {
@@ -806,6 +832,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         Confirmation::Undo
             | Confirmation::UndoRestart
             | Confirmation::UndoUpgrade
+            | Confirmation::EditUndo
             | Confirmation::Redo
             | Confirmation::RedoRestart
             | Confirmation::RedoUpgrade

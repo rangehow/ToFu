@@ -1,4 +1,5 @@
-//! Pure-Rust domain library for top-level `lib/*.py` modules (Phase 5 Wave 12F).
+//! First-party domain modules for turn projection/timeline, cost/telemetry,
+//! network auth, Git integration, vault/API utilities and approvals.
 
 #![forbid(unsafe_code)]
 

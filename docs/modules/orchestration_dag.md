@@ -1,5 +1,10 @@
 # Orchestration and DAG runtime
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This map describes the orchestration system that runs now. The domain owns
 Studio authoring, stored definitions, graph execution, durable runs, replay,
 human gates, and state-changing run operations. Historical migrations and

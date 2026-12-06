@@ -7494,6 +7494,7 @@
   "devicesPage.resources.moveIncludeExecution": "移行先の実行権限も審査する",
   "devicesPage.resources.moveReady": "移行先の確認が完了しました",
   "devicesPage.resources.moveUnavailable": "移行の条件を満たしていません",
+  "devicesPage.resources.movePlacementChanged": "移行元または移行先が変わりました。新しい配置を確認してください。",
   "devicesPage.resources.chatAboutAddress": "共有ネットワークリソース {address} の利用を手伝ってください。",
   "trading.portfolio": "保有銘柄",
   "trading.availableCash": "利用可能な現金",

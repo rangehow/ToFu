@@ -1,5 +1,10 @@
 # Resource Fabric 2.0: unified cluster resource & network topology
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 The Rust front host now serves the resource catalog from the Resource Fabric
 crate and the selected storage authority. The Resources workspace uses that
 snapshot for search, resource detail, connections, and topology. From ordinary
@@ -940,10 +945,14 @@ storage placement, execution permission, toolchains and network access.
 Inactive requests are canceled when the dialog closes or the selection
 changes. The owner may explicitly include target execution permission.
 Network prerequisites open the existing access review, which can group
-several approvals. Check placement again after the approvals to get the
-current move request. The move button hands the exact checked binding
-and destination to the usual confirmation. Its selector and the
-network review details require admin access.
+several approvals. An applied receipt returns to the move check and reads
+current placement for the same binding, destination node, and execution
+choice. A changed source node or directory path requires a new check
+before opening the move review. The move button hands the exact checked
+binding and destination to the usual confirmation. Its selector and the
+network review details require admin access. The continuation belongs to
+the open Devices approval. Leaving it before settlement discards the
+continuation even when the underlying grant later succeeds.
 
 The workspace catalog projects a saved profile only when it contains
 requirements. In the paired fixture the profile adds 91 compact JSON
@@ -953,6 +962,8 @@ durable records, issue no target probes, and move no files.
 **Alternatives considered.** Sending the user to chat for every check
 would spend a model turn on an exact lookup. Computing readiness from
 catalog status alone would miss current grants and destination evidence.
+Repeating automatic destination search after approval could switch the
+consumer away from the node the owner approved.
 
 **Problem.** A resource card can show a connected provider while its route
 is unavailable to the workspace that needs it. Users opened a chat Turn
@@ -968,7 +979,9 @@ selection and passes its pinned offer to the same review. Changing the
 source clears the previous selection. Switching bindings or closing the
 dialog cancels its previous read. The
 endpoint uses the capabilities scope and returns review selectors only to
-administrators. It starts no model Turn, target probe, or transfer.
+administrators. It starts no model Turn, target probe, or transfer. When
+an access review opened from the check is applied, the dialog reads the
+same network address from the same Home or workspace source again.
 
 **Alternatives considered.** Displaying online providers as usable would
 conflate connection status with reachability and the consumer's grants.

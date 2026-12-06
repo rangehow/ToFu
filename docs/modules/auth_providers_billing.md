@@ -1,5 +1,10 @@
 # Authentication, providers, and billing
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 ## Tofu-DB wallet and ledger authority
 
 The seven wallet/ledger operations compile through Tofu-DB Transaction IR. Native continuation settles only fresh apiRounds.taskId credits while inherited quotes still cover cumulative tokens; verify native cost/settlement and v4 billed resume tests, with authority/evidence in [DEVELOPER_RUNTIME.md](../DEVELOPER_RUNTIME.md). Billing subjects remain explicit opaque IDs inside a narrowly enumerated tenant-global scope. Every applied amount atomically publishes the immutable ledger entry, exact global ID and nonempty reference claims, wallet balance, constant-time user sum/count, descending list index, active-reserve projection, receipt, and encrypted outbox record. Checked signed arithmetic rejects overflow, insufficient debit writes nothing, and filtered lists fail closed after 10,000 candidates or 8 MiB. Additional billing operations follow the admitted storage operation catalog. Payment record/find/list/settle run on this authority as well as the SQL Sidecar; the application parity tests below exercise both native transports.

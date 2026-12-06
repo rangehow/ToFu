@@ -1,0 +1,43 @@
+{
+  "name": "free-depth-cases-v1",
+  "frozen": "2026-12-06",
+  "description": "Six multilingual official-source questions. Facts are literal text from the delivered tool output, not a semantic answer grade.",
+  "cases": [
+    {
+      "id": "wcag-target",
+      "query": "WCAG 2.2 Success Criterion 2.5.8 target size minimum spacing exception",
+      "facts": ["24 by 24 CSS pixels", "spacing"],
+      "authority_hosts": ["w3.org"]
+    },
+    {
+      "id": "postgres-isolation",
+      "query": "PostgreSQL Repeatable Read transaction isolation phantom reads serialization anomalies",
+      "facts": ["phantom", "serialization"],
+      "authority_hosts": ["postgresql.org"]
+    },
+    {
+      "id": "boe-ley-39-2015",
+      "query": "BOE Ley 39/2015 artículo 14 personas físicas canal electrónico administración",
+      "facts": ["personas físicas", "electrónico"],
+      "authority_hosts": ["boe.es"]
+    },
+    {
+      "id": "hko-typhoon",
+      "query": "香港天文台 一號 八號 熱帶氣旋警告 信號 方向",
+      "facts": ["八號烈風或暴風信號", "方向"],
+      "authority_hosts": ["hko.gov.hk"]
+    },
+    {
+      "id": "eu-data-act",
+      "query": "Regulation (EU) 2023/2854 Article 50 application date 12 September 2025 2026",
+      "facts": ["12 September 2025", "12 September 2026"],
+      "authority_hosts": ["eur-lex.europa.eu"]
+    },
+    {
+      "id": "databricks-university",
+      "query": "Databricks university recruiting students new graduates internships",
+      "facts": ["students", "new graduates"],
+      "authority_hosts": ["databricks.com"]
+    }
+  ]
+}

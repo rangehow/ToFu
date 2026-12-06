@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Standalone native workspace and immutable revision prototype"
+description = "Native workspace and immutable revision service, plus the `tofu-git` exchange and `tofu-land` Green Spine landing authority."
 
 [workspace]
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust server platform domain engine (server, http_transport, logging_pkg, production, local_serve, runtime) and JSONL CLI daemon for Tofu (Phase 5 Wave 13B)"
+description = "First-party server-platform modules: HTTP transport, logging, production lifecycle, local serve and runtime."
 publish = false
 
 # Standalone workspace: never joins the root Cargo workspace.

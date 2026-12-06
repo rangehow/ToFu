@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust conversation-sync engine, rlib, and zero-libpython CLI (Phase 5 vertical cutover)"
+description = "First-party conversation-sync engine and CLI."
 publish = false
 
 [workspace]

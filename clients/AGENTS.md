@@ -15,8 +15,9 @@ must remain usable without importing the server application.
 
 ## Editing rules
 
-- `contracts/api_v4.yaml` owns the wire contract. Regenerate
-  `src/api-v4.generated.ts` with `make contracts`.
+- `contracts/api_v4.yaml` owns the wire contract. `src/api-v4.generated.ts`
+  is retained generated bootstrap data; `make contracts-check test-sdk` runs
+  the wire and SDK gates. Do not hand-edit the generated file.
 - Keep paths, authentication, request and response types, pagination, streaming,
   timeouts, cancellation, and typed errors aligned with the native API.
 - Preserve package boundaries and supported runtime versions. The SDK depends on

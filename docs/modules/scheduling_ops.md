@@ -1,5 +1,10 @@
 # Scheduling and autonomous operations
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain owns timers, scheduled conversation work, proactive dispatch,
 daily reports, and bounded optimization. These paths can act without a user
 click, so authority, idempotency, and blast-radius controls are contractual.

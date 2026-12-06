@@ -426,7 +426,10 @@ directs third-party development tools to use a Kimi Code API key. A future
 Tofu-owned device grant needs a provider-authorized client identity and a
 protected enrollment in the common token store. Starting Kimi device
 authorization currently returns `device_login_unavailable` from the native
-OAuth API. Requests using a retained OAuth grant identify the client as Tofu
+OAuth API. The subscription directory exposes plan keys for new enrollment and
+marks OAuth enrollment as planned. Settings opens the Kimi Code key console
+and accepts keys in the Kimi Code account panel. Requests using a retained
+OAuth grant identify the client as Tofu
 (`User-Agent: Tofu/<version>`, `X-Msh-Platform: tofu`), with device headers that
 describe this host and a per-login device id stored with the token.
 The Rust engine uses the shared OAuth identity builder for both refresh and

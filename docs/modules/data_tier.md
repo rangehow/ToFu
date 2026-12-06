@@ -1,5 +1,10 @@
 # Module Design Doc — Data Tier
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 The authoritative behavioural and operational contract is
 [`docs/STORAGE.md`](../STORAGE.md). This module note describes
 code ownership only and must not redefine backend authority.

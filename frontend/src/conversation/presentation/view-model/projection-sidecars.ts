@@ -11,6 +11,7 @@ import {
   type TurnRolledBackEntry,
   type TurnStallInjection,
 } from '../../../api/conversation-sync.generated';
+import { fileChangesResume } from '../../../api/file-changes-resume';
 import {
   normalizeErrorEnvelope,
 } from '../../../api/errors';
@@ -189,6 +190,7 @@ export function addProjectionSidecarBlocks(
   const fileChanges = projection.fileChanges;
   if (fileChanges && fileChanges.files.length) {
     const files = fileChanges.files;
+    const resume = fileChangesResume(turn);
     blocks.push({
       blockId: claimedBlockId(
         turn.turnId,
@@ -204,6 +206,7 @@ export function addProjectionSidecarBlocks(
       files,
       state: fileChanges.state ?? 'applied',
       commandAvailable: Boolean(fileChanges.taskId) && fileChanges.undoAvailable !== false,
+      ...(resume ? { resumeRequest: resume.request } : {}),
       ...(fileChanges.truncated ? { truncated: true } : {}),
       ...(fileChanges.error == null ? {} : { error: fileChanges.error }),
     });

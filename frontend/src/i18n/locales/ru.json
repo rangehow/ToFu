@@ -1101,6 +1101,8 @@
   "feishu.statusDotTitle": "Состояние подключения",
   "fileChanges.filesChanged": "Изменено файлов: {n}",
   "fileChanges.redo": "Вернуть",
+  "fileChanges.resumeUndo": "Продолжить отмену",
+  "fileChanges.resumeRedo": "Продолжить повтор",
   "fileChanges.undo": "Отменить действие",
   "fileChanges.undone": "Отменены изменения в файлах: {n}",
   "finishInfo.actLabel": "↳ выполнено операций ({n}): {tools}",

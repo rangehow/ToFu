@@ -3,7 +3,7 @@
  */
 import type {
   AbortAttemptResponse, AppendSettledTurnRequest, ConnectionHealth, ConversationSyncSnapshot,
-  ConversationTurnPage, ConversationRoundDirectory, ConversationRoundEntry,
+  ConversationTurnPage, ConversationRoundDirectory, ConversationRoundEntry, FileChangesCommandRequest,
 } from '../api/conversation-sync.generated';
 import type { ProjectedConversation } from './turn-projection';
 import type { AttemptStopState } from './turn-stop-feedback';
@@ -167,6 +167,7 @@ export interface TurnRuntime {
     conversation: RuntimeConversation,
     turnId: string,
     operation: 'undo' | 'redo',
+    resumeRequest?: FileChangesCommandRequest,
   ): Promise<UnknownRecord>;
   createBranchLane(
     conversation: RuntimeConversation,

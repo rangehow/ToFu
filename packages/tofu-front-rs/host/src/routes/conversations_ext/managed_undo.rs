@@ -189,13 +189,13 @@ pub(super) async fn apply(
         }
         let mut projection = plan["pendingProjection"].clone();
         projection["fileChanges"]["undoAvailable"] = json!(false);
-        projection["fileChanges"]
-            .as_object_mut()
-            .unwrap()
-            .remove("effect");
+        let mut effect = json!({
+            "resumeRequest": {"commandId":command,"expectedProjectionRevision":revision},
+        });
         if let Some(source) = redo_of.as_deref() {
-            projection["fileChanges"]["effect"] = json!({"undoReceipt":source});
+            effect["undoReceipt"] = json!(source);
         }
+        projection["fileChanges"]["effect"] = effect;
         let expected = &projection["fileChanges"];
         journal.reserve(expected).map_err(UndoError::Journal)?;
         let result = update(routes, owner, &journal, revision, &projection, "prepare").await;

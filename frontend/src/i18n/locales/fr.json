@@ -7557,5 +7557,12 @@
   "trading.marketShenzhen": "Bourse de Shenzhen",
   "trading.marketFund": "Fonds ouvert",
   "trading.marketPublishedNav": "Eastmoney · valeur liquidative publiée",
-  "trading.marketRawClose": "Eastmoney · cours de bourse non ajustés"
+  "trading.marketRawClose": "Eastmoney · cours de bourse non ajustés",
+  "trading.annualizedReturn": "Rendement annualisé",
+  "trading.annualizedVolatility": "Volatilité annualisée",
+  "trading.sharpeRatio": "Ratio de Sharpe",
+  "trading.sortinoRatio": "Ratio de Sortino",
+  "trading.calmarRatio": "Ratio de Calmar",
+  "trading.profitFactor": "Facteur de profit",
+  "trading.winRate": "Taux de réussite"
 }

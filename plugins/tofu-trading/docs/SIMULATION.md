@@ -43,6 +43,10 @@ freezes the bars and catalogue-backed fees independently of later provider
 availability. Existing prices, indices, macro data and intelligence from the
 historical import continue to use the retained archive.
 
+Each snapshot stores one plan and two records per listed asset. In the
+two-symbol integration fixture, a progress receipt is 89 JSON bytes before
+the storage envelope. Progress loads these receipts without reading daily bars.
+
 Final liquidation uses the last available mark. `make test-trading` proves
 these boundaries with fixed local bars and with both storage authorities,
 including an overnight gap that reverses the stop or target outcome, a restored

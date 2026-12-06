@@ -13,11 +13,12 @@ This domain owns discoverable instruction packages. A skill can improve model be
 | Repository development guides | `.agents/skills/` |
 | Offline curated catalog and merged discovery | `lib/skills/catalog.py`, `discovery.py` |
 | Bounded ClawHub search and exact-version resolution | `lib/skills/online_catalog.py` |
-| Package validation and atomic activation | `lib/skills/installer.py` |
+| ZIP validation and sealed staging | `packages/tofu-knowledge-studio/src/skills/installer.rs` |
+| Owner-global ZIP activation | `packages/tofu-front-rs/host/src/routes/skills/install_zip.rs` |
 | Verified catalog download service | `lib/skills/catalog_install.py` |
 | Owned provider settings, transport and private complete artifacts | `lib/skills/automation/`, [automation sources](../AUTOMATION_SKILL_SOURCES.md) |
 | Model tool schemas and execution | `lib/skills/tools.py` |
-| Authenticated HTTP/settings surface | `routes/api_v1/skills.py` |
+| Authenticated HTTP/settings surface | `packages/tofu-front-rs/host/src/routes/skills.rs` |
 | Lazy domain entry | `frontend/src/features/skills.ts` |
 | Settings UI state, view, commands, rollback, lifecycle | `frontend/src/features/skills/panel.ts` |
 | Shared bounded browser package-upload transport | `frontend/src/features/skills/package-installer.ts` |

@@ -171,7 +171,10 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             timeout_secs: 15,
-            search_deadline_secs: 45,
+            // Discovery is a bounded wave. The resident tool reads pages under
+            // its own evidence budget, so waiting 45 s for a dead engine here
+            // only delays the answer.
+            search_deadline_secs: 4,
             max_bytes: 10 * 1024 * 1024,
             max_chars: 200_000,
             user_agent: DEFAULT_BROWSER_UA.to_string(),
@@ -2491,7 +2494,7 @@ impl SearchRuntime {
         let plan = plan_query(&req.query, &self.config.language);
         let max_results = req.max_results.clamp(1, 20);
         let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(self.config.search_deadline_secs.max(5));
+            + Duration::from_secs(self.config.search_deadline_secs.max(1));
 
         if plan.exceeds_max_chars {
             let diag = SearchDiagnostics {

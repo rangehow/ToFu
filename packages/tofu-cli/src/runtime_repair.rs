@@ -6,7 +6,7 @@
 use crate::bounded_exec::{self, redact};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tofu_manager::certification::sha256_file;
 use tofu_manager::envpolicy;
+use tofu_manager::runtime::FlockLease;
 
 pub const WASMTIME_VERSION: &str = "49.0.0";
 pub const SOURCE_SHA256: &str = "5d5af18b1f21e354186a51958ac2e2a02f186c06df7ff606511542b5d5449459";
@@ -179,29 +180,23 @@ fn make_temp_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-struct RepairLock {
-    _file: File,
-}
-
-impl RepairLock {
-    fn acquire(directory: &Path) -> Result<Self, String> {
-        let lock_path = directory.join(".tofu-wasmtime-repair.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&lock_path)
-            .map_err(|e| e.to_string())?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(
-                "Another Wasmtime repair owns this environment; retry after it finishes".into(),
-            );
-        }
-        Ok(Self { _file: file })
+fn acquire_repair_lock(directory: &Path) -> Result<FlockLease, String> {
+    let lock_path = directory.join(".tofu-wasmtime-repair.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|e| e.to_string())?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(
+            "Another Wasmtime repair owns this environment; retry after it finishes".into(),
+        );
     }
+    Ok(FlockLease::from_owned(file.into()))
 }
 
 fn find_in_path(name: &str, path_env: &str) -> Option<PathBuf> {
@@ -550,7 +545,7 @@ pub fn repair_javascript_runtime(
         let lock_dir = target
             .parent()
             .ok_or_else(|| "invalid target parent".to_owned())?;
-        let _lock = RepairLock::acquire(lock_dir)?;
+        let _lock = acquire_repair_lock(lock_dir)?;
         let staging = make_temp_dir(&std::env::temp_dir(), "tofu-wasmtime-build-")
             .map_err(|e| e.to_string())?;
         let inner = (|| -> Result<(bool, String), String> {
@@ -740,6 +735,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::BorrowedFd;
 
     #[test]
     fn recognizes_only_linux_glibc_loader_failures() {
@@ -757,12 +753,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tofu-cli-rlock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        {
-            let _first = RepairLock::acquire(&dir).unwrap();
-            let err = RepairLock::acquire(&dir).err().unwrap();
+        let inherited_descriptor = {
+            let first = acquire_repair_lock(&dir).unwrap();
+            let err = acquire_repair_lock(&dir).err().unwrap();
             assert!(err.contains("Another Wasmtime repair"), "{err}");
-        }
-        let _second = RepairLock::acquire(&dir).unwrap();
+            // A child between fork and exec holds another descriptor for this
+            // open file description. SAFETY: first owns the borrowed descriptor
+            // until try_clone_to_owned returns.
+            unsafe { BorrowedFd::borrow_raw(first.as_raw_fd()) }
+                .try_clone_to_owned()
+                .unwrap()
+        };
+        let second = acquire_repair_lock(&dir).unwrap();
+        drop(inherited_descriptor);
+        let err = acquire_repair_lock(&dir).err().unwrap();
+        assert!(err.contains("Another Wasmtime repair"), "{err}");
+        drop(second);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -225,8 +225,15 @@ fn unspent_cancellation(admission: &Admission<'_>) -> ProviderOutcome {
     }
 }
 
-pub(super) struct NoTools;
+pub(super) struct NoTools {
+    pub(super) planner: bool,
+}
+
 impl ToolPort for NoTools {
+    fn planner_text_only(&self) -> bool {
+        self.planner
+    }
+
     fn effect_class(&self, _name: &str) -> EffectClass {
         EffectClass::ReadOnly
     }

@@ -2688,6 +2688,17 @@ fn is_lower_hex_len(value: &str, expected_len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn paper_document_tenant_matches(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+    principal
+        .and_then(|principal| principal.tenant_id.as_deref())
+        .is_none_or(|tenant| {
+            routes
+                .store
+                .bound_tofudb_tenant()
+                .is_some_and(|bound_tenant| tenant == bound_tenant.to_string())
+        })
+}
+
 #[allow(clippy::result_large_err)]
 fn require_tasks_scope(
     method: &Method,
@@ -4615,6 +4626,14 @@ async fn handle_document_select(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if !paper_document_tenant_matches(routes, principal) {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        ));
+    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -4834,6 +4853,16 @@ async fn handle_document_open(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if routes.store.bound_tofudb_tenant().is_some()
+        && !paper_document_tenant_matches(routes, principal)
+    {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        ));
+    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -5156,6 +5185,14 @@ async fn handle_document_discover(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if !paper_document_tenant_matches(routes, principal) {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        ));
+    }
     let parsed = match parse_json_body(
         body,
         headers,

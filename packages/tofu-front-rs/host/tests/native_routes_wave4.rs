@@ -2110,8 +2110,7 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Knowledge visual_enrichment dynamically falls through.
-    let ks_ft = send_req(
+    let enable_vision = send_req(
         server.addr,
         "POST",
         "/api/v4/knowledge/settings",
@@ -2119,9 +2118,9 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
         br#"{"visual_enrichment":true}"#,
     )
     .await;
-    assert_eq!(ks_ft.status, 200);
-    assert_eq!(ks_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(enable_vision.status, 501);
+    assert_eq!(enable_vision.json()["code"], "visual_enrichment_unavailable");
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 6: Orchestrations, Paper, Router & Conversations Wave 4 ─────

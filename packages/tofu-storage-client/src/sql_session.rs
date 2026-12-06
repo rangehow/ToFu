@@ -2201,8 +2201,11 @@ impl SessionTransport for SqlSession {
         {
             Some("command")
         } else if operation == "knowledge.settings.patch"
-            && payload.get("enabled").is_some_and(Value::is_boolean)
-            && !payload.contains_key("visual_enrichment")
+            && match payload.get("visual_enrichment") {
+                None => payload.get("enabled").is_some_and(Value::is_boolean),
+                Some(Value::Bool(false)) => payload.get("enabled").is_none_or(Value::is_boolean),
+                _ => false,
+            }
         {
             Some("command")
         } else if operation == "knowledge.document.replace"

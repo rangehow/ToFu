@@ -1029,6 +1029,12 @@ owner/tenant's routing document with the submitted `expected_revision`. The
 response carries the committed revision. Alias and default changes preserve
 other providers, credential references and account generations.
 
+`remove` retires the exact owned OAuth or local CLI account at the submitted
+revision and leaves the default unset when that account was selected. New
+dispatches cannot resolve the retired account. After commit, the storage
+authority attempts to reclaim its encrypted OAuth generation and retains it
+if another account or routing credential still references it.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or

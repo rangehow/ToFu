@@ -1276,7 +1276,10 @@ conversation, Turn, Attempt and question it registered. An owner-only SQLite
 session uses the saved binding for a Coordinator or the server-managed
 workspace for an ordinary conversation. Storage checks the
 submitted projection revision and commits the answer before the tool wakes.
-An identical command replays the durable acceptance. A stale revision, a
+An identical command replays the durable acceptance. If the resident has
+committed and its acknowledgement is lost, the API can also return a replay
+receipt on the first HTTP response after verifying the stored command and
+answer. A stale revision, a
 changed answer or a mismatched question cannot wake the tool. The scoped
 form requires a running question.
 

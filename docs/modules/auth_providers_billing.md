@@ -1145,6 +1145,12 @@ Existing sealed OAuth credentials still have status and sign-out controls. The
 native engine sends the saved device identity and identifies itself as Tofu when
 using those credentials. [Kimi Code OAuth identity](../IDENTITY.md#kimi-code-sign-in)
 
+The account inventory can rename, choose the default, and remove Kimi Code plan
+keys through the shared revisioned account command. Removing the last key retires
+its plan connection and grants while keeping the catalog model and other accounts.
+The storage authority deletes retired secret generations that have no remaining
+reference after the account change commits.
+
 Native Settings enrollment accepts the first Kimi Code console key as
 `provider=kimi`, `method=api_key` through the account command API. It
 uses the maintained Kimi Code membership endpoint and confirms the exact
@@ -1154,8 +1160,11 @@ maintained creator recipe, release, pricing, context and reasoning evidence.
 The membership Offering retains the plan's 262,144-token context limit.
 The owner/tenant routing CAS publishes the Model, ProviderAccess, credential
 and Settings account together, retaining the encrypted key in the routing
-vault. Existing Kimi Code supply is revision-fenced. Additional plan rosters,
-second keys and credential rotation are outside this native command.
+vault. Adding a second key and rotating a known account require that same
+maintained membership supply, verify the new key, and leave its roster intact.
+Rotation preserves account identity and grants while retiring the previous
+encrypted generation after the commit. Other plan rosters require separate
+admission evidence.
 
 **Plan-key templates.** A template of category `subscription` is a vendor's own
 plan-bound coding endpoint reached with a plan API key

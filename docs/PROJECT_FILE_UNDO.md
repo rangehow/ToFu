@@ -15,6 +15,23 @@ the file change block and the expected projection revision. It returns a
 previously settled receipt for a matching command. A request for new work
 leaves the Turn projection and project files intact.
 
+A managed local conversation records a successful `write_file` replacement
+of one existing regular file within the project history byte limit. The
+resident verifies the owner workspace and current worker claim, then commits
+the existing `project_file_write` effect reference before publishing the
+replacement. The project journal holds the original bytes and exact staged
+inode under the file's lock. After the filesystem rename and directory sync,
+the journal commits the modification receipt and acknowledges the prepared
+intent. The Turn file change uses that same change ID and root. Captured
+history remains read-only through the undo and redo API.
+
+A lost confirmation can be retried with the exact storage command. SQLite
+replays its receipt. If TofuDB reports a stale projection after applying the
+nonterminal command, the resident verifies the original task event and its
+exact attempt, projection revision, and prepared tool round before proceeding.
+The file publication still requires a live worker claim. A prepared but
+unsettled file intent preserves its original evidence for later reconciliation.
+
 Restoring native mutations requires the committed task journal and a verified
 owner/conversation/task binding to the workspace. Undo uses root device/inode,
 immutable preimages, current post-image evidence, the journal rewrite and path

@@ -3,10 +3,10 @@
 //! - `GET` / `HEAD` `/api/v4/optimizer/proposals/{proposal_id}`
 //! - `POST` `/api/v4/optimizer/proposals/{proposal_id}/reject` (admin)
 //!
-//! - `POST /api/v4/optimizer/run-now` validates admission and reports the
-//!   unavailable native execution pipeline.
+//! - `POST /api/v4/optimizer/run-now` runs the metered proposer and saves reviews.
 
 mod evidence;
+mod run;
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -164,14 +164,12 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_run_now(
-                routes, method, path, headers, body, principal, request_id,
-            ))
+            Some(handle_run_now(routes, method, path, headers, body, principal, request_id).await)
         }
     }
 }
 
-fn handle_run_now(
+async fn handle_run_now(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -180,11 +178,16 @@ fn handle_run_now(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if require_owner_id(principal).is_none() {
+    let Some((actor, owner)) = principal.zip(require_owner_id(principal)) else {
         return v4_unauthorized(method, path, request_id);
-    }
-    if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
-        return v4_forbidden(method, "admin scope required", path, request_id);
+    };
+    if !actor.has_scope("admin") || !optimizer_read_in_scope(routes, principal, owner) {
+        return v4_forbidden(
+            method,
+            "Optimizer run is outside the administrator's storage scope",
+            path,
+            request_id,
+        );
     }
     if !optimizer_enabled(&routes.data_dir()) {
         return v4_forbidden(
@@ -204,32 +207,94 @@ fn handle_run_now(
         Ok(m) => m,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
-    match parsed.get("dry_run") {
-        None | Some(Value::Null | Value::Bool(_)) => {}
+    let dry_run = match parsed.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
         Some(_) => return v4_bad_request(method, "dry_run must be a boolean", path, request_id),
+    };
+    let window_hours = match parsed.get("window_hours") {
+        None | Some(Value::Null) => tofu_contracts::optimizer_run::DEFAULT_WINDOW_HOURS,
+        Some(value) => match crate::routes::is_strict_int(value)
+            .and_then(|value| u16::try_from(value).ok())
+            .filter(|value| (1..=tofu_contracts::optimizer_run::MAX_WINDOW_HOURS).contains(value))
+        {
+            Some(value) => value,
+            None => {
+                return v4_bad_request(
+                    method,
+                    "window_hours must be an integer between 1 and 336",
+                    path,
+                    request_id,
+                )
+            }
+        },
+    };
+    let Some(executor) = routes.task_execution().cloned() else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "optimizer_execution_unavailable",
+            "The native Optimizer execution owner is unavailable.",
+            path,
+            request_id,
+        );
+    };
+    let Some(scope) = u64::try_from(owner)
+        .ok()
+        .and_then(|owner| run::scope(actor, owner, headers, window_hours, dry_run))
+    else {
+        return v4_bad_request(method, "Invalid Idempotency-Key", path, request_id);
+    };
+    let task = match run::prepare(routes, actor, scope).await {
+        Ok(task) => task,
+        Err(error) => return run_problem(method, path, request_id, error),
+    };
+    // Keep projecting an admitted run if the HTTP client disconnects.
+    let finish = tokio::spawn(run::finish(routes.route_store().clone(), executor, task));
+    match finish.await {
+        Ok(Ok(result)) => v4_json_response(method, StatusCode::OK, &result, request_id),
+        Ok(Err(error)) => run_problem(method, path, request_id, error),
+        Err(_) => run_problem(method, path, request_id, run::Failure::Worker),
     }
-    match parsed.get("window_hours") {
-        None | Some(Value::Null) => {}
-        Some(value)
-            if crate::routes::is_strict_int(value)
-                .is_some_and(|value| (1..=evidence::MAX_WINDOW_HOURS).contains(&value)) => {}
-        Some(_) => {
-            return v4_bad_request(
-                method,
-                "window_hours must be an integer between 1 and 336",
-                path,
-                request_id,
+}
+
+fn run_problem(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    error: run::Failure,
+) -> Response<BoxBody> {
+    let (status, code, detail) = match error {
+        run::Failure::Storage(error) => {
+            return v4_storage_problem(method, &error, path, request_id, false)
+        }
+        run::Failure::Execution(error) => {
+            return crate::routes::v4_problem(
+                method, error.status, &error.code, &error.title, &error.detail, path, request_id,
             );
         }
-    }
-    v4_problem_with_code(
-        method,
-        StatusCode::NOT_IMPLEMENTED,
-        "optimizer_execution_unavailable",
-        "The native Optimizer analysis, proposal and action pipeline is unavailable.",
-        path,
-        request_id,
-    )
+        run::Failure::Worker => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "optimizer_execution_unavailable",
+            "The native Optimizer execution owner could not complete this request.",
+        ),
+        run::Failure::Evidence => (
+            StatusCode::BAD_GATEWAY,
+            "optimizer_evidence_integrity",
+            "Retained optimizer evidence could not be verified.",
+        ),
+        run::Failure::ModelUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "optimizer_model_unavailable",
+            "The owner has no verified low-cost model route.",
+        ),
+        run::Failure::InvalidResult => (
+            StatusCode::BAD_GATEWAY,
+            "optimizer_proposal_invalid",
+            "The saved model response contains no valid optimizer proposal.",
+        ),
+    };
+    v4_problem_with_code(method, status, code, detail, path, request_id)
 }
 
 async fn handle_evidence(
@@ -454,7 +519,9 @@ async fn handle_reject_proposal(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    if principal.is_none_or(|ctx| !ctx.has_scope("admin")) {
+    if principal.is_none_or(|ctx| !ctx.has_scope("admin"))
+        || !optimizer_read_in_scope(routes, principal, owner_id)
+    {
         return v4_forbidden(method, "admin scope required", path, request_id);
     }
     if !optimizer_enabled(&routes.data_dir()) {
@@ -471,12 +538,6 @@ async fn handle_reject_proposal(
         "proposal_id".to_owned(),
         Value::String(proposal_id.to_owned()),
     );
-    match routes.query("optimizer.proposal.get", get_payload).await {
-        Ok(Value::Object(obj)) if !obj.is_empty() => {}
-        Ok(_) => return v4_not_found(method, "Proposal not found", path, request_id),
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-    }
-
     let parsed = match parse_json_body(body, headers, false, false, Some(&["reason"])) {
         Ok(map) => map,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
@@ -499,15 +560,29 @@ async fn handle_reject_proposal(
     );
     update_payload.insert("status".to_owned(), Value::String("rejected".to_owned()));
     update_payload.insert("reason".to_owned(), Value::String(final_reason));
+    update_payload.insert("expected_status".to_owned(), json!("pending_review"));
 
     let cmd_id = random_hex(12)
         .ok()
         .map(|s| format!("optimizer.proposal.update:{s}"));
-    if let Err(err) = routes
-        .command("optimizer.proposal.update", update_payload, cmd_id)
-        .await
-    {
-        return v4_storage_problem(method, &err, path, request_id, false);
+    match routes.command("optimizer.proposal.update", update_payload, cmd_id).await {
+        Ok(changed) if changed["changed"] == true => {}
+        Ok(_) => match routes.query("optimizer.proposal.get", get_payload).await {
+            Ok(row) if row.is_null() => {
+                return v4_not_found(method, "Proposal not found", path, request_id);
+            }
+            Ok(row) if row["status"] == "rejected" => {}
+            Ok(_) => return v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "optimizer_review_closed",
+                "Only a proposal awaiting review can be rejected.",
+                path,
+                request_id,
+            ),
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        },
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     }
     v4_json_response(
         method,
@@ -599,6 +674,12 @@ async fn handle_approve_proposal(
             request_id,
         ));
     }
+    if prop.get("status").and_then(Value::as_str) != Some("pending_review") {
+        return Some(v4_problem_with_code(
+            method, StatusCode::CONFLICT, "optimizer_review_closed",
+            "Only a proposal awaiting review can be approved.", path, request_id,
+        ));
+    }
     let action_type = prop
         .get("action_type")
         .and_then(Value::as_str)
@@ -620,6 +701,7 @@ async fn handle_approve_proposal(
         Value::String(proposal_id.to_owned()),
     );
     update_payload.insert("status".to_owned(), Value::String("rejected".to_owned()));
+    update_payload.insert("expected_status".to_owned(), json!("pending_review"));
     update_payload.insert(
         "reason".to_owned(),
         Value::String("manual approve blocked: action_type not in auto-apply whitelist".to_owned()),

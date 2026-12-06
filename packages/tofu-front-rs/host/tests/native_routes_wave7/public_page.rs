@@ -12,10 +12,10 @@ use tofu_resource_fabric::network::public_page::{
 };
 use tofu_resource_fabric::network::relay_socket;
 
-struct NodeListReads {
-    store: Arc<Wave7MockStore>,
-    count: AtomicUsize,
-    config_reads: AtomicUsize,
+pub(super) struct NodeListReads {
+    pub(super) store: Arc<Wave7MockStore>,
+    pub(super) count: AtomicUsize,
+    pub(super) config_reads: AtomicUsize,
 }
 
 impl ApiStoragePort for NodeListReads {

@@ -24,11 +24,13 @@ detach/renew update the subscriber record by compare-and-set so build settlement
 preserves concurrent subscription changes. An unknown task or subscriber returns
 the corresponding `detached: false` or `renewed: false` response. Renewal requires
 an attached subscriber and an active build in the current server instance.
-An expired subscription cannot renew. For a local build, detachment or
-expiry stops source acquisition and the compiler, and the task settles as
-`aborted`. The compiler uses the same lease to check final publication, which
-serializes against a detach that has committed. Each local task abandons only
-its own requested document generation.
+An expired subscription cannot renew. Detachment or expiry stops local
+source acquisition and compilation. The resident Overleaf build checks the
+durable browser subscription before starting its export. For both targets,
+final publication checks that subscription inside the document's storage
+transaction, which also handles a detach that commits while the resident
+transfers artifacts. A revoked subscription settles the build as `aborted`
+and abandons only its requested document generation.
 A task whose owning route instance
 changed is reported as `interrupted by restart` instead of staying queued
 forever.
@@ -267,6 +269,10 @@ selection or singleton candidate in all three cases. Discovery reads no MCP
 credentials and starts no remote calls for local results.
 The SQL Sidecar resolves existing paper identities only for the configured
 owner and its supported tenant scope. Discovery never creates an identity.
+Selecting a local file registers its exact source through that same scope.
+Re-selecting the source reuses the registered identity and applies the
+selection through the existing conversation settings compare-and-set.
+
 Native Overleaf discovery can recover the conversation's existing selection
 when its registered document and all three retained capability fingerprints
 match the cached MCP catalog of the same owner and tenant. The catalog read

@@ -39,7 +39,7 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    let reader = super::swarm_dispatch::connect_authority(&root, &connection);
+    let reader = Arc::new(super::swarm_dispatch::connect_authority(&root, &connection));
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
@@ -152,6 +152,7 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
     }
     let daemon = serve_native_authority_for_owner(&root, 1, false);
     let (connection, client) = super::swarm_dispatch::connect(&root, &daemon);
+    let client = Arc::new(client);
     seed_cost(1, |op, data, receipt| {
         client
             .command(op, data.as_object(), Some(receipt), None)
@@ -256,7 +257,7 @@ fn seed_proposal(
             "user_id":owner,"proposal_id":id,"title":title,"rationale":"Stored proposal fixture",
             "created_at":"2026-08-14T10:00:00Z","status":status,
             "action_type":"block_search_domain","action_args":if id == "optimizer-pending" {
-                r#"{"domain":"native.fixture.example","ttl_days":7}"#
+                r#"{"domain":"127.0.0.1","ttl_days":7}"#
             } else {
                 r#"{"domain":"fixture.example"}"#
             },
@@ -347,7 +348,7 @@ fn seed_unconfirmed_actions(seed: impl Fn(&str, Value, &str) -> Value) {
     );
 }
 
-fn assert_action_receipts(server: &RunningServer, storage: &StorageV2Client) {
+fn assert_action_receipts(server: &RunningServer, storage: &Arc<StorageV2Client>) {
     let post = |proposal: &str, verb: &str, token: Option<&str>| {
         request_with_body(
             server.address,
@@ -405,7 +406,28 @@ fn assert_action_receipts(server: &RunningServer, storage: &StorageV2Client) {
     assert_eq!(first["data"]["status"], "applied");
     assert_eq!(first["data"], approve()["data"]);
     assert_eq!(get("optimizer-pending")["action_log"]["id"], first["data"]["log_id"]);
-    assert_eq!(read_domains(), json!(["native.fixture.example"]));
+    assert_eq!(read_domains(), json!(["127.0.0.1"]));
+    use tofu_core_rs::engine::{
+        cancel::CancelToken,
+        tools::web::{tool_web_fetch, WebToolConfig},
+        types::ToolRun,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let web_config = WebToolConfig {
+        fetch_quality_settings: Some(config_file.clone()),
+        fetch_quality_storage: Some(Arc::clone(storage)),
+        allow_private_ips: true,
+        wayback_endpoint: String::new(),
+        wayback_cdx_endpoint: String::new(),
+        timeout: Duration::from_secs(2),
+        ..WebToolConfig::default()
+    };
+    let target = json!({"url":format!("http://{}", listener.local_addr().unwrap())});
+    let cancel = CancelToken::new();
+    let ruled = tool_web_fetch(&web_config, &target, &cancel, false);
+    assert!(matches!(ruled, ToolRun::RefusedBeforeEntry { reason } if reason.contains("fetch_skip")));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     let foreign = json!({"user_id":2,(quality::FLAG):true});
     assert_eq!(
         storage.query(quality::ACTIVE, foreign.as_object(), None, None).unwrap_err().code,
@@ -417,6 +439,17 @@ fn assert_action_receipts(server: &RunningServer, storage: &StorageV2Client) {
     assert_eq!(first["data"], revert()["data"]);
     assert_eq!(get("optimizer-pending")["proposal"]["status"], "reverted");
     assert_eq!(read_domains(), json!([]));
+    listener.set_nonblocking(false).unwrap();
+    let remote = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut bytes = [0; 1024];
+        assert!(stream.read(&mut bytes).unwrap() > 0);
+        let body = "Verified page after rule revocation";
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let read = tool_web_fetch(&web_config, &target, &cancel, false);
+    assert!(matches!(read, ToolRun::Finished { is_error:false, output } if output.contains("Verified page after rule revocation")));
+    remote.join().unwrap();
     assert_eq!(get(OWNED), applied);
     assert_eq!(std::fs::read(config_file).unwrap(), config);
 }

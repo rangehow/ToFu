@@ -10,7 +10,7 @@ pub struct ResourceEndpointNetworkError;
 pub struct ModelCatalogProbe<'a> {
     pub owner: u64,
     pub url: &'a str,
-    pub wire_model: &'a str,
+    pub wire_models: &'a [&'a str],
     pub bearer: Option<&'a str>,
     pub headers: &'a [(String, String)],
 }

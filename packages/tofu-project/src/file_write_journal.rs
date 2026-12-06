@@ -200,10 +200,7 @@ pub(super) fn lock_history_path(
     path: &str,
     create: bool,
 ) -> io::Result<(File, File)> {
-    let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
-    let sessions = history_directory(&root, "project_sessions", create)?;
-    let id = md5_hex(workspace.as_bytes());
-    let session = history_directory(&sessions, &id[..12], create)?;
+    let session = history_session(data_root, workspace, create)?;
     let locks = history_directory(&session, "file-locks", create)?;
     let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
     let lock = File::from(openat(
@@ -232,6 +229,13 @@ pub(super) fn lock_history_path(
         },
     )?;
     Ok((session, lock))
+}
+
+pub(super) fn history_session(data_root: &Path, workspace: &str, create: bool) -> io::Result<File> {
+    let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
+    let sessions = history_directory(&root, "project_sessions", create)?;
+    let id = md5_hex(workspace.as_bytes());
+    history_directory(&sessions, &id[..12], create)
 }
 
 pub(super) fn history_directory(parent: &File, name: &str, create: bool) -> io::Result<File> {

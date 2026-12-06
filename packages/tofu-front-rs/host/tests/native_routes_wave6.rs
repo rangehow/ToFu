@@ -740,7 +740,8 @@ async fn spawn_host(
     let auth_gate = Arc::new(AuthGate::with_policy(validator, mode, false));
     let native_routes = NativeRoutes::with_store(store)
         .with_auth_mode_provider(mode_provider)
-        .with_data_dir(&data_dir);
+        .with_data_dir(&data_dir)
+        .with_logs_dir(data_dir.join("logs"));
 
     let host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host_addr = host_listener.local_addr().unwrap();
@@ -2275,17 +2276,20 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
 
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Verify dynamic fallthrough: POST /api/v4/logs/client with non-empty entries proxies to Python
     let log_relay = send_body(
         srv.addr,
         "POST",
         "/api/v4/logs/client",
         &h_admin,
-        br#"{"entries":[{"level":"info","msg":"hello"}]}"#,
+        br#"{"session":"wave6-native","entries":[{"lv":"warn","msg":"durable browser relay fixture"}]}"#,
     )
     .await;
     assert_eq!(log_relay.status, 200);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(log_relay.json()["data"], json!({"relayed":1,"dropped":0}));
+    let log = std::fs::read_to_string(srv.data_dir.join("logs/frontend.log")).unwrap();
+    assert!(log.contains("[WARNING] frontend [tofu-front-host]"), "{log}");
+    assert!(log.contains("[client:wave6-native] durable browser relay fixture"), "{log}");
+    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

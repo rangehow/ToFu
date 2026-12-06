@@ -196,6 +196,8 @@ pub struct WebToolConfig {
     pub max_body_bytes: usize,
     pub max_output_chars: usize,
     pub home_resources: Option<HomeResourceEndpoint>,
+    /// Owner Settings used for the public reader's fetch-quality policy.
+    pub fetch_quality_settings: Option<PathBuf>,
     /// Keyless Internet Archive availability endpoint, overridable by the
     /// operator or a test fixture.
     pub wayback_endpoint: String,
@@ -229,6 +231,7 @@ impl Default for WebToolConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             home_resources: None,
+            fetch_quality_settings: None,
             wayback_endpoint: "https://archive.org/wayback/available".into(),
             wayback_cdx_endpoint: "https://web.archive.org/cdx/search/cdx".into(),
             wayback_web_base: "https://web.archive.org/web".into(),
@@ -319,6 +322,7 @@ fn resolve_checked_addrs(
 pub enum HttpFetchError {
     /// Refused before entering network I/O (bad scheme, malformed URL, SSRF block).
     Refused(String),
+    FetchQuality { rule: String, redirected: bool },
     Cancelled,
     Network(String),
     SharedRouteApproval { direct_failure: String, review: CommandServiceReview },
@@ -328,6 +332,7 @@ impl fmt::Display for HttpFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(msg) => write!(f, "refused: {msg}"),
+            Self::FetchQuality { rule, .. } => write!(f, "fetch_skip: the saved fetch-quality rule skips {rule}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
             Self::SharedRouteApproval { direct_failure, .. } => write!(f, "network error: {direct_failure}"),
@@ -811,9 +816,24 @@ pub fn http_fetch(
     allow_private_override: bool,
     cancel: &CancelToken,
 ) -> Result<HttpResponse, HttpFetchError> {
+    read_http_response(
+        config,
+        FetchRequest {
+            method, url, extra_headers, body, allow_private_override, download: false,
+            fetch_quality_skip: &[],
+        },
+        cancel,
+    )
+}
+
+fn read_http_response(
+    config: &WebToolConfig,
+    request: FetchRequest<'_>,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, HttpFetchError> {
     let (final_url, headers, (body, truncated)) = fetch_body(
         config,
-        FetchRequest { method, url, extra_headers, body, allow_private_override, download: false },
+        request,
         cancel,
         |headers, body, relay_truncated| {
             if relay_truncated || headers.content_encoding.is_empty() {
@@ -847,6 +867,7 @@ struct FetchRequest<'a> {
     body: Option<&'a [u8]>,
     allow_private_override: bool,
     download: bool,
+    fetch_quality_skip: &'a [String],
 }
 
 fn fetch_body<T>(
@@ -855,7 +876,7 @@ fn fetch_body<T>(
     cancel: &CancelToken,
     mut receive: impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
 ) -> Result<(String, ResponseHeaders, T), HttpFetchError> {
-    let FetchRequest { method, url, extra_headers, body, allow_private_override, download } = request;
+    let FetchRequest { method, url, extra_headers, body, allow_private_override, download, fetch_quality_skip } = request;
     if cancel.is_cancelled() {
         return Err(HttpFetchError::Cancelled);
     }
@@ -896,6 +917,9 @@ fn fetch_body<T>(
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
             HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
         })?;
+        if let Some(rule) = tofu_search_native::safety::blocked_url(&current_url, fetch_quality_skip) {
+            return Err(HttpFetchError::FetchQuality { rule, redirected: hop > 0 });
+        }
         let connection = connect_http_hop(
             &parsed,
             proxy.as_ref().map(|proxy| &proxy.parsed),
@@ -1048,7 +1072,10 @@ pub(super) fn download_to(
 ) -> Result<(String, u64), HttpFetchError> {
     let (url, _, count) = fetch_body(
         config,
-        FetchRequest { method: "GET", url, extra_headers: &[], body: None, allow_private_override: false, download: true },
+        FetchRequest {
+            method: "GET", url, extra_headers: &[], body: None,
+            allow_private_override: false, download: true, fetch_quality_skip: &[],
+        },
         cancel,
         |headers, body, truncated| {
             if !(200..300).contains(&headers.status) || headers.status == 206 {
@@ -1813,15 +1840,21 @@ fn project_published_posting(
     }
 }
 
+struct WebPageRead<'a> {
+    query: Option<&'a str>,
+    max_chars: usize,
+    fetch_quality_skip: &'a [String],
+}
+
 fn fetch_single_url(
     config: &WebToolConfig,
     url: &str,
-    query: Option<&str>,
-    max_chars: usize,
+    options: WebPageRead<'_>,
     cancel: &CancelToken,
     feeds: Option<&HashMap<String, PublicFeed>>,
     pending_review: &mut Option<CommandServiceReview>,
 ) -> ToolRun {
+    let WebPageRead { query, max_chars, fetch_quality_skip } = options;
     if let Some(posting) = AshbyPosting::from_url(url) {
         let local = PublicFeed::new();
         let feed = feeds
@@ -1849,7 +1882,14 @@ fn fetch_single_url(
         if is_named_service { return None; }
         super::web_evidence::fallback_page(config, url, "", "", cancel)
     };
-    let resp = match http_fetch(config, "GET", url, &headers, None, false, cancel) {
+    let resp = match read_http_response(
+        config,
+        FetchRequest {
+            method: "GET", url, extra_headers: &headers, body: None,
+            allow_private_override: false, download: false, fetch_quality_skip,
+        },
+        cancel,
+    ) {
         Ok(r) if r.status == 304 => {
             if let Some(cached) = cached {
                 if let Some(archive) = archive.as_ref() {
@@ -1864,6 +1904,12 @@ fn fetch_single_url(
         }
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
+        Err(error @ HttpFetchError::FetchQuality { redirected: false, .. }) => {
+            return ToolRun::RefusedBeforeEntry { reason: error.to_string() };
+        }
+        Err(error @ HttpFetchError::FetchQuality { redirected: true, .. }) => {
+            return ToolRun::Finished { output: error.to_string(), is_error: true };
+        }
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(error) => {
             if let Some(cached) = cached {
@@ -2219,6 +2265,76 @@ mod evidence_tests {
             etag: String::new(),
             last_modified: String::new(),
         }
+    }
+
+    #[test]
+    fn public_reader_reloads_fetch_quality_without_changing_other_http_clients() {
+        let directory = archive_root("quality-reload");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("server_config.json");
+        std::fs::write(&path, r#"{"search":{"fetch_skip_domains":["127.0.0.1"]}}"#).unwrap();
+        let config = WebToolConfig {
+            fetch_quality_settings: Some(path.clone()),
+            allow_private_ips: true,
+            ..WebToolConfig::default()
+        };
+        let (address, server) = spawn_search_fixture(
+            |_, _| ("text/plain".into(), "Verified local page".into()),
+            2,
+        );
+        let cancel = CancelToken::new();
+        let arguments = json!({"url":address});
+        assert!(matches!(
+            tool_web_fetch(&config, &arguments, &cancel, false),
+            ToolRun::RefusedBeforeEntry { reason } if reason.contains("fetch_skip")
+        ));
+        let api = http_fetch(&config, "GET", &address, &[], None, false, &cancel).unwrap();
+        assert_eq!(api.body, b"Verified local page");
+        std::fs::write(path, "{}").unwrap();
+        assert!(matches!(
+            tool_web_fetch(&config, &arguments, &cancel, false),
+            ToolRun::Finished { output, is_error: false } if output.contains("Verified local page")
+        ));
+        server.join().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn public_reader_checks_fetch_quality_before_following_a_redirect() {
+        let directory = archive_root("quality-redirect");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("server_config.json");
+        std::fs::write(&path, r#"{"search":{"fetch_skip_domains":["localhost"]}}"#).unwrap();
+        let config = WebToolConfig {
+            fetch_quality_settings: Some(path),
+            allow_private_ips: true,
+            ..WebToolConfig::default()
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (target, thread) = spawn_search_fixture(
+            |_, _| ("text/plain".into(), "Redirect landed unexpectedly".into()),
+            1,
+        );
+        // Keep the unused redirected server entirely local. Its test-only
+        // shutdown request below also makes an unexpected fetch observable.
+        let redirected = target.replace("127.0.0.1", "localhost");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).unwrap();
+            write!(socket, "HTTP/1.1 302 Found\r\nLocation: {redirected}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let cancel = CancelToken::new();
+        let run = tool_web_fetch(&config, &json!({"url":format!("http://{address}")}), &cancel, false);
+        server.join().unwrap();
+        assert!(matches!(
+            run, ToolRun::Finished { output, is_error: true }
+                if output.contains("fetch_skip") && !output.contains("Redirect landed unexpectedly")
+        ));
+        http_fetch(&config, "GET", &target, &[], None, false, &cancel).unwrap();
+        thread.join().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -3156,6 +3272,11 @@ pub fn tool_web_fetch(
         .get("query")
         .or_else(|| args.get("prompt"))
         .and_then(Value::as_str);
+    let fetch_quality_skip = config.fetch_quality_settings.as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|source| tofu_search_native::json_lite::parse(&source).ok())
+        .map(|settings| tofu_search_native::host_search::saved_fetch_skip_domains(settings.get("search")))
+        .unwrap_or_default();
 
     if let Some(urls) = args.get("urls").and_then(Value::as_array) {
         if urls.is_empty() {
@@ -3190,13 +3311,13 @@ pub fn tool_web_fetch(
                 .iter()
                 .map(|target| {
                     let feeds = &feeds;
+                    let fetch_quality_skip = &fetch_quality_skip;
                     scope.spawn(move || {
                         let mut review = None;
                         let run = fetch_single_url(
                             config,
                             target,
-                            query,
-                            per_budget,
+                            WebPageRead { query, max_chars: per_budget, fetch_quality_skip },
                             cancel,
                             Some(feeds),
                             &mut review,
@@ -3262,7 +3383,10 @@ pub fn tool_web_fetch(
         };
     };
     let mut review = None;
-    let run = fetch_single_url(config, url, query, max_chars, cancel, None, &mut review);
+    let run = fetch_single_url(
+        config, url, WebPageRead { query, max_chars, fetch_quality_skip: &fetch_quality_skip },
+        cancel, None, &mut review,
+    );
     match run {
         ToolRun::Finished { output, is_error } if exposes_reviews => web_read_result(output, is_error, review),
         other => other,
@@ -3494,6 +3618,9 @@ fn execute_single_search(
     ) {
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
+        Err(error @ HttpFetchError::FetchQuality { .. }) => {
+            return ToolRun::Finished { output: error.to_string(), is_error: true };
+        }
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(HttpFetchError::Network(msg) | HttpFetchError::SharedRouteApproval { direct_failure: msg, .. }) => {
             return ToolRun::Finished {

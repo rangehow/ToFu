@@ -229,6 +229,28 @@ it('opens the checked migration and only shows service approvals for its destina
       conversation_id: 'conversation-1', turn_id: 'turn-1', round: 3,
     });
   });
+  const { review_request: _moveRequest, ...candidate } = preview;
+  const pending = { ...candidate, source: { node: 'primary', name: 'Primary' }, state: 'network_approval_required' };
+  inspect(`<div data-turn-id="turn-1">${render(pending)}</div>`, document => {
+    expect(document.querySelector('summary')?.textContent).toContain('Reports <2026> · Primary → Backup');
+    const actions = [...document.querySelectorAll<HTMLButtonElement>(selector)];
+    expect(actions.map(action => parseToolResourceReviewRequest(action.dataset.toolResourceReview)))
+      .toEqual([matching.review_request]);
+    const open = vi.fn().mockResolvedValue(undefined);
+    handleToolCardClick({
+      target: actions[0], preventDefault: vi.fn(), stopPropagation: vi.fn(),
+    } as unknown as Event, vi.fn(), open, 'conversation-1');
+    expect(open).toHaveBeenCalledWith(matching.review_request, expect.any(Function), {
+      conversation_id: 'conversation-1', turn_id: 'turn-1', round: 3,
+    });
+  });
+  for (const inconsistent of [
+    { ...pending, review_request: move },
+    { ...pending, destination: { node: 'wrong', name: 'Wrong' } },
+    { ...pending, network: { ...pending.network, service_reviews: [dependency('source')] } },
+  ]) {
+    inspect(render(inconsistent), document => expect(document.querySelector(selector)).toBeNull());
+  }
   inspect(render({ ...preview, destination: { node: 'wrong', name: 'Wrong' } }), document => {
     expect(document.querySelector(selector)).toBeNull();
   });

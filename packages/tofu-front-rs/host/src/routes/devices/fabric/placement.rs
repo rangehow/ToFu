@@ -30,6 +30,12 @@ struct MoveEvaluation<'a> {
     egress: &'a EgressEvidence,
 }
 
+enum MoveReadiness {
+    Ready,
+    NetworkApproval,
+    Unavailable(Vec<String>),
+}
+
 pub(super) struct CommandNetworkAdmission {
     pub(super) http: BTreeSet<ServiceId>,
     pub(super) reviews: Vec<CommandServiceReview>,
@@ -284,15 +290,24 @@ impl NativeRoutes {
             WorkspaceMovePlacement::Search(search) => search.candidates(&inventory, observed.now)?,
         };
         let mut reasons = candidates.unresolved;
+        let mut awaiting_access = None;
         for (intent, review) in candidates.placements {
             let node = &review.selection.destination_node;
             match self.evaluate_workspace_move(
                 &mut inventory, &intent, &review, &context,
             ).await {
-                Ok((result, issues)) if issues.is_empty() => return Ok(result),
-                Ok((_, issues)) => reasons.push(format!("{node}: {}", issues.join(". "))),
+                Ok((result, MoveReadiness::Ready)) => return Ok(result),
+                Ok((result, MoveReadiness::NetworkApproval)) => {
+                    awaiting_access.get_or_insert(result);
+                }
+                Ok((_, MoveReadiness::Unavailable(issues))) => {
+                    reasons.push(format!("{node}: {}", issues.join(". ")));
+                }
                 Err(error) => reasons.push(format!("{node}: {error}")),
             }
+        }
+        if let Some(result) = awaiting_access {
+            return Ok(result);
         }
         Err(FabricError::new(
             codes::NO_CANDIDATE,
@@ -306,7 +321,7 @@ impl NativeRoutes {
         intent: &ChangeIntent,
         review: &WorkspaceMoveReview,
         context: &MoveEvaluation<'_>,
-    ) -> Result<(Value, Vec<String>)> {
+    ) -> Result<(Value, MoveReadiness)> {
         let MoveEvaluation { owner, config, observed, requirements, egress } = *context;
         let ChangeIntent::MoveWorkspace { workspace_id, alias, target_resource_id } = intent else {
             unreachable!("a workspace move selector resolves only move intents");
@@ -330,6 +345,7 @@ impl NativeRoutes {
         let address = binding_uri(&movement.workspace, &movement.after);
         let mut result = review.view();
         let mut issues = Vec::new();
+        let mut needs_network_review = false;
         if !requirements.runtimes.is_empty() {
             let runtime = if movement.target.node == inventory.home.node_id {
                 tofu_resource_fabric::toolchain_discovery::check_home(
@@ -368,7 +384,7 @@ impl NativeRoutes {
                     ).await {
                         Ok(network) if network.reviews.is_empty() => json!({"state":"authorized"}),
                         Ok(network) => {
-                            issues.push("The requested shared services require access approval.".into());
+                            needs_network_review = true;
                             json!({"state":"approval_required","service_reviews":CommandServiceReviews::advice(&network.reviews)})
                         },
                         Err(error) => {
@@ -386,11 +402,22 @@ impl NativeRoutes {
                 }
             }
         }
-        if !review.selection.workspace_exec || result["execution"]["state"] != "unavailable" {
+        let readiness = if !issues.is_empty() {
+            MoveReadiness::Unavailable(issues)
+        } else if needs_network_review {
+            MoveReadiness::NetworkApproval
+        } else {
+            MoveReadiness::Ready
+        };
+        if require_ready && matches!(readiness, MoveReadiness::NetworkApproval) {
+            result["state"] = json!("network_approval_required");
+        } else if (!require_ready || matches!(readiness, MoveReadiness::Ready))
+            && (!review.selection.workspace_exec || result["execution"]["state"] != "unavailable")
+        {
             result["review_request"] = review.review_request();
         }
         movement.reverse().project_binding(&mut inventory.workspaces).map_err(FabricError::invalid)?;
-        Ok((json!({"evidence":"proposed_workspace_move","workspace_move":result}), issues))
+        Ok((json!({"evidence":"proposed_workspace_move","workspace_move":result}), readiness))
     }
 
     async fn advise_one_placement(

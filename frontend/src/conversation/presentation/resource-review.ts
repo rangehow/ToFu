@@ -9,7 +9,7 @@ interface WorkspaceMovePresentation {
   workspace: string;
   source: string;
   destination: string;
-  request: WorkspaceMoveReviewRequest;
+  request?: WorkspaceMoveReviewRequest;
 }
 export type { ResourceReviewOrigin } from '../../features/devices/model';
 
@@ -89,15 +89,18 @@ function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null 
   return null;
 }
 
+function isResourceIdentity(id: unknown): id is string {
+  return typeof id === 'string'
+    && /^[A-Za-z0-9_.-]{1,128}$/u.exec(id)?.[0] === id && id !== '.' && id !== '..';
+}
+
 function moveReviewRequest(value: unknown): WorkspaceMoveReviewRequest | null {
   if (!value || typeof value !== 'object') return null;
   const { operation, selection } = value as Record<string, unknown>;
   if (operation !== 'move_workspace' || !selection || typeof selection !== 'object') return null;
   const { workspace, destination_node, destination_directory, placement_digest, workspace_exec } =
     selection as Record<string, unknown>;
-  const isId = (id: unknown): id is string => typeof id === 'string'
-    && /^[A-Za-z0-9_.-]{1,128}$/u.exec(id)?.[0] === id && id !== '.' && id !== '..';
-  if (!isWorkspaceBindingAddress(workspace) || !isId(destination_node) || !isId(destination_directory)
+  if (!isWorkspaceBindingAddress(workspace) || !isResourceIdentity(destination_node) || !isResourceIdentity(destination_directory)
       || typeof placement_digest !== 'string' || !/^[a-f0-9]{64}$/u.test(placement_digest)
       || placement_digest.length !== 64 || (workspace_exec !== undefined && workspace_exec !== true)
       || Object.keys(selection).length !== (workspace_exec ? 5 : 4) || Object.keys(value).length !== 2) return null;
@@ -265,22 +268,28 @@ export function toolResourceReviewPresentation(
     };
     if (placement && result?.evidence === 'proposed_workspace_move') {
       const preview = result.workspace_move;
-      const request = moveReviewRequest(preview?.review_request);
-      if (!request || request.selection.workspace !== preview.address
-          || request.selection.destination_node !== preview.destination?.node
+      if (!isWorkspaceBindingAddress(preview?.address) || !isResourceIdentity(preview.destination?.node)
           || typeof preview.workspace_name !== 'string' || !preview.workspace_name.trim()
           || typeof preview.source?.name !== 'string' || !preview.source.name.trim()
           || typeof preview.destination.name !== 'string' || !preview.destination.name.trim()) return { reviews: [] };
+      const networkPending = preview.state === 'network_approval_required';
+      const request = moveReviewRequest(preview.review_request);
+      if (networkPending) {
+        if ('review_request' in preview || !isResourceIdentity(preview.source.node)
+            || preview.source.node === preview.destination.node) return { reviews: [] };
+      } else if (!request || request.selection.workspace !== preview.address
+          || request.selection.destination_node !== preview.destination.node) return { reviews: [] };
       if (preview.network?.state === 'approval_required' && Array.isArray(preview.network.service_reviews)) {
         for (const item of preview.network.service_reviews) {
-          if (item?.consumer === request.selection.destination_node) add(parseNetworkResourceReview(item));
+          if (item?.consumer === preview.destination.node) add(parseNetworkResourceReview(item));
         }
       }
+      if (networkPending && !reviews.size) return { reviews: [] };
       return {
         reviews: [...reviews.values()],
         move: {
           workspace: preview.workspace_name, source: preview.source.name,
-          destination: preview.destination.name, request,
+          destination: preview.destination.name, request: request ?? undefined,
         },
       };
     }

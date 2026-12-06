@@ -456,7 +456,7 @@ async fn verify_catalog(
             .has_model(ModelCatalogProbe {
                 owner,
                 url: &cutover.after.target.readiness,
-                wire_model: &cutover.wire_model,
+                wire_models: &[cutover.wire_model.as_str()],
                 bearer: key.as_deref(),
                 headers: &headers,
             })

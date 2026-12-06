@@ -31,6 +31,9 @@ use serde_json::{json, Map, Value};
 use crate::redaction::{fernet_decrypt, python_space, python_str, python_truthy};
 use crate::{CredentialFiles, CredentialRedactor, OwnerCredentialSource, StorageV2Client};
 
+/// Receipt identity prefix for staging a companion-credit rotation generation.
+pub const CREDIT_ROTATION_STAGE_PREFIX: &str = "oauth.credit.stage:";
+
 /// `lib/model_routing/repository._SECRET_PURPOSE`.
 const SECRET_PURPOSE: &str = "model-routing-credential";
 /// `lib/secret_envelope._ENVELOPE_VERSION`.

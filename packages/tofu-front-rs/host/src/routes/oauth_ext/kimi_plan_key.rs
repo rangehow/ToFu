@@ -1,4 +1,4 @@
-//! Enroll and rotate plan keys on the owned maintained Kimi Code membership supply.
+//! Enroll and rotate owner-scoped keys for the maintained Kimi Code membership.
 
 use super::account_key_storage::{publish, KeyUpdate};
 use crate::auth::AuthContext;

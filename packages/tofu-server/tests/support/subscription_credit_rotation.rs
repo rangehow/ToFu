@@ -924,6 +924,28 @@ fn verify_kimi_code_key(
         last["authorization"],
         document["credentials"][0]["authorization"]
     );
+    let mut replacement = scope.clone();
+    replacement["secret_reference"] = last["secret_reference"].clone();
+    let new_secret = query("model_routing.secret.get", replacement);
+    assert!(new_secret["ciphertext"]
+        .as_str()
+        .unwrap()
+        .starts_with("gAAAA"));
+    assert!(!new_secret
+        .to_string()
+        .contains("kimi-plan-followup-synthetic-only"));
+
+    json_response(&call(&next), 409);
+    let mut different_account = next.clone();
+    different_account["action"] = json!("reauth");
+    different_account["expected_revision"] = json!(2);
+    different_account["api_key"] = json!("kimi-plan-unused-synthetic-only");
+    different_account["account_id"] = json!("oa_0123456789abcdef0123456789abcde");
+    json_response(&call(&different_account), 404);
+    assert_eq!(
+        catalog.calls(),
+        "kimi-rejected\nkimi-wrong-wire\nkimi-first\nkimi-followup\n"
+    );
     drop(restarted);
     let reloaded = inventory(&start());
     assert_eq!(reloaded["revision"], 2);

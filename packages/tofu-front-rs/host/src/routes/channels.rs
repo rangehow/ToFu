@@ -1879,9 +1879,19 @@ async fn handle_outbox_attachment(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
     let (bytes, actual_sha) = if source.get("store").and_then(Value::as_str) == Some("asset") {
-        let Some(mime @ ("image/png" | "image/jpeg")) = record.get("type").and_then(Value::as_str)
+        let Some(mime @ ("image/png" | "image/jpeg" | "image/gif")) =
+            record.get("type").and_then(Value::as_str)
         else {
             return Some(missing_artifact());
+        };
+        let max_bytes = if mime == "image/gif" {
+            let bound = tofu_channels_router::channels::attachments::size_below_bytes();
+            let Ok(limit) = usize::try_from(bound.saturating_sub(1)) else {
+                return Some(missing_artifact());
+            };
+            Some(limit)
+        } else {
+            None
         };
         let mime = mime.to_owned();
         let expected_conv = expected_conv.to_owned();
@@ -1891,6 +1901,7 @@ async fn handle_outbox_attachment(
                 owner_id,
                 &expected_conv,
                 &mime,
+                max_bytes,
             )
         })
         .await;

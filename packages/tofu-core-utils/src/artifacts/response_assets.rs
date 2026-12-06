@@ -26,6 +26,7 @@ pub fn decode_published_image(
     owner: i64,
     conversation: &str,
     mime: &str,
+    max_bytes: Option<usize>,
 ) -> CoreUtilsResult<PublishedImage> {
     let metadata = &row["meta"]["responseAsset"];
     if owner <= 0
@@ -45,9 +46,15 @@ pub fn decode_published_image(
     if envelope.version != 1 {
         return Err(unavailable());
     }
+    if max_bytes.is_some_and(|limit| envelope.data.len() > limit.div_ceil(3).saturating_mul(4)) {
+        return Err(unavailable());
+    }
     let bytes = STANDARD
         .decode(envelope.data.as_bytes())
         .map_err(|_| unavailable())?;
+    if max_bytes.is_some_and(|limit| bytes.len() > limit) {
+        return Err(unavailable());
+    }
     let sha256 = hex::encode(Sha256::digest(&bytes));
     if metadata["sizeBytes"].as_u64() != Some(bytes.len() as u64)
         || metadata["sha256"].as_str() != Some(sha256.as_str())
@@ -61,6 +68,7 @@ pub fn decode_published_image(
     match mime {
         "image/png" => validate_png(&bytes, dimensions)?,
         "image/jpeg" => validate_jpeg(&bytes, dimensions)?,
+        "image/gif" => validate_gif(&bytes, dimensions)?,
         _ => return Err(unavailable()),
     }
     Ok(PublishedImage { bytes, sha256 })
@@ -128,4 +136,71 @@ fn validate_jpeg(bytes: &[u8], dimensions: (u64, u64)) -> CoreUtilsResult<()> {
         return Err(unavailable());
     }
     Ok(())
+}
+
+fn validate_gif(bytes: &[u8], dimensions: (u64, u64)) -> CoreUtilsResult<()> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    options.check_frame_consistency(true);
+    options.check_lzw_end_code(true);
+    let mut reader = options
+        .read_info(Cursor::new(bytes))
+        .map_err(|_| unavailable())?;
+    if (u64::from(reader.width()), u64::from(reader.height())) != dimensions {
+        return Err(unavailable());
+    }
+
+    let mut saw_frame = false;
+    let mut buffer = [0; 8192];
+    while let Some(frame) = reader.next_frame_info().map_err(|_| unavailable())? {
+        let mut remaining = usize::from(frame.width) * usize::from(frame.height);
+        if remaining == 0 {
+            return Err(unavailable());
+        }
+        let colors = reader.palette().map_err(|_| unavailable())?.len() / 3;
+        while remaining > 0 {
+            let count = remaining.min(buffer.len());
+            let pixels = &mut buffer[..count];
+            if !reader.fill_buffer(pixels).map_err(|_| unavailable())?
+                || pixels.iter().any(|index| usize::from(*index) >= colors)
+            {
+                return Err(unavailable());
+            }
+            remaining -= count;
+        }
+        // Consume each frame's terminator and reject pixels beyond its dimensions.
+        if reader
+            .fill_buffer(&mut buffer[..1])
+            .map_err(|_| unavailable())?
+        {
+            return Err(unavailable());
+        }
+        saw_frame = true;
+    }
+    saw_frame.then_some(()).ok_or_else(unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn published_gif_respects_the_actual_decoded_byte_limit() {
+        const DATA: &str =
+            "R0lGODlhAgACAIAAAAAAAP9/ACH/C05FVFNDQVBFMi4wAwEAAAAh+QQECgAAACwAAAAAAgACAAACA0QCBQA7";
+        let original = STANDARD.decode(DATA).unwrap();
+        let row = json!({
+            "conv_id":"project-conversation","source":"response_asset",
+            "content":json!({"version":1,"data":DATA}).to_string(),
+            "meta":{"responseAsset":{"version":1,"ownerUserId":1,"mime":"image/gif",
+                "width":2,"height":2,"sizeBytes":original.len(),
+                "sha256":hex::encode(Sha256::digest(&original))}},
+        });
+        let read = |limit| {
+            decode_published_image(&row, 1, "project-conversation", "image/gif", Some(limit))
+        };
+        assert_eq!(read(original.len()).unwrap().bytes, original);
+        assert!(read(original.len() - 1).is_err());
+    }
 }

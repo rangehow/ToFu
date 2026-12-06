@@ -25,9 +25,9 @@
 //! - `POST` `/api/v4/paper/documents/research/open`
 //! - `POST` `/api/v4/paper/documents/{document_id}/reading`
 //! - `POST` `/api/v4/paper/documents/source`
-//! - `POST` `/api/v4/paper/documents/select` (local; Overleaf falls through)
-//! - `POST` `/api/v4/paper/documents/open` (local non-remote; Overleaf/remote falls through)
-//! - `POST` `/api/v4/paper/documents/discover` (owned local roots and a verified retained Overleaf selection)
+//! - `POST` `/api/v4/paper/documents/select` (local and registered cached Overleaf documents)
+//! - `POST` `/api/v4/paper/documents/open` (owned local and retained Overleaf documents)
+//! - `POST` `/api/v4/paper/documents/discover` (owned local roots and verified retained Overleaf choices)
 //! - `POST` `/api/v4/paper/builds/{document_id}/{build_id}/viewers`
 //! - `GET` / `HEAD` `/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` (RAW conditional/Range)
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (owned speech model availability)

@@ -10,6 +10,7 @@ import type {
 } from '../api/conversation-sync.generated';
 import { assertConversationSyncSchema } from '../api/conversation-sync.generated';
 import type { RequestOptions } from '../api/transport';
+import { fileChangesResume } from '../api/file-changes-resume';
 import { buildTurnOperationRequest, buildTurnSubmitRequest, createTurnCommandId } from './turn-command';
 import type { TurnStore } from './turn-state';
 import type { RuntimeConversation, TurnRuntime, TurnRuntimeOptions, UnknownRecord } from './turn-runtime-contracts';
@@ -512,6 +513,7 @@ export function createTurnCommands(
     conversation: RuntimeConversation,
     turnId: string,
     operation: 'undo' | 'redo',
+    resumeRequest?: FileChangesCommandRequest,
   ): Promise<UnknownRecord> => {
     if (!conversation?.id || !turnId) {
       throw new Error('A stable turnId is required.');
@@ -519,7 +521,13 @@ export function createTurnCommands(
     const store = await ensureTurn(conversation, turnId);
     const turn = store.getState().turnsById[turnId];
     if (!turn) throw new Error('Unknown turn; refresh the authoritative snapshot.');
-    const body: FileChangesCommandRequest = {
+    const saved = resumeRequest && fileChangesResume(turn);
+    if (resumeRequest && (!saved || saved.operation !== operation
+        || saved.request.commandId !== resumeRequest.commandId
+        || saved.request.expectedProjectionRevision !== resumeRequest.expectedProjectionRevision)) {
+      throw new Error('This file command changed. Refresh the conversation and retry.');
+    }
+    const body: FileChangesCommandRequest = saved ? saved.request : {
       commandId: createTurnCommandId(),
       expectedProjectionRevision: turn.projectionRevision,
     };

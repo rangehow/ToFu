@@ -855,7 +855,7 @@ pub(crate) async fn handle(
                 return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
                     .await;
             }
-            if action == "reauth" && provider == "codex" && parsed["method"] == "api_credit" {
+            if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
                 return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
             None

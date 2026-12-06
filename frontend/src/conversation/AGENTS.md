@@ -26,6 +26,6 @@ presentation models, and the modern conversation surface.
 
 ## Verification
 
-Run `npm run check:conversation-sync`, focused conversation surface/reducer/
-presentation tests, and `npm run typecheck:modules`. Use the browser journey or
-visual gate for streaming, scroll, focus, or responsive rendering changes.
+Run `make contracts-check`, focused conversation surface/reducer/presentation
+tests, and `npm run typecheck:modules`. Use the browser journey or visual gate
+for streaming, scroll, focus, or responsive rendering changes.

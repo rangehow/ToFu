@@ -1,9 +1,5 @@
-//! Pure-Rust model-routing domain, candidate compiler, migration, authorization,
-//! catalog reconciliation, and template-supply engine.
-//!
-//! Built as both an embeddable `rlib` (zero `libpython` linkage when compiled
-//! with `--no-default-features`) and the `tofu-model-routing-cli` binary +
-//! persistent JSON-lines RPC daemon.
+//! First-party model-routing: candidate compilation, authorization, catalog
+//! reconciliation, template supply and migration.
 
 pub mod authorization;
 pub mod bootstrap;

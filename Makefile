@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check retired-tests-check
+.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -143,7 +143,7 @@ test-skill-runtime: ## Verify the resident skill provider with local Node fixtur
 	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --lib engine::serve::automation::skill_source -- --include-ignored
 	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --test engine_resident_serve automation_skills:: -- --include-ignored
 
-test-all: test-full contracts-check package-map-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
+test-all: test-full contracts-check package-map-check docs-paths-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
 .PHONY: test-source-bound
@@ -172,8 +172,25 @@ contracts-check: ## Check generated HTTP contract artifacts
 package-map: ## Generate docs/PACKAGE_MAP.md from first-party Cargo manifests
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map
 
-package-map-check: ## Check docs/PACKAGE_MAP.md freshness
+package-map-check: ## Check docs/PACKAGE_MAP.md freshness and crate owner guides
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --check
+
+package-map-baseline: ## Accept the current crates without an owner guide
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --write-guides-baseline
+
+docs-paths: ## Report stale repository paths in tracked Markdown
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths
+
+docs-paths-baseline: ## Tighten docs/stale_paths_baseline.json to the current stale counts
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths --write-baseline
+
+docs-paths-check: ## Check the docs path baseline and catalog references
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths --check
+
+clean-caches: ## Remove regenerable Python-era caches (never durable stores)
+	@git ls-files --others --ignored --exclude-standard -- 'lib/**/*.pyc' 'routes/**/*.pyc' 'serverctl_pkg/**/*.pyc' 'tofu_agent/**/*.pyc' 'tofu_db/**/*.pyc' 'tofu_workers/**/*.pyc' 'bootstrap_pkg/**/*.pyc' 'scripts/**/*.pyc' 'tests/**/*.pyc' | xargs -r rm -f
+	@rm -rf .pytest_cache .ruff_cache .hypothesis __pycache__ scripts/__pycache__ tests/__pycache__ tofu_agent.egg-info
+	@printf 'removed Python-era caches; lib/.project_sessions, data/, logs/, uploads/, output/ and Rust targets were not touched\n'
 
 retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- retired-tests --git
@@ -192,7 +209,7 @@ healthcheck: ## Run the Rust healthcheck
 stop: ## Stop the running Tofu server through the Rust manager
 	$(TOFU) ctl stop
 
-ci: fmt package-map-check test-full ## Run formatting, generated navigation and the Rust verification suites
+ci: fmt package-map-check docs-paths-check test-full ## Run formatting, generated navigation and the Rust verification suites
 
 smoke: ## Rust smoke tests
 	$(CARGO) test --workspace --locked --offline -- smoke

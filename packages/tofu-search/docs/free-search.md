@@ -251,9 +251,12 @@ stops waiting once at least one engine has returned a nonempty result and every
 remaining engine is a probe. Unfinished probes are reported as
 `engine_unavailable[name] = 'recovery_pending'`. It does not reproduce the
 legacy engine breaker's queued-probe `recovery_cancelled` label or its
-background settlement of a dropped probe. The first search after a host start
-still waits for the full wave; later searches on the same long-lived host stop
-waiting for recently failed engines. The probe test is
+background settlement of a dropped probe. Discovery has a 4 s wave deadline;
+the resident evidence pass has a 4.5 s read budget, so one search returns within
+roughly nine seconds even on a cold host. `scan` pays only the discovery
+budget. The HKO live case shows the tradeoff: under the bounded budget its
+snippets still contained one target fact but no page read finished, so coverage
+was zero. The probe test is
 `failed_engine_becomes_a_probe_and_does_not_hold_the_wave`. Wikipedia is now a
 default keyless engine; Hacker News and Stack Overflow remain explicit engine
 choices so they do not add latency to every general query.

@@ -1,8 +1,5 @@
-//! Pure-Rust LLM dispatch domain, slot scoring, contention, retry, cache-settle,
-//! quota-watch, discovery, catalog sync, and persistent JSON-lines RPC engine.
-//!
-//! Standalone `rlib` embeddable directly by `tofu-core-rs` / `tofu-engine`
-//! with zero `libpython` linkage.
+//! First-party LLM dispatch engine: slot scoring, contention, retry,
+//! cache settle, quota, discovery, catalog sync and JSON-lines RPC.
 
 pub mod cache_settle;
 pub mod catalog_sync;

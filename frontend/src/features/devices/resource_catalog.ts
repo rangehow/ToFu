@@ -3,16 +3,17 @@ import { t } from '../../i18n';
 import { createButton, createDisclosureSummary, createField } from '../../ui';
 import { el } from './dom';
 import { reachabilityBadgeClass, reachabilityLabel } from './labels';
+import type { OpenResourceRouteCheck } from './resource_network_route';
 import type { OpenResourceObservations } from './resource_observations';
 import type {
-  DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
+  CommandAccessPrerequisiteRequest, DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
   FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary, ResourceChangeRequest,
 } from './model';
 
 type WebShareReview = Extract<ResourceChangeRequest, {
   operation: 'share_public_page' | 'share_public_site';
 }>;
-export type ResourceCatalogReview = DiscoveredResourceReview | WebShareReview | Extract<ResourceChangeRequest, {
+export type ResourceCatalogReview = CommandAccessPrerequisiteRequest | DiscoveredResourceReview | WebShareReview | Extract<ResourceChangeRequest, {
   operation: 'set_public_web_audience' | 'revoke_public_page' | 'revoke_public_site';
 }>;
 
@@ -20,12 +21,16 @@ export interface ResourceCatalogSelection {
   id: string;
   name: string;
   address?: string;
+  routeSource?: string;
   registration?: { kind: 'service' } | { kind: 'workspace'; node: string };
 }
 
 export function resourceChatPrompt(resource?: ResourceCatalogSelection): string {
   const add = t('devicesPage.resources.chatAdd').trim();
   if (!resource) return add;
+  if (resource.address && resource.routeSource) {
+    return t('devicesPage.resources.chatCheckRoute', { address: resource.address, source: resource.routeSource });
+  }
   if (resource.registration?.kind === 'workspace') {
     return [add, `${t('devicesPage.change.registerWorkspace')} · ${resource.id}`,
       `${t('devicesPage.drawer.colDevice')} · ${resource.registration.node}`].join('\n');
@@ -210,6 +215,7 @@ export function renderResourceCatalog(
   ask: (resource: ResourceCatalogSelection) => void,
   review?: (request: ResourceCatalogReview, focusKey: string) => void,
   observe?: OpenResourceObservations,
+  checkRoute?: OpenResourceRouteCheck,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
   section.setAttribute('aria-label', t('devicesPage.resources.inventory'));
@@ -313,6 +319,15 @@ export function renderResourceCatalog(
         });
         action.dataset.focusKey = 'ask-resource:' + row.key;
         resourceActions.append(action);
+      }
+      if (checkRoute && row.providers && chatAddress) {
+        const key = 'check-resource-route:' + row.key;
+        const button = createButton({
+          label: t('devicesPage.resources.checkRoute'), variant: 'secondary', size: 'sm',
+          onClick: () => checkRoute({ id: row.id, name: row.name, address: chatAddress }, key),
+        });
+        button.dataset.focusKey = key;
+        resourceActions.append(button);
       }
       if (review && address && row.webShare) {
         const { scope, home, paired } = row.webShare;

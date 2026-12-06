@@ -8,8 +8,10 @@ state and are never rewritten by log compaction.
 
 ## Native runtime
 
-Rust validates Turn file-history commands and can replay a retained receipt.
-A new undo or redo returns HTTP 501 with `file_history_mutation_unsupported`.
+Rust can undo one owned managed replacement of an existing local regular
+file and replay a settled Turn receipt. Broader file mutations require their
+corresponding journal and snapshot authority and return
+`file_history_mutation_unsupported` when that authority is unavailable.
 The [project undo contract](../PROJECT_FILE_UNDO.md#native-http-status)
 describes the journal, snapshot, and filesystem authority required to resume
 mutations. The retired implementation below documents the retained disk format

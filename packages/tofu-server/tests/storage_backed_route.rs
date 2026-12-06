@@ -89,6 +89,8 @@ mod trading_sim_archive;
 mod conversation_diagnostic;
 #[path = "support/optimizer_reads.rs"]
 mod optimizer_reads;
+#[path = "support/provider_settings.rs"]
+mod provider_settings;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]
@@ -179,6 +181,8 @@ mod response_surfaces;
 mod artifact_owner_reads;
 #[path = "support/channel_outbox_images.rs"]
 mod channel_outbox_images;
+#[path = "support/channel_outbox_reads.rs"]
+mod channel_outbox_reads;
 #[path = "support/channel_outbox_workspace.rs"]
 mod channel_outbox_workspace;
 #[path = "support/artifact_pptx_preview.rs"]
@@ -278,6 +282,9 @@ fn pause_before_command(
                     && payload["task_event"]["event"]["type"] == "tool_effect"
                     && payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
                     && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
+            ) || (
+                operation == "turn.projection.update"
+                    && payload["projection"]["fileChanges"]["state"] == kind
             ) || (
                 operation == "turn.event.record_batch"
                     && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {

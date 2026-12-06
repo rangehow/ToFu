@@ -567,7 +567,16 @@ Approval can replay a saved application with its matching, unreverted action
 receipt. An applied status with missing or reverted evidence yields
 `optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
 `optimizer_action_unavailable` until the native configuration executor can
-prove who owns the change and record its effect.
+prove who owns the change and record its effect. Existing receipts do not bind
+the host config revision or establish whether the domain came from the user or
+from the Optimizer. The config-file lock and the database transaction
+protect different writes. A native action owner needs durable intent and
+recovery that tie the exact config delta to its receipt and proposal outcome.
+It also needs a resident search consumer for that committed delta. The
+Optimizer’s Rust evidence, proposal and summary helpers are pure functions.
+The native run still needs owner-scoped evidence collection, a metered
+proposer call and recovery for expired actions that the old runner handled
+before proposing new work, including in dry-run mode.
 
 ## Claude effort and prompt cache
 

@@ -23,7 +23,7 @@ use super::{
 };
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, parse_json_body, random_hex, require_owner_id, v4_bad_request,
+    now_millis, parse_json_body, random_hex, require_owner_id, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_json_response, v4_not_found, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
@@ -589,6 +589,79 @@ pub(super) async fn get(
         }
         Err(message) => {
             v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+        }
+    }
+}
+
+/// Read the same shared route decision as resource_query, without tool execution.
+pub(super) async fn get_network_route(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal.filter(|p| p.has_scope("capabilities"))) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !tenant_id_str(principal).is_empty() {
+        return v4_problem_with_code(
+            method, StatusCode::FORBIDDEN, "no_access_path",
+            "Shared network route checks require a personal Home.", path, request_id,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (routes, owner, query);
+        v4_problem_with_code(
+            method, StatusCode::NOT_IMPLEMENTED, "no_access_path",
+            "Shared network route checks require a Linux Home.", path, request_id,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tofu_resource_fabric::{error::codes, placement_advice::AdviceRequest};
+        let invalid = || v4_bad_request(method, "Provide one network address and an optional workspace.", path, request_id);
+        let mut inputs = Map::new();
+        for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+            if !matches!(key.as_ref(), "network" | "workspace") || value.trim().is_empty()
+                || inputs.insert(key.into_owned(), json!(value.trim())).is_some()
+            {
+                return invalid();
+            }
+        }
+        if !inputs.contains_key("network") {
+            return invalid();
+        }
+        let Ok(request) = AdviceRequest::parse(&Value::Object(inputs)) else {
+            return invalid();
+        };
+        match routes.advise_resource_placement(owner, request).await {
+            Ok(mut result) => {
+                let Some(route) = result.get_mut("network").and_then(Value::as_object_mut) else {
+                    return v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE, codes::CONTRACT,
+                        "The network placement decision is unavailable.", path, request_id);
+                };
+                if !principal.is_some_and(|p| p.has_scope("admin")) {
+                    route.remove("review_request");
+                    route.remove("offer_choices");
+                }
+                let body = json!({"evidence": "authorized_resource_placement", "network": route});
+                crate::routes::v4_json_response_with_headers(
+                    method, StatusCode::OK, &body, request_id, Some("no-store"), &[],
+                )
+            }
+            Err(error) => {
+                let status = match error.code.as_str() {
+                    codes::UNKNOWN_WORKSPACE | codes::UNKNOWN_ALIAS | codes::UNKNOWN_SERVICE => StatusCode::NOT_FOUND,
+                    codes::POLICY_DENIED | codes::AUTH_REQUIRED | codes::UNAUTHORIZED => StatusCode::FORBIDDEN,
+                    codes::NETWORK_UNAVAILABLE | codes::NO_ACCESS_PATH | codes::NODE_OFFLINE => StatusCode::CONFLICT,
+                    codes::NO_CANDIDATE | codes::CONTRACT => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                v4_problem_with_code(method, status, &error.code, &error.message, path, request_id)
+            }
         }
     }
 }

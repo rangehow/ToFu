@@ -4,7 +4,8 @@
 
 use crate::error::{RpcError, RpcResult};
 use crate::logging_pkg::common::{
-    o_directory_flag, o_nofollow_flag, o_nonblock_flag, LOG_DIRECTORY_MODE, LOG_FILE_MODE,
+    o_directory_flag, o_nofollow_flag, o_nonblock_flag, secure_private_log_file,
+    LOG_DIRECTORY_MODE, LOG_FILE_MODE,
 };
 use fs2::FileExt;
 use regex::Regex;
@@ -58,16 +59,7 @@ fn append_bytes_private_locked(path: &Path, payload: &[u8]) -> io::Result<()> {
         .mode(LOG_FILE_MODE)
         .custom_flags(o_nofollow_flag() | o_nonblock_flag())
         .open(path)?;
-    let info = file.metadata()?;
-    if !info.file_type().is_file() {
-        return Err(io::Error::other(format!(
-            "diagnostic target is not a regular file: {}",
-            path.display()
-        )));
-    }
-    if (info.mode() & 0o7777) != LOG_FILE_MODE {
-        file.set_permissions(fs::Permissions::from_mode(LOG_FILE_MODE))?;
-    }
+    secure_private_log_file(&file)?;
     let _ = FileExt::lock_exclusive(&file);
     let write_res = file.write_all(payload);
     let _ = FileExt::unlock(&file);

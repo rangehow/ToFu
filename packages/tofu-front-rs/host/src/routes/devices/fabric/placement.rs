@@ -282,6 +282,7 @@ impl NativeRoutes {
         movement.project_binding(&mut inventory.workspaces).map_err(FabricError::invalid)?;
         let address = binding_uri(&movement.workspace, &movement.after);
         let mut result = review.view();
+        result["review_request"] = review.review_request();
         if !requirements.runtimes.is_empty() {
             let runtime = if movement.target.node == inventory.home.node_id {
                 tofu_resource_fabric::toolchain_discovery::check_home(

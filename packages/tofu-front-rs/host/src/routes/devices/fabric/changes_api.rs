@@ -236,8 +236,8 @@ pub(in crate::routes::devices) async fn create(
                 | DraftRequest::Exact(ChangeIntent::SetPublicWebAudience {
                     scope: tofu_resource_fabric::network::public_page::PublicWebScope::Page, paired_nodes: true, ..
                 })
-        ) {
-            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites.", path, request_id);
+        ) && !matches!(&request, DraftRequest::MoveWorkspace(selection) if selection.placement_digest.is_some()) {
+            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites and preflighted workspace moves.", path, request_id);
         }
         match origin.open(routes, user as u64).await {
             Ok(Ok(review_origin::ReviewSlot::Existing(record))) => return response(

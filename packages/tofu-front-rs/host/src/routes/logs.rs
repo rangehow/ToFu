@@ -6,6 +6,7 @@
 //! - `GET` / `HEAD` `/api/v4/logs/aggregates` (`log_aggregate.query`, fail-open)
 //! - `GET` / `HEAD` `/api/v4/logs/digest` (`log_aggregate.query` + `data/config/log_digest_baseline.json`;
 //!   storage outages use the native incident-journal reader)
+//! - `POST` `/api/v4/logs/client` (private browser relay with durable append)
 //! - `POST` `/api/v4/logs/clean` (pure 7-pass log-noise cleaning pipeline)
 //! - `GET` / `HEAD` `/api/v4/logs/diagnostics` (admin, storage-independent
 //!   `incident.jsonl` + bounded legacy `error.log` fallback + inventory + maintenance)
@@ -16,6 +17,9 @@
 //! - `POST` `/api/v4/messages/extract-file-changes/batch` (pure batch projection)
 //! - `POST` `/api/v4/text/detect-language` (Tier-0 script fast-path + heuristic;
 //!   falls through cleanly when ambiguous text requests fastText Tier-1)
+
+#[path = "client_log_relay.rs"]
+mod client_relay;
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -1202,8 +1206,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            // Validate body natively; valid enabled relay appends to `logs/frontend.log` in Python.
-            let parsed = match parse_json_body(
+            let mut parsed = match parse_json_body(
                 body,
                 headers,
                 false,
@@ -1213,7 +1216,7 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
-            let Some(entries) = parsed.get("entries").and_then(Value::as_array) else {
+            let Some(Value::Array(entries)) = parsed.remove("entries") else {
                 return Some(v4_bad_request(
                     method,
                     "entries must be a list",
@@ -1259,7 +1262,28 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            let session = match parsed.remove("session") {
+                Some(Value::String(session)) => session,
+                _ => String::new(),
+            };
+            let log_dir = routes.logs_dir();
+            let correlation = request_id.to_owned();
+            let result = tokio::task::spawn_blocking(move || {
+                client_relay::append(&log_dir, &correlation, &session, &entries)
+            })
+            .await;
+            Some(match result {
+                Ok(Ok((relayed, dropped))) => v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"relayed":relayed,"dropped":dropped}),
+                    request_id,
+                ),
+                Ok(Err(_)) | Err(_) => super::v4_problem_with_code(
+                    method, StatusCode::SERVICE_UNAVAILABLE, "client_log_storage_unavailable",
+                    "The browser log batch could not be durably stored.", path, request_id,
+                ),
+            })
         }
         LogsRoute::Diagnostics => {
             let Some(ctx) = principal else {

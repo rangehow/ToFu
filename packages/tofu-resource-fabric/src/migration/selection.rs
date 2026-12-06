@@ -15,6 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +28,8 @@ pub struct WorkspaceMoveSelection {
     pub destination_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,10 @@ impl ReviewedRoot {
             path: workspace.root.path.clone(),
             filesystem: workspace.filesystem_id.clone(),
         })
+    }
+
+    fn identity(&self) -> (&NodeId, &ResourceId, &str, &str) {
+        (&self.node, &self.resource, &self.path, &self.filesystem)
     }
 
     fn matches(&self, endpoint: &WorkspaceEndpoint) -> bool {
@@ -87,6 +94,29 @@ impl WorkspaceMoveReview {
             view["register_destination"] = json!(true);
         }
         view
+    }
+
+    pub fn review_request(&self) -> Value {
+        json!({
+            "operation":"move_workspace",
+            "selection":{
+                "workspace":self.address,
+                "destination_node":self.destination.node,
+                "destination_directory":self.destination.resource,
+                "placement_digest":self.placement_digest(),
+            }
+        })
+    }
+
+    fn placement_digest(&self) -> String {
+        let identity = json!([
+            "workspace-move-placement-v1",
+            self.address,
+            self.source.identity(),
+            self.destination.identity(),
+            self.destination_share.is_some(),
+        ]);
+        format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
     }
 
     pub fn destination_offer(&self) -> Option<(&NativeShare, &str)> {
@@ -143,7 +173,8 @@ impl WorkspaceMoveSelection {
                 "destination_node":{"type":"string","description":"Destination node name or ID."},
                 "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
                 "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
-                "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
+                "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."},
+                "placement_digest":{"type":"string","description":"Copy from workspace_move.review_request to keep the review tied to the checked roots."}
             },
             "required":["workspace","destination_node"],
             "additionalProperties":false
@@ -368,17 +399,21 @@ impl WorkspaceMoveSelection {
             alias: Some(binding.alias.clone()),
             target_resource_id: destination.resource.clone(),
         };
-        Ok((
-            intent,
-            WorkspaceMoveReview {
-                selection: self.clone(),
-                workspace_name: workspace.name.clone(),
-                address: binding_uri(&workspace.id, binding),
-                source,
-                destination,
-                destination_share,
-            },
-        ))
+        let review = WorkspaceMoveReview {
+            selection: self.clone(),
+            workspace_name: workspace.name.clone(),
+            address: binding_uri(&workspace.id, binding),
+            source,
+            destination,
+            destination_share,
+        };
+        if self.placement_digest.as_ref().is_some_and(|checked| checked != &review.placement_digest()) {
+            return Err(FabricError::new(
+                codes::NO_CANDIDATE,
+                "The workspace roots changed since preflight. Check the move again before opening a review.",
+            ));
+        }
+        Ok((intent, review))
     }
 }
 
@@ -440,6 +475,7 @@ mod tests {
             destination_path: None,
             destination_directory: None,
             alias: None,
+            placement_digest: None,
         };
         let error = selection.resolve(&inventory, 2.0).unwrap_err();
         assert_eq!(error.code, codes::INVALID);
@@ -499,6 +535,7 @@ mod tests {
             alias: None,
             destination_path: None,
             destination_directory: None,
+            placement_digest: None,
         };
         let ambiguity = selection.resolve(&inventory, 1.0).unwrap_err();
         assert_eq!(ambiguity.code, codes::INVALID);
@@ -534,6 +571,10 @@ mod tests {
         )
         .unwrap();
         assert!(review.matches(&plan));
+        let request = review.review_request();
+        let pinned: WorkspaceMoveSelection = serde_json::from_value(request["selection"].clone()).unwrap();
+        assert_eq!(pinned.resolve(&inventory, 1.0).unwrap().1.view(), review.view());
+
         config["home_roots"][1]["path"] = json!("/work/other");
         let changed =
             registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
@@ -547,6 +588,9 @@ mod tests {
         )
         .unwrap();
         assert!(!review.matches(&plan));
+        let stale = pinned.resolve(&changed, 1.0).unwrap_err();
+        assert_eq!(stale.code, codes::NO_CANDIDATE);
+        assert!(stale.message.contains("changed since preflight"));
         assert_eq!(
             selection.resolve(&changed, 1.0).unwrap_err().code,
             codes::NO_CANDIDATE

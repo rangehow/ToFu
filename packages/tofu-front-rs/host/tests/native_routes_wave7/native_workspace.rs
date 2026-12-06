@@ -329,7 +329,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
         assert_eq!(root["root"]["filesystem_id"], "native-volume");
     }
 
-    let request = if register_on_move {
+    let mut request = if register_on_move {
         json!({"operation":"move_workspace","selection":{"workspace":"Fixture","destination_node":"Native fixture"}})
     } else {
         json!({"operation":"move_workspace","workspace_id":"fixture-project","target_resource_id":"fixture-native.destination"})
@@ -355,6 +355,15 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
         assert!(proposed["execution"].get("run_command").is_none());
         assert!(!target.join("payload.bin").exists());
         assert_eq!(draft_count(), before);
+        request = proposed["review_request"].clone();
+        assert_eq!(request["selection"]["destination_directory"], "fixture-native.destination");
+        let mut stale = request.clone();
+        stale["selection"]["placement_digest"] = json!("0".repeat(64));
+        let (status, _, rejected) = send_raw(address, "POST", collection, &admin, stale.to_string().as_bytes()).await;
+        assert_eq!(status, 400, "{rejected}");
+        assert!(rejected["detail"].as_str().unwrap().contains("changed since preflight"), "{rejected}");
+        assert_eq!(draft_count(), before);
+        eprintln!("Workspace move review request: {} compact JSON bytes", request.to_string().len());
         {
             let records = store.records.lock().unwrap();
             let (config, revision) = &records[&config_key];
@@ -379,10 +388,16 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             assert_eq!(config["grants"].as_array().unwrap().len(), 1);
         }
         std::fs::remove_file(occupied).unwrap();
+        request["review_origin"] = json!({"conversation_id":"fixture-chat","turn_id":"fixture-turn","round":1});
     }
     let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
     let first = draft["data"]["id"].as_str().unwrap();
+    if register_on_move {
+        let (status, _, reopened) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 200, "{reopened}");
+        assert_eq!(reopened["data"]["id"], first);
+    }
     assert!(!target.join("payload.bin").exists());
     #[cfg(target_os = "linux")]
     let original = {

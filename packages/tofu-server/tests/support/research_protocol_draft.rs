@@ -166,7 +166,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,
                 "output":if anthropic {1} else {0},"cache_read":if anthropic {0.25} else {0.0},
                 "cache_write":if anthropic {0.5} else {0.0}}}],
-        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"protocol-wire","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"protocol-wire","priority":1,"max_output_tokens":if endpoint == PaidEndpoint::ResearchProtocolDraft { 8192 } else { 2048 },"identity_confidence":"high","probe_status":"passed"}],
         "revocation_history":[]
     });
     seed(
@@ -445,6 +445,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     assert_eq!(workspace()["data"]["workspace"]["revision"], 0);
     let wire = requests.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(wire["model"], "protocol-wire");
+    assert_eq!(wire["max_tokens"], tofu_contracts::research_protocol_draft::MAX_OUTPUT_TOKENS);
     assert_eq!(wire["stream_options"]["include_usage"], true);
     let grounding: Value =
         serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();

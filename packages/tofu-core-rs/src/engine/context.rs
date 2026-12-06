@@ -198,6 +198,7 @@ pub fn maybe_offload_large_tool_result(
 pub fn plan_compaction_candidate(
     messages: &[Message],
     preserve_budget_tokens: u64,
+    history_budget_tokens: u64,
 ) -> Option<CompactionCandidate> {
     let prefix_end = messages
         .iter()
@@ -265,27 +266,41 @@ pub fn plan_compaction_candidate(
         }
     }
 
-    Some(retain_folded_human_history(CompactionCandidate {
-        source: messages.to_vec(),
-        l1_projection: l1,
-        summarized: (summary_start, summary_end),
-        source_units: (summary_start, summary_end),
-    }))
+    Some(retain_folded_human_history(
+        CompactionCandidate {
+            source: messages.to_vec(),
+            l1_projection: l1,
+            summarized: (summary_start, summary_end),
+            source_units: (summary_start, summary_end),
+        },
+        history_budget_tokens,
+    ))
 }
 
-fn retain_folded_human_history(mut candidate: CompactionCandidate) -> CompactionCandidate {
+fn retain_folded_human_history(
+    mut candidate: CompactionCandidate,
+    history_budget_tokens: u64,
+) -> CompactionCandidate {
     let folded = serialize_messages(&candidate.source[..candidate.source_units.1]);
     let Some(folded) = folded.as_array() else { return candidate; };
     let entries = collect_history_entries(
         folded,
         objective_anchor_index(folded),
-        USER_VERBATIM_BUDGET_TOKENS as i64,
+        USER_VERBATIM_BUDGET_TOKENS
+            .min(history_budget_tokens as usize) as i64,
         USER_VERBATIM_MAX_MESSAGES as i64,
     );
     if let Some(carrier) = make_history_carrier(&entries, true) {
         if let Some(content) = carrier["content"].as_str() {
             let mut message = Message::text(Role::User, content);
             message.retained_user_history = entries;
+            // The opening request is retained even when it alone exceeds the
+            // verbatim budget. A tight admission window cannot afford that
+            // carrier; dropping it lets the summary and recent tail fit
+            // instead of adopting a candidate that is still over the ceiling.
+            if estimate_message_tokens(&message) > history_budget_tokens {
+                return candidate;
+            }
             candidate.l1_projection.insert(candidate.summarized.0, message);
             candidate.summarized.0 += 1;
             candidate.summarized.1 += 1;
@@ -355,12 +370,15 @@ fn scheduled_text_candidate(messages: &[Message], budget: &AdmissionBudget) -> O
     if boundary <= opening {
         return None;
     }
-    Some(retain_folded_human_history(CompactionCandidate {
-        source: messages.to_vec(),
-        l1_projection: messages.to_vec(),
-        summarized: (opening, boundary),
-        source_units: (opening, boundary),
-    }))
+    Some(retain_folded_human_history(
+        CompactionCandidate {
+            source: messages.to_vec(),
+            l1_projection: messages.to_vec(),
+            summarized: (opening, boundary),
+            source_units: (opening, boundary),
+        },
+        USER_VERBATIM_BUDGET_TOKENS as u64,
+    ))
 }
 
 /// Result of enforcing prompt admission and automatic L2 compaction before a round.
@@ -419,7 +437,7 @@ pub fn enforce_context_before_round(
         scheduled_summary_prompt(messages, &budget)
     } else if let Admission::CompactionRequired { preserve_budget_tokens, .. } = admission {
         let preserve = preserve_budget_tokens.min(budget.hard_ceiling / 2).max(64);
-        plan_compaction_candidate(messages, preserve)
+        plan_compaction_candidate(messages, preserve, preserve)
             .map(|candidate| {
                 let prompt = build_summary_prompt(candidate.summary_input());
                 (candidate, prompt)
@@ -510,11 +528,10 @@ pub fn enforce_context_before_round(
                 Ok(pending) => {
                     let candidate_tokens =
                         estimate_messages_tokens(&pending.view) + cfg.tool_schema_tokens;
-                    let fits = if scheduled.is_some() {
-                        candidate_tokens <= budget.hard_ceiling
-                    } else {
-                        candidate_tokens < tokens_before
-                    };
+                    // A candidate still above the physical ceiling cannot be
+                    // admitted after adoption; keep the source view instead of
+                    // replacing it with a view the dispatcher must refuse.
+                    let fits = candidate_tokens <= budget.hard_ceiling;
                     receipt_obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
                     receipt_obj.insert("msgsBefore".into(), json!(msgs_before));
                     receipt_obj.insert("msgsAfter".into(), json!(pending.view.len() as i64));
@@ -650,7 +667,8 @@ mod tests {
             Message::text(Role::User, "latest question"),
             Message::text(Role::Assistant, "latest answer"),
         ];
-        let cand = plan_compaction_candidate(&messages, 50).unwrap();
+        let cand = plan_compaction_candidate(&messages, 50, USER_VERBATIM_BUDGET_TOKENS as u64)
+            .unwrap();
         // System message at index 0 is never summarized.
         assert_eq!(cand.source_units.0, 1);
         assert!(cand.l1_projection[1].content.contains("first question"));
@@ -662,6 +680,24 @@ mod tests {
         assert_eq!(&retained[0], &cand.l1_projection[1]);
         // Source preserves original un-truncated tool result for summary!
         assert_eq!(cand.source[3].content.len(), 2000);
+    }
+
+    #[test]
+    fn a_tight_window_drops_a_history_carrier_it_cannot_afford() {
+        let messages = vec![
+            Message::text(Role::System, "system instructions"),
+            Message::text(Role::User, format!("opening request {}", "word ".repeat(2_000))),
+            Message::text(Role::Assistant, "acknowledged"),
+            Message::text(Role::User, "latest question"),
+        ];
+        let candidate = plan_compaction_candidate(&messages, 64, 64).unwrap();
+        assert!(
+            candidate
+                .l1_projection
+                .iter()
+                .all(|message| message.retained_user_history.is_empty()),
+            "an opening request larger than the history budget must not be installed"
+        );
     }
 
     #[test]

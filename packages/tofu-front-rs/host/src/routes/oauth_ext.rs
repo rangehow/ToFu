@@ -32,6 +32,8 @@ const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
 const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
 
+mod tier;
+
 enum OAuthExtRoute {
     Status,
     Test,
@@ -796,7 +798,10 @@ pub(crate) async fn handle(
                 ));
             }
             let provider = parsed.get("provider").and_then(Value::as_str).unwrap_or("");
-            if !SUBSCRIPTION_PROVIDERS.contains(&provider) {
+            let tier_command = matches!(action, "select_tier" | "clear_tier");
+            if !SUBSCRIPTION_PROVIDERS.contains(&provider)
+                && !(tier_command && super::oauth_accounts::find_spec(provider).is_some())
+            {
                 return Some(v4_bad_request(
                     method,
                     "Unknown subscription",
@@ -824,17 +829,33 @@ pub(crate) async fn handle(
                 }
                 return None;
             }
-            if parsed
+            let Some(expected_revision) = parsed
                 .get("expected_revision")
                 .and_then(is_strict_int)
-                .is_none_or(|v| v < 0)
-            {
+                .filter(|revision| *revision >= 0)
+            else {
                 return Some(v4_bad_request(
                     method,
                     "Expected a nonnegative JSON integer",
                     path,
                     request_id,
                 ));
+            };
+            if tier_command {
+                return Some(tier::commit(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    tier::Selection {
+                        owner,
+                        tenant: &super::tenant_id_str(principal),
+                        provider,
+                        expected: expected_revision,
+                        tier: parsed.get("tier").and_then(Value::as_str),
+                        clear: action == "clear_tier",
+                    },
+                ).await);
             }
             if required.contains(&"account_id") {
                 let aid = parsed

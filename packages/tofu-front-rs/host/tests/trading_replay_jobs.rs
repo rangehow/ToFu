@@ -5,10 +5,15 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams;
 use tofu_contracts::trading_replay_read::{RUN_TABLE, STATUS_ONLY};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     DurableJobAvailability, TaskExecutionFailure, TaskExecutionPort,
+};
+use tofu_front_host::routes::trading_asset_search::{AssetSearchFuture, TradingAssetSearchPort};
+use tofu_front_host::routes::trading_provider_history::{
+    ProviderHistoryError, ProviderHistoryFuture, TradingProviderHistoryPort,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_storage_client::contract::{trading_row_key, TRADING_GET};
@@ -58,7 +63,15 @@ impl ApiStoragePort for Store {
         assert!(command.is_some());
         match operation {
             "worker_job.enqueue" => {
-                assert!(job.is_null());
+                if !job.is_null() {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "The replay job is already accepted",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
                 assert_eq!(payload["task_kind"], replay_job::kind());
                 assert_eq!(payload["idempotency_key"], payload["task_id"]);
                 *job = json!({
@@ -222,4 +235,144 @@ async fn a_replay_job_accepts_an_owner_scenario_once_and_keeps_its_cancel_receip
     let (status, invalid) = request(&routes, Method::GET, &path, 7, &Value::Null).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(invalid["code"], "trading_replay_job_integrity");
+}
+
+#[derive(Default)]
+struct Quotes {
+    requests: Mutex<Vec<GetTradingProviderMarketHistoryParams>>,
+    both_fetching: Option<tokio::sync::Barrier>,
+}
+
+impl TradingAssetSearchPort for Quotes {
+    fn search<'a>(&'a self, owner: u64, term: &'a str) -> AssetSearchFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(owner, 7);
+            let results = if term == "000001" {
+                // A Shenzhen security shares the numeric code of a Shanghai index.
+                json!([{"code":term,"market":"SZ","name":"Listed equity","type":"股票"}])
+            } else {
+                json!([{"code":term,"market":"SH","name":"Listed equity","type":"股票"}])
+            };
+            Ok(
+                serde_json::from_value(json!({"results":results,"unavailable_sources":[]}))
+                    .unwrap(),
+            )
+        })
+    }
+}
+
+impl TradingProviderHistoryPort for Quotes {
+    fn history(
+        &self,
+        owner: u64,
+        request: GetTradingProviderMarketHistoryParams,
+    ) -> ProviderHistoryFuture<'_> {
+        Box::pin(async move {
+            assert_eq!(owner, 7);
+            assert_eq!(request.start_date, "2024-01-05");
+            assert_eq!(request.end_date, "2024-01-09");
+            let position = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.clone());
+                requests.len()
+            };
+            let open = if let Some(barrier) = &self.both_fetching {
+                barrier.wait().await;
+                100 + position
+            } else {
+                100
+            };
+            if request.code == "000000" {
+                return Err(ProviderHistoryError::Unavailable);
+            }
+            Ok(serde_json::from_value(json!({
+                "code":request.code,"market":request.market,"source":"eastmoney","price_basis":"unadjusted_close",
+                "history":[{"date":"2024-01-05","nav":101,"open":open,"acc_nav":null,"change_pct":null}],
+            })).unwrap())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_provider_replay_accepts_one_snapshot_and_does_not_redownload_it_on_retry() {
+    let store = Arc::new(Store::default());
+    let quotes = Arc::new(Quotes::default());
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_task_execution(Arc::new(Worker))
+        .with_trading_provider_history(quotes.clone())
+        .with_trading_asset_search(quotes.clone());
+    let path = "/api/v4/trading/replays";
+    let mut input = json!({
+        "run_id":RUN,"config":{"start_date":"2024-01-05","end_date":"2024-01-09"},
+        "provider_assets":[{"market":"SH","code":"000000"}],
+    });
+    assert_eq!(
+        request(&routes, Method::POST, path, 7, &input).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(store.job.lock().unwrap().is_null());
+    input["provider_assets"][0]["code"] = json!("000001");
+    let (invalid, report) = request(&routes, Method::POST, path, 7, &input).await;
+    assert_eq!(invalid, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(report["code"], "trading_provider_instrument_unsupported");
+    assert!(store.job.lock().unwrap().is_null());
+    input["provider_assets"][0]["code"] = json!("600000");
+    let (status, first) = request(&routes, Method::POST, path, 7, &input).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let saved = store.job.lock().unwrap().clone();
+    assert_eq!(
+        saved["payload"]["provider_assets"],
+        input["provider_assets"]
+    );
+    assert_eq!(
+        saved["payload"]["scenario"]["bars"],
+        json!([
+            {"symbol":"SH.600000","date":"2024-01-05","open":100,"close":101},
+        ])
+    );
+    assert_eq!(
+        saved["payload"]["scenario"]["listed_asset_types"],
+        json!({"SH.600000":"stock"})
+    );
+    assert!(saved["payload"]["scenario"]
+        .get("provider_assets")
+        .is_none());
+    let (replay_status, replay) = request(&routes, Method::POST, path, 7, &input).await;
+    assert_eq!(replay_status, status);
+    assert_eq!(replay["data"], first["data"]);
+    input["provider_assets"][0]["market"] = json!("SZ");
+    assert_eq!(
+        request(&routes, Method::POST, path, 7, &input).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(quotes.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_provider_snapshots_reuse_the_one_accepted_job() {
+    let store = Arc::new(Store::default());
+    let quotes = Arc::new(Quotes {
+        both_fetching: Some(tokio::sync::Barrier::new(2)),
+        ..Quotes::default()
+    });
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_task_execution(Arc::new(Worker))
+        .with_trading_provider_history(quotes.clone())
+        .with_trading_asset_search(quotes.clone());
+    let path = "/api/v4/trading/replays";
+    let input = json!({
+        "run_id":RUN,"config":{"start_date":"2024-01-05","end_date":"2024-01-09"},
+        "provider_assets":[{"market":"SH","code":"600000"}],
+    });
+    let (first, second) = tokio::join!(
+        request(&routes, Method::POST, path, 7, &input),
+        request(&routes, Method::POST, path, 7, &input)
+    );
+    assert_eq!(first.0, StatusCode::ACCEPTED, "{first:?}");
+    assert_eq!(second.0, first.0, "{second:?}");
+    assert_eq!(first.1["data"], second.1["data"]);
+    let record = store.job.lock().unwrap();
+    let opening = &record["payload"]["scenario"]["bars"][0]["open"];
+    assert!([json!(101), json!(102)].contains(opening), "{record}");
+    assert_eq!(quotes.requests.lock().unwrap().len(), 2);
 }

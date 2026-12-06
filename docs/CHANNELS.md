@@ -1351,6 +1351,15 @@ the notification robot keeps posting the text.
   SHA-256 digests. It decodes every PNG frame, including a separate default
   frame when present, and verifies baseline and progressive JPEG codestreams
   through the end-of-image marker before returning the original bytes.
+  A queued local original with explicit project provenance can also be read
+  from a root still registered in one of that owner's folders, including a
+  non-primary root. The reader pins the root and file descriptors without
+  following links, checks registration again before returning the bytes, and
+  compares the complete snapshot to the queued size and SHA-256.
+  Published GIF response assets still return `attachment_not_found` from the
+  Rust route. The server's dependency lock has no `gif` decoder or `weezl`
+  LZW dependency for the complete frame verification the retired Pillow
+  reader performed. The channel attachment type contract still includes GIF.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,
 credentials and permissions the owner must provision, puts files behind URLs

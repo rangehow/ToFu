@@ -1,8 +1,5 @@
-//! Pure-Rust academic paper domain engine (`tofu-paper`, Phase 5).
-//!
-//! Zero CPython / `libpython` linkage; zero unsafe code (`unsafe_code = "forbid"`).
-//! Exposed both as a clean pure-Rust `rlib` (directly embeddable by `tofu-front-host`
-//! and `tofu-engine`) and via the persistent `tofu-paper-cli jsonl` RPC daemon.
+//! First-party academic paper engine: parsing, citations, LaTeX/SyncTeX/build
+//! diagnostics, PDF fidelity, review/report/podcast/terminology/QA.
 
 pub mod bib_citations;
 pub mod build_ops;

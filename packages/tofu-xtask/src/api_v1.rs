@@ -966,7 +966,9 @@ mod tests {
         assert!(problem.contains("<parameter>"), "{problem}");
         document["paths"]["/api/v4/example/{id}"]["get"][ROUTE_KEY]["rule"] =
             json!("/api/v4/example/<id>");
-        assert!(render_index(&document).unwrap().contains("/api/v4/example/<id>"));
+        assert!(render_index(&document)
+            .unwrap()
+            .contains("/api/v4/example/<id>"));
     }
 
     #[test]

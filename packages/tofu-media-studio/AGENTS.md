@@ -1,0 +1,33 @@
+# Media studio
+
+## Scope
+
+`packages/tofu-media-studio/` owns slide and motion-video production logic:
+PPTD/HTML/SVG layout, layout QA, patching, authoring/coverage, PPTX
+import/export; motion stories, SRT/subtitles, storyboard, timeline, shot
+recipes, gates, audio cues and FFmpeg graphs.
+
+Entry points: `src/slides/`, `src/motion/`, `src/common/`, `src/rpc.rs`.
+
+## Boundaries
+
+- This crate owns media-domain planning and validation; it does not own the
+  browser renderer, the task loop or a generic provider transport.
+- A generated deck/video names its source brief, recipe, assets and build
+  receipt. A missing asset is a typed refusal, not a silent placeholder.
+- The hardened LaTeX/PDF build is `tofu-paper-build`; slide motion export lives
+  in this crate's slides owner.
+- Media model prices/capabilities come from the model-routing catalog; do not
+  duplicate them here.
+- No new arbitrary duration/size cap; use the media contract or a
+  correctness/liveness reason.
+
+## Verification
+
+```sh
+cargo test --locked --offline --manifest-path packages/tofu-media-studio/Cargo.toml
+make test-contracts
+make test-frontend
+```
+
+Domain authority: `docs/modules/production.md`, `docs/SLIDE_MOTION.md`.

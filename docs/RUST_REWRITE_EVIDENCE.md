@@ -77,6 +77,12 @@ fixture found no unclaimed operations or migration labels. It returned
 11 HTTP 500, seven HTTP 502, four HTTP 503 and one typed HTTP 501 response.
 All 58 tracked Rust lockfiles passed local validation.
 
+The six audit cases on `51be17e04` passed for 782 indexed v4 operations
+(333 reads and 449 writes) with zero unclaimed or unmigrated routes. The
+inventory fixture recorded 11 HTTP 500, seven HTTP 502 and four HTTP 503
+responses. Handler ownership is checked here. Dual-storage integration tests
+check the behavior of individual commands with a running authority.
+
 The combined server and standalone TofuDB suite on `ce50e6062` used the tree
 published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
 and one failure among 424 cases. Both execution gate tests passed. All four

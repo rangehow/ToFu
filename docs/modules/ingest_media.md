@@ -121,7 +121,9 @@ The native knowledge Settings route accepts `visual_enrichment: false` and
 persists it through the selected storage authority. One owner-scoped command
 revokes consent and makes pending library and shared assets ineligible. It
 preserves running and completed work, and preserves retrieval unless the
-request also changes `enabled`. Enabling visual enrichment returns
+request also changes `enabled`. A claim checks the owner's current consent
+inside its transaction, including attempts to reclaim an abandoned running
+asset after consent was revoked. Enabling visual enrichment returns
 `visual_enrichment_unavailable` until a resident worker owns the queue.
 The SQLite and TofuDB HTTP cases in
 `packages/tofu-server/tests/support/knowledge_asset.rs` check the activity

@@ -87,9 +87,15 @@ before proceeding. File publication still requires a live worker claim.
 A prepared but unsettled file intent preserves its original evidence for
 reconciliation.
 
-The retained Turn receipt can also be replayed. Wider Turn mutations and the
-Project undo and redo routes return `file_history_mutation_unsupported` when
-a valid request needs a mutation outside the native path. Wider redo needs a
+The retained Turn receipt can also be replayed. Given an exact native `taskId`,
+the Project undo and redo routes resolve the owner's completed Attempt and
+use the same managed file operation as the Turn route. A supplied `projectPath`
+must equal the recorded managed root. A supplied `convId` must identify the
+same conversation. Project requests replay a settled command while its effect
+remains current and can resume its pending reservation. Conversation-wide and
+project-wide requests still require a journal that can settle all selected
+changes. Wider Turn mutations return `file_history_mutation_unsupported`.
+Wider redo needs a
 verified task snapshot and durable recovery for its anchored filesystem
 changes. The historical modules below document these disk formats.
 

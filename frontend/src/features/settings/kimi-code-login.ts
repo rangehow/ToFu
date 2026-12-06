@@ -3,8 +3,37 @@ import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
 import {brandIconHtml} from '../../core/model-brand-icons';
 import {captureOAuthPanel} from './oauth-panel-lifetime';
+import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
 const PROVIDER = 'kimi';
+
+interface AccountSummary {
+  revision: number;
+  total: number;
+  ready: number;
+  source: 'directory' | 'inventory';
+}
+
+interface Presentation {
+  oauth?: KimiCodeStatus;
+  accounts?: AccountSummary;
+}
+
+// These are presentation inputs for one Settings opening. The directory
+// and account controller still own their respective reads and settlement.
+const openingPresentations = new WeakMap<SettingsReadSession, Presentation>();
+
+function currentPresentation(): Presentation | undefined {
+  const session = currentSettingsReadSession();
+  if (!session?.isCurrent()) return undefined;
+  let presentation = openingPresentations.get(session);
+  if (!presentation) {
+    presentation = {};
+    openingPresentations.set(session, presentation);
+  }
+  return presentation;
+}
+
 
 export interface KimiCodeStatus {
   status?: string;
@@ -41,35 +70,57 @@ function expiryLabel(seconds: unknown): string {
   } catch { return ''; }
 }
 
-function render(status: KimiCodeStatus | undefined): void {
+function paintBadge(status: KimiCodeStatus | undefined, accounts: AccountSummary | undefined): void {
   const badge = byId('oauthKimiStatus');
-  if (!badge || !status) return;
-  const icon = byId('oauthKimiIcon');
-  if (icon && !icon.childElementCount) icon.innerHTML = brandIconHtml('kimi', 20);
-  const logout = byId<HTMLButtonElement>('oauthKimiLogoutBtn');
-  const info = byId('oauthKimiInfo');
+  if (!badge) return;
   badge.title = '';
-  if (status.authenticated) {
+  if (accounts?.total && !status?.authenticated) {
+    badge.textContent = accounts.ready === accounts.total
+      ? t('settings.subscriptionAccountCount', {n: accounts.total})
+      : t('settings.subscriptionAccountCountReady', {n: accounts.total, ready: accounts.ready});
+    badge.className = 'oauth-status-badge ' + (accounts.ready ? 'authenticated' : 'error');
+  } else if (status?.authenticated) {
     const ready = status.provider_ready !== false;
     badge.textContent = ready ? t('settings.oauthModelsReady', {n: status.model_count || 0})
       : t('settings.oauthAutomaticRecovery');
     badge.className = 'oauth-status-badge ' + (ready ? 'authenticated' : 'pending');
+  } else if (status?.status === 'error' || status?.auth_issue) {
+    badge.textContent = t('settings.oauthError');
+    badge.className = 'oauth-status-badge error';
+  } else {
+    badge.textContent = t('settings.oauthNotLoggedIn');
+    badge.className = 'oauth-status-badge';
+  }
+}
+
+function renderAccounts(summary: AccountSummary): void {
+  const presentation = currentPresentation();
+  if (!presentation) return;
+  const previous = presentation.accounts;
+  if (previous && (previous.revision > summary.revision
+    || (previous.revision === summary.revision
+      && previous.source === 'inventory' && summary.source === 'directory'))) return;
+  presentation.accounts = summary;
+  paintBadge(presentation.oauth, summary);
+}
+
+function render(status: KimiCodeStatus | undefined): void {
+  if (!status) return;
+  const presentation = currentPresentation();
+  if (presentation) presentation.oauth = status;
+  const icon = byId('oauthKimiIcon');
+  if (icon && !icon.childElementCount) icon.innerHTML = brandIconHtml('kimi', 20);
+  const logout = byId<HTMLButtonElement>('oauthKimiLogoutBtn');
+  const info = byId('oauthKimiInfo');
+  if (status.authenticated) {
     const expiry = byId('oauthKimiExpiry');
     const label = expiryLabel(status.expire);
     if (expiry) expiry.textContent = label ? t('settings.oauthKimiExpires', {time: label})
       : t('settings.oauthConnectedAccount');
-    show(info, true);
-  } else {
-    show(info, false);
-    if (status.status === 'error' || status.auth_issue) {
-      badge.textContent = t('settings.oauthError');
-      badge.className = 'oauth-status-badge error';
-    } else {
-      badge.textContent = t('settings.oauthNotLoggedIn');
-      badge.className = 'oauth-status-badge';
-    }
   }
+  show(info, !!status.authenticated);
   show(logout, !!status.authenticated);
+  paintBadge(status, presentation?.accounts);
 }
 
 async function errorText(response: Response | null): Promise<string> {
@@ -98,4 +149,4 @@ async function logout(ports: KimiCodePorts): Promise<void> {
   await ports.refreshCatalog(view.session);
 }
 
-export const kimiCodeLogin = {render, logout};
+export const kimiCodeLogin = {render, renderAccounts, logout};

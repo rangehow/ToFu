@@ -2871,6 +2871,7 @@ impl LifecycleManager {
         }
         let mut preparation_environment = composition.environment.clone();
         let operation = format!("manager {source} before shutdown");
+        let preparation_started = Instant::now();
         let server = match server_binary::prepare_restart(
             &self.project,
             &self.source_root,
@@ -2886,6 +2887,7 @@ impl LifecycleManager {
                 );
             }
         };
+        let server_prepared = Instant::now();
         let mut retention_reason = String::new();
         let engine = preparation::run_frontend_preflight(
             &self.project,
@@ -2938,6 +2940,7 @@ impl LifecycleManager {
                 engine.error
             );
         }
+        let engine_prepared = Instant::now();
         let frontend = preparation::run_frontend_preflight(
             &self.project,
             &self.source_root,
@@ -2946,6 +2949,7 @@ impl LifecycleManager {
             Parts::Frontend,
             None,
         );
+        let frontend_prepared = Instant::now();
         if !frontend.ready {
             let mut s = self.lock();
             return self.refuse_restart(
@@ -2971,6 +2975,7 @@ impl LifecycleManager {
                 );
             }
         };
+        let resident_prepared = Instant::now();
         prepared.server = Some(server.clone());
         if retention_reason.is_empty() {
             if let Err(error) = self
@@ -2986,6 +2991,7 @@ impl LifecycleManager {
                 );
             }
         }
+        let probe_prepared = Instant::now();
         let mut s = self.lock();
         if configuration != self.restart_configuration(&s) {
             return self.refuse_restart(
@@ -3006,6 +3012,7 @@ impl LifecycleManager {
         if let Err(error) = server.verify() {
             return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
         }
+        let verified = Instant::now();
         // Stop and replacement must persist this state file; a volume refusing
         // its write (EDQUOT/ENOSPC) refuses here, while the old worker serves.
         if let Err(error) = self.save(&mut s) {
@@ -3019,6 +3026,18 @@ impl LifecycleManager {
                 Object::new(),
             );
         }
+        let persisted = Instant::now();
+        mlog!(
+            Info,
+            "restart preparation: server {:.1}s, storage-engine {:.1}s, frontend {:.1}s, resident {:.1}s, storage-probe {:.1}s, verify {:.1}s, persist {:.1}s",
+            server_prepared.duration_since(preparation_started).as_secs_f64(),
+            engine_prepared.duration_since(server_prepared).as_secs_f64(),
+            frontend_prepared.duration_since(engine_prepared).as_secs_f64(),
+            resident_prepared.duration_since(frontend_prepared).as_secs_f64(),
+            probe_prepared.duration_since(resident_prepared).as_secs_f64(),
+            verified.duration_since(probe_prepared).as_secs_f64(),
+            persisted.duration_since(verified).as_secs_f64(),
+        );
         if server_args.is_some() {
             s.state.insert("serverArgs".into(), json!(preparation_args));
         }
@@ -3050,7 +3069,9 @@ impl LifecycleManager {
         s.state.insert("environmentQuarantine".into(), json!({}));
         self.refresh_port(&mut s);
         // The commit point.
+        let stop_started = Instant::now();
         let stopped = self.stop_locked(&mut s, source, true);
+        let stop_finished = Instant::now();
         if !stopped.truthy("ok") {
             let message = if stopped.str_of("message").is_empty() {
                 "stop refused".to_owned()
@@ -3067,6 +3088,11 @@ impl LifecycleManager {
             self.save_logged(&mut s);
             return stopped;
         }
+        mlog!(
+            Info,
+            "restart drain: {:.1}s (worker shutdown)",
+            stop_finished.duration_since(stop_started).as_secs_f64()
+        );
         self.wait_for_stopped_sidecar_release(&s);
         Self::clear_failure_budget(&mut s);
         let args = s.state.get("serverArgs").cloned().unwrap_or(json!([]));
@@ -4144,6 +4170,10 @@ impl LifecycleManager {
                             binary: PathBuf::from(runtime.str_of("binaryPath")),
                             sha256: runtime.str_of("binarySha256").to_owned(),
                             source_revision: Some(revision.to_owned()),
+                            fingerprints_path: self
+                                .project
+                                .join("data")
+                                .join(crate::fingerprint::BINARY_FINGERPRINTS_FILE),
                         };
                         if let Err(error) = server_binary::retain_ready(&self.project, pid, &server)
                         {

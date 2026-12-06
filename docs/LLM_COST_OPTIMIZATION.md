@@ -553,6 +553,12 @@ Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_at
 
 ## Daily Optimizer proposal history
 
+Settings saves the Daily Optimizer switch in `config/features.json`. Feature
+discovery and optimizer write routes resolve the same setting on each request.
+`TOFU_OPTIMIZER_ENABLED` and the historical `OPTIMIZER_ENABLED` are deployment
+overrides. A saved value in `config/features.json` takes precedence over the
+legacy Rust setting in `config/config.json`.
+
 Settings reads saved proposals through `GET /api/v4/optimizer/proposals` and
 `GET /api/v4/optimizer/proposals/{id}` on SQLite and TofuDB. The list keeps the
 status filter and limit. Details include the latest saved action receipt, when
@@ -583,18 +589,19 @@ deterministic proposal ID, so a retry after an interrupted projection fills
 gaps without creating duplicates. Rejecting a pending proposal is an atomic
 review transition. Retrying the rejection preserves the original review reason.
 
-Approval can replay a saved application with its matching, unreverted action
-receipt. An applied status with missing or reverted evidence yields
-`optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
-`optimizer_action_unavailable` until the native configuration executor can
-prove who owns the change and record its effect. Existing receipts do not bind
-the host config revision or establish whether the domain came from the user or
-from the Optimizer. The config-file lock and the database transaction
-protect different writes. A native action owner needs durable intent and
-recovery that tie the exact config delta to its receipt and proposal outcome.
-It also needs a resident search consumer for that committed delta. Expiry recovery belongs to
-the action owner's scheduler. The proposal path keeps configuration changes
-outside its metered execution and review projection.
+A confirmed approval of `block_search_domain` stores an owned, expiring
+fetch-quality rule in the optimizer action receipt. The selected storage
+authority writes the receipt and proposal status in one transaction. The
+resident public-page reader combines live rules with the saved Settings list
+and checks it at each public HTTP hop. The store filters expired rules using
+its clock. Search listings, explicit browser navigation and configured
+provider calls keep their own policies.
+
+Repeated approval returns the same receipt and expiry. Reverting uses the
+exact native action receipt and atomically records the reversal. Historical
+application receipts still replay, and reversing a historical rule requires
+its native ownership evidence. This keeps user-managed Settings entries and
+historical actions outside a new proposal's write set.
 
 ## Claude effort and prompt cache
 

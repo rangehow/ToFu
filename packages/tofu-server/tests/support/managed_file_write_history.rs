@@ -130,6 +130,30 @@ fn tofudb_managed_create_releases_acknowledged_intent_on_late_conflict() {
     verify(false, Confirmation::CreatePreparedConflict);
 }
 
+#[test]
+#[ignore = "requires the pre-upgrade server"]
+fn sqlite_managed_single_file_undo_recovers_pre_upgrade_pending_request() {
+    verify(true, Confirmation::UndoUpgrade);
+}
+
+#[test]
+#[ignore = "requires the pre-upgrade server and standalone TofuDB"]
+fn tofudb_managed_single_file_undo_recovers_pre_upgrade_pending_request() {
+    verify(false, Confirmation::UndoUpgrade);
+}
+
+#[test]
+#[ignore = "requires the pre-upgrade server"]
+fn sqlite_managed_single_file_redo_recovers_pre_upgrade_pending_request() {
+    verify(true, Confirmation::RedoUpgrade);
+}
+
+#[test]
+#[ignore = "requires the pre-upgrade server and standalone TofuDB"]
+fn tofudb_managed_single_file_redo_recovers_pre_upgrade_pending_request() {
+    verify(false, Confirmation::RedoUpgrade);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -137,8 +161,10 @@ enum Confirmation {
     Lost,
     Undo,
     UndoRestart,
+    UndoUpgrade,
     Redo,
     RedoRestart,
+    RedoUpgrade,
     Create,
     CreateConflict,
     CreatePreparedConflict,
@@ -146,6 +172,10 @@ enum Confirmation {
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
+    let legacy = matches!(
+        confirmation,
+        Confirmation::UndoUpgrade | Confirmation::RedoUpgrade
+    );
     let cancel_before_ack = matches!(
         confirmation,
         Confirmation::Cancelled | Confirmation::CreateCancelled
@@ -209,15 +239,28 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             )
             .unwrap();
     }
-    let start_api = || {
-        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
-            command
-                .env("TOFU_PROCESS_ROLE", "api")
-                .env("TOFU_AUTH_MODE", "private")
-                .env_remove("TOFU_PROJECT_PATH");
-        })
+    let start_api = |old| {
+        let executable = if old {
+            PathBuf::from(
+                std::env::var_os("TOFU_MANAGED_FILE_PRE_UPGRADE_API_BIN")
+                    .expect("the pre-upgrade API fixture binary"),
+            )
+        } else {
+            binary()
+        };
+        start_server_at_connection_using(
+            executable,
+            root.clone(),
+            connection.clone(),
+            |_, command| {
+                command
+                    .env("TOFU_PROCESS_ROLE", "api")
+                    .env("TOFU_AUTH_MODE", "private")
+                    .env_remove("TOFU_PROJECT_PATH");
+            },
+        )
     };
-    let mut server = start_api();
+    let mut server = start_api(legacy);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (proceed, started) = mpsc::channel();
@@ -572,8 +615,10 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         confirmation,
         Confirmation::Undo
             | Confirmation::UndoRestart
+            | Confirmation::UndoUpgrade
             | Confirmation::Redo
             | Confirmation::RedoRestart
+            | Confirmation::RedoUpgrade
     ) {
         let endpoint =
             format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
@@ -675,23 +720,98 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                     .unwrap();
                 assert!(!command.is_empty());
                 assert_eq!(std::fs::read(&local_file).unwrap(), pending_content);
-                assert_eq!(
-                    read_turn_record(&client, 1, conversation, turn_id).unwrap()["projection"]
-                        ["fileChanges"]["state"],
-                    pending_state
-                );
+                let stored = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+                let stored_pending = &stored["projection"]["fileChanges"];
+                assert_eq!(stored_pending["state"], pending_state);
+                if legacy {
+                    assert!(
+                        stored_pending["effect"]["resumeRequest"].is_null(),
+                        "{stored_pending}"
+                    );
+                }
                 server.child.kill().unwrap();
                 server.child.wait().unwrap();
                 release.send(()).unwrap();
                 drop(disconnected);
-                *server = start_api();
+                *server = start_api(false);
                 let pending = public_file_changes(server, token, conversation, turn_id);
+                if legacy {
+                    let journal_commands = journal.join("undo-commands-v1");
+                    let reservation = std::fs::read_dir(&journal_commands)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                                return false;
+                            };
+                            name.len() == 37
+                                && name.ends_with(".json")
+                                && serde_json::from_slice::<Value>(&std::fs::read(path).unwrap())
+                                    .is_ok_and(|value| value["pending"] == *stored_pending)
+                        })
+                        .expect("exact original private reservation");
+                    let withheld = journal_commands.join("withheld-reservation");
+                    std::fs::rename(&reservation, &withheld).unwrap();
+                    assert!(
+                        public_file_changes(server, token, conversation, turn_id)["effect"]
+                            ["resumeRequest"]
+                            .is_null()
+                    );
+                    let mut different: Value =
+                        serde_json::from_slice(&std::fs::read(&withheld).unwrap()).unwrap();
+                    different["pending"]["count"] = json!(2);
+                    std::fs::write(&reservation, different.to_string()).unwrap();
+                    assert!(
+                        public_file_changes(server, token, conversation, turn_id)["effect"]
+                            ["resumeRequest"]
+                            .is_null()
+                    );
+                    std::fs::remove_file(&reservation).unwrap();
+                    std::fs::rename(&withheld, &reservation).unwrap();
+                    let still_pending =
+                        read_turn_record(&client, 1, conversation, turn_id).unwrap();
+                    assert_eq!(still_pending["projection"]["fileChanges"], *stored_pending);
+                    assert_eq!(std::fs::read(&local_file).unwrap(), pending_content);
+                }
                 assert_eq!(pending["state"], pending_state, "{pending}");
                 assert_eq!(pending["undoAvailable"], false, "{pending}");
                 assert_eq!(pending["effect"]["resumeRequest"], *request, "{pending}");
+                if legacy {
+                    let get = |path: &str| {
+                        json_response(
+                            &request_with_body(server.address, "GET", path, Some(token), ""),
+                            200,
+                        )
+                    };
+                    let conv_path = format!("/api/v4/conversations/{conversation}");
+                    let point = get(&format!("{conv_path}/turns/{turn_id}"));
+                    assert_eq!(
+                        point["turn"]["projection"]["fileChanges"]["effect"]["resumeRequest"],
+                        *request
+                    );
+                    let snapshot = get(&format!("{conv_path}/sync"));
+                    let seq = snapshot["syncSeq"].as_u64().unwrap();
+                    let cursor = snapshot["cursor"].as_str().unwrap();
+                    let history = get(&format!(
+                        "{conv_path}/turns/history?laneId=main&syncSeq={seq}&cursor={cursor}"
+                    ));
+                    let archived = history["turns"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|turn| turn["turnId"] == turn_id)
+                        .unwrap();
+                    assert_eq!(
+                        archived["projection"]["fileChanges"]["effect"]["resumeRequest"],
+                        *request
+                    );
+                }
                 pending["effect"]["resumeRequest"].clone()
             };
-        let request = if confirmation == Confirmation::UndoRestart {
+        let request = if matches!(
+            confirmation,
+            Confirmation::UndoRestart | Confirmation::UndoUpgrade
+        ) {
             restart_before_settlement(
                 &mut server,
                 &endpoint,
@@ -716,14 +836,20 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             b"original fixture line\n"
         );
 
-        if matches!(confirmation, Confirmation::Redo | Confirmation::RedoRestart) {
+        if matches!(
+            confirmation,
+            Confirmation::Redo | Confirmation::RedoRestart | Confirmation::RedoUpgrade
+        ) {
             let endpoint =
                 format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
             let request = json!({
                 "commandId":"redo-synthetic-file-write",
                 "expectedProjectionRevision":restored["turn"]["projectionRevision"],
             });
-            let request = if confirmation == Confirmation::RedoRestart {
+            let request = if matches!(
+                confirmation,
+                Confirmation::RedoRestart | Confirmation::RedoUpgrade
+            ) {
                 let images = journal.join("undo-commands-v1");
                 let witness = images.join(format!(
                     "{}.redo-image.json",

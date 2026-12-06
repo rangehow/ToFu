@@ -7190,8 +7190,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "approve_proposal",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_approve_proposal",
     },
     Operation {
         method: "POST",
@@ -7206,8 +7206,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "reject_proposal",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_reject_proposal",
     },
     Operation {
         method: "POST",
@@ -7222,8 +7222,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "revert_proposal",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_revert_proposal",
     },
     Operation {
         method: "POST",
@@ -41088,12 +41088,20 @@ pub struct ApiV1OptimizerV4ApproveProposal2PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4ApproveProposal2PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "log_id", default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
+    #[serde(
+        rename = "expires_at",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<String>,
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// `400` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
@@ -41107,6 +41115,9 @@ pub type ApiV1OptimizerV4ApproveProposal2PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
 pub type ApiV1OptimizerV4ApproveProposal2PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
+pub type ApiV1OptimizerV4ApproveProposal2PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
 pub type ApiV1OptimizerV4ApproveProposal2PostResponseN429 = Problem;
@@ -41136,12 +41147,10 @@ pub struct ApiV1OptimizerV4RejectProposal3PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RejectProposal3PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "status")]
+    pub status: String,
 }
 
 /// `400` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
@@ -41155,6 +41164,9 @@ pub type ApiV1OptimizerV4RejectProposal3PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
 pub type ApiV1OptimizerV4RejectProposal3PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
+pub type ApiV1OptimizerV4RejectProposal3PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
 pub type ApiV1OptimizerV4RejectProposal3PostResponseN429 = Problem;
@@ -41184,12 +41196,12 @@ pub struct ApiV1OptimizerV4RevertProposal4PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RevertProposal4PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "log_id", default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
 }
 
 /// `400` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
@@ -41203,6 +41215,9 @@ pub type ApiV1OptimizerV4RevertProposal4PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
+pub type ApiV1OptimizerV4RevertProposal4PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN429 = Problem;

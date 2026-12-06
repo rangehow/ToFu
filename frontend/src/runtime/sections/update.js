@@ -829,9 +829,11 @@ function _restartObservePreparation(approvalId) {
         'preparation=' + snapshot.phase + ' elapsed=' + snapshot.elapsedSeconds.toFixed(1) + 's');
       const title = document.getElementById('updRestartTitle');
       const sub = document.getElementById('updRestartSub');
-      if (title) title.textContent = t('update.preparation.' + snapshot.phase);
-      if (sub) sub.textContent = t('update.preparation.' +
-        (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint');
+      if (!_restartCardSelectionActive()) {
+        if (title) _setRestartText(title, t('update.preparation.' + snapshot.phase));
+        if (sub) _setRestartText(sub, t('update.preparation.' +
+          (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint'));
+      }
     },
   );
 }
@@ -903,6 +905,24 @@ function _renderRestartProgress() {
     '</div>';
 }
 
+/** True while the operator is selecting text inside the live restart card. */
+function _restartCardSelectionActive() {
+  const card = document.getElementById('updRestartCard');
+  if (!card || typeof document.getSelection !== 'function') return false;
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  for (let index = 0; index < selection.rangeCount; index++) {
+    const range = selection.getRangeAt(index);
+    if (card.contains(range.startContainer) || card.contains(range.endContainer)) return true;
+  }
+  return false;
+}
+
+/** Assign text only when it differs; identical writes still break selection. */
+function _setRestartText(element, text) {
+  if (element && element.textContent !== text) element.textContent = text;
+}
+
 function _paintRestartProgress(progress, totalElapsed) {
   const bounded = Math.min(96, Math.max(_restartLastPct, progress.pct));
   _restartLastPct = bounded;
@@ -910,8 +930,12 @@ function _paintRestartProgress(progress, totalElapsed) {
   const pctEl = document.getElementById('updRestartPct');
   const phaseEl = document.getElementById('updRestartPhase');
   const bar = document.getElementById('updRestartBar');
+  // The frame loop repaints several times a second; replacing text under an
+  // active selection collapses it and makes the card impossible to copy. Skip
+  // only the text writes — the bar and its accessible value stay truthful.
+  const selectionActive = _restartCardSelectionActive();
   if (fill) fill.style.width = bounded.toFixed(1) + '%';
-  if (pctEl) pctEl.textContent = _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—';
+  if (pctEl && !selectionActive) _setRestartText(pctEl, _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—');
   if (bar) {
     if (_restartAcceptedAt > 0) bar.setAttribute('aria-valuenow', String(Math.round(bounded)));
     else {
@@ -920,7 +944,7 @@ function _paintRestartProgress(progress, totalElapsed) {
         (_restartPreparationSnapshot ? _restartPreparationSnapshot.phase : 'checking')));
     }
   }
-  if (phaseEl) {
+  if (phaseEl && !selectionActive) {
     const observedPhase = _restartObservedBoot && _restartObservedBoot.currentPhase;
     const label = _restartAcceptedAt === 0 && _restartPreparationSnapshot
       ? t('update.preparation.' + _restartPreparationSnapshot.phase)
@@ -928,7 +952,7 @@ function _paintRestartProgress(progress, totalElapsed) {
         observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
     const secs = ' · ' + t('update.restartElapsed').replace(
       '%s', String(Math.round(totalElapsed)));
-    phaseEl.textContent = label + secs;
+    _setRestartText(phaseEl, label + secs);
   }
 }
 
@@ -1199,7 +1223,7 @@ function _restartShowNotice(notice) {
   const unreachable = notice === 'unreachable';
   const text = t(unreachable ? 'update.restartUnreachable' : 'update.restartTimeout');
   const sub = document.getElementById('updRestartSub');
-  if (sub) sub.textContent = text;
+  if (sub && !_restartCardSelectionActive()) _setRestartText(sub, text);
   showToast(unreachable ? '⚠️' : '⏳', text, '', unreachable ? 12000 : 6000);
 }
 

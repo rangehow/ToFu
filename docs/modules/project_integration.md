@@ -1002,6 +1002,11 @@ race writers.
 ### Rust publication and recovery
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.
+The binary is built from its own workspace at
+`packages/tofu-project/target/release/tofu-project-cli`; build it with
+`cargo build --release --manifest-path packages/tofu-project/Cargo.toml` when
+it is absent. The preview binary is
+`packages/tofu-workspace/target/release/tofu-land`.
 `--into <checkout>` selects the target explicitly from another directory.
 The publisher plans the committed merge and the local carry-forward outside
 the index lock. Under `index.lock` it rechecks HEAD, the affected index
@@ -1157,8 +1162,8 @@ reported "already merged" even though nothing had landed. Task deliveries
 already had the right shape: durable intent, receiver lanes, condition-based
 retry and a scoped repair path.
 
-**Decision.** `scripts/git_land.py` remains the documented command; its owner is
-`lib.project_mod.branch_landing`, and the script is a thin wrapper. Before an
+**Decision.** `scripts/git_land.py` was the documented command at that time; its owner was
+`lib.project_mod.branch_landing`, and the script was a thin wrapper. Before an
 attempt it checkpoints a lane's dirty working tree onto the lane branch
 (`lanes.commit_checkpoint`), so branch state is the durable, landable source. A
 retriable refusal (branch or generated-output conflict, overlapping uncommitted

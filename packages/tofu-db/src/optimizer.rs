@@ -5,10 +5,12 @@
 //! unrelated documents. Every document, index, count, receipt, and outbox
 //! mutation shares one OCC commit through Transaction IR.
 
-use std::io;
+use std::{collections::BTreeSet, io};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::{optimizer_fetch_quality as quality, utc::format_utc_iso8601};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
@@ -283,6 +285,9 @@ pub enum Request {
         status: String,
         limit: usize,
     },
+    ApplyFetchQuality { proposal_id: String, now_unix_ms: u64 },
+    RevertFetchQuality { proposal_id: String, now_unix_ms: u64 },
+    ActiveFetchQuality { now_unix_ms: u64 },
     ActionRecord {
         action: Action,
         updated_at_ms: u64,
@@ -317,6 +322,8 @@ impl Request {
             self,
             Self::ProposalCreate { .. }
                 | Self::ProposalUpdate { .. }
+                | Self::ApplyFetchQuality { .. }
+                | Self::RevertFetchQuality { .. }
                 | Self::ActionRecord { .. }
                 | Self::ActionOutcome { .. }
                 | Self::ActionRevert { .. }
@@ -366,7 +373,9 @@ impl Request {
                 action,
                 updated_at_ms,
             } => {
-                if action.user_id != owner_user_id || !action.valid() || *updated_at_ms == 0 {
+                if action.user_id != owner_user_id || !action.valid()
+                    || action.id.starts_with(quality::ID_PREFIX) || *updated_at_ms == 0
+                {
                     return Err(invalid_input("invalid optimizer action record"));
                 }
                 encoded_json_bytes(action)?
@@ -393,12 +402,26 @@ impl Request {
                 updated_at_ms,
             } => {
                 if !valid_text(id, 128, true)
+                    || id.starts_with(quality::ID_PREFIX)
                     || !valid_text(reverted_at, 64, true)
                     || *updated_at_ms == 0
                 {
                     return Err(invalid_input("invalid optimizer action revert"));
                 }
                 checked_byte_sum(&[id.len(), reverted_at.len(), reason.len()])?
+            }
+            Self::ApplyFetchQuality { proposal_id, now_unix_ms }
+            | Self::RevertFetchQuality { proposal_id, now_unix_ms } => {
+                if !valid_text(proposal_id, 128, true) || *now_unix_ms == 0 {
+                    return Err(invalid_input("invalid fetch-quality proposal"));
+                }
+                proposal_id.len()
+            }
+            Self::ActiveFetchQuality { now_unix_ms } => {
+                if *now_unix_ms == 0 {
+                    return Err(invalid_input("invalid fetch-quality clock"));
+                }
+                0
             }
             Self::ActionList { limit, .. } => {
                 if *limit == 0 {
@@ -581,7 +604,18 @@ fn scan_index(
     prefix: &[u8],
     requested_rows: Option<usize>,
 ) -> io::Result<Vec<(EntityKey, Vec<u8>)>> {
-    let (mut cursor, end) = namespace_range(transaction, namespace, prefix)?;
+    let (cursor, end) = namespace_range(transaction, namespace, prefix)?;
+    scan_range(database, transaction, namespace, cursor, end, requested_rows)
+}
+
+fn scan_range(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    namespace: &str,
+    mut cursor: EntityKey,
+    end: EntityKey,
+    requested_rows: Option<usize>,
+) -> io::Result<Vec<(EntityKey, Vec<u8>)>> {
     let mut rows = Vec::new();
     loop {
         let remaining = requested_rows.map_or(usize::MAX, |limit| limit.saturating_sub(rows.len()));
@@ -629,6 +663,228 @@ fn joined_action(action: &Action, proposal: &Proposal, include_title: bool) -> i
     Ok(Value::Object(object))
 }
 
+fn update_status(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    proposal: &mut Proposal,
+    status: &str,
+    reason: &str,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    let old_status_index = proposal_status_index_key(transaction, proposal)?;
+    proposal.status = status.to_owned();
+    proposal.status_reason = reason.to_owned();
+    put_proposal(database, transaction, proposal, updated_at_ms)?;
+    database.entity_delete(transaction, old_status_index)?;
+    database.entity_put(
+        transaction,
+        proposal_status_index_key(transaction, proposal)?,
+        proposal.id.as_bytes().to_vec(),
+    )?;
+    database.entity_put(
+        transaction,
+        proposal_status_key(transaction, &proposal.id)?,
+        proposal.status.as_bytes().to_vec(),
+    )?;
+    Ok(())
+}
+
+fn record_action(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    action: &Action,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    increment_count(database, transaction, OPTIMIZER_ACTION_COUNT_NAMESPACE)?;
+    put_action(database, transaction, action, updated_at_ms)?;
+    for key in [
+        ordered_key(
+            transaction,
+            OPTIMIZER_ACTION_APPLIED_INDEX_NAMESPACE,
+            &action.applied_at,
+            &action.id,
+            true,
+        )?,
+        ordered_key(
+            transaction,
+            OPTIMIZER_ACTION_ACTIVE_APPLIED_INDEX_NAMESPACE,
+            &action.applied_at,
+            &action.id,
+            true,
+        )?,
+        proposal_action_index_key(
+            transaction,
+            &action.proposal_id,
+            &action.applied_at,
+            &action.id,
+        )?,
+    ] {
+        database.entity_put(transaction, key, action.id.as_bytes().to_vec())?;
+    }
+    database.entity_put(
+        transaction,
+        ordered_key(
+            transaction,
+            OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE,
+            &action.expires_at,
+            &action.id,
+            false,
+        )?,
+        serde_json::to_vec(&ExpiryIndexValue {
+            id: action.id.clone(),
+            proposal_id: action.proposal_id.clone(),
+            expires_at: action.expires_at.clone(),
+        })
+        .map_err(|_| invalid_input("optimizer expiry index cannot be encoded"))?,
+    )?;
+    Ok(())
+}
+
+fn revert_action(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    action: &mut Action,
+    reverted_at: &str,
+    reason: &str,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    action.reverted_at = reverted_at.to_owned();
+    action.revert_reason = reason.to_owned();
+    put_action(database, transaction, action, updated_at_ms)?;
+    database.entity_delete(
+        transaction,
+        ordered_key(
+            transaction,
+            OPTIMIZER_ACTION_ACTIVE_APPLIED_INDEX_NAMESPACE,
+            &action.applied_at,
+            &action.id,
+            true,
+        )?,
+    )?;
+    database.entity_delete(
+        transaction,
+        ordered_key(
+            transaction,
+            OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE,
+            &action.expires_at,
+            &action.id,
+            false,
+        )?,
+    )?;
+    Ok(())
+}
+
+fn fetch_rule_id(proposal_id: &str) -> String {
+    format!("{}{:x}", quality::ID_PREFIX, Sha256::digest(proposal_id.as_bytes()))
+}
+
+fn fetch_quality_apply(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    proposal_id: &str,
+    now: u64,
+) -> io::Result<Value> {
+    let Some(mut proposal) = get_proposal(database, transaction, proposal_id)? else {
+        return Ok(json!({"status":"missing"}));
+    };
+    let id = fetch_rule_id(proposal_id);
+    if let Some(action) = get_action(database, transaction, &id)? {
+        let current = action.proposal_id == proposal_id
+            && quality::Rule::from_metric(&action.pre_metric).is_some_and(|rule| rule.is_active(now))
+            && action.reverted_at.is_empty() && proposal.status == "applied";
+        return Ok(if current {
+            json!({"status":"applied","log_id":id,"expires_at":action.expires_at})
+        } else {
+            json!({"status":"closed"})
+        });
+    }
+    if proposal.status != "pending_review" {
+        return Ok(json!({"status":"closed"}));
+    }
+    let Some(rule) = quality::Rule::for_proposal(&proposal.action_type, &proposal.action_args, now) else {
+        return Ok(json!({"status":"invalid"}));
+    };
+    let expires_at = format_utc_iso8601((rule.expires_at_unix_ms / 1000) as i64);
+    let action = Action {
+        user_id: transaction.owner_user_id(),
+        id: id.clone(),
+        proposal_id: proposal_id.to_owned(),
+        applied_at: format_utc_iso8601((now / 1000) as i64),
+        expires_at: expires_at.clone(),
+        pre_metric: serde_json::to_string(&rule).map_err(|_| invalid_data("fetch rule cannot be encoded"))?,
+        outcome_metric: String::new(),
+        outcome_recorded_at: String::new(),
+        reverted_at: String::new(),
+        revert_reason: String::new(),
+    };
+    record_action(database, transaction, &action, now)?;
+    update_status(database, transaction, &mut proposal, "applied", "", now)?;
+    Ok(json!({"status":"applied","log_id":id,"expires_at":expires_at}))
+}
+
+fn fetch_quality_revert(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    proposal_id: &str,
+    now: u64,
+) -> io::Result<Value> {
+    let Some(mut proposal) = get_proposal(database, transaction, proposal_id)? else {
+        return Ok(json!({"status":"missing"}));
+    };
+    let id = fetch_rule_id(proposal_id);
+    let Some(mut action) = get_action(database, transaction, &id)? else {
+        return Ok(json!({"status":"unconfirmed"}));
+    };
+    if action.proposal_id != proposal_id || quality::Rule::from_metric(&action.pre_metric).is_none() {
+        return Err(invalid_data("owned fetch rule receipt does not match its proposal"));
+    }
+    if proposal.status == "reverted" && !action.reverted_at.is_empty() {
+        return Ok(json!({"status":"reverted","log_id":id}));
+    }
+    if proposal.status != "applied" || !action.reverted_at.is_empty() {
+        return Ok(json!({"status":"closed"}));
+    }
+    let reverted_at = format_utc_iso8601((now / 1000) as i64);
+    revert_action(database, transaction, &mut action, &reverted_at, "manual revert", now)?;
+    update_status(database, transaction, &mut proposal, "reverted", "manual revert", now)?;
+    Ok(json!({"status":"reverted","log_id":id}))
+}
+
+fn active_fetch_quality(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    now: u64,
+) -> io::Result<BTreeSet<String>> {
+    let namespace = OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE;
+    let stamp = format_utc_iso8601((now / 1000) as i64);
+    let lower = ordered_key(transaction, namespace, &stamp, "", false)?;
+    let (_, upper) = namespace_range(transaction, namespace, b"")?;
+    let mut domains = BTreeSet::new();
+    for (_, raw) in scan_range(database, transaction, namespace, lower, upper, None)? {
+        let row: ExpiryIndexValue = serde_json::from_slice(&raw)
+            .map_err(|_| invalid_data("fetch rule expiry index is malformed"))?;
+        if !row.id.starts_with(quality::ID_PREFIX) {
+            continue;
+        }
+        let action = get_action(database, transaction, &row.id)?
+            .ok_or_else(|| invalid_data("fetch rule index is inconsistent"))?;
+        if action.proposal_id != row.proposal_id || action.expires_at != row.expires_at
+            || action.id != fetch_rule_id(&action.proposal_id)
+        {
+            return Err(invalid_data("fetch rule expiry index does not match its receipt"));
+        }
+        let rule = quality::Rule::from_metric(&action.pre_metric)
+            .ok_or_else(|| invalid_data("fetch rule evidence missing"))?;
+        if rule.is_active(now) && action.reverted_at.is_empty()
+            && get_proposal(database, transaction, &action.proposal_id)?
+                .is_some_and(|proposal| proposal.status == "applied")
+        {
+            domains.insert(rule.domain);
+        }
+    }
+    Ok(domains)
+}
+
 pub(crate) fn execute(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -636,6 +892,18 @@ pub(crate) fn execute(
 ) -> io::Result<Option<Vec<u8>>> {
     request.validate(transaction.owner_user_id())?;
     match request {
+        Request::ApplyFetchQuality { proposal_id, now_unix_ms } => {
+            let result = fetch_quality_apply(database, transaction, proposal_id, *now_unix_ms)?;
+            encode_optional(Some(&result))
+        }
+        Request::RevertFetchQuality { proposal_id, now_unix_ms } => {
+            let result = fetch_quality_revert(database, transaction, proposal_id, *now_unix_ms)?;
+            encode_optional(Some(&result))
+        }
+        Request::ActiveFetchQuality { now_unix_ms } => {
+            let domains = active_fetch_quality(database, transaction, *now_unix_ms)?;
+            encode_optional(Some(&json!(domains)))
+        }
         Request::ProposalCreate {
             proposal,
             updated_at_ms,
@@ -679,21 +947,7 @@ pub(crate) fn execute(
             }) else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
-            let old_status_index = proposal_status_index_key(transaction, &proposal)?;
-            proposal.status.clone_from(status);
-            proposal.status_reason.clone_from(reason);
-            put_proposal(database, transaction, &proposal, *updated_at_ms)?;
-            database.entity_delete(transaction, old_status_index)?;
-            database.entity_put(
-                transaction,
-                proposal_status_index_key(transaction, &proposal)?,
-                proposal.id.as_bytes().to_vec(),
-            )?;
-            database.entity_put(
-                transaction,
-                proposal_status_key(transaction, &proposal.id)?,
-                proposal.status.as_bytes().to_vec(),
-            )?;
+            update_status(database, transaction, &mut proposal, status, reason, *updated_at_ms)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
         Request::ProposalGet { id } => {
@@ -741,48 +995,7 @@ pub(crate) fn execute(
             if get_action(database, transaction, &action.id)?.is_some() {
                 return Err(conflict("optimizer action already exists"));
             }
-            increment_count(database, transaction, OPTIMIZER_ACTION_COUNT_NAMESPACE)?;
-            put_action(database, transaction, action, *updated_at_ms)?;
-            for key in [
-                ordered_key(
-                    transaction,
-                    OPTIMIZER_ACTION_APPLIED_INDEX_NAMESPACE,
-                    &action.applied_at,
-                    &action.id,
-                    true,
-                )?,
-                ordered_key(
-                    transaction,
-                    OPTIMIZER_ACTION_ACTIVE_APPLIED_INDEX_NAMESPACE,
-                    &action.applied_at,
-                    &action.id,
-                    true,
-                )?,
-                proposal_action_index_key(
-                    transaction,
-                    &action.proposal_id,
-                    &action.applied_at,
-                    &action.id,
-                )?,
-            ] {
-                database.entity_put(transaction, key, action.id.as_bytes().to_vec())?;
-            }
-            database.entity_put(
-                transaction,
-                ordered_key(
-                    transaction,
-                    OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE,
-                    &action.expires_at,
-                    &action.id,
-                    false,
-                )?,
-                serde_json::to_vec(&ExpiryIndexValue {
-                    id: action.id.clone(),
-                    proposal_id: action.proposal_id.clone(),
-                    expires_at: action.expires_at.clone(),
-                })
-                .map_err(|_| invalid_input("optimizer expiry index cannot be encoded"))?,
-            )?;
+            record_action(database, transaction, action, *updated_at_ms)?;
             Ok(Some(
                 serde_json::to_vec(&serde_json::json!({"log_id": action.id})).unwrap(),
             ))
@@ -810,29 +1023,7 @@ pub(crate) fn execute(
             let Some(mut action) = get_action(database, transaction, id)? else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
-            action.reverted_at.clone_from(reverted_at);
-            action.revert_reason.clone_from(reason);
-            put_action(database, transaction, &action, *updated_at_ms)?;
-            database.entity_delete(
-                transaction,
-                ordered_key(
-                    transaction,
-                    OPTIMIZER_ACTION_ACTIVE_APPLIED_INDEX_NAMESPACE,
-                    &action.applied_at,
-                    &action.id,
-                    true,
-                )?,
-            )?;
-            database.entity_delete(
-                transaction,
-                ordered_key(
-                    transaction,
-                    OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE,
-                    &action.expires_at,
-                    &action.id,
-                    false,
-                )?,
-            )?;
+            revert_action(database, transaction, &mut action, reverted_at, reason, *updated_at_ms)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
         Request::ActionList {

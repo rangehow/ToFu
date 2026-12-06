@@ -1,11 +1,172 @@
-//! Report the installed native manager source and executable identities.
+//! Report the installed native manager source and executable identities,
+//! and remember binary fingerprints whose file identity has not changed.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
 
 use crate::source_identity;
 
 pub const SUPERVISOR_VERSION: &str = "0.3.0";
 pub const SUPERVISOR_PROTOCOL_VERSION: u32 = 2;
+pub const BINARY_FINGERPRINTS_FILE: &str = "manager-binary-fingerprints.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    ctime_s: i64,
+    ctime_ns: i64,
+}
+
+impl FileIdentity {
+    fn read(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                size: metadata.size(),
+                mtime_s: metadata.mtime(),
+                mtime_ns: metadata.mtime_nsec(),
+                ctime_s: metadata.ctime(),
+                ctime_ns: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            let (mtime_s, mtime_ns) = modified
+                .map(|value| (value.as_secs() as i64, value.subsec_nanos() as i64))
+                .unwrap_or_default();
+            Self {
+                dev: 0,
+                ino: 0,
+                size: metadata.len(),
+                mtime_s,
+                mtime_ns,
+                ctime_s: 0,
+                ctime_ns: 0,
+            }
+        }
+    }
+
+    fn matches(self, value: &Value) -> bool {
+        value.get("dev").and_then(Value::as_u64) == Some(self.dev)
+            && value.get("ino").and_then(Value::as_u64) == Some(self.ino)
+            && value.get("size").and_then(Value::as_u64) == Some(self.size)
+            && value.get("mtime_s").and_then(Value::as_i64) == Some(self.mtime_s)
+            && value.get("mtime_ns").and_then(Value::as_i64) == Some(self.mtime_ns)
+            && value.get("ctime_s").and_then(Value::as_i64) == Some(self.ctime_s)
+            && value.get("ctime_ns").and_then(Value::as_i64) == Some(self.ctime_ns)
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "dev": self.dev,
+            "ino": self.ino,
+            "size": self.size,
+            "mtime_s": self.mtime_s,
+            "mtime_ns": self.mtime_ns,
+            "ctime_s": self.ctime_s,
+            "ctime_ns": self.ctime_ns,
+        })
+    }
+}
+
+/// Exact cache of binary SHA-256 values keyed by canonical path and guarded by
+/// the complete file identity (device, inode, size and both timestamps). Any
+/// replacement or write changes at least the inode, size, mtime or ctime, so a
+/// hit cannot return a digest for different bytes. The file is manager-owned,
+/// private and rewritten atomically; it holds hashes only, never credentials.
+pub struct BinaryFingerprints {
+    path: PathBuf,
+    entries: BTreeMap<String, Value>,
+    dirty: bool,
+    hits: u64,
+    misses: u64,
+}
+
+impl BinaryFingerprints {
+    pub fn load(path: PathBuf) -> Self {
+        let entries = crate::json::read_object(&path)
+            .into_iter()
+            .filter(|(_, value)| value.is_object())
+            .collect();
+        Self {
+            path,
+            entries,
+            dirty: false,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn sha256(&mut self, binary: &Path) -> Result<String, String> {
+        let metadata = fs::metadata(binary)
+            .map_err(|error| format!("cannot stat {}: {error}", binary.display()))?;
+        let identity = FileIdentity::read(&metadata);
+        let key = fs::canonicalize(binary)
+            .unwrap_or_else(|_| binary.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        if let Some(entry) = self.entries.get(&key) {
+            if identity.matches(entry) {
+                if let Some(value) = entry.get("sha256").and_then(Value::as_str) {
+                    self.hits += 1;
+                    crate::mlog!(Info, "binary fingerprint {} (cached)", binary.display());
+                    return Ok(value.to_owned());
+                }
+            }
+        }
+        let value = crate::certification::sha256_file(binary)
+            .map_err(|error| format!("cannot fingerprint {}: {error}", binary.display()))?;
+        let mut record = identity.to_json();
+        if let Value::Object(map) = &mut record {
+            map.insert("sha256".to_owned(), Value::String(value.clone()));
+        }
+        self.entries.insert(key, record);
+        self.dirty = true;
+        self.misses += 1;
+        crate::mlog!(Info, "binary fingerprint {} (hashed)", binary.display());
+        Ok(value)
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let mut entries = serde_json::Map::new();
+        entries.extend(self.entries.clone());
+        crate::json::write_private_atomic(&self.path, &Value::Object(entries))
+            .map_err(|error| format!("cannot write {}: {error}", self.path.display()))?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
+/// Fingerprint one manager-owned binary through the project's shared cache.
+pub fn cached_binary_sha256(project: &Path, binary: &Path) -> Result<String, String> {
+    let path = project.join("data").join(BINARY_FINGERPRINTS_FILE);
+    let mut fingerprints = BinaryFingerprints::load(path);
+    let value = fingerprints.sha256(binary)?;
+    fingerprints.flush()?;
+    Ok(value)
+}
 
 pub fn installed_source_fingerprint() -> &'static str {
     env!("TOFU_MANAGER_SOURCE_FINGERPRINT")
@@ -57,5 +218,60 @@ mod tests {
         std::fs::write(source, b"changed native manager implementation").unwrap();
         assert_ne!(original, supervisor_source_fingerprint(&scratch));
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tofu-manager-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn binary_fingerprints_reuse_unchanged_files_and_rehash_changed_ones() {
+        let root = scratch("binary-fingerprints");
+        let binary = root.join("bin");
+        std::fs::write(&binary, b"first").unwrap();
+        let cache_path = root.join("cache.json");
+        let mut cache = BinaryFingerprints::load(cache_path.clone());
+        let first = cache.sha256(&binary).unwrap();
+        cache.flush().unwrap();
+        assert_eq!(cache.counts(), (0, 1));
+
+        let mut cache = BinaryFingerprints::load(cache_path.clone());
+        assert_eq!(cache.sha256(&binary).unwrap(), first);
+        assert_eq!(cache.counts(), (1, 0));
+
+        std::fs::write(&binary, b"second version").unwrap();
+        let mut cache = BinaryFingerprints::load(cache_path);
+        let second = cache.sha256(&binary).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(cache.counts(), (0, 1));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_binary_fingerprint_cache_falls_back_to_hashing() {
+        let root = scratch("binary-fingerprints-corrupt");
+        let binary = root.join("bin");
+        std::fs::write(&binary, b"payload").unwrap();
+        let cache_path = root.join("data").join(BINARY_FINGERPRINTS_FILE);
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&cache_path, b"not json").unwrap();
+
+        let value = cached_binary_sha256(&root, &binary).unwrap();
+        assert_eq!(value.len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let mut cache = BinaryFingerprints::load(cache_path);
+        assert_eq!(cache.sha256(&binary).unwrap(), value);
+        assert_eq!(cache.counts(), (1, 0));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

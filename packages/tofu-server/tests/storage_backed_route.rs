@@ -77,6 +77,8 @@ mod trading_replay_activity;
 #[cfg(target_os = "linux")]
 #[path = "support/trading_replay_job.rs"]
 mod trading_replay_job;
+#[path = "support/trading_replay_performance.rs"]
+mod trading_replay_performance;
 #[path = "support/trading_market_coverage.rs"]
 mod trading_market_coverage;
 #[path = "support/trading_holdings_clear.rs"]
@@ -85,6 +87,8 @@ mod trading_holdings_clear;
 mod trading_sim_archive;
 #[path = "support/conversation_diagnostic.rs"]
 mod conversation_diagnostic;
+#[path = "support/optimizer_reads.rs"]
+mod optimizer_reads;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

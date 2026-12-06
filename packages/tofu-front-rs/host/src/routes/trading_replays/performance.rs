@@ -1,0 +1,146 @@
+//! Performance report over the verified terminal prefix of one owned replay.
+
+use super::{visit_replay_steps, NativeRoutes, ReadError};
+use serde::Deserialize;
+use serde_json::{Number, Value};
+use tofu_contracts::generated_api_v1::{
+    GetTradingReplayPerformanceResponseN200Data as Performance,
+    GetTradingReplayPerformanceResponseN200DataDrawdown as Drawdown,
+    GetTradingReplayPerformanceResponseN200DataEquityCurveItem as CurvePoint,
+    GetTradingReplayPerformanceResponseN200DataStatus as TerminalStatus,
+};
+use tofu_contracts::{trading_equity::maximum_drawdown, trading_replay_read::EquityObservation};
+use tofu_storage_client::{
+    contract::canonical_trading_run_id, trading_archive::valid_trading_date,
+};
+
+pub(super) async fn read(
+    routes: &NativeRoutes,
+    owner: u64,
+    run_id: &str,
+    header: &Value,
+    version: u64,
+) -> Result<Value, ReadError> {
+    let status = header["state"]["status"]
+        .as_str()
+        .ok_or(ReadError::InvalidReceipt)?;
+    // The header has one version for creation, one per accepted day, and
+    // one extra for cancellation when it freezes the settled frontier.
+    let (terminal, lifecycle_writes) = match status {
+        "complete" => (TerminalStatus::Complete, 1),
+        "cancelled" => (TerminalStatus::Cancelled, 2),
+        _ => return Err(ReadError::InvalidReceipt),
+    };
+    let expected_days = version
+        .checked_sub(lifecycle_writes)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(ReadError::InvalidReceipt)?;
+    let frontier = match header.get("settled_through") {
+        Some(Value::Null) if status == "cancelled" && expected_days == 0 => None,
+        Some(Value::String(date)) if expected_days > 0 && valid_trading_date(date) => {
+            Some(date.as_str())
+        }
+        _ => return Err(ReadError::InvalidReceipt),
+    };
+    let mut observed = Vec::new();
+    visit_replay_steps(routes, owner, run_id, |row, row_version| {
+        let frontier = frontier.ok_or(ReadError::InvalidReceipt)?;
+        let date = row["date"]
+            .as_str()
+            .filter(|date| valid_trading_date(date))
+            .ok_or(ReadError::InvalidReceipt)?;
+        let request_id = row["request_id"]
+            .as_str()
+            .ok_or(ReadError::InvalidReceipt)?;
+        let day_status = if status == "complete" && date == frontier {
+            "complete"
+        } else {
+            "running"
+        };
+        if observed.len() == expected_days
+            || row_version != 1
+            || row["run_id"] != run_id
+            || canonical_trading_run_id(request_id).as_deref() != Some(request_id)
+            || date > frontier
+            || row["status"] != day_status
+        {
+            return Err(ReadError::InvalidReceipt);
+        }
+        let day: EquityObservation = EquityObservation::deserialize(&row["report"])
+            .map_err(|_| ReadError::InvalidReceipt)?;
+        if day.date != date
+            || ![day.equity, day.cash, day.total_fees]
+                .iter()
+                .all(|value| value.is_finite())
+            || day.winning_trades > day.closed_trades
+        {
+            return Err(ReadError::InvalidReceipt);
+        }
+        observed.push(day);
+        Ok(())
+    })
+    .await?;
+    observed.sort_unstable_by(|left, right| left.date.cmp(&right.date));
+    if observed.len() != expected_days
+        || observed.last().map(|day| day.date.as_str()) != frontier
+        || observed.windows(2).any(|days| {
+            days[0].date >= days[1].date
+                || days[0].total_fees > days[1].total_fees
+                || days[0].closed_trades > days[1].closed_trades
+                || days[0].winning_trades > days[1].winning_trades
+        })
+    {
+        return Err(ReadError::InvalidReceipt);
+    }
+    let report = summarize(run_id, terminal, &observed).ok_or(ReadError::InvalidReceipt)?;
+    serde_json::to_value(report).map_err(|_| ReadError::InvalidReceipt)
+}
+
+fn summarize(
+    run_id: &str,
+    status: TerminalStatus,
+    observed: &[EquityObservation],
+) -> Option<Performance> {
+    let first = observed.first();
+    let last = observed.last();
+    let total_return_pct = match (first, last) {
+        (Some(first), Some(last)) if first.equity > 0.0 => Some(Number::from_f64(
+            (last.equity - first.equity) / first.equity * 100.0,
+        )?),
+        _ => None,
+    };
+    let drawdown = if observed.is_empty() {
+        None
+    } else {
+        let dates: Vec<_> = observed.iter().map(|day| day.date.as_str()).collect();
+        let equity: Vec<_> = observed.iter().map(|day| day.equity).collect();
+        let result = maximum_drawdown(&equity, &dates).ok()?;
+        Some(Drawdown {
+            percent: Number::from_f64(result.fraction * 100.0)?,
+            peak_date: result.peak_date.into(),
+            trough_date: result.trough_date.into(),
+            periods_to_trough: i64::try_from(result.periods_to_trough).ok()?,
+        })
+    };
+    Some(Performance {
+        run_id: run_id.into(),
+        status,
+        first_equity: first.and_then(|day| Number::from_f64(day.equity)),
+        final_equity: last.and_then(|day| Number::from_f64(day.equity)),
+        total_return_pct,
+        drawdown,
+        total_fees: Number::from_f64(last.map_or(0.0, |day| day.total_fees))?,
+        closed_trades: i64::try_from(last.map_or(0, |day| day.closed_trades)).ok()?,
+        winning_trades: i64::try_from(last.map_or(0, |day| day.winning_trades)).ok()?,
+        equity_curve: observed
+            .iter()
+            .map(|day| {
+                Some(CurvePoint {
+                    date: day.date.clone(),
+                    equity: Number::from_f64(day.equity)?,
+                    cash: Number::from_f64(day.cash)?,
+                })
+            })
+            .collect::<Option<_>>()?,
+    })
+}

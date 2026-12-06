@@ -7535,5 +7535,10 @@
   "trading.clearHoldingsResult": "Positions clôturées : {deleted}. À vérifier : {conflicts}.",
   "trading.assetSearch": "Rechercher des titres",
   "trading.assetSearchPartial": "Un catalogue de marché est indisponible.",
-  "trading.assetSearchEmpty": "Aucun titre correspondant."
+  "trading.assetSearchEmpty": "Aucun titre correspondant.",
+  "trading.replayPerformance": "Performance de la simulation",
+  "trading.replayEquity": "Capital final",
+  "trading.replayReturn": "Rendement total",
+  "trading.replayDrawdown": "Baisse maximale",
+  "trading.replayDailyEquity": "Capital"
 }

@@ -55,6 +55,7 @@ mod compaction_archive;
 pub mod control;
 pub mod control_ops;
 mod conversation_header;
+pub use tofu_contracts::paper_build_viewer;
 pub use tofu_contracts::coordinator_board as coordinator_board_contract;
 mod coordinator_board;
 mod coordinator_deadline;

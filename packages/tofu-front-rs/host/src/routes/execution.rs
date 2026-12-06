@@ -351,6 +351,7 @@ pub trait TaskExecutionPort: Send + Sync {
     fn run_paper_build(
         &self,
         _request: &PaperBuildExecutionRequest,
+        _viewer_task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,

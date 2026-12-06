@@ -188,7 +188,8 @@ impl ResourceEndpointProbe for ResourceNetwork {
             Ok(catalog["data"].as_array().is_some_and(|models| {
                 models
                     .iter()
-                    .any(|model| model["id"].as_str() == Some(probe.wire_model))
+                    .filter_map(|model| model["id"].as_str())
+                    .any(|id| probe.wire_models.contains(&id))
             }))
         })
     }

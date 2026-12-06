@@ -233,6 +233,8 @@ mod antigravity_status;
 mod legacy_subscription_directory;
 #[path = "support/oauth_account_metadata.rs"]
 mod oauth_account_metadata;
+#[path = "support/subscription_credit_rotation.rs"]
+mod subscription_credit_rotation;
 #[path = "support/antigravity_conversation.rs"]
 mod antigravity_conversation;
 #[cfg(unix)]

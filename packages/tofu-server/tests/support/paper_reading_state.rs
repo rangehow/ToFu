@@ -204,7 +204,7 @@ fn verify(sqlite: bool) {
             assert_eq!(denied.code, "database_forbidden");
         }
     }
-    let after = json_response(&open(BEARER), 200);
+    let after = json_response(&open(&api, BEARER), 200);
     assert_eq!(after["data"]["document"]["reading_revision"], 2);
     assert_eq!(after["data"]["document"]["reading"], newer["state"]);
     let persisted = client

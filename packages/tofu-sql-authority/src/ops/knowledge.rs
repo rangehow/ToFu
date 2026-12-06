@@ -1222,6 +1222,9 @@ fn knowledge_enrichment_owners(session: &Session<'_>, payload: &Payload) -> OpRe
 fn knowledge_asset_claim(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     session.lock_key("knowledge.enrichment", &user_id.to_string());
+    if !settings_get(session, payload)?.1 {
+        return Ok(Value::Null);
+    }
     let stale_before = now_seconds() - (30.0 * 60.0);
     let row = session.fetch_one(
         "SELECT a.*,d.name AS document_name FROM storage_knowledge_assets a \

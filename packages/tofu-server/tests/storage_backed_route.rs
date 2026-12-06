@@ -93,6 +93,8 @@ mod optimizer_reads;
 mod provider_settings;
 #[path = "support/skill_zip.rs"]
 mod skill_zip;
+#[path = "support/log_digest.rs"]
+mod log_digest;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

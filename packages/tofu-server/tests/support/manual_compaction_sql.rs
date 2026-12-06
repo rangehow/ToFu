@@ -72,8 +72,10 @@ impl Sidecar {
                         // reaches the caller before it reuses the downstream socket.
                         let (requests, replies) = mpsc::channel();
                         let (forwarded, observed) = mpsc::sync_channel(0);
+                        let pause_boundary = Arc::new(Mutex::new(()));
                         let mut upstream = authority.try_clone().unwrap();
                         let mut downstream = socket.try_clone().unwrap();
+                        let close_boundary = Arc::clone(&pause_boundary);
                         let forward = thread::spawn(move || {
                             while let Ok(response) = read_frame(&mut upstream) {
                                 let Ok(drop_selected_reply) = replies.recv() else {
@@ -93,6 +95,9 @@ impl Sidecar {
                                     break;
                                 }
                             }
+                            // During an intentional pause, keep offering the old
+                            // connection to the client until the fixture releases it.
+                            let _pause = close_boundary.lock().unwrap();
                             let _ = downstream.shutdown(Shutdown::Both);
                         });
                         while let Ok(request) = read_frame(&mut socket) {
@@ -104,7 +109,11 @@ impl Sidecar {
                                 .unwrap()
                                 .push((operation.to_owned(), payload.clone()));
                             let command = request_value["command_id"].as_str().map(str::to_owned);
-                            if super::pause_before_command(&pause, operation, payload, command) {
+                            let disconnect = {
+                                let _pause = pause_boundary.lock().unwrap();
+                                super::pause_before_command(&pause, operation, payload, command)
+                            };
+                            if disconnect {
                                 break;
                             }
                             if requests.send(lose_once == Some(operation)).is_err()

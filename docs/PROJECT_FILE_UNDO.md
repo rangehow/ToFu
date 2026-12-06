@@ -25,10 +25,12 @@ the journal commits the modification receipt and acknowledges the prepared
 intent. The Turn file change uses that same change ID and root. Captured
 history remains read-only through the undo and redo API.
 
-An exact confirmation submission can be retried through the existing storage
-receipt. The file publication still requires the acknowledgement and a live
-worker claim. A prepared but unsettled file intent preserves its original
-evidence for later reconciliation.
+A lost confirmation can be retried with the exact storage command. SQLite
+replays its receipt. If TofuDB reports a stale projection after applying the
+nonterminal command, the resident verifies the original task event and its
+exact attempt, projection revision, and prepared tool round before proceeding.
+The file publication still requires a live worker claim. A prepared but
+unsettled file intent preserves its original evidence for later reconciliation.
 
 Restoring native mutations requires the committed task journal and a verified
 owner/conversation/task binding to the workspace. Undo uses root device/inode,

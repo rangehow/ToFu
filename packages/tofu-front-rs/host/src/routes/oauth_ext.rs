@@ -26,6 +26,8 @@ use std::collections::HashSet;
 use tofu_oauth::flow_manager::project_oauth_status;
 use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
+mod account_metadata;
+
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
 const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
@@ -847,6 +849,10 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ));
+            }
+            if matches!(action, "rename" | "default") {
+                return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
+                    .await;
             }
             None
         }

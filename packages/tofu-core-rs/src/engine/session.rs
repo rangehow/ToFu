@@ -50,7 +50,7 @@ use super::ports::{
     ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
     StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
-use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
+use super::redaction::{redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
 use super::steer::{delivery_record, inject_steers, take_steers, SteerLedger};
 use super::tool_effect::{
@@ -1244,6 +1244,13 @@ impl Loop<'_> {
 
     fn settle_tool(&mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun) {
         let owner = self.config.owner_user_id;
+        let creation_receipt = match (&run, effect.reconciliation.as_ref()) {
+            (ToolRun::Finished { output, is_error: false }, Some(reference))
+                if call.name == "write_file" => {
+                redact_creation_receipt(self.ports.redactor, owner, reference, output)
+            }
+            _ => None,
+        };
         let run = redact_tool_run(self.ports.redactor, owner, &run);
         let mut effect = settle_effect(&effect, &run);
         let (result, is_error) = match &run {
@@ -1331,7 +1338,7 @@ impl Loop<'_> {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
                 "toolCallId": call.id, "executionEffect": effect.to_json(),
-                "toolContent": result, "isError": is_error,
+                "toolContent": creation_receipt.as_ref().unwrap_or(&result), "isError": is_error,
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.

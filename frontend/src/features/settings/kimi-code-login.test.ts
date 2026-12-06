@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {afterEach, expect, it, vi} from 'vitest';
 import {request} from '../../api/transport';
+import type {directory} from '../../api/oauth-accounts.generated';
 import {t} from '../../i18n';
 import oauthPanel from '../../settings-panels/oauth.html?raw';
 import {syncAntigravityAccountTab} from './antigravity-card';
@@ -21,6 +22,7 @@ afterEach(() => {
   retireSettingsReads();
   subscriptionPlans.close();
   document.body.replaceChildren();
+  vi.restoreAllMocks();
   vi.resetAllMocks();
 });
 
@@ -47,28 +49,40 @@ it('lists Kimi with plan-key subscriptions and keeps its account panel reachable
   expect(document.querySelector('#oauthKimiPlanAccounts [role=status]')).toBeInstanceOf(HTMLElement);
 });
 
+function readyKimiDirectory(revision: number): directory {
+  return {revision, subscriptions: [{
+    provider: 'kimi', name: 'Kimi Code', brand: 'kimi', method: 'oauth', multi_account: true,
+    connected: true, account_count: 1, ready_account_count: 1,
+    default_account_id: 'plan-key', model_count: 1, key_console_url: '', terms_url: '',
+  }]};
+}
+
+const kimiTileStatus = () => document.getElementById('oauthDetailKimi-tile-status');
+
 it('paints a cold Kimi tile from ready directory accounts without opening the detail', async () => {
   document.body.innerHTML = oauthPanel;
   beginSettingsReadSession();
   syncAntigravityAccountTab('oauth');
   syncSubscriptionTab('oauth');
-  await subscriptionPlans.refresh({directory: async () => ({
-    revision: 8,
-    subscriptions: [{
-      provider: 'kimi', name: 'Kimi Code', brand: 'kimi', method: 'oauth', multi_account: true,
-      connected: true, account_count: 1, ready_account_count: 1,
-      default_account_id: 'plan-key', model_count: 1, key_console_url: '', terms_url: '',
-    }],
-  })});
+  vi.mocked(request).mockResolvedValue(readyKimiDirectory(8));
+  await subscriptionPlans.refresh();
   kimiCodeLogin.render({authenticated: false});
   await vi.waitFor(() => {
-    expect(document.getElementById('oauthDetailKimi-tile-status')?.textContent)
+    expect(kimiTileStatus()?.textContent)
       .toBe(t('settings.subscriptionAccountCount', {n: 1}));
-    expect(document.getElementById('oauthDetailKimi-tile-status')?.classList.contains('authenticated')).toBe(true);
+    expect(kimiTileStatus()?.classList.contains('authenticated')).toBe(true);
   });
   expect(document.getElementById('oauthDetailKimi')?.hidden).toBe(true);
   expect(document.getElementById('oauthKimiLogoutBtn')?.style.display).toBe('none');
-  expect(request).not.toHaveBeenCalled();
+  kimiCodeLogin.render({authenticated: true, provider_ready: false, model_count: 0});
+  await vi.waitFor(() => expect(kimiTileStatus()?.textContent).toBe(t('settings.oauthAutomaticRecovery')));
+  expect(document.getElementById('oauthKimiLogoutBtn')?.style.display).toBe('');
+
+  kimiCodeLogin.render({authenticated: false});
+  await vi.waitFor(() => expect(kimiTileStatus()?.textContent)
+    .toBe(t('settings.subscriptionAccountCount', {n: 1})));
+  expect(document.getElementById('oauthKimiLogoutBtn')?.style.display).toBe('none');
+  expect(vi.mocked(request).mock.calls.map(([path]) => path)).toEqual(['/api/v4/oauth/subscriptions']);
 });
 
 it('submits a plan key through the shared revisioned Kimi account command', async () => {
@@ -111,11 +125,50 @@ it('submits a plan key through the shared revisioned Kimi account command', asyn
     json: {action: 'add', provider: 'kimi', method: 'api_key', api_key: key.value, expected_revision: 7},
   }));
   await vi.waitFor(() => {
-    expect(document.getElementById('oauthDetailKimi-tile-status')?.textContent)
+    expect(kimiTileStatus()?.textContent)
       .toBe(t('settings.subscriptionAccountCount', {n: 1}));
   });
   expect(transport.mock.calls.filter(([path]) => path === '/api/v4/oauth/accounts?provider=kimi')).toHaveLength(2);
   expect(transport.mock.calls.some(([path]) => path === '/api/v4/oauth/subscriptions')).toBe(false);
+});
+
+it('clears the last removed plan key without allowing an older directory read to restore it', async () => {
+  document.body.innerHTML = oauthPanel;
+  beginSettingsReadSession();
+  syncAntigravityAccountTab('oauth');
+  syncSubscriptionTab('oauth');
+  kimiCodeLogin.render({authenticated: false});
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  let removed = false;
+  vi.mocked(request).mockImplementation(async path => {
+    if (path === '/api/v4/oauth/subscriptions') return readyKimiDirectory(9);
+    if (path === '/api/v4/oauth/accounts?provider=kimi') {
+      return removed ? {revision: 10, accounts: [], default_account_id: null} : {
+        revision: 9, default_account_id: 'plan-key', accounts: [{
+          account_id: 'plan-key', alias: 'Work', status: 'authorized', method: 'api_key',
+          credential_id: 'work-key', is_default: true, key_hint: 'key', expires_at: 0,
+        }],
+      };
+    }
+    if (path === '/api/v4/oauth/accounts/commands') {
+      removed = true;
+      return {revision: 10};
+    }
+    return {};
+  });
+  await subscriptionPlans.refresh();
+  document.querySelector<HTMLButtonElement>('#oauthPlanTiles [data-subscription-provider=kimi]')!.click();
+  const remove = await vi.waitFor(() => {
+    const button = [...document.querySelectorAll<HTMLButtonElement>('#oauthKimiPlanAccounts button')]
+      .find(node => node.getAttribute('aria-label') === `${t('common.remove')}: Work`);
+    expect(button).toBeDefined();
+    return button!;
+  });
+  remove.click();
+  await vi.waitFor(() => expect(kimiTileStatus()?.textContent).toBe(t('settings.oauthNotLoggedIn')));
+  await subscriptionPlans.refresh();
+  expect(document.getElementById('oauthKimiStatus')?.textContent).toBe(t('settings.oauthNotLoggedIn'));
+  expect(kimiTileStatus()?.textContent).toBe(t('settings.oauthNotLoggedIn'));
 });
 
 it('keeps the sign-out action available for a retained OAuth login', () => {

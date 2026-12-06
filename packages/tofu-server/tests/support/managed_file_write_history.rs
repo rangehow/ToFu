@@ -4,6 +4,7 @@ use super::knowledge_batch_upload::json_response;
 use super::plan_execution::start_plan_resident;
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
+use std::net::Shutdown;
 use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_turn_record};
 
 #[test]
@@ -12,6 +13,7 @@ fn sqlite_managed_write_requires_ack_before_publication() {
 }
 
 #[test]
+#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_requires_ack_before_publication() {
     verify(false);
 }
@@ -19,11 +21,14 @@ fn tofudb_managed_write_requires_ack_before_publication() {
 fn verify(sqlite: bool) {
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
-    let native = (!sqlite).then(|| fake_authority_for_project(Some(root.join("db"))));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let relay = native
+        .as_ref()
+        .map(|server| relay_native_authority(server.address));
     let authority = sql
         .as_ref()
         .map(|sql| &sql.authority)
-        .or(native.as_ref())
+        .or(relay.as_ref())
         .unwrap();
     let mut connection = json!({"host":"127.0.0.1","token":TOKEN,"ownerId":1});
     if let Some(sql) = &sql {
@@ -148,8 +153,65 @@ fn verify(sqlite: bool) {
     let file = &block["files"][0];
     assert_eq!(file["path"], "synthetic-notes.txt", "{block}");
     assert_eq!(file["rootPath"], workspace.to_str().unwrap(), "{block}");
-    assert!(
-        file["changeId"].as_str().is_some_and(|id| !id.is_empty()),
-        "{block}"
-    );
+    assert_eq!(file["changeId"], prepared["changeId"], "{block}");
+}
+
+fn relay_native_authority(address: SocketAddr) -> FakeAuthority {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pause = Arc::new(Mutex::new(None));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let accept = {
+        let pause = pause.clone();
+        let seen = seen.clone();
+        let stopping = stopping.clone();
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(socket) = socket else { break };
+                let pause = pause.clone();
+                let seen = seen.clone();
+                thread::spawn(move || {
+                    let mut upstream = TcpStream::connect(address).unwrap();
+                    let mut upstream_read = upstream.try_clone().unwrap();
+                    let mut downstream = socket.try_clone().unwrap();
+                    let replies = thread::spawn(move || {
+                        let _ = std::io::copy(&mut upstream_read, &mut downstream);
+                        let _ = downstream.shutdown(Shutdown::Both);
+                    });
+                    let mut reader = BufReader::new(socket);
+                    while let Ok(message) = read_frame(&mut reader) {
+                        if let Message::Request(request) = &message {
+                            let payload: Value = serde_json::from_slice(&request.payload).unwrap();
+                            seen.lock()
+                                .unwrap()
+                                .push((request.operation.clone(), payload.clone()));
+                            if pause_before_command(
+                                &pause,
+                                &request.operation,
+                                &payload,
+                                request.command_id.clone(),
+                            ) {
+                                break;
+                            }
+                        }
+                        if write_frame(&mut upstream, &message).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = upstream.shutdown(Shutdown::Both);
+                    replies.join().unwrap();
+                });
+            }
+        })
+    };
+    FakeAuthority {
+        port,
+        seen,
+        pause,
+        listener: Some((stopping, accept)),
+    }
 }

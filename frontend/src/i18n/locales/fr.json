@@ -7517,5 +7517,9 @@
   "trading.strategyName": "Stratégie",
   "trading.strategyWinRate": "Taux de réussite",
   "trading.strategyMeanReturn": "Rendement moyen",
-  "trading.strategyObservations": "Observations"
+  "trading.strategyObservations": "Observations",
+  "trading.clearHoldings": "Clôturer les positions affichées",
+  "trading.resumeClearHoldings": "Reprendre la clôture",
+  "trading.confirmClearHoldings": "Clôturer ces {count} positions comptables et enregistrer les ventes ?",
+  "trading.clearHoldingsResult": "Positions clôturées : {deleted}. À vérifier : {conflicts}."
 }

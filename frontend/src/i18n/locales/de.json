@@ -7517,5 +7517,9 @@
   "trading.strategyName": "Strategie",
   "trading.strategyWinRate": "Gewinnquote",
   "trading.strategyMeanReturn": "Durchschnittsrendite",
-  "trading.strategyObservations": "Beobachtungen"
+  "trading.strategyObservations": "Beobachtungen",
+  "trading.clearHoldings": "Angezeigte Positionen entfernen",
+  "trading.resumeClearHoldings": "Entfernung fortsetzen",
+  "trading.confirmClearHoldings": "Diese {count} Buchpositionen entfernen und die Verkäufe erfassen?",
+  "trading.clearHoldingsResult": "Entfernt: {deleted}. Zu prüfen: {conflicts}."
 }

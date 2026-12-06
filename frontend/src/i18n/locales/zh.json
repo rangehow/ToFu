@@ -7517,5 +7517,9 @@
   "trading.strategyName": "策略",
   "trading.strategyWinRate": "胜率",
   "trading.strategyMeanReturn": "平均收益",
-  "trading.strategyObservations": "有效样本"
+  "trading.strategyObservations": "有效样本",
+  "trading.clearHoldings": "清空当前持仓",
+  "trading.resumeClearHoldings": "继续清空持仓",
+  "trading.confirmClearHoldings": "移除这 {count} 项持仓并记入卖出流水？",
+  "trading.clearHoldingsResult": "已移除 {deleted} 项，需核对 {conflicts} 项。"
 }

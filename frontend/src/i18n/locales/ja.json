@@ -7517,5 +7517,9 @@
   "trading.strategyName": "戦略",
   "trading.strategyWinRate": "勝率",
   "trading.strategyMeanReturn": "平均リターン",
-  "trading.strategyObservations": "観測数"
+  "trading.strategyObservations": "観測数",
+  "trading.clearHoldings": "表示中の保有銘柄を削除",
+  "trading.resumeClearHoldings": "保有銘柄の削除を再開",
+  "trading.confirmClearHoldings": "表示中の {count} 件の保有銘柄を削除し、売却を記録しますか？",
+  "trading.clearHoldingsResult": "削除済み {deleted} 件、確認が必要な項目 {conflicts} 件。"
 }

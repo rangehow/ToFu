@@ -7517,5 +7517,9 @@
   "trading.strategyName": "Стратегия",
   "trading.strategyWinRate": "Доля прибыльных",
   "trading.strategyMeanReturn": "Средняя доходность",
-  "trading.strategyObservations": "Наблюдения"
+  "trading.strategyObservations": "Наблюдения",
+  "trading.clearHoldings": "Закрыть показанные позиции",
+  "trading.resumeClearHoldings": "Продолжить закрытие позиций",
+  "trading.confirmClearHoldings": "Закрыть эти позиции ({count}) и записать продажи?",
+  "trading.clearHoldingsResult": "Закрыто: {deleted}. Требуют проверки: {conflicts}."
 }

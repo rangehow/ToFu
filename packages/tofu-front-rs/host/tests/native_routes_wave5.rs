@@ -1233,6 +1233,74 @@ const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
 const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
 const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
 
+#[cfg(unix)]
+#[tokio::test]
+async fn oauth_status_projects_only_a_verified_owned_codex_record() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const ACCESS_TOKEN: &str =
+        "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let oauth_dir = data_dir.join("config").join("oauth");
+    std::fs::create_dir_all(&oauth_dir).unwrap();
+    let token_file = oauth_dir.join("codex.json");
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut record = json!({
+        "account_id": "acct-test",
+        "email": "personal@example.invalid",
+        "access_token": ACCESS_TOKEN,
+        "expire": now + 1800,
+    });
+    file.write_all(record.to_string().as_bytes()).unwrap();
+    drop(file);
+    let path = "/api/v4/oauth/status?provider=codex";
+    let active = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(active.status, 200, "{}", active.text());
+    assert_eq!(active.json()["data"]["authenticated"], true);
+    assert_eq!(active.json()["data"]["logged_in"], true);
+    assert_eq!(active.json()["data"]["provider_ready"], false);
+    assert_eq!(active.json()["data"]["email"], "personal@example.invalid");
+    assert_eq!(
+        active.json()["data"]["expires_at"].as_f64(),
+        Some((now + 1800) as f64)
+    );
+    assert!(!active.text().contains(ACCESS_TOKEN));
+    let all = send(server.addr, "GET", "/api/v4/oauth/status", &[ADMIN]).await;
+    assert_eq!(all.json()["data"]["codex"], active.json()["data"]);
+
+    record["expire"] = json!(now - 1);
+    std::fs::write(&token_file, record.to_string()).unwrap();
+    let expired = send(server.addr, "GET", path, &[ADMIN]).await.json();
+    assert_eq!(expired["data"]["authenticated"], false);
+    assert_eq!(expired["data"]["access_token_expired"], true);
+
+    record["expire"] = json!(now + 1800);
+    record["owner_user_id"] = json!(2);
+    std::fs::write(&token_file, record.to_string()).unwrap();
+    let foreign = send(server.addr, "GET", path, &[ADMIN]).await.json();
+    assert_eq!(foreign["data"]["authenticated"], false);
+    assert!(foreign["data"]["email"].is_null());
+
+    record["owner_user_id"] = json!(1);
+    record["account_id"] = json!("wrong-account");
+    std::fs::write(&token_file, record.to_string()).unwrap();
+    let unproved = send(server.addr, "GET", path, &[ADMIN]).await.json();
+    assert_eq!(unproved["data"]["authenticated"], false);
+    assert!(unproved["data"]["email"].is_null());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn oauth_host_configuration_does_not_change_other_admins_directory_reads() {
     for (mode, auth) in [

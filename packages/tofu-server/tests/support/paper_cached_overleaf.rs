@@ -255,7 +255,10 @@ fn verify(sqlite: bool) {
         Some(FOREIGN_TENANT_BEARER),
         &json!({"conv_id":"overleaf-current"}).to_string(),
     );
-    assert!(json_response(&foreign_discovery, 200)["data"]["selected"].is_null());
+    assert_eq!(
+        json_response(&foreign_discovery, 404)["code"],
+        "document_not_found"
+    );
     let foreign_open = request_with_body(
         server.address,
         "POST",

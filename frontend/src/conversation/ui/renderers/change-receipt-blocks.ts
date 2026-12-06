@@ -19,6 +19,7 @@ import {
 } from './stable-dom';
 import { disclosureChevron, lineSvgIcon } from './icons';
 import { textFor } from './localized-copy';
+import { createButton } from '../../../ui/button';
 
 /* Document glyph, matching the 16px stroke language of the other process rows. */
 const FILE_GLYPH_PATHS = [
@@ -82,7 +83,21 @@ export function renderFileChangesBlock(
   }
   const actions = node.ownerDocument.createElement('div');
   actions.className = 'fc-actions conversation-file-changes__actions';
-  if (turn.status === 'completed' && block.commandAvailable) {
+  if (turn.status === 'completed' && block.resumeRequest) {
+    const undo = block.state === 'undoing';
+    const action = createButton({
+      label: undo
+        ? textFor(ports, 'fileChanges.resumeUndo', 'Resume Undo')
+        : textFor(ports, 'fileChanges.resumeRedo', 'Resume Redo'),
+      size: 'sm',
+      onClick: event => event.preventDefault(),
+    }, node.ownerDocument);
+    action.classList.add(undo ? 'fc-undo-btn' : 'fc-redo-btn');
+    action.dataset.conversationAction = undo ? 'resume-file-undo' : 'resume-file-redo';
+    action.dataset.fileChangesCommandId = block.resumeRequest.commandId;
+    action.dataset.fileChangesRevision = String(block.resumeRequest.expectedProjectionRevision);
+    actions.append(action);
+  } else if (turn.status === 'completed' && block.commandAvailable) {
     const action = node.ownerDocument.createElement('button');
     action.type = 'button';
     action.addEventListener('click', (event) => {

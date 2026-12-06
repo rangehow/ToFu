@@ -5,6 +5,7 @@ import { newIdempotencyKey } from './api/transport';
 import { ApiError } from './api/errors';
 import { readBrowserStorage, removeBrowserStorage, writeBrowserStorage } from './core/browser-storage';
 import { t } from './i18n';
+import { mountTradingAssetSearch } from './trading-asset-search';
 import type { PluginHostV1 } from './plugins/ports';
 
 export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refreshJournal?: () => Promise<void>): void {
@@ -26,6 +27,13 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
   const assetName = holdingForm?.querySelector<HTMLInputElement>('input[name="asset_name"]');
   if (!details || !status || !content || !cashForm || !cash || !save || !rows
       || !editor || !editorLabel || !holdingForm || !saveHolding || !cancelEdit || !symbol || !assetName) return;
+
+  const toggleAssetSearch = mountTradingAssetSearch(editor, host, (asset) => {
+    if (symbol.readOnly) return;
+    symbol.value = asset.code;
+    assetName.value = asset.name;
+    holdingForm.querySelector<HTMLInputElement>('input[name="shares"]')?.focus();
+  });
 
   let pending: AbortController | null = null;
   let cashVersion: string | null = null;
@@ -54,6 +62,7 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refr
     holdingForm.reset();
     symbol.readOnly = holding !== null;
     assetName.readOnly = holding !== null;
+    toggleAssetSearch(holding === null);
     cancelEdit.hidden = holding === null;
     const label = holding ? 'context.edit' : 'trading.addHolding';
     editorLabel.setAttribute('data-i18n', label);

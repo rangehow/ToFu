@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tofu_search_native::chars;
@@ -26,6 +27,11 @@ use crate::engine::cancel::CancelToken;
 
 use super::web::{http_fetch, readable_page, truncate_chars, HttpFetchError, WebToolConfig};
 use super::web_archive::{ArchivedPage, EvidenceArchive};
+
+/// A hard evidence-read budget for one search call. Discovery has its own
+/// five-second wave deadline; together they keep a search under ten seconds
+/// unless the caller explicitly reads a page with `web_fetch`.
+const EVIDENCE_READ_BUDGET: Duration = Duration::from_millis(4_500);
 
 /// One discovery row returned by a search provider or the managed search host.
 #[derive(Debug, Clone, Default)]
@@ -89,6 +95,7 @@ pub(super) fn augment_search(
     if max_chars == 0 {
         return None;
     }
+    let deadline = Instant::now() + EVIDENCE_READ_BUDGET;
     let archive = EvidenceArchive::open(config);
     let mut seen: HashSet<String> = hits.iter().map(|hit| hit.url.clone()).collect();
     let targets: Vec<Target> = hits
@@ -108,14 +115,15 @@ pub(super) fn augment_search(
         .collect();
     let (mut pages, official_pages) = if depth == "deep" {
         thread::scope(|scope| {
-            let official =
-                scope.spawn(|| official_pages_for_query(config, query, archive.as_ref(), cancel));
-            let pages = fetch_targets(config, &targets, archive.as_ref(), cancel);
+            let official = scope.spawn(|| {
+                official_pages_for_query(config, query, archive.as_ref(), cancel, deadline)
+            });
+            let pages = fetch_targets(config, &targets, archive.as_ref(), cancel, deadline);
             (pages, official.join().unwrap_or_default())
         })
     } else {
         (
-            fetch_targets(config, &targets, archive.as_ref(), cancel),
+            fetch_targets(config, &targets, archive.as_ref(), cancel, deadline),
             Vec::new(),
         )
     };
@@ -149,10 +157,16 @@ pub(super) fn augment_search(
         }
     }
 
-    if depth == "deep" {
+    if depth == "deep" && Instant::now() < deadline {
         let targets = deepen_targets(&pages, query, &mut seen);
         if !targets.is_empty() {
-            pages.extend(fetch_targets(config, &targets, archive.as_ref(), cancel));
+            pages.extend(fetch_targets(
+                config,
+                &targets,
+                archive.as_ref(),
+                cancel,
+                deadline,
+            ));
         }
     }
 
@@ -189,6 +203,7 @@ fn fetch_targets(
     targets: &[Target],
     archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Vec<EvidencePage> {
     if targets.is_empty() {
         return Vec::new();
@@ -198,7 +213,12 @@ fn fetch_targets(
             .iter()
             .enumerate()
             .map(|(index, target)| {
-                scope.spawn(move || (index, fetch_target(config, target, archive, cancel)))
+                scope.spawn(move || {
+                    (
+                        index,
+                        fetch_target(config, target, archive, cancel, deadline),
+                    )
+                })
             })
             .collect();
         handles
@@ -226,18 +246,40 @@ fn fetch_targets(
     ordered
 }
 
+fn bounded_config(config: &WebToolConfig, deadline: Instant) -> Option<WebToolConfig> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    if remaining < Duration::from_secs(1) {
+        return None;
+    }
+    let mut bounded = config.clone();
+    bounded.timeout = remaining.min(config.timeout);
+    Some(bounded)
+}
+
 fn fetch_target(
     config: &WebToolConfig,
     target: &Target,
     archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> EvidencePage {
     let cached = archive.and_then(|archive| archive.get(&target.url));
+    let Some(bounded) = bounded_config(config, deadline) else {
+        if let Some(cached) = cached {
+            return page_from_archive(
+                cached,
+                "cache (evidence deadline)",
+                target.via.clone(),
+                archive,
+            );
+        }
+        return failed_page(target, "evidence deadline");
+    };
     let headers = cached
         .as_ref()
         .map(ArchivedPage::conditional_headers)
         .unwrap_or_default();
-    let response = match http_fetch(config, "GET", &target.url, &headers, None, false, cancel) {
+    let response = match http_fetch(&bounded, "GET", &target.url, &headers, None, false, cancel) {
         Ok(response) => response,
         Err(HttpFetchError::Cancelled) => {
             return failed_page(target, "cancelled");
@@ -246,10 +288,10 @@ fn fetch_target(
             return failed_page(target, &format!("refused: {reason}"));
         }
         Err(error) => {
-            if let Some(page) = browser_page(config, target, archive, cancel) {
+            if let Some(page) = browser_page(&bounded, target, archive, cancel, deadline) {
                 return page;
             }
-            if let Some(page) = wayback_page(config, target, archive, cancel) {
+            if let Some(page) = wayback_page(&bounded, target, archive, cancel, deadline) {
                 return page;
             }
             if let Some(cached) = cached.as_ref() {
@@ -274,10 +316,10 @@ fn fetch_target(
             return failed_page(target, "cancelled");
         }
         Err(error) => {
-            if let Some(page) = browser_page(config, target, archive, cancel) {
+            if let Some(page) = browser_page(&bounded, target, archive, cancel, deadline) {
                 return page;
             }
-            if let Some(page) = wayback_page(config, target, archive, cancel) {
+            if let Some(page) = wayback_page(&bounded, target, archive, cancel, deadline) {
                 return page;
             }
             if let Some(cached) = cached.as_ref() {
@@ -343,8 +385,9 @@ pub(super) fn fallback_page(
         via: None,
         source: "fetch".into(),
     };
-    browser_page(config, &target, archive.as_ref(), cancel)
-        .or_else(|| wayback_page(config, &target, archive.as_ref(), cancel))
+    let deadline = Instant::now() + config.timeout;
+    browser_page(config, &target, archive.as_ref(), cancel, deadline)
+        .or_else(|| wayback_page(config, &target, archive.as_ref(), cancel, deadline))
 }
 
 /// Read a source through the paired browser when the public reader was
@@ -355,10 +398,28 @@ fn browser_page(
     target: &Target,
     archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<EvidencePage> {
     let reader = config.browser_reader.as_ref()?;
     let owner = config.home_resources.as_ref()?.owner;
-    let text = reader.read_page(owner, &target.url, cancel).ok()?;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    // The browser reader has its own long navigation window. Give it a child
+    // token that this evidence deadline and the caller can both cancel.
+    let child = CancelToken::new();
+    let parent = cancel.clone();
+    let child_for_parent = child.clone();
+    let _parent_guard = parent.on_cancel(move || {
+        child_for_parent.cancel("parent cancelled");
+    });
+    let child_for_timer = child.clone();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    std::thread::spawn(move || {
+        std::thread::sleep(remaining);
+        child_for_timer.cancel("evidence deadline");
+    });
+    let text = reader.read_page(owner, &target.url, &child).ok()?;
     if text.trim().is_empty() {
         return None;
     }
@@ -394,12 +455,14 @@ fn wayback_snapshot(
     config: &WebToolConfig,
     url: &str,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<(String, String)> {
     if !config.wayback_endpoint.trim().is_empty() {
         if let Ok(mut endpoint) = url::Url::parse(&config.wayback_endpoint) {
             endpoint.query_pairs_mut().append_pair("url", url);
+            let bounded = bounded_config(config, deadline)?;
             if let Ok(availability) =
-                http_fetch(config, "GET", endpoint.as_str(), &[], None, false, cancel)
+                http_fetch(&bounded, "GET", endpoint.as_str(), &[], None, false, cancel)
             {
                 if availability.status == 200 {
                     if let Ok(json) = serde_json::from_slice::<Value>(&availability.body) {
@@ -432,7 +495,8 @@ fn wayback_snapshot(
         .append_pair("filter", "statuscode:200")
         .append_pair("limit", "1")
         .append_pair("sort", "reverse");
-    let response = http_fetch(config, "GET", endpoint.as_str(), &[], None, false, cancel).ok()?;
+    let bounded = bounded_config(config, deadline)?;
+    let response = http_fetch(&bounded, "GET", endpoint.as_str(), &[], None, false, cancel).ok()?;
     if response.status != 200 {
         return None;
     }
@@ -460,9 +524,11 @@ fn wayback_page(
     target: &Target,
     archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<EvidencePage> {
-    let (snapshot, timestamp) = wayback_snapshot(config, &target.url, cancel)?;
-    let response = http_fetch(config, "GET", &snapshot, &[], None, false, cancel).ok()?;
+    let (snapshot, timestamp) = wayback_snapshot(config, &target.url, cancel, deadline)?;
+    let bounded = bounded_config(config, deadline)?;
+    let response = http_fetch(&bounded, "GET", &snapshot, &[], None, false, cancel).ok()?;
     let page = readable_page(&response, cancel).ok()?;
     let title = page
         .title
@@ -513,12 +579,16 @@ fn official_pages_for_query(
     query: &str,
     archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Vec<EvidencePage> {
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || Instant::now() >= deadline {
         return Vec::new();
     }
-    if let Some(target) = eu_eli_target(config, query) {
-        let pages: Vec<_> = fetch_targets(config, &[target], archive, cancel)
+    let Some(bounded) = bounded_config(config, deadline) else {
+        return Vec::new();
+    };
+    if let Some(target) = eu_eli_target(&bounded, query) {
+        let pages: Vec<_> = fetch_targets(&bounded, &[target], archive, cancel, deadline)
             .into_iter()
             .filter(|page| page.text.is_some())
             .collect();
@@ -532,11 +602,14 @@ fn official_pages_for_query(
         "en"
     };
     for candidate in entity_candidates(query) {
-        let Some(entity) = lookup_entity(config, &candidate, language, cancel) else {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some(entity) = lookup_entity(&bounded, &candidate, language, cancel) else {
             continue;
         };
-        if let Some(targets) = official_targets(config, &entity, query, cancel) {
-            let pages: Vec<_> = fetch_targets(config, &targets, archive, cancel)
+        if let Some(targets) = official_targets(&bounded, &entity, query, cancel, deadline) {
+            let pages: Vec<_> = fetch_targets(&bounded, &targets, archive, cancel, deadline)
                 .into_iter()
                 .filter(|page| page.text.is_some())
                 .collect();
@@ -720,13 +793,14 @@ fn official_targets(
     entity: &OfficialEntity,
     query: &str,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<Vec<Target>> {
     let website = url::Url::parse(&entity.website).ok()?;
     let host = website.host_str()?.to_string();
     let origin = format!("{}://{}", website.scheme(), host);
     let source = format!("official site (Wikidata {})", entity.qid);
     let mut targets = Vec::new();
-    if let Some(url) = llms_target(config, &origin, query, cancel) {
+    if let Some(url) = llms_target(config, &origin, query, cancel, deadline) {
         targets.push(Target {
             url,
             title: entity.label.clone(),
@@ -734,7 +808,7 @@ fn official_targets(
             via: None,
             source: source.clone(),
         });
-    } else if let Some(url) = sitemap_target(config, &origin, query, cancel) {
+    } else if let Some(url) = sitemap_target(config, &origin, query, cancel, deadline) {
         targets.push(Target {
             url,
             title: entity.label.clone(),
@@ -742,7 +816,7 @@ fn official_targets(
             via: None,
             source: source.clone(),
         });
-    } else if let Some(url) = root_target(config, &entity.website, query, cancel) {
+    } else if let Some(url) = root_target(config, &entity.website, query, cancel, deadline) {
         targets.push(Target {
             url,
             title: entity.label.clone(),
@@ -772,9 +846,11 @@ fn llms_target(
     origin: &str,
     query: &str,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<String> {
+    let bounded = bounded_config(config, deadline)?;
     let response = http_fetch(
-        config,
+        &bounded,
         "GET",
         &format!("{origin}/llms.txt"),
         &[],
@@ -806,11 +882,12 @@ fn sitemap_target(
     origin: &str,
     query: &str,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<String> {
-    let text = fetch_text(config, &format!("{origin}/sitemap.xml"), cancel)?;
+    let text = fetch_text(config, &format!("{origin}/sitemap.xml"), cancel, deadline)?;
     let text = if text.contains("<sitemapindex") {
         let child = sitemap_locations(&text).into_iter().next()?;
-        fetch_text(config, &child, cancel)?
+        fetch_text(config, &child, cancel, deadline)?
     } else {
         text
     };
@@ -830,8 +907,10 @@ fn root_target(
     website: &str,
     query: &str,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<String> {
-    let response = http_fetch(config, "GET", website, &[], None, false, cancel).ok()?;
+    let bounded = bounded_config(config, deadline)?;
+    let response = http_fetch(&bounded, "GET", website, &[], None, false, cancel).ok()?;
     let page = readable_page(&response, cancel).ok()?;
     let terms = lexical::subject_terms(query);
     let links = harvest_links(&[(website, "lexical_match", &page.text)]);
@@ -845,8 +924,14 @@ fn root_target(
     best.map(|(_, url)| url)
 }
 
-fn fetch_text(config: &WebToolConfig, url: &str, cancel: &CancelToken) -> Option<String> {
-    let response = http_fetch(config, "GET", url, &[], None, false, cancel).ok()?;
+fn fetch_text(
+    config: &WebToolConfig,
+    url: &str,
+    cancel: &CancelToken,
+    deadline: Instant,
+) -> Option<String> {
+    let bounded = bounded_config(config, deadline)?;
+    let response = http_fetch(&bounded, "GET", url, &[], None, false, cancel).ok()?;
     if response.status != 200 || response.body.len() > config.max_body_bytes {
         return None;
     }

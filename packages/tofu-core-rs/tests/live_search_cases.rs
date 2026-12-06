@@ -70,6 +70,7 @@ fn live_search_depth_cases() {
         eprintln!("skip: set TOFU_LIVE_SEARCH=1 and TOFU_MCP_HOST_BIN");
         return;
     }
+    let depth = std::env::var("TOFU_LIVE_DEPTH").unwrap_or_else(|_| "deep".to_string());
     let binary = PathBuf::from(
         std::env::var("TOFU_MCP_HOST_BIN").expect("TOFU_MCP_HOST_BIN must name tofu-mcp-host"),
     );
@@ -117,7 +118,7 @@ fn live_search_depth_cases() {
             Some((client.as_ref(), 7)),
             &json!({
                 "query": case.query,
-                "depth": "deep",
+                "depth": depth,
                 "max_chars": 18000,
             }),
             &CancelToken::new(),

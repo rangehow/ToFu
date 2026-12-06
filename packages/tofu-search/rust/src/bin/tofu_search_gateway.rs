@@ -129,22 +129,6 @@ fn parse_target(target: &str) -> (String, HashMap<String, String>) {
     (decode(path), params)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_percent_encoded_queries_and_paths() {
-        let (path, params) = parse_target("/search?q=PostgreSQL%20phantom&max_results=3");
-        assert_eq!(path, "/search");
-        assert_eq!(
-            params.get("q").map(String::as_str),
-            Some("PostgreSQL phantom")
-        );
-        assert_eq!(params.get("max_results").map(String::as_str), Some("3"));
-    }
-}
-
 async fn respond(
     socket: &mut tokio::net::TcpStream,
     status: u16,
@@ -163,4 +147,20 @@ async fn respond(
     );
     socket.write_all(response.as_bytes()).await?;
     socket.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_percent_encoded_queries_and_paths() {
+        let (path, params) = parse_target("/search?q=PostgreSQL%20phantom&max_results=3");
+        assert_eq!(path, "/search");
+        assert_eq!(
+            params.get("q").map(String::as_str),
+            Some("PostgreSQL phantom")
+        );
+        assert_eq!(params.get("max_results").map(String::as_str), Some("3"));
+    }
 }

@@ -1,7 +1,5 @@
-//! Pure-Rust context compaction engine for ToFu (`packages/tofu-compaction`).
-//!
-//! Zero CPython / `libpython` linkage, `#![forbid(unsafe_code)]`, and zero
-//! CPU/RAM-sized worker caps (Design Principle 3).
+//! First-party context compaction engine: budgeting, anchoring,
+//! evidence/continuity, L1/L2 transforms, summaries and receipts.
 
 #![forbid(unsafe_code)]
 

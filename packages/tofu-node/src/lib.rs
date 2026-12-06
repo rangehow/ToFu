@@ -1,7 +1,5 @@
-//! Tofu node program: every machine runs this one program and is an equal
-//! node of each Home it joined. See docs/modules/remote_execution.md
-//! ("Nodes and pairing", "Device routing and permissions") and
-//! packages/tofu-node/README.md.
+//! Tofu node program: join a Home as an equal node, pair devices and run the
+//! desktop_node_v1 / desktop_bridge_v3 client.
 
 pub mod autostart;
 pub mod cli;

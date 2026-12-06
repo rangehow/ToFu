@@ -323,6 +323,10 @@ it('reads and renders terminal performance on disclosure for the selected proxie
       ? {
         run_id: run, status: 'complete', first_equity: 100, final_equity: 85,
         total_return_pct: -15, drawdown: {percent: 20}, total_fees: 2,
+        risk: {
+          annualized_return_pct: -18.52, annualized_volatility_pct: 15.25, sharpe_ratio: -0.521,
+          sortino_ratio: -0.411, calmar_ratio: -0.926, profit_factor: null, win_rate_pct: 25,
+        },
         equity_curve: [
           {date: '2024-01-05', equity: 100, cash: 100},
           {date: '2024-01-08', equity: 85, cash: 85},
@@ -342,6 +346,9 @@ it('reads and renders terminal performance on disclosure for the selected proxie
   panel.open = true;
   await vi.waitFor(() => expect(panel.querySelector('section')?.hidden).toBe(false));
   expect(panel.querySelector('[data-field="equity"]')?.textContent).toBe('85');
+  expect(panel.querySelector<HTMLElement>('#tradingReplayRisk')?.hidden).toBe(false);
+  expect(panel.querySelector('[data-field="profit_factor"]')?.textContent).toBe('—');
+  expect(panel.querySelector('[data-field="annualized_volatility_pct"]')?.textContent).toBe('15.25%');
   expect(panel.querySelector('tbody tr:last-child')?.textContent).toBe('2024-01-088585');
   expect(fetch.mock.calls.map(([path]) => String(path))).toEqual([
     `/proxy/15000/api/v4/trading/replays/${run}`,

@@ -201,6 +201,15 @@ export interface TradingReplayPerformance {
     trough_date: string;
     periods_to_trough: number;
   } | null;
+  risk?: {
+    annualized_return_pct: number | null;
+    annualized_volatility_pct: number;
+    sharpe_ratio: number;
+    sortino_ratio: number;
+    calmar_ratio: number | null;
+    profit_factor: number | null;
+    win_rate_pct: number;
+  } | null;
   total_fees: number;
   closed_trades: number;
   winning_trades: number;

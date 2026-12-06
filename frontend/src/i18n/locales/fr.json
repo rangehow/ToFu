@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "Capital final",
   "trading.replayReturn": "Rendement total",
   "trading.replayDrawdown": "Baisse maximale",
-  "trading.replayDailyEquity": "Capital"
+  "trading.replayDailyEquity": "Capital",
+  "trading.annualizedReturn": "Rendement annualisé",
+  "trading.annualizedVolatility": "Volatilité annualisée",
+  "trading.sharpeRatio": "Ratio de Sharpe",
+  "trading.sortinoRatio": "Ratio de Sortino",
+  "trading.calmarRatio": "Ratio de Calmar",
+  "trading.profitFactor": "Facteur de profit",
+  "trading.winRate": "Taux de réussite"
 }

@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "Endwert",
   "trading.replayReturn": "Gesamtrendite",
   "trading.replayDrawdown": "Maximaler Rückgang",
-  "trading.replayDailyEquity": "Portfoliowert"
+  "trading.replayDailyEquity": "Portfoliowert",
+  "trading.annualizedReturn": "Annualisierte Rendite",
+  "trading.annualizedVolatility": "Annualisierte Volatilität",
+  "trading.sharpeRatio": "Sharpe-Ratio",
+  "trading.sortinoRatio": "Sortino-Ratio",
+  "trading.calmarRatio": "Calmar-Ratio",
+  "trading.profitFactor": "Profitfaktor",
+  "trading.winRate": "Trefferquote"
 }

@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "Итоговая стоимость портфеля",
   "trading.replayReturn": "Общая доходность",
   "trading.replayDrawdown": "Максимальная просадка",
-  "trading.replayDailyEquity": "Стоимость портфеля"
+  "trading.replayDailyEquity": "Стоимость портфеля",
+  "trading.annualizedReturn": "Годовая доходность",
+  "trading.annualizedVolatility": "Годовая волатильность",
+  "trading.sharpeRatio": "Коэффициент Шарпа",
+  "trading.sortinoRatio": "Коэффициент Сортино",
+  "trading.calmarRatio": "Коэффициент Калмара",
+  "trading.profitFactor": "Фактор прибыли",
+  "trading.winRate": "Доля прибыльных сделок"
 }

@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "최종 순자산",
   "trading.replayReturn": "총수익률",
   "trading.replayDrawdown": "최대 낙폭",
-  "trading.replayDailyEquity": "순자산"
+  "trading.replayDailyEquity": "순자산",
+  "trading.annualizedReturn": "연환산 수익률",
+  "trading.annualizedVolatility": "연환산 변동성",
+  "trading.sharpeRatio": "샤프 비율",
+  "trading.sortinoRatio": "소르티노 비율",
+  "trading.calmarRatio": "칼마 비율",
+  "trading.profitFactor": "수익 팩터",
+  "trading.winRate": "승률"
 }

@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "Final equity",
   "trading.replayReturn": "Total return",
   "trading.replayDrawdown": "Maximum drawdown",
-  "trading.replayDailyEquity": "Equity"
+  "trading.replayDailyEquity": "Equity",
+  "trading.annualizedReturn": "Annualized return",
+  "trading.annualizedVolatility": "Annualized volatility",
+  "trading.sharpeRatio": "Sharpe ratio",
+  "trading.sortinoRatio": "Sortino ratio",
+  "trading.calmarRatio": "Calmar ratio",
+  "trading.profitFactor": "Profit factor",
+  "trading.winRate": "Win rate"
 }

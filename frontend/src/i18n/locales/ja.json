@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "終了時の純資産",
   "trading.replayReturn": "総収益率",
   "trading.replayDrawdown": "最大ドローダウン",
-  "trading.replayDailyEquity": "純資産"
+  "trading.replayDailyEquity": "純資産",
+  "trading.annualizedReturn": "年率リターン",
+  "trading.annualizedVolatility": "年率ボラティリティ",
+  "trading.sharpeRatio": "シャープレシオ",
+  "trading.sortinoRatio": "ソルティノレシオ",
+  "trading.calmarRatio": "カルマーレシオ",
+  "trading.profitFactor": "プロフィットファクター",
+  "trading.winRate": "勝率"
 }

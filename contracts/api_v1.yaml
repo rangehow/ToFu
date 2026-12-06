@@ -78612,7 +78612,7 @@ paths:
                   data:
                     type: object
                     additionalProperties: false
-                    required: [run_id, status, first_equity, final_equity, total_return_pct, drawdown, total_fees, closed_trades, winning_trades, equity_curve]
+                    required: [run_id, status, first_equity, final_equity, total_return_pct, drawdown, total_fees, closed_trades, winning_trades, equity_curve, risk]
                     properties:
                       run_id: { type: string, format: uuid }
                       status: { type: string, enum: [complete, cancelled] }
@@ -78631,6 +78631,18 @@ paths:
                       total_fees: { type: number }
                       closed_trades: { type: integer, minimum: 0 }
                       winning_trades: { type: integer, minimum: 0 }
+                      risk:
+                        type: [object, 'null']
+                        additionalProperties: false
+                        required: [annualized_return_pct, annualized_volatility_pct, sharpe_ratio, sortino_ratio, calmar_ratio, profit_factor, win_rate_pct]
+                        properties:
+                          annualized_return_pct: { type: [number, 'null'] }
+                          annualized_volatility_pct: { type: number }
+                          sharpe_ratio: { type: number }
+                          sortino_ratio: { type: number }
+                          calmar_ratio: { type: [number, 'null'] }
+                          profit_factor: { type: [number, 'null'] }
+                          win_rate_pct: { type: number }
                       equity_curve:
                         type: array
                         items:

@@ -32,6 +32,14 @@ empty curve, null equity and drawdown, and zero cumulative totals. Storage
 projects each owned run day to its equity and settlement totals. The route
 checks the terminal frontier and expected receipt count before reporting.
 
+The risk projection uses the retained backtest’s 252-observation convention
+and a 2.5% annual CNY reference for Sharpe and Sortino. It reports annualized
+return and volatility, Sharpe, Sortino, Calmar, the factor of positive to
+negative returns, and the winning share of closed trades. Absent or
+unrepresentable equity metrics stay null. An observed series with no losses
+has a null profit factor.
+
+
 
 DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
 selection of holding IDs and versions. A bodyless retry with the same

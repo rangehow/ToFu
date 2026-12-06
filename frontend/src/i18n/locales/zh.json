@@ -7543,5 +7543,12 @@
   "trading.replayEquity": "期末净值",
   "trading.replayReturn": "总收益率",
   "trading.replayDrawdown": "最大回撤",
-  "trading.replayDailyEquity": "净值"
+  "trading.replayDailyEquity": "净值",
+  "trading.annualizedReturn": "年化收益率",
+  "trading.annualizedVolatility": "年化波动率",
+  "trading.sharpeRatio": "夏普比率",
+  "trading.sortinoRatio": "索提诺比率",
+  "trading.calmarRatio": "卡玛比率",
+  "trading.profitFactor": "盈亏比",
+  "trading.winRate": "胜率"
 }

@@ -326,7 +326,7 @@ pub(crate) fn execute(
     } else {
         None
     };
-    let (outcome, attempts) = metered_text::invoke(
+    let (outcome, entered) = metered_text::invoke(
         route,
         output,
         transport,
@@ -342,13 +342,13 @@ pub(crate) fn execute(
             invalid_reply()
         }
     };
-    let response = match (attempts, outcome) {
-        (0, _) => ObservedResponse {
+    let response = match (entered, outcome) {
+        (false, _) => ObservedResponse {
             quote: None,
             text: None,
         },
         (
-            1,
+            true,
             ProviderOutcome::Completed {
                 text,
                 tool_calls,

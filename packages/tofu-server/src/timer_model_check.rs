@@ -158,7 +158,7 @@ pub(crate) fn check(
             cancel.cancel("timer evaluation lease elapsed");
         })
     };
-    let (outcome, attempts) = metered_text::invoke(
+    let (outcome, entered) = metered_text::invoke(
         route,
         output,
         transport,
@@ -169,14 +169,14 @@ pub(crate) fn check(
     );
     timeout.abort();
     let (
-        1,
+        true,
         ProviderOutcome::Completed {
             text,
             tool_calls,
             finish_reason,
             usage,
         },
-    ) = (attempts, outcome)
+    ) = (entered, outcome)
     else {
         let _ = model_step("cancel_unstarted", None);
         return Err(pending());

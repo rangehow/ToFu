@@ -1032,6 +1032,13 @@ impl TaskExecutionPort for NativeExecution {
         )
     }
 
+    fn run_daily_optimizer(
+        &self,
+        request: tofu_front_host::routes::execution::OptimizerRunRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        crate::optimizer_model_run::execute(self.compaction_storage.as_ref(), request, self.compaction_transport())
+    }
+
     fn check_paid_timer(
         &self,
         request: tofu_front_host::routes::execution::PaidTimerCheckRequest,

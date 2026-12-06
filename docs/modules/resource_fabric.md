@@ -1569,6 +1569,18 @@ If the destination can run workspace commands, preflight puts that choice
 in the move review request. An incompatible or policy-blocked execution
 destination returns its reason and omits the move action for that request.
 
+Omit the destination node when another node may host the workspace. Home
+resolves the source binding once and considers other nodes with an eligible
+directory. It compares requested toolchains, execution permission, and
+shared route access using one inventory read. A uniquely advertised writable
+directory can be considered with a provisional in-memory registration. The
+search prefers registered roots, then Home, then stable node ID. It returns
+the first destination whose checks pass. An explicitly requested execution
+grant may be included in the reviewed move. Pending service approvals or an
+ambiguous directory are shown as candidate reasons when no destination
+qualifies. The search reserves no storage. Confirmation still verifies the
+real destination and file copy.
+
 The chat result shows the checked workspace and both nodes with **Move
 workspace** opening the existing review. The same `workspace_move.review_request`
 can be passed to `resource_change` when the owner asks to move. It carries the

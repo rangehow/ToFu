@@ -95,10 +95,18 @@ fn proposal_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let status = required_text(payload, "status", 64)?;
     let reason = optional_text(payload, "reason", "", 500, "optimizer")?;
     let proposal_id = required_text(payload, "proposal_id", 128)?;
-    let count = session.execute(
-        "UPDATE optimizer_proposals SET status = ?, status_reason = ? WHERE user_id = ? AND id = ?",
-        &params![status, reason, user_id, proposal_id],
-    )?;
+    let count = if payload.contains_key("expected_status") {
+        let expected = required_text(payload, "expected_status", 64)?;
+        session.execute(
+            "UPDATE optimizer_proposals SET status = ?, status_reason = ? WHERE user_id = ? AND id = ? AND status = ?",
+            &params![status, reason, user_id, proposal_id, expected],
+        )?
+    } else {
+        session.execute(
+            "UPDATE optimizer_proposals SET status = ?, status_reason = ? WHERE user_id = ? AND id = ?",
+            &params![status, reason, user_id, proposal_id],
+        )?
+    };
     Ok(json!({"changed": count != 0}))
 }
 

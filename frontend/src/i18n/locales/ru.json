@@ -7532,5 +7532,13 @@
   "trading.clearHoldings": "Закрыть показанные позиции",
   "trading.resumeClearHoldings": "Продолжить закрытие позиций",
   "trading.confirmClearHoldings": "Закрыть эти позиции ({count}) и записать продажи?",
-  "trading.clearHoldingsResult": "Закрыто: {deleted}. Требуют проверки: {conflicts}."
+  "trading.clearHoldingsResult": "Закрыто: {deleted}. Требуют проверки: {conflicts}.",
+  "trading.assetSearch": "Поиск инструментов",
+  "trading.assetSearchPartial": "Один из рыночных каталогов недоступен.",
+  "trading.assetSearchEmpty": "Инструменты не найдены.",
+  "trading.replayPerformance": "Результаты прогона",
+  "trading.replayEquity": "Итоговая стоимость портфеля",
+  "trading.replayReturn": "Общая доходность",
+  "trading.replayDrawdown": "Максимальная просадка",
+  "trading.replayDailyEquity": "Стоимость портфеля"
 }

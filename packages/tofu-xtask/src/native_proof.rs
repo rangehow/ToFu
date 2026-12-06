@@ -157,22 +157,23 @@ fn reported_executables(
 /// Cargo reports the executable selected by this checkout's target settings.
 pub fn server_test_authority(repository: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let manifest = repository.join("packages/tofu-db/Cargo.toml");
     let mut command = Command::new(cargo);
-    command.current_dir(repository).args([
-        "build",
-        "--locked",
-        "--offline",
-        "--manifest-path",
-        "packages/tofu-db/Cargo.toml",
-        "--bin",
-        "tofu-db",
-        "--message-format=json",
-    ]);
+    command
+        .current_dir(repository)
+        .args(["build", "--locked", "--offline", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", "tofu-db", "--message-format=json"]);
     reported_executables(&mut command, |item, name| {
-        name == "tofu-db" && is_binary_artifact(item)
+        name == "tofu-db"
+            && is_binary_artifact(item)
+            && item["manifest_path"].as_str().map(Path::new) == Some(manifest.as_path())
     })?
     .remove("tofu-db")
-    .ok_or_else(|| "Cargo did not produce the standalone tofu-db test authority".into())
+    .ok_or_else(|| {
+        "Cargo did not produce the standalone tofu-db test authority from the selected checkout"
+            .into()
+    })
 }
 
 fn passed_count(stdout: &[u8]) -> Option<u64> {

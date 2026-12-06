@@ -23,6 +23,16 @@ The generated route policy requires `tasks`. The handler checks the
 selected storage authority. It returns the retained status or the accepted
 day receipt through the standard v4 envelope.
 
+GET `/api/v4/trading/replays/{run_id}/performance` reads the accepted days
+of one completed or cancelled owner-scoped replay. It returns a date-ordered
+equity and cash curve, cumulative fees and trade counts, return from the first
+accepted equity when positive, and maximum observed drawdown. A running run
+returns `409 trading_replay_report_pending`. An empty cancelled run has an
+empty curve, null equity and drawdown, and zero cumulative totals. Storage
+projects each owned run day to its equity and settlement totals. The route
+checks the terminal frontier and expected receipt count before reporting.
+
+
 DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
 selection of holding IDs and versions. A bodyless retry with the same
 `Idempotency-Key` resumes the stored selection. Each accepted sale and
@@ -34,6 +44,13 @@ jobs from compact storage metadata in descending creation order. A suspended
 job appears as queued. The individual job route owns cancellation state.
 When submitting a replay, an explicit null market source means the same
 thing as omitting that field. The other source must supply an array.
+
+GET `/api/v4/trading/search` and `/api/v4/trading/sim/search` read the same
+public listed-security and open-end fund catalogues through the authenticated owner's network settings. Each
+result carries its market and code. Matching listed and fund codes keep
+their separate market identities. A partial response lists unavailable
+catalogues, and complete catalogue failure returns 503. Blank queries
+return an empty response. Search does not write to the book or archive.
 
 The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
 `/api/v4/trading/sim/session/{session_id}` and

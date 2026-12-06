@@ -40,6 +40,15 @@
         </div>
         <details class="trading-holding-editor" id="tradingHoldingEditor">
           <summary class="ui-disclosure" data-i18n="trading.addHolding">新增持仓</summary>
+          <details id="tradingAssetSearch">
+            <summary class="ui-disclosure" data-i18n="trading.assetSearch">搜索标的</summary>
+            <form class="trading-replay-query">
+              <label><span data-i18n="trading.asset">标的</span><input type="search" name="q" required></label>
+              <button type="submit" data-i18n="trading.assetSearch">搜索标的</button>
+            </form>
+            <p role="status"></p>
+            <ul></ul>
+          </details>
           <form id="tradingAddHolding" class="trading-holding-form">
             <label><span data-i18n="trading.asset">标的</span><input name="symbol" type="text" required></label>
             <label><span data-i18n="trading.assetName">标的名称</span><input name="asset_name" type="text"></label>
@@ -202,6 +211,32 @@
       <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
     </form>
     <p id="tradingReplayStatus" role="status"></p>
+    <details id="tradingReplayPerformance" class="trading-panel" hidden>
+      <summary class="ui-disclosure" data-i18n="trading.replayPerformance">回放表现</summary>
+      <p role="status"></p>
+      <section class="trading-replay-result" hidden>
+        <dl>
+          <dt data-i18n="trading.replayEquity">期末净值</dt>
+          <dd data-field="equity"></dd>
+          <dt data-i18n="trading.replayReturn">总收益率</dt>
+          <dd data-field="return"></dd>
+          <dt data-i18n="trading.replayDrawdown">最大回撤</dt>
+          <dd data-field="drawdown"></dd>
+          <dt data-i18n="trading.simFees">费用</dt>
+          <dd data-field="fees"></dd>
+        </dl>
+        <div class="trading-table">
+          <table data-i18n-aria-label="trading.replayPerformance">
+            <thead><tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.replayDailyEquity">净值</th>
+              <th scope="col" data-i18n="trading.availableCash">可用现金</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </details>
     <section id="tradingReplayResult" class="trading-replay-result" hidden>
       <h2 data-i18n="orch.ribbon.result">结果</h2>
       <dl>

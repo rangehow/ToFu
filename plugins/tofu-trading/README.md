@@ -29,6 +29,11 @@ reader requires bars for each symbol within the configured dates. It uses the
 retained NAV for the close and preserves unavailable opens. Archived inputs
 come from the same configured storage authority and enter the run fingerprint.
 
+To fill the code and name of a new holding, open **搜索标的** inside the
+holding editor. Public catalogue results distinguish Shanghai, Shenzhen,
+and open-end funds. Selecting a result fills the holding draft. The usual
+holding form confirms and saves it.
+
 Open **归档行情** on the trading page to read the same historical observations
 used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
 a pair of inclusive dates, or the legacy `days` range ending on the server’s
@@ -63,6 +68,12 @@ query parameters for returning to an existing receipt.
 The status endpoint requests a thin projection from the selected authority.
 It reads the retained run’s status without transmitting the replay checkpoint
 over storage.v2. Older authorities can still return their existing run row.
+
+Open **回放表现** after a run completes or is cancelled to view the accepted
+equity and cash curve and cumulative fees. The report API uses first observed
+equity for return and the shared observed-equity drawdown calculation.
+Lost or inconsistent accepted receipts cause an integrity error.
+
 
 Install the compiled `tofu-trading` executable next to the resident executable
 or on its startup PATH to enable **运行历史回放**. Upload the same scenario JSON

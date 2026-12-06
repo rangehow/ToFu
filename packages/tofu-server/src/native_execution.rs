@@ -146,6 +146,42 @@ impl NativeExecution {
         binding.clone()
     }
 
+    async fn post_codex_authorization(
+        &self,
+        owner: i64,
+        endpoint: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Value), StatusCode> {
+        use tofu_front_host::routes::execution::MAX_AUXILIARY_RESPONSE_BYTES;
+
+        let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if u64::try_from(owner).ok() != Some(storage.owner_id()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .exact_client(Some("subscription".into()));
+        // The Codex authorization endpoints use the existing 30-second request deadline.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut response = client.send(endpoint, |client| {
+                client.post(endpoint)
+                    .header("Content-Type", content_type)
+                    .header("Accept", "application/json")
+                    .body(body.clone())
+            }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let status = response.status();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Ok((status, payload))
+        }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    }
+
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
         self.resident_control = Some(path);
         self
@@ -1022,35 +1058,29 @@ impl TaskExecutionPort for NativeExecution {
         owner: i64,
         form: Vec<u8>,
     ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
-        use tofu_front_host::routes::execution::{CODEX_TOKEN_URL, MAX_AUXILIARY_RESPONSE_BYTES};
+        use tofu_oauth::providers::CODEX_TOKEN_URL;
 
-        Box::pin(async move {
-            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            if u64::try_from(owner).ok() != Some(storage.owner_id()) {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
-                .exact_client(Some("subscription".into()));
-            // The legacy Codex token exchange used a 30-second request deadline.
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                let mut response = client.send(CODEX_TOKEN_URL, |client| {
-                    client.post(CODEX_TOKEN_URL)
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .header("Accept", "application/json")
-                        .body(form.clone())
-                }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let status = response.status();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
-                        return Err(StatusCode::BAD_GATEWAY);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                Ok((status, payload))
-            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        })
+        Box::pin(self.post_codex_authorization(owner, CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form))
+    }
+
+    fn codex_device_request(
+        &self,
+        owner: i64,
+        request: tofu_front_host::routes::execution::CodexDeviceRequest,
+    ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
+        use tofu_front_host::routes::execution::CodexDeviceRequest;
+        use tofu_oauth::providers::{CODEX_CLIENT_ID, CODEX_DEVICE_TOKEN_URL, CODEX_DEVICE_USERCODE_URL, CODEX_TOKEN_URL};
+
+        let (endpoint, content_type, body) = match request {
+            CodexDeviceRequest::Start => (
+                CODEX_DEVICE_USERCODE_URL, "application/json", json!({"client_id":CODEX_CLIENT_ID}).to_string().into_bytes(),
+            ),
+            CodexDeviceRequest::Poll { device_auth_id, user_code } => (
+                CODEX_DEVICE_TOKEN_URL, "application/json", json!({"device_auth_id":device_auth_id,"user_code":user_code}).to_string().into_bytes(),
+            ),
+            CodexDeviceRequest::Exchange { form } => (CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form),
+        };
+        Box::pin(self.post_codex_authorization(owner, endpoint, content_type, body))
     }
 
     fn send_codex_text(

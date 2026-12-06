@@ -24,6 +24,11 @@ pub(super) struct CommandNetworkAdmission {
     pub(super) reviews: Vec<CommandServiceReview>,
 }
 
+enum NamedTransport {
+    Command,
+    HttpRead,
+}
+
 struct NamedAccess {
     http: BTreeSet<ServiceId>,
     tcp: BTreeSet<ServiceId>,
@@ -37,6 +42,7 @@ impl NativeRoutes {
         config: &Map<String, Value>, ids: &BTreeSet<ServiceId>,
         link: Option<&crate::routes::desktop_workspace::Link>,
         evidence: Option<&EgressEvidence>,
+        transport: NamedTransport,
     ) -> io::Result<NamedAccess> {
         let empty = NamedAccess { http: BTreeSet::new(), tcp: BTreeSet::new(), pending_http: false, reviews: Vec::new() };
         if ids.is_empty() {
@@ -94,7 +100,9 @@ impl NativeRoutes {
             let is_http = |offer: &tofu_resource_fabric::changes::NamedServiceOffer| {
                 matches!(offer.intent, ChangeIntent::ShareHttpService { .. })
             };
-            if offers.iter().any(|offer| !is_http(offer)) && link.is_some_and(|link| {
+            if matches!(transport, NamedTransport::HttpRead) {
+                offers.retain(is_http);
+            } else if offers.iter().any(|offer| !is_http(offer)) && link.is_some_and(|link| {
                 !self.desktop_commands.workspace_command_services_available(link, EXEC_SERVICES_NAMED_HTTP_VERSION)
             }) {
                 offers.retain(|offer| !is_http(offer));
@@ -112,6 +120,19 @@ impl NativeRoutes {
             access.reviews.push(CommandServiceReview::Named(review));
         }
         Ok(access)
+    }
+
+    pub(super) async fn named_http_read_review(
+        &self, owner: i64, id: &ServiceId, config: &Map<String, Value>,
+    ) -> Option<NamedServiceReview> {
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let access = self.named_access(
+            owner, &home, &home, config, &[id.clone()].into(), None, None, NamedTransport::HttpRead,
+        ).await.ok()?;
+        match access.reviews.into_iter().next()? {
+            CommandServiceReview::Named(review) => Some(review),
+            CommandServiceReview::PublicWeb(_) => None,
+        }
     }
 
     /// Use the ordinary placement authority on an in-memory candidate.
@@ -152,7 +173,7 @@ impl NativeRoutes {
             }
         }
         let NamedAccess { http, tcp, pending_http, mut reviews } =
-            self.named_access(owner, &home, node, config, &request.ids, link, evidence).await?;
+            self.named_access(owner, &home, node, config, &request.ids, link, evidence, NamedTransport::Command).await?;
         let source = link.map(|link| (node, link.credential.as_str()));
         if let Some(link) = link.filter(|_| !request.ids.is_empty() || !request.pages.is_empty()) {
             let minimum = if !http.is_empty() || pending_http { EXEC_SERVICES_NAMED_HTTP_VERSION }
@@ -329,7 +350,7 @@ impl NativeRoutes {
             }
             SharedRouteTarget::NamedService(id) => {
                 let address = http_service::address(&id);
-                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into(), link.as_ref(), Some(evidence))
+                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into(), link.as_ref(), Some(evidence), NamedTransport::Command)
                     .await.map_err(command_refusal)?;
                 if let Some(review) = access.reviews.first() {
                     return Ok(review.advice());

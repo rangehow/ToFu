@@ -1684,6 +1684,27 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Conversation diagnostic escaped the configured owner"));
         }
+        let optimizer_read = self.backend == "sqlite"
+            && matches!(
+                operation,
+                "optimizer.proposal.list" | "optimizer.proposal.get" | "optimizer.action.for_proposal"
+            );
+        if optimizer_read {
+            let expected_fields = if operation == "optimizer.proposal.list" {
+                &["user_id", "status", "limit"][..]
+            } else {
+                &["user_id", "proposal_id"][..]
+            };
+            if payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.len() != expected_fields.len()
+                || !expected_fields.iter().all(|field| payload.contains_key(*field))
+            {
+                return Ok(refusal(
+                    "database_forbidden",
+                    "Optimizer read escaped the configured owner",
+                ));
+            }
+        }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -1997,7 +2018,7 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
-            || resume_plan_read || conversation_diagnostic {
+            || resume_plan_read || conversation_diagnostic || optimizer_read {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind

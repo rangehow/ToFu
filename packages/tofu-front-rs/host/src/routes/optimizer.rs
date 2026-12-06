@@ -250,6 +250,23 @@ fn decode_json_columns(row: &mut Map<String, Value>, cols: &[&str]) {
     }
 }
 
+fn optimizer_read_in_scope(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+) -> bool {
+    let authenticated_tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
+    if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        return u64::try_from(owner).ok() == Some(bound_owner) && authenticated_tenant.is_none();
+    }
+    authenticated_tenant.is_none_or(|tenant| {
+        routes
+            .store
+            .bound_tofudb_tenant()
+            .is_some_and(|bound| bound.to_string() == tenant)
+    })
+}
+
 async fn handle_list_proposals(
     routes: &NativeRoutes,
     method: &Method,
@@ -262,6 +279,14 @@ async fn handle_list_proposals(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        );
+    }
     let status = query_param(query, "status")
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
@@ -300,6 +325,14 @@ async fn handle_get_proposal(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if !optimizer_read_in_scope(routes, principal, owner_id) {
+        return v4_forbidden(
+            method,
+            "Optimizer proposals belong to a different storage scope",
+            path,
+            request_id,
+        );
+    }
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert(

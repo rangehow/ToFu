@@ -50,7 +50,7 @@ catalog to the response and refreshes the owner-scoped runtime cache.
 | Subscription OAuth | `lib/oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code device sign-in and refresh | `lib/oauth/kimi.py` |
-| Device-code login loop (Codex, Kimi) | `lib/oauth/manager/_device.py` |
+| Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
 | Codex account usage / earned resets | `lib/oauth/codex_usage.py` |
 | Provider-specific outbound identity | `lib/oauth/outbound.py` |
@@ -292,6 +292,21 @@ card owns no model-routing supply, so it has no roster to refresh. Ordinary
 status repolls and all-provider status reads remain read-only, and the existing
 Codex refresher owns later supply changes; no polling interval, tuning knob or
 new setting is added.
+
+The personal Settings browser can start Codex device authorization through
+`POST /api/v4/oauth/device-login`. The server uses the fixed OpenAI device and
+token endpoints through the shared subscription egress authority. The device ID,
+exchange code and credentials stay on the server. The same-origin status poll
+shows only the verification URL, user code and current outcome. Replacement,
+expiry and sign-out retire the old attempt. A successful exchange replaces the
+private Codex record only if the previously observed credential still matches,
+under the same locks as refresh. GET requests are read-only. Native Kimi device
+authorization remains unavailable. The resident resolves OAuth secrets from the
+owner's model-routing aggregate. Kimi device login needs a protected enrollment
+that binds the stored grant to the official Kimi Code endpoint and the current
+credential generation. Refresh needs the original device identity, the fixed
+first-party token endpoint and a generation-checked update on both authorities.
+The SQLite transport currently exposes no scoped OAuth secret refresh write.
 Alternatives rejected: shortening the background poll, refreshing on every
 status repoll, adding a browser-owned discovery timer, writing tracked source
 templates at runtime, widening unscoped Codex grants, and treating a cached
@@ -973,6 +988,17 @@ for account and model projections. Personal mode includes an owned Codex
 record after its account binding and expiry have been verified. The directory
 uses that credential's expiry to distinguish a connected account from one
 ready to use.
+
+The directory counts cached Antigravity models only for a verified personal
+CLI account in the same owned routing document. It uses the same normalized
+cache as the Antigravity composer catalog. A leftover cache has no effect on
+the other subscriptions.
+
+The account inventory projects the owner's durable subscription accounts at
+their current routing revision. The local analytics field reports an empty
+history only when the native reader has checked the complete scope. Account
+availability and management fields remain readable when attribution is
+unavailable.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 

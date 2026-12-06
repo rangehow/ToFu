@@ -136,6 +136,22 @@ fn execute(native_storage: bool) {
         receipt["data"]["report"]["executions"][0]["outcome"]["shares"],
         20.0
     );
+    let performance = json_response(
+        &get(
+            api.address,
+            &format!("/api/v4/trading/replays/{RUN}/performance"),
+        ),
+        200,
+    );
+    assert_eq!(performance["data"]["total_return_pct"], 4.0);
+    assert_eq!(performance["data"]["closed_trades"], 1);
+    assert_eq!(
+        performance["data"]["equity_curve"],
+        json!([
+            {"date":"2024-01-05","cash":1000.0,"equity":1000.0},
+            {"date":"2024-01-08","cash":1040.0,"equity":1040.0},
+        ])
+    );
     assert_eq!(json_response(&post(), 202)["data"]["status"], "complete");
     let task = tofu_storage_client::trading_replay_job::task_id(storage.owner_id(), RUN).unwrap();
     let row = storage

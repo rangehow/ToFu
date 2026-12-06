@@ -34,7 +34,7 @@ impl TradingAssetSearchPort for ResourceNetwork {
 }
 
 fn endpoint(source: Source, term: &str) -> Url {
-    let (base, params) = match source {
+    let (base, params): (&str, &[(&str, &str)]) = match source {
         Source::Listed => (
             "https://searchapi.eastmoney.com/api/suggest/get",
             &[

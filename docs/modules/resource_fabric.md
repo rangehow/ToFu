@@ -1548,6 +1548,27 @@ define the provider boundary.
 
 ### Moving a registered workspace
 
+**Problem.** A workspace keeps its logical address after a move. Checking that
+address before cutover evaluates the source node's toolchains, command grants,
+and network audience.
+
+**Decision.** In chat, ask whether the workspace can move to a named node
+with its current dependencies. `resource_query` accepts
+`placement.workspace_move` with the same selector as the move review and
+optional `placement.runtimes` and `placement.services`. Home checks the
+selected storage roots and evaluates the proposed binding in memory. It
+reports the destination's command permission, toolchain evidence and shared
+service access. A service awaiting approval names the intended consumer.
+A command permission pending on the new binding is informational until
+cutover. The preview uses the existing placement and grant checks. It creates
+no durable records, copies no files, and initiates no target connection.
+Confirmation still verifies the actual directory, transport, and copy.
+
+**Alternatives considered.** Checking current placement would use the wrong
+consumer identity. Running a command against the proposed binding would
+conflict with the binding and migration lease. An in-memory projection can
+reuse the command and relay checks while preserving the live address.
+
 From chat, ask to move a registered workspace to a named destination node.
 `resource_change` accepts `move_workspace` with a `selection` containing the
 workspace name, ID, or binding URI and the destination node name or ID.

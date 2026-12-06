@@ -227,6 +227,8 @@ it.each([false, true])('resumes the exact move only if its approval route is sti
   }));
   const fabric: FabricSnapshot = {
     available: true, can_manage: true, change_drafts: true, rev: 1, graph: null,
+    config: { home_roots: [], ssh_hosts: [], service_nodes: [], grants: [], workspaces: [], services: [],
+      network_exports: [], task_network_grants: [], ssh_manifests: [] },
     resource_center: {
       counts: { nodes: 2, nodes_online: 2, resources: 2, model_services: 0, workspaces: 1, services: 0 },
       services: [],

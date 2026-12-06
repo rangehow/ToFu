@@ -69,6 +69,13 @@ export function _mountDevicesPage(): void {
       routeRevision++;
     }
     if (current?.path === path) return;
+    const pending = opener?.path === path ? opener : undefined;
+    const initialReview = pending?.review;
+    const resumeAfterApply = pending?.resumeAfterApply;
+    if (opener) {
+      delete opener.review;
+      delete opener.resumeAfterApply;
+    }
     const previous = current;
     current = null;
     previous?.close();
@@ -91,13 +98,6 @@ export function _mountDevicesPage(): void {
         route(`devices/changes/${id}`);
       });
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
-      const pending = opener?.path === path ? opener : undefined;
-      const initial = pending?.review;
-      const resumeAfterApply = pending?.resumeAfterApply;
-      if (pending) {
-        delete pending.review;
-        delete pending.resumeAfterApply;
-      }
       entry.close = openResourceChange(store, rest[0]!, applied => {
         if (current !== entry || workspacePath() !== path) return;
         if (applied) entry.resumeOnReturn = resumeAfterApply;
@@ -105,7 +105,7 @@ export function _mountDevicesPage(): void {
       }, allocationId => {
         goToWorkspace('chat');
         prefillWorkUnitComposer(document, t('devicesPage.colab.chatUse', { id: allocationId }), () => {});
-      }, initial, resumeAfterApply ? { returnToPreflight: true } : undefined);
+      }, initialReview, resumeAfterApply ? { returnToPreflight: true } : undefined);
     } else {
       entry.close = openDeviceDrawer(store, decodeURIComponent([sub, ...rest].join('/')),
         {

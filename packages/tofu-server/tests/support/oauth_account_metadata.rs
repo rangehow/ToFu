@@ -13,9 +13,18 @@ fn sqlite_oauth_account_metadata_commands() {
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
-    verify(root, connection, |operation, payload, id| {
-        sidecar.seed(operation, payload, id)
-    });
+    verify(
+        root,
+        connection,
+        |operation, payload, id| sidecar.seed(operation, payload, id),
+        || {
+            sidecar.query_fixture(
+                "model_routing.get",
+                json!({"owner_user_id":1,"tenant_id":""}),
+            )["document"]
+                .clone()
+        },
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -27,14 +36,30 @@ fn tofudb_oauth_account_metadata_commands() {
     let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
         "ownerId":1,"tenantId":1});
     let client = swarm_dispatch::connect_authority(&root, &connection);
-    verify(root, connection, |operation, payload, id| {
-        client
-            .command(operation, payload.as_object(), Some(id), None)
-            .unwrap()
-    });
+    verify(
+        root,
+        connection,
+        |operation, payload, id| {
+            client
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap()
+        },
+        || {
+            let boundary = json!({"owner_user_id":1,"tenant_id":""});
+            client
+                .query("model_routing.get", boundary.as_object(), None, None)
+                .unwrap()["document"]
+                .clone()
+        },
+    );
 }
 
-fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> Value) {
+fn verify(
+    root: PathBuf,
+    connection: Value,
+    seed: impl Fn(&str, Value, &str) -> Value,
+    read_document: impl Fn() -> Value,
+) {
     let mut routing = paper_podcast_reads::routing(SocketAddr::from(([127, 0, 0, 1], 9)), false, 1);
     let account = |provider: &str, id: &str, alias: &str, default: bool, subject: &str| {
         let secret = format!("oauth_{}", &id[3..]);
@@ -70,6 +95,7 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         seed("model_routing.commit", routing, "oauth-metadata-fixture")["revision"],
         1
     );
+    let original_document = read_document();
     let server = start_server_at_connection(root.clone(), connection.clone(), |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
@@ -135,4 +161,18 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     });
     let restored = json_response(&get(cold.address, ACCOUNTS), 200)["data"].clone();
     assert_eq!(restored, final_inventory);
+    let mut expected_document = original_document;
+    expected_document["revision"] = json!(3);
+    let expected_rows = expected_document["subscription_accounts"]
+        .as_array_mut()
+        .unwrap();
+    for row in expected_rows {
+        if row["account_id"] == FIRST {
+            row["is_default"] = json!(false);
+        } else if row["account_id"] == SECOND {
+            row["is_default"] = json!(true);
+            row["alias"] = json!("Work");
+        }
+    }
+    assert_eq!(read_document(), expected_document);
 }

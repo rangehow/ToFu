@@ -80,7 +80,7 @@ pub(super) async fn read(
     let root = root.to_path_buf();
     let relative = relative.to_owned();
     let (bytes, digest) = tokio::task::spawn_blocking(move || {
-        let authorize = |access| match access {
+        let authorize = |access: FileAccess<'_>| match access {
             FileAccess::Read(requested) if requested == relative => Ok(()),
             _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         };

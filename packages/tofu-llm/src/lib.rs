@@ -1,6 +1,6 @@
-//! Pure-Rust LLM protocol, SSE framing/translation/accumulation, error
-//! classification, request repair, reasoning compilation, prompt caching,
-//! and wire normalization library (zero Python / `libpython`).
+//! First-party LLM wire engine: protocol encoding, SSE framing/translation,
+//! error classification, request repair, reasoning compilation, prompt
+//! caching and stream accumulation.
 
 #![forbid(unsafe_code)]
 

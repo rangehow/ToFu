@@ -6,8 +6,9 @@
  * group and describe models. Entry point: `createModelCapabilityTaxonomy`.
  * Dependencies: none; composition publishes one controller to retained and
  * lazy consumers after applying the latest server configuration. The
- * authority is lib/model_info/capability_taxonomy.py; the fallbacks below are
- * pinned to it by tests/model_routing/test_capability_taxonomy_parity.py.
+ * authority is packages/tofu-mcp-and-tooling/src/model_info/taxonomy_and_facts.rs;
+ * the fallbacks below are a browser bootstrap and must match the server
+ * projection.
  */
 
 export const CHAT_EXCLUDED_CAPS_FALLBACK = Object.freeze([
@@ -23,8 +24,9 @@ export const CHAT_EXCLUDED_CAPS_FALLBACK = Object.freeze([
 /**
  * Ordered capability-toggle list, mirroring the backend taxonomy's
  * KNOWN_CAPABILITIES. The settings toggle grids render this until the
- * server's ``known_capabilities`` arrives; the parity test pins it to
- * lib/model_info/capability_taxonomy.py so the two never drift.
+ * server's ``known_capabilities`` arrives; the server projection in
+ * packages/tofu-mcp-and-tooling/src/model_info/taxonomy_and_facts.rs is the
+ * authority, so the two never drift.
  */
 export const KNOWN_CAPABILITIES_FALLBACK = Object.freeze([
   'text',

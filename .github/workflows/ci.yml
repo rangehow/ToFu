@@ -40,6 +40,9 @@ jobs:
         run: |
           cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
           cargo run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --check
+      - name: Check documentation paths
+        if: matrix.manifest == 'Cargo.toml'
+        run: cargo run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths --check
       - name: Fetch locked dependencies
         run: cargo fetch --locked --manifest-path "${{ matrix.manifest }}"
       - name: Run tests offline

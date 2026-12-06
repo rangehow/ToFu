@@ -1,18 +1,13 @@
-//! Native kernels of `tofu-search`.
+//! Native search kernels and runtime for Tofu.
 //!
-//! Each module ports one Python owner bit-for-bit and is checked against it by
-//! `tests/test_native_parity.py` / `tests/test_native_layers_parity.py`:
-//! `lexical` (tokens, matching text, query subjects), `passages` (query-focused
-//! excerpts), `dedup` (snippet groups and full-content mirrors), `bm25`
-//! (lexical rerank scores), `urlkey` (canonical URL keys), `authority` (URL
-//! source hints), `citations` (BibTeX/reference parsing and identifiers) and
-//! `html` (`html.parser`/BeautifulSoup tree and the extractor's document
-//! assembly), and `rerank` (the pure text-representation and entity/domain
-//! diversity helpers after BM25). `pyurl`/`pyre` reproduce the CPython library
-//! behaviour those owners depend on. `evidence` is a native-only coverage
-//! owner (no Python oracle): it turns extracted text into exact passages,
-//! per-facet coverage, gaps and conservative value conflicts. Kernels are
-//! single-threaded; callers own concurrency.
+//! Modules: `lexical` (tokens, matching text, query subjects), `passages`
+//! (query-focused excerpts), `dedup` (snippet groups and full-content mirrors),
+//! `bm25` (lexical rerank scores), `urlkey` (canonical URL keys), `authority`
+//! (URL source hints), `citations` (BibTeX/reference parsing and identifiers),
+//! `html` (document tree and extractor assembly), `rerank` (text representation
+//! and entity/domain diversity), `evidence` (passages, coverage, gaps and
+//! conservative value conflicts) and `fusion` (hybrid result merge).
+//! Kernels are single-threaded; callers own concurrency.
 
 #![forbid(unsafe_code)]
 

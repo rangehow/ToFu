@@ -1,7 +1,7 @@
-//! Pure-Rust core task domain engine for Tofu (Phase 5 Wave 11D).
-//!
-//! Standalone crate (`rlib` + `tofu-tasks-core-cli`) with zero `libpython`
-//! linkage, `#![forbid(unsafe_code)]`, and zero CPU/RAM-sized execution caps.
+//! First-party core task domains: system prompt, Turn trace, request
+//! inspector, snapshot delta, wire fingerprint, model config/replay,
+//! policies/modes, delivery/events, execution/rounds, runtime/workspace and
+//! lifecycle.
 
 pub mod deep_costs_lifecycle;
 pub mod deep_delivery_events;

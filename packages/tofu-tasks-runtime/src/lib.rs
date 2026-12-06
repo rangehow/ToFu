@@ -1,10 +1,5 @@
-//! Pure-Rust tasks runtime domain engine (`tofu-tasks-runtime`).
-//!
-//! Covers pure-domain logic retired from:
-//! - `lib/tasks_pkg/cache_tracking/`
-//! - `lib/tasks_pkg/context_composer/`
-//! - `lib/tasks_pkg/tool_dispatch/`
-//! - `lib/tasks_pkg/orchestrator/`
+//! First-party tasks runtime domains: context composer, cache tracking,
+//! tool dispatch, orchestrator and JSON-lines RPC.
 
 pub mod cache_tracking;
 pub mod context_composer;

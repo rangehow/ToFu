@@ -1058,14 +1058,18 @@ whether to request an approval or wait for an approved provider.
 **Decision.** A public URL query reports `network.state: approval_required`
 with `network.review_request` if the page has no share or its approved
 audience excludes the selected paired node. A site share covers its page
-URLs on the same origin. The new request covers one exact page and shows
-whether current and future paired nodes are included. The button in ordinary
+URLs on the same origin. A Home-only approval for the exact page gets an
+audience-change review using its saved providers and delegation scope. A
+missing page approval or a covering Home-only site gets a review scoped to
+the requested page. The review shows whether current and future paired nodes
+are included. The button in ordinary
 chat opens the existing owner review. It makes no draft until clicked and
 sends no request to the destination. The model can pass the same intent to
 `resource_change`. An admitted execution plan omits command arguments while
 its requested network route still needs approval. An approved but unavailable
 route reports `network_unavailable` without a review. An explicit export
-policy restriction or recorded denial on the consumer remains a refusal.
+policy restriction, node-specific allowlist excluding the consumer, or
+recorded denial on the consumer remains a refusal.
 
 **Alternatives considered.** Reopening approval for every unavailable route
 would create repeated reviews while a provider is offline. Proposing a whole
@@ -1143,6 +1147,9 @@ each URL again outside the command plan.
 **Decision.** The command preflight uses the shared public route check for
 every distinct URL in `placement.services`. Missing page or paired-audience
 approvals appear in `execution.service_reviews`, one intent per exact URL.
+An exact existing page's audience change can join the same combined review
+as a new page share or a workspace execution grant. The combined preview
+shows each scope and confirmation applies them at a single config revision.
 The response can include the workspace execution review alongside them.
 Ordinary chat projects those prerequisites into a review action. The plan
 supplies `execution.run_command` after all prerequisites are satisfied. An unavailable provider, explicit

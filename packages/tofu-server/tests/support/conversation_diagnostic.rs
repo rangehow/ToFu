@@ -262,4 +262,46 @@ fn verify(server: &RunningServer) {
     generate(CONVERSATION, r#"{"title":"injected title"}"#, 400);
     generate(EMPTY, "{}", 400);
     generate(FOREIGN, "{}", 404);
+
+    let patch_settings = |conversation, body, status| {
+        json_response(
+            &request_with_body(
+                server.address,
+                "PATCH",
+                &format!("/api/v4/conversations/{conversation}/settings"),
+                Some(OWNER_TOKEN),
+                body,
+            ),
+            status,
+        )
+    };
+    let read_conversation = || {
+        json_response(&get(&format!("/api/v4/conversations/{CONVERSATION}")), 200)
+    };
+    let previous_update = read_conversation()["data"]["updatedAt"].clone();
+    assert!(previous_update.is_number());
+    patch_settings(CONVERSATION, r#"{"temperature":0.7}"#, 200);
+    patch_settings(CONVERSATION, r#"{"schedulerEnabled":false}"#, 200);
+    patch_settings(CONVERSATION, r#"{"touchUpdatedAt":true}"#, 400);
+    patch_settings(FOREIGN, r#"{"temperature":0.1}"#, 404);
+    let document = read_conversation();
+    let conversation = &document["data"];
+    assert_eq!(conversation["settings"]["temperature"], 0.7);
+    assert_eq!(conversation["settings"]["schedulerEnabled"], false);
+    assert_eq!(conversation["updatedAt"], previous_update);
+
+    json_response(
+        &request_with_body(
+            server.address,
+            "PATCH",
+            &format!("/api/v4/conversations/{CONVERSATION}/settings/resolve"),
+            Some(OWNER_TOKEN),
+            r#"{"conv_settings":{"model":"fixture-model"},"overrides":{"model":"other-model"}}"#,
+        ),
+        200,
+    );
+    assert_eq!(
+        read_conversation()["data"]["settings"]["model"],
+        "fixture-model"
+    );
 }

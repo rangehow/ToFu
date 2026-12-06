@@ -15,11 +15,12 @@ use tofu_front_host::routes::execution::{
 };
 use tofu_front_host::routes::trading_asset_search::{AssetSearchFuture, TradingAssetSearchPort};
 use tofu_front_host::routes::trading_provider_history::{
-    ProviderHistoryFuture, TradingProviderHistoryPort,
+    ProviderHistoryError, ProviderHistoryFuture, TradingProviderHistoryPort,
 };
 use tofu_front_host::routes::NativeRoutes;
 
 const PROVIDER_RUN: &str = "00000000-0000-0000-0000-000000000705";
+const SAVED_PRICE_RUN: &str = "00000000-0000-0000-0000-000000000706";
 const RUN: &str = "00000000-0000-0000-0000-000000000701";
 
 #[test]
@@ -201,15 +202,19 @@ impl TaskExecutionPort for AvailableProviderReplay {
 }
 
 #[derive(Default)]
-struct FixtureHistory(Mutex<usize>);
+struct FixtureHistory(Mutex<std::collections::BTreeMap<String, usize>>);
 
 impl TradingAssetSearchPort for FixtureHistory {
     fn search<'a>(&'a self, owner: u64, term: &'a str) -> AssetSearchFuture<'a> {
         Box::pin(async move {
             assert_eq!(owner, 1);
-            assert_eq!(term, "600519");
+            let market = match term {
+                "600519" => "SH",
+                "159915" => "SZ",
+                _ => panic!("Unexpected fixture code {term}"),
+            };
             Ok(serde_json::from_value(json!({
-                "results":[{"code":term,"market":"SH","name":"Listed equity","type":"股票"}],
+                "results":[{"code":term,"market":market,"name":"Fixture security","type":"股票"}],
                 "unavailable_sources":[]
             }))
             .unwrap())
@@ -225,12 +230,16 @@ impl TradingProviderHistoryPort for FixtureHistory {
     ) -> ProviderHistoryFuture<'_> {
         Box::pin(async move {
             assert_eq!(owner, 1);
-            assert_eq!(request.code, "600519");
             assert_eq!(request.start_date, "2024-01-05");
             assert_eq!(request.end_date, "2024-01-08");
-            *self.0.lock().unwrap() += 1;
+            let mut seen = self.0.lock().unwrap();
+            let count = seen.entry(request.code.clone()).or_default();
+            *count += 1;
+            if request.code == "159915" && *count == 1 {
+                return Err(ProviderHistoryError::Unavailable);
+            }
             Ok(serde_json::from_value(json!({
-                "code":"600519","market":"SH","source":"eastmoney","price_basis":"unadjusted_close",
+                "code":request.code,"market":request.market,"source":"eastmoney","price_basis":"unadjusted_close",
                 "history":[
                     {"date":"2024-01-05","nav":10.0,"open":10.0,"acc_nav":null,"change_pct":null},
                     {"date":"2024-01-08","nav":17.0,"open":15.0,"acc_nav":null,"change_pct":null}
@@ -301,7 +310,7 @@ fn verify_provider_snapshot(
     assert_eq!(submit()["data"]["run_id"], PROVIDER_RUN);
     wait_for_replay(api, PROVIDER_RUN, log);
     assert_eq!(submit()["data"]["status"], "complete");
-    assert_eq!(*provider.0.lock().unwrap(), 1);
+    assert_eq!(provider.0.lock().unwrap()["600519"], 1);
     let receipt = json_response(
         &get(
             api.address,
@@ -341,4 +350,141 @@ fn verify_provider_snapshot(
             "symbol":"SH.600519","date":"2024-01-08","open":15.0,"close":17.0,
         })
     );
+
+    let plan = json!({
+        "snapshot_id":SAVED_PRICE_RUN,
+        "start_date":"2024-01-05","end_date":"2024-01-08",
+        "assets":[{"market":"SH","code":"600519"},{"market":"SZ","code":"159915"}],
+    });
+    let dispatch = |method: Method, path: &str, body: &Value, actor: &AuthContext, status| {
+        runtime.block_on(async {
+            let response = routes
+                .handle(
+                    &method,
+                    path,
+                    None,
+                    &headers,
+                    Bytes::from(body.to_string()),
+                    Some(actor),
+                    "price-snapshot-fixture",
+                )
+                .await
+                .unwrap();
+            let actual = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let document = serde_json::from_slice::<Value>(&body).unwrap();
+            assert_eq!(actual, status, "{method} {path} returned {document}");
+            document
+        })
+    };
+    const ACQUIRE: &str = "/api/v4/trading/sim/fetch-data";
+    let progress = format!("/api/v4/trading/sim/fetch-progress/{SAVED_PRICE_RUN}");
+    let mut scope_denied = principal.clone();
+    scope_denied.scopes.remove("agents:trading");
+    dispatch(
+        Method::POST,
+        ACQUIRE,
+        &plan,
+        &scope_denied,
+        StatusCode::FORBIDDEN,
+    );
+    dispatch(
+        Method::GET,
+        &progress,
+        &Value::Null,
+        &principal,
+        StatusCode::NOT_FOUND,
+    );
+    assert_eq!(
+        dispatch(
+            Method::POST,
+            ACQUIRE,
+            &plan,
+            &principal,
+            StatusCode::SERVICE_UNAVAILABLE
+        )["code"],
+        "trading_provider_unavailable"
+    );
+    let partial = json_response(&get(api.address, &progress), 200);
+    assert_eq!(partial["data"]["status"], "pending");
+    assert_eq!(
+        partial["data"]["assets"],
+        json!([
+            {"symbol":"SH.600519","bar_count":2}, {"symbol":"SZ.159915","bar_count":null},
+        ])
+    );
+
+    let mut scenario = submission.clone();
+    scenario.as_object_mut().unwrap().remove("provider_assets");
+    scenario["run_id"] = json!(SAVED_PRICE_RUN);
+    scenario["price_snapshot_id"] = json!(SAVED_PRICE_RUN);
+    let replay = "/api/v4/trading/replays";
+    assert_eq!(
+        dispatch(
+            Method::POST,
+            replay,
+            &scenario,
+            &principal,
+            StatusCode::CONFLICT
+        )["code"],
+        "trading_price_snapshot_pending"
+    );
+    let mut changed = plan.clone();
+    changed["start_date"] = json!("2024-01-04");
+    assert_eq!(
+        dispatch(
+            Method::POST,
+            ACQUIRE,
+            &changed,
+            &principal,
+            StatusCode::CONFLICT
+        )["code"],
+        "trading_price_snapshot_inputs_changed"
+    );
+
+    let ready = dispatch(Method::POST, ACQUIRE, &plan, &principal, StatusCode::OK);
+    assert_eq!(ready["data"]["status"], "ready");
+    assert_eq!(ready["data"]["assets"][1]["bar_count"], 2);
+    assert_eq!(
+        dispatch(Method::POST, ACQUIRE, &plan, &principal, StatusCode::OK)["data"],
+        ready["data"]
+    );
+    let mut wrong_dates = scenario.clone();
+    wrong_dates["config"]["start_date"] = changed["start_date"].clone();
+    assert_eq!(
+        dispatch(
+            Method::POST,
+            replay,
+            &wrong_dates,
+            &principal,
+            StatusCode::UNPROCESSABLE_ENTITY
+        )["code"],
+        "trading_price_snapshot_dates_mismatch"
+    );
+    dispatch(
+        Method::POST,
+        replay,
+        &scenario,
+        &principal,
+        StatusCode::ACCEPTED,
+    );
+    wait_for_replay(api, SAVED_PRICE_RUN, log);
+    assert_eq!(
+        dispatch(
+            Method::POST,
+            replay,
+            &scenario,
+            &principal,
+            StatusCode::ACCEPTED
+        )["data"]["status"],
+        "complete"
+    );
+    assert_eq!(
+        *provider.0.lock().unwrap(),
+        [("159915".to_owned(), 2), ("600519".to_owned(), 2)].into()
+    );
+
+    let report_path = format!("/api/v4/trading/replays/{SAVED_PRICE_RUN}/days/2024-01-08");
+    let acquired = json_response(&get(api.address, &report_path), 200);
+    assert_eq!(acquired["data"]["report"]["cash"], report["cash"]);
 }

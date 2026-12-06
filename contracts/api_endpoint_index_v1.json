@@ -10376,12 +10376,14 @@
       "tags": [
         "project"
       ],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/api_v1/project.py",
-      "handler": "project_redo"
+      "owner": "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",
@@ -10456,12 +10458,14 @@
       "tags": [
         "project"
       ],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/api_v1/project.py",
-      "handler": "project_undo"
+      "owner": "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",
@@ -13142,6 +13146,42 @@
       "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/sim/fetch-data",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Acquire a reusable snapshot of listed trading prices",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/fetch-progress/<snapshot_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read progress for a trading price snapshot",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
       "handler": "handle"
     },
     {

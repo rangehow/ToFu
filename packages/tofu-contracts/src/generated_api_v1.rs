@@ -14152,6 +14152,13 @@ pub struct TradingReplayJob {
     pub status: TradingReplayJobStatus,
     #[serde(rename = "cancel_requested")]
     pub cancel_requested: bool,
+    /// A terminal replay record exists for this cancelled job. Returned when inspecting a cancelled job.
+    #[serde(
+        rename = "report_available",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub report_available: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

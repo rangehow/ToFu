@@ -602,6 +602,12 @@ under `docs/evidence/subscription-tier-ranking-20261125/` and
 
 ## Plan quota: the vendor's own meters
 
+The Rust quota route reads connected plan accounts from the owner's routing
+document. It returns an account-level explanation when a vendor requires
+console credentials, a stored plan key is missing, or a live reader is
+unavailable. The local usage route remains independent of these meters.
+
+
 A coding plan's remaining allowance is provider accounting, never a local
 estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
 subscription provider id to the reader that asks that vendor, and

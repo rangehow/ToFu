@@ -1581,6 +1581,48 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
 }
 
 #[tokio::test]
+async fn oauth_plan_quotas_name_missing_readings_for_owned_accounts() {
+    let store = Wave5MockStore::new();
+    store.model_routing.lock().unwrap().insert(1, json!({
+        "revision":1,
+        "document":{
+            "provider_accesses":[
+                {"provider_id":"bailian_token_plan","provider_access_id":"token-plan"},
+                {"provider_id":"opencode_go","provider_access_id":"go-plan"}
+            ],
+            "credentials":[
+                {"provider_access_id":"token-plan","credential_id":"fixture-token","enabled":true},
+                {"provider_access_id":"go-plan","credential_id":"fixture-go","enabled":true}
+            ]
+        }
+    }));
+    let (server, _, _) = start_wave5_server(Arc::clone(&store)).await;
+    let path = "/api/v4/oauth/usage/quotas";
+    let answer = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let reply = answer.json();
+    let quotas = &reply["data"]["planQuotas"];
+    let bailian = &quotas["bailian_token_plan"];
+    assert_eq!(bailian["status"], "unavailable");
+    assert_eq!(bailian["reason"], "account_credential_required");
+    let id = tofu_oauth::accounts::account_id_for_credential("bailian_token_plan", "fixture-token");
+    assert_eq!(bailian["accounts"][id]["reason"], bailian["reason"]);
+    let go = &quotas["opencode_go"];
+    assert_eq!(go["status"], "unavailable");
+    assert_eq!(go["reason"], "credential_unavailable");
+    let foreign = send(
+        server.addr,
+        "GET",
+        path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await;
+    assert_eq!(foreign.status, 200, "{}", foreign.text());
+    assert_eq!(foreign.json()["data"]["planQuotas"], json!({}));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn oauth_usage_deduplicates_owned_native_conversation_receipts() {
     let store = Wave5MockStore::new();
     {

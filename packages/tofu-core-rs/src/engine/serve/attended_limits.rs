@@ -23,8 +23,7 @@ pub(super) fn from_saved_config(config: &Value, owner: u64) -> Option<ExecutionL
         return None;
     }
     let limits = validate_execution_limits(&config["executionLimits"]).ok()??;
-    (limits.max_tokens.is_some() || (limits.deadline.is_some() ^ limits.max_tool_calls.is_some()))
-        .then_some(limits)
+    limits.is_bounded().then_some(limits)
 }
 
 // The ordinary provider port cannot reserve the measured sealed request and

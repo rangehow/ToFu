@@ -8,37 +8,67 @@ use tofu_storage_client::StorageV2Client;
 
 #[test]
 fn sqlite_attended_deadline_stops_before_and_during_model_transport() {
+    verify_sqlite(None);
+}
+
+#[test]
+fn sqlite_attended_combined_deadline_stops_before_and_during_model_transport() {
+    verify_sqlite(Some(1));
+}
+
+fn verify_sqlite(max_tool_calls: Option<u64>) {
     let root = scratch("sqlite-attended-deadline");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     let connection = json!({
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    verify(root, connection, None, |operation, body, command| {
-        sidecar.seed(operation, body, command)
-    });
+    verify(
+        root,
+        connection,
+        None,
+        max_tool_calls,
+        |operation, body, command| sidecar.seed(operation, body, command),
+    );
 }
 
 #[test]
 #[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_deadline_stops_before_and_during_model_transport() {
+    verify_tofudb(None);
+}
+
+#[test]
+#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_attended_combined_deadline_stops_before_and_during_model_transport() {
+    verify_tofudb(Some(1));
+}
+
+fn verify_tofudb(max_tool_calls: Option<u64>) {
     let root = scratch("tofudb-attended-deadline");
     let authority = start_native_authority(&root, false);
     let connection = json!({
         "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
     let client = connect_authority(&root, &connection);
-    verify(root, connection, Some("1"), |operation, body, command| {
-        client
-            .command(operation, body.as_object(), Some(command), None)
-            .unwrap()
-    });
+    verify(
+        root,
+        connection,
+        Some("1"),
+        max_tool_calls,
+        |operation, body, command| {
+            client
+                .command(operation, body.as_object(), Some(command), None)
+                .unwrap()
+        },
+    );
 }
 
 fn verify(
     root: PathBuf,
     connection: Value,
     tenant: Option<&str>,
+    max_tool_calls: Option<u64>,
     seed: impl Fn(&str, Value, &str) -> Value,
 ) {
     let client = connect_authority(&root, &connection);
@@ -55,7 +85,7 @@ fn verify(
             "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}});
         if let Some(deadline) = deadline {
             config["executionLimits"] =
-                json!({"max_tokens":null,"max_tool_calls":null,"deadline":deadline});
+                json!({"max_tokens":null,"max_tool_calls":max_tool_calls,"deadline":deadline});
         }
         let pair = seed(
             "turn.create_pair",
@@ -114,6 +144,11 @@ fn verify(
         &expired_attempt,
         &log,
         &mut resident,
+    );
+    assert_eq!(expired["status"], "failed", "{expired}");
+    assert_eq!(
+        expired["settlement"]["error"]["detail"], "execution_deadline_exceeded",
+        "{expired}"
     );
     let start = SystemTime::now()
         .duration_since(UNIX_EPOCH)

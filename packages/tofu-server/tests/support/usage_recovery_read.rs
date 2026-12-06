@@ -97,7 +97,9 @@ fn verify_projection_provenance(
         let id = turn["turnId"].as_str().unwrap();
         let route = format!("/api/v4/conversations/{conversation}/turns/{id}");
         let body = json!({"expectedProjectionRevision":turn["projectionRevision"],"projection":projection});
-        let saved = command("PATCH", &route, body, 200);
+        let response = request_with_body(server.address, "PATCH", &route, None, &body.to_string());
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}; saved projection: {}", turn["projection"]);
+        let saved = json_response(&response, 200);
         read(&saved["turn"])
     };
     let budget = json!({"maxTokens":1024,"maxToolCalls":1,"durationSeconds":90});
@@ -143,6 +145,8 @@ fn verify_projection_provenance(
     }), 409);
     assert_eq!(refusal["error"]["kind"], "usage_recovery_blocked", "{refusal}");
     assert_eq!(read(source)["projectionRevision"], source["projectionRevision"]);
+    let owner = json!({"user_id":1,"task_kinds":["conversation-attempt"]});
+    assert_eq!(reader.query("worker_job.active.list", owner.as_object(), None, None).unwrap(), json!([]));
     assert_eq!(omitted["projection"]["content"], "Revision two.");
 
     assert_eq!(

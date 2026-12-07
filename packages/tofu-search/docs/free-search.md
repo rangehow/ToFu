@@ -280,7 +280,7 @@ gate.
 
 The twelve-case v2 cohort (v1 plus RFC 9110, Python 3.13, WHO malaria, NTA
 Japan, Grundgesetz Art. 1, SEC Rule 10b-5) returns 24/24 facts, 0 errors, and a
-3.0 s mean; Pi returns 24/24 at 2.7 s. Ten of twelve cases are at or below Pi's
+3.0 s mean; Pi returns 24/24 at 2.7 s. Nine of twelve cases are at or below Pi's
 time. The v1 subset is 12/12 facts and 6/6 authority hosts at 3.1 s. The Exa
 free tier is rate-limited: when it is hit, the self-hosted wave and official
 chain still complete, and EU/WHO become the slow outliers. It is not a

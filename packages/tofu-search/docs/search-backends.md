@@ -87,7 +87,7 @@ no API keys answered the twelve-case v2 cohort through Exa MCP. A single
 24/24 literal facts, 11/12 authority-host hints, 0 errors, declared cost $0 and
 a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 10/12 host hints, 0
 errors and $0 at 3,017 ms mean; the v1 subset is 12/12 facts and 6/6 hosts at
-3,063 ms versus Pi 2,714 ms. Ten of twelve cases are at or below Pi's time. The
+3,063 ms versus Pi 2,714 ms. Nine of twelve cases are at or below Pi's time. The
 outliers are the Exa free-tier rate limit: the self-hosted wave and official
 chain still complete, but slower. Raw records:
 `evaluations/search_quality/runs/2026-12-07-free-depth-v2/`.

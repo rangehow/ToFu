@@ -196,7 +196,7 @@ content lane. Free content wins when it is ready; otherwise the content lane
 answers and the slow free wave is cancelled. Both paths feed the same
 `EvidencePage` coverage function and keep provider labels.
 
-Result: **24/24 facts, 0 errors, 3,017 ms mean**; Pi **24/24, 2,709 ms**. Ten of
+Result: **24/24 facts, 0 errors, 3,017 ms mean**; Pi **24/24, 2,709 ms**. Nine of
 twelve cases are at or below Pi's time. The v1 subset is 12/12 facts and 6/6
 authority hosts at 3,063 ms versus Pi 2,714 ms. EU Data Act (10.1 s) and WHO
 malaria (8.7 s) are the outliers: the Exa free tier was rate-limited, so the

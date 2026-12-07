@@ -100,7 +100,7 @@ RFC 9110, Python 3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1 and SEC Rule
 free content wins when ready, otherwise the content lane answers and the slow
 free wave is cancelled. Both arms returned 24/24 facts, 0 errors and $0. Tofu
 mean 3,017 ms, Pi mean 2,709 ms; the v1 subset is 3,063 ms versus 2,714 ms.
-Ten of twelve cases are at or below Pi's time. The two slow outliers expose the
+Nine of twelve cases are at or below Pi's time. The two slow outliers expose the
 Exa free-tier rate limit: when it is hit, the self-hosted wave and official
 chain still complete. WHO and SEC lose the authority-host hint when the
 content lane wins, but keep both literal facts. `authority_hosts` is a hint,

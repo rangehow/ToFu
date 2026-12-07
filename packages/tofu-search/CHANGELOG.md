@@ -9,7 +9,7 @@
   cases (RFC 9110, Python 3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1,
   SEC Rule 10b-5). Result: 24/24 facts, 0 errors, 3,017 ms mean versus Pi
   2,709 ms; the v1 subset is 12/12 facts and 6/6 authority hosts at 3,063 ms.
-  Ten of twelve cases are at or below Pi's time. The Exa free-tier rate limit
+  Nine of twelve cases are at or below Pi's time. The Exa free-tier rate limit
   remains the outlier source; the self-hosted wave and official chain still
   complete. Raw records: `evaluations/search_quality/runs/2026-12-07-free-depth-v2/`.
 - `web_fetch` now supports `outline: true` and `sections: [n]` for

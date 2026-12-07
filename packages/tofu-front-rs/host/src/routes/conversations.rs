@@ -1809,30 +1809,8 @@ fn adapt_turn_read(turn: &mut Value) {
 ///
 /// Returns `true` when normalized cleanly in Rust with exact parity to
 /// `lib/turn_projection_segments.py`, or `false` when a legacy archived Turn
-/// requires Python's historical backfill/re-assembly (in which case the router
-/// returns `None` and proxies transparently to Python).
-fn tool_round_segment(obj: &Map<String, Value>, call_id: &str) -> Map<String, Value> {
-    let mut seg = Map::new();
-    seg.insert("type".to_owned(), Value::String("tool_use".to_owned()));
-    seg.insert("id".to_owned(), Value::String(call_id.to_owned()));
-    if let Some(name) = obj.get("toolName").and_then(Value::as_str) {
-        seg.insert("name".to_owned(), Value::String(name.to_owned()));
-    }
-    let mut result = Map::new();
-    if let Some(status) = obj.get("status").and_then(Value::as_str) {
-        result.insert("status".to_owned(), Value::String(status.to_owned()));
-    }
-    if let Some(content) = obj
-        .get("result")
-        .or_else(|| obj.get("content"))
-        .or_else(|| obj.get("output"))
-    {
-        result.insert("content".to_owned(), content.clone());
-    }
-    seg.insert("result".to_owned(), Value::Object(result));
-    seg
-}
-
+/// requires the historical backfill/re-assembly owned by
+/// [`snapshot_projection::normalize_legacy`].
 fn normalize_public_turn(turn: &mut Value) -> bool {
     let Some(turn_obj) = turn.as_object_mut() else {
         return true;
@@ -1994,8 +1972,9 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
                     _ => valid.push(obj.clone()),
                 }
             }
-            // Check `_segments_missing_tool_round`: if any real tool round is
-            // absent from segments, let Python re-assemble.
+            // Check `_segments_missing_tool_round`: a real tool round absent
+            // from `segments` marks an archived Turn that only the historical
+            // reassembly (reasoning, prose, notes, terminal order) may rebuild.
             let mut seen_rounds: BTreeMap<String, usize> = BTreeMap::new();
             for round in &tool_rounds {
                 let Some(obj) = round.as_object() else {
@@ -2017,23 +1996,13 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
                 let occ = seen_rounds.entry(call_id.to_owned()).or_insert(0);
                 *occ += 1;
                 if *occ > covered_tool_ids.get(call_id).copied().unwrap_or(0) {
-                    valid.push(tool_round_segment(obj, call_id));
+                    return false;
                 }
             }
             valid
         }
-        None => tool_rounds
-            .iter()
-            .filter_map(Value::as_object)
-            .filter_map(|obj| {
-                let call_id = obj
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())?;
-                Some(tool_round_segment(obj, call_id))
-            })
-            .collect(),
+        None if tool_rounds.is_empty() => Vec::new(),
+        None => return false,
         Some(_) => Vec::new(),
     };
 
@@ -9544,6 +9513,45 @@ mod tests {
         let before = live.clone();
         assert!(normalize_public_turn(&mut live));
         assert_eq!(live, before);
+    }
+
+    #[test]
+    fn archived_projection_with_notes_and_missing_tool_round_uses_legacy_assembly() {
+        let mut turn = json!({
+            "turnId": "archived-timeline",
+            "actor": "assistant",
+            "status": "completed",
+            "projection": {
+                "content": "Archived answer",
+                "segments": [
+                    {"type": "system_note", "noteKind": "system-intervention",
+                     "blockId": "historical-note", "text": "A preserved note",
+                     "action": "continue"},
+                    {"type": "system_note", "noteKind": "session-context",
+                     "text": "A note without an ID"},
+                ],
+                "toolRounds": [{
+                    "toolName": "read_files", "toolCallId": "archived-read",
+                    "status": "done", "llmRound": 1,
+                    "toolContent": "Saved tool result",
+                    "assistantContent": "Before the saved tool",
+                    "thinking": "Saved reasoning",
+                }],
+            },
+        });
+        assert!(
+            normalize_public_turn(&mut turn) || snapshot_projection::normalize_legacy(&mut turn)
+        );
+        let segments = turn["projection"]["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 6, "{segments:?}");
+        assert_eq!(segments[0]["text"], "Saved reasoning");
+        assert_eq!(segments[1]["text"], "Before the saved tool");
+        assert_eq!(segments[2]["id"], "archived-read");
+        assert_eq!(segments[3]["blockId"], "historical-note");
+        assert_eq!(segments[3]["action"], "continue");
+        assert_eq!(segments[4]["noteKind"], "session-context");
+        assert_eq!(segments[5]["text"], "Archived answer");
+        assert_eq!(segments[5]["blockId"], "text:terminal");
     }
 
     #[test]

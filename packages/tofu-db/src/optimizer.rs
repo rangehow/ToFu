@@ -1248,62 +1248,23 @@ mod demand_tests {
             }
             database.commit(tx).unwrap();
         }
-        let mut imported_proposal = serde_json::to_value(proposal(4201)).unwrap();
-        imported_proposal.as_object_mut().unwrap().remove("user_id");
-        let restore_proposal =
-            json!({"table":"proposals","document":imported_proposal,"updated_at_ms":1002});
-        assert_eq!(
-            crate::optimizer_migration::execute(
-                &mut database,
-                7,
-                11,
-                "migration.optimizer.restore",
-                restore_proposal.clone()
-            )
-            .unwrap()["inserted"],
-            true
-        );
-        assert_eq!(
-            crate::optimizer_migration::execute(
-                &mut database,
-                7,
-                11,
-                "migration.optimizer.restore",
-                restore_proposal
-            )
-            .unwrap()["inserted"],
-            false
-        );
-        let mut imported_action = serde_json::to_value(action(2201)).unwrap();
-        imported_action.as_object_mut().unwrap().remove("user_id");
-        assert_eq!(
-            crate::optimizer_migration::execute(
-                &mut database,
-                7,
-                11,
-                "migration.optimizer.restore",
-                json!({"table":"actions","document":imported_action,"updated_at_ms":1003})
-            )
-            .unwrap()["inserted"],
-            true
-        );
         drop(database);
         let database = AuthorityDatabase::open(directory.path()).unwrap();
         let mut tx = database.begin(7, 11).unwrap();
         assert_eq!(
             read_count(&database, &mut tx, OPTIMIZER_PROPOSAL_COUNT_NAMESPACE).unwrap(),
-            4202
+            4201
         );
         assert_eq!(
             read_count(&database, &mut tx, OPTIMIZER_ACTION_COUNT_NAMESPACE).unwrap(),
-            2202
+            2201
         );
-        for ordinal in [0, 4095, 4096, 4201] {
+        for ordinal in [0, 4095, 4096, 4200] {
             assert!(get_proposal(&database, &mut tx, &proposal(ordinal).id)
                 .unwrap()
                 .is_some());
         }
-        for ordinal in [0, 2047, 2048, 2201] {
+        for ordinal in [0, 2047, 2048, 2200] {
             assert!(get_action(&database, &mut tx, &action(ordinal).id)
                 .unwrap()
                 .is_some());

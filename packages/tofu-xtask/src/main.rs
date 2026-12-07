@@ -20,7 +20,6 @@
 //!   `packages/tofu-db/src/generated_paper_build.rs`, `packages/tofu-db/src/generated_tofudb_ir.rs`,
 //!   `packages/tofu-db/src/generated_conversation_search.rs`,
 //!   `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h`
-//! - `contracts/tofusql_catalog_v1.json` -> `packages/tofu-db/src/generated_tofusql_catalog.rs`
 //! - `contracts/automation_v1.schema.json` (+ actions, management) -> `frontend/src/api/automation.generated.ts`
 //! - `contracts/oauth_{accounts,usage}_v1.schema.json` -> `frontend/src/api/oauth-{accounts,usage}.generated.ts`
 //! - `contracts/project_*` + `contracts/router_v1.schema.json` ->
@@ -76,7 +75,6 @@ mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
 mod tofudb_ir;
-mod tofusql_catalog;
 mod wire_fixtures;
 mod yaml_json;
 
@@ -125,10 +123,6 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         &read(root, conversation_sync::API_RELEASE_CONTRACT)?,
     )?;
     let ir_loaded = tofudb_ir::load_from_dir(root)?;
-    let tofusql_doc = tofusql_catalog::load(
-        &read(root, tofusql_catalog::CONTRACT)?,
-        &read(root, tofusql_catalog::IR_CONTRACT)?,
-    )?;
     let dispatch_storage = project_contracts::load_dispatch_storage(&read(
         root,
         project_contracts::DISPATCH_STORAGE_CONTRACT,
@@ -216,11 +210,6 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         Output::borrowed(
             conversation_sync::TYPESCRIPT_OUTPUT,
             conversation_sync::render_typescript(&conv_sync)?,
-        ),
-        // TofuSQL catalog
-        Output::borrowed(
-            tofusql_catalog::RUST_OUTPUT,
-            tofusql_catalog::render_rust(&tofusql_doc)?,
         ),
         // Automation TS
         Output::borrowed(

@@ -35,7 +35,6 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub allowlist: BTreeSet<String>,
-    pub python: String,
     pub source_root: PathBuf,
     pub owner_pid: Option<i64>,
 }
@@ -83,37 +82,27 @@ impl Config {
         if configured.trim().is_empty() {
             allowlist.insert(source_root.to_string_lossy().into_owned());
         }
-        // The Python runtime was retired; keep optional TOFU_SUPERVISOR_PYTHON
-        // only for draining adopted legacy workers instead of defaulting to `python3`.
-        let python = std::env::var("TOFU_SUPERVISOR_PYTHON")
-            .ok()
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_default();
         let owner_pid =
             parse_owner_pid(std::env::var("TOFU_SUPERVISOR_OWNER_PID").ok().as_deref())?;
         Ok(Config {
             host,
             port,
             allowlist,
-            python,
             source_root,
             owner_pid,
         })
     }
 }
 
-/// `is_allowed`: allow-listed and still a Tofu checkout (requires both the
-/// native manager manifest sentinel and the compatibility `stop.sh` entry point).
+/// `is_allowed`: allow-listed and still a Tofu checkout (requires the native
+/// manager manifest sentinel).
 pub fn is_allowed(project: &str, allowlist: &BTreeSet<String>) -> bool {
     if project.is_empty() {
         return false;
     }
     let canonical = realpath(project);
     let root = Path::new(&canonical);
-    allowlist.contains(&canonical)
-        && root.join(crate::ownership::SENTINEL_RELATIVE).is_file()
-        && root.join("stop.sh").is_file()
+    allowlist.contains(&canonical) && root.join(crate::ownership::SENTINEL_RELATIVE).is_file()
 }
 
 /// `lifecycle_control_source_error`.
@@ -330,11 +319,7 @@ impl Server {
             if is_allowed(project, &config.allowlist) {
                 managers.insert(
                     project.clone(),
-                    LifecycleManager::new(
-                        Path::new(project),
-                        &config.python,
-                        config.source_root.clone(),
-                    )?,
+                    LifecycleManager::new(Path::new(project), config.source_root.clone())?,
                 );
             }
         }
@@ -376,7 +361,7 @@ impl Server {
     pub fn reload_request(&self) -> Option<Object> {
         self.reload_request
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|reload| reload.request.clone())
     }
@@ -384,7 +369,7 @@ impl Server {
     pub fn pending_exec(&self) -> Option<(Object, PathBuf)> {
         self.reload_request
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|reload| (reload.request.clone(), reload.executable()))
     }
@@ -639,7 +624,10 @@ impl Server {
                 }),
             );
         }
-        let mut pending = self.reload_request.lock().unwrap();
+        let mut pending = self
+            .reload_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if pending.is_some() {
             return (
                 409,
@@ -688,7 +676,12 @@ impl Server {
             slog!(Warning, "{control_error} project={project} source={source}");
             return false;
         }
-        if !self.deferred.lock().unwrap().insert(project.clone()) {
+        if !self
+            .deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project.clone())
+        {
             return false;
         }
         let server = self.clone();
@@ -759,10 +752,17 @@ impl Server {
                     }
                 }
             }
-            server.deferred.lock().unwrap().remove(&project);
+            server
+                .deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&project);
         });
         if spawned.is_err() {
-            self.deferred.lock().unwrap().remove(&project_key);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&project_key);
             return false;
         }
         true
@@ -888,7 +888,6 @@ mod tests {
             allowlist: BTreeSet::new(),
             host: "127.0.0.1".into(),
             port: 0,
-            python: String::new(),
             owner_pid: None,
         };
         let mut server = Server::new(config).unwrap();
@@ -963,7 +962,6 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tofu-http-checkout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("packages/tofu-manager")).unwrap();
-        std::fs::write(root.join("stop.sh"), "").unwrap();
         std::fs::write(root.join("packages/tofu-manager/Cargo.toml"), "").unwrap();
         let mut allowlist = BTreeSet::new();
         allowlist.insert(realpath(&root.to_string_lossy()));

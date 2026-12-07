@@ -15,6 +15,7 @@ use crate::backend::{BackendCore, Config};
 use crate::error::{map_failure, Failure, OpResult, StorageError};
 use crate::params;
 use crate::session::{Row, Session};
+use crate::sync_util::{lock_unpoisoned, wait_timeout_while_unpoisoned};
 
 const STREAM: &str = "logical_outbox_stream_id";
 const LAST: &str = "logical_outbox_last_sequence";
@@ -249,7 +250,7 @@ impl LogicalOutboxPipeline {
         let cipher = crypto::Cipher::load(&self.backend()?.config.data_dir)?;
         let bootstrap = self.command("logical_outbox.bootstrap", &|session| bootstrap(session, &cipher.key_id))?;
         {
-            let mut state = self.state.lock().expect("outbox state");
+            let mut state = lock_unpoisoned(&self.state);
             state.stream_id = bootstrap["stream_id"].as_str().unwrap_or_default().into();
             for (key, value) in bootstrap.as_object().expect("bootstrap") {
                 state.status[key] = value.clone();
@@ -262,18 +263,20 @@ impl LogicalOutboxPipeline {
             return Ok(());
         }
         let pipeline = Arc::clone(self);
-        *self.thread.lock().expect("outbox thread") = Some(
+        *lock_unpoisoned(&self.thread) = Some(
             std::thread::Builder::new()
                 .name("storage-logical-publisher".into())
                 .spawn(move || pipeline.run())
                 .map_err(|_| StorageError::new("database_unavailable", "Logical publisher could not start"))?,
         );
         if self.policy.mode == "required" {
-            let state = self.state.lock().expect("outbox state");
-            let (state, _) = self
-                .condition
-                .wait_timeout_while(state, Duration::from_secs(5), |state| !state.startup_done)
-                .expect("outbox startup");
+            let state = lock_unpoisoned(&self.state);
+            let (state, _) = wait_timeout_while_unpoisoned(
+                &self.condition,
+                state,
+                Duration::from_secs(5),
+                |state| !state.startup_done,
+            );
             let ready = state.startup_done
                 && ["ready", "standby"].contains(&state.status["state"].as_str().unwrap_or_default());
             drop(state);
@@ -285,7 +288,7 @@ impl LogicalOutboxPipeline {
         Ok(())
     }
     pub fn capture_enabled(&self) -> bool {
-        self.policy.capture_enabled && !self.state.lock().expect("outbox state").stream_id.is_empty()
+        self.policy.capture_enabled && !lock_unpoisoned(&self.state).stream_id.is_empty()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn capture(
@@ -302,7 +305,7 @@ impl LogicalOutboxPipeline {
         if !self.capture_enabled() || !crate::receipt::receipt_cacheable(response) {
             return Ok(None);
         }
-        let state = self.state.lock().expect("outbox state");
+        let state = lock_unpoisoned(&self.state);
         let cipher = state
             .cipher
             .as_ref()
@@ -345,7 +348,7 @@ impl LogicalOutboxPipeline {
         Ok(Some(size))
     }
     pub fn notify(&self, committed_record_bytes: Option<usize>) {
-        let mut state = self.state.lock().expect("outbox state");
+        let mut state = lock_unpoisoned(&self.state);
         if committed_record_bytes.is_some() {
             increment(&mut state.status, "captured_total");
         }
@@ -353,7 +356,7 @@ impl LogicalOutboxPipeline {
         self.condition.notify_all();
     }
     pub fn status(&self) -> Value {
-        let state = self.state.lock().expect("outbox state");
+        let state = lock_unpoisoned(&self.state);
         let mut status = state.status.clone();
         status["stream_id"] = json!(state.stream_id);
         status["encryption_key_id"] =
@@ -373,12 +376,12 @@ impl LogicalOutboxPipeline {
             || !["blocked", "poisoned", "degraded"].contains(&status["state"].as_str().unwrap_or_default())
     }
     fn stopped(&self) -> bool {
-        self.state.lock().expect("outbox state").stop
+        lock_unpoisoned(&self.state).stop
     }
     fn wait(&self, duration: Duration) {
-        let state = self.state.lock().expect("outbox state");
+        let state = lock_unpoisoned(&self.state);
         let (mut state, _) =
-            self.condition.wait_timeout_while(state, duration, |s| !s.stop && !s.wake).expect("outbox wake");
+            wait_timeout_while_unpoisoned(&self.condition, state, duration, |s| !s.stop && !s.wake);
         state.wake = false;
     }
     fn run(&self) {
@@ -387,7 +390,7 @@ impl LogicalOutboxPipeline {
         while !self.stopped() {
             let result = (|| -> OpResult<bool> {
                 if sink.is_none() {
-                    let stream = self.state.lock().expect("outbox state").stream_id.clone();
+                    let stream = lock_unpoisoned(&self.state).stream_id.clone();
                     let opened = shadow::Shadow::open(&self.policy, &stream)?;
                     let snapshot = self.backend()?.query(snapshot, Instant::now() + Duration::from_secs(10))?;
                     let shadow_last = opened.next_sequence as i64 - 1;
@@ -398,7 +401,7 @@ impl LogicalOutboxPipeline {
                         return Err(integrity("logical sink is ahead of the database stream"));
                     }
                     {
-                        let mut state = self.state.lock().expect("outbox state");
+                        let mut state = lock_unpoisoned(&self.state);
                         for (key, value) in snapshot.as_object().expect("snapshot") {
                             state.status[key] = value.clone();
                         }
@@ -413,7 +416,7 @@ impl LogicalOutboxPipeline {
                 let rows=self.backend()?.query(|session|{
                     let rows=session.fetch_all("SELECT sequence, event_id, operation, request_id, request_digest, schema_version, registry_version, command_id, tenant_id, owner_user_id, encryption_key_id, payload_ciphertext, record_bytes, committed_at_ms FROM storage_logical_outbox ORDER BY sequence LIMIT ?",&params![self.policy.publish_batch_size])?;
                     let snapshot=snapshot(session)?;
-                    let mut state=self.state.lock().expect("outbox state");
+                    let mut state = lock_unpoisoned(&self.state);
                     for(key,value)in snapshot.as_object().expect("snapshot"){state.status[key]=value.clone();}
                     Ok(rows)
                 },Instant::now()+Duration::from_secs(10))?;
@@ -422,11 +425,11 @@ impl LogicalOutboxPipeline {
                     if self.stopped() {
                         break;
                     }
-                    let stream = self.state.lock().expect("outbox state").stream_id.clone();
+                    let stream = lock_unpoisoned(&self.state).stream_id.clone();
                     let record = record(&row, &stream)?;
                     let duplicate = sink.as_mut().expect("sink").append(&record)?;
                     let ack = self.command("logical_outbox.ack", &|session| acknowledge(session, &row))?;
-                    let mut state = self.state.lock().expect("outbox state");
+                    let mut state = lock_unpoisoned(&self.state);
                     state.status["published_sequence"] = ack["published_sequence"].clone();
                     state.status["pending_bytes"] = ack["pending_bytes"].clone();
                     let pending = state.status["pending_records"].as_u64().unwrap_or_default().saturating_sub(1);
@@ -452,7 +455,7 @@ impl LogicalOutboxPipeline {
                     let error = map_failure(error, false);
                     sink = None;
                     {
-                        let mut state = self.state.lock().expect("outbox state");
+                        let mut state = lock_unpoisoned(&self.state);
                         let kind = if error.code == "database_busy" {
                             "standby"
                         } else if error.code == "database_integrity" {
@@ -483,15 +486,15 @@ impl LogicalOutboxPipeline {
     }
     pub fn close(&self) {
         {
-            let mut state = self.state.lock().expect("outbox state");
+            let mut state = lock_unpoisoned(&self.state);
             state.stop = true;
             state.wake = true;
             self.condition.notify_all();
         }
-        if let Some(thread) = self.thread.lock().expect("outbox thread").take() {
+        if let Some(thread) = lock_unpoisoned(&self.thread).take() {
             let _ = thread.join();
         }
-        self.state.lock().expect("outbox state").status["state"] = json!("closed");
+        lock_unpoisoned(&self.state).status["state"] = json!("closed");
     }
 }
 fn increment(status: &mut Value, key: &str) {

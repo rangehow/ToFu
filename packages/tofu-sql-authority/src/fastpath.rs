@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{OpResult, StorageError};
+use crate::sync_util::lock_unpoisoned;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use storage::{appended, deadline, io, load, sync_dir, write_json};
@@ -38,9 +39,6 @@ pub fn shadow_paths(shadow_dir: &Path, manifest: &Value) -> OpResult<(PathBuf, P
     Ok((snapshot, wal))
 }
 
-pub(crate) fn restore_from_shadow(destination: &Path, source_db: &Path, source_wal: &Path) -> OpResult<()> {
-    selection::install(destination, source_db, source_wal)
-}
 const HEADER: u64 = 32;
 
 fn wall() -> f64 {
@@ -156,7 +154,7 @@ impl Fastpath {
     /// is forward-shipped instead of checkpointed, preserving its exact lineage.
     pub fn initialize(&self, writer: &Connection, at: Instant) -> OpResult<()> {
         configure(writer)?;
-        let mut state = self.state.lock().expect("fastpath state");
+        let mut state = lock_unpoisoned(&self.state);
         if state.ready {
             self.ship_locked(&mut state, at)
         } else {
@@ -166,7 +164,7 @@ impl Fastpath {
 
     /// No writer lock is needed: only this owner is permitted to checkpoint.
     pub fn ship(&self) -> OpResult<()> {
-        let mut state = self.state.lock().expect("fastpath state");
+        let mut state = lock_unpoisoned(&self.state);
         let result = self.ship_locked(&mut state, Instant::now() + std::time::Duration::from_secs(30));
         if result.is_err() {
             state.failures += 1;
@@ -209,7 +207,7 @@ impl Fastpath {
 
     /// Caller holds the physical writer throughout the immutable image capture.
     pub fn snapshot(&self, writer: &Connection, at: Instant) -> OpResult<()> {
-        let mut state = self.state.lock().expect("fastpath state");
+        let mut state = lock_unpoisoned(&self.state);
         self.snapshot_locked(&mut state, writer, at)
     }
 
@@ -270,7 +268,7 @@ impl Fastpath {
     }
 
     pub fn status(&self) -> Value {
-        let state = self.state.lock().expect("fastpath state");
+        let state = lock_unpoisoned(&self.state);
         let local = storage::size(&appended(&self.local_db, "-wal"));
         let bytes = local.as_ref().copied().unwrap_or(0);
         json!({"generation":state.generation,"wal_shipped_bytes":state.shipped,

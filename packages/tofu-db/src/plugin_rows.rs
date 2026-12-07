@@ -4,9 +4,8 @@
 //! (`operations_pkg/_plugins.py`): the registered manifest is the only
 //! authority for tables, columns, primary keys, unique indexes and operation
 //! kinds; every action is evaluated against that declaration — plugin code
-//! never supplies an expression. Row/unique-claim physical layout is shared
-//! with the certified migration lane (`plugin_migration.rs`), so rows written
-//! by either path are indistinguishable.
+//! never supplies an expression. Row/unique-claim physical layout uses
+//! tenant/owner-scoped versioned documents and unique-claim keys.
 //!
 //! `legacy_scan` is the one deliberate constant: it reads pre-authority SQL
 //! tables, and no such table can exist inside a native authority, so the
@@ -19,9 +18,74 @@ use sha2::{Digest, Sha256};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
-use crate::generated_tofudb_ir::{MAX_PLUGIN_NAMESPACE_CHARACTERS, PLUGIN_ROW_DOCUMENT_NAMESPACE};
-use crate::plugin_migration::{row_composite, row_document_key, unique_claim_key};
+use crate::generated_tofudb_ir::{
+    MAX_PLUGIN_NAMESPACE_CHARACTERS, PLUGIN_ROW_DOCUMENT_NAMESPACE, PLUGIN_ROW_UNIQUE_NAMESPACE,
+};
 use crate::versioned_document::{self, PutRequest};
+
+fn row_composite(namespace: &str, table: &str, row_key: &str) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(namespace.len() + table.len() + row_key.len() + 4);
+    for part in [namespace, table] {
+        raw.extend_from_slice(
+            &u16::try_from(part.len())
+                .map_err(|_| invalid_input("plugin row identity exceeds its bound"))?
+                .to_be_bytes(),
+        );
+        raw.extend_from_slice(part.as_bytes());
+    }
+    raw.extend_from_slice(row_key.as_bytes());
+    Ok(raw)
+}
+
+fn row_document_key(
+    transaction: &AuthorityTransaction,
+    namespace: &str,
+    table: &str,
+    row_key: &str,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        PLUGIN_ROW_DOCUMENT_NAMESPACE,
+        &row_composite(namespace, table, row_key)?,
+    )
+}
+
+fn unique_composite(
+    namespace: &str,
+    table: &str,
+    index_name: &str,
+    index_value: &str,
+) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(
+        namespace.len() + table.len() + index_name.len() + index_value.len() + 6,
+    );
+    for part in [namespace, table, index_name] {
+        raw.extend_from_slice(
+            &u16::try_from(part.len())
+                .map_err(|_| invalid_input("plugin unique identity exceeds its bound"))?
+                .to_be_bytes(),
+        );
+        raw.extend_from_slice(part.as_bytes());
+    }
+    raw.extend_from_slice(index_value.as_bytes());
+    Ok(raw)
+}
+
+fn unique_claim_key(
+    transaction: &AuthorityTransaction,
+    namespace: &str,
+    table: &str,
+    index_name: &str,
+    index_value: &str,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        PLUGIN_ROW_UNIQUE_NAMESPACE,
+        &unique_composite(namespace, table, index_name, index_value)?,
+    )
+}
 
 const MAX_OPERATION_NAME_CHARACTERS: usize = 63;
 const MAX_LIST_CURSOR_CHARACTERS: usize = 512;

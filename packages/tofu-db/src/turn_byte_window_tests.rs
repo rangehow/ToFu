@@ -126,18 +126,4 @@ fn round_directory_is_exact_paginated_owner_head_scoped_and_body_free() {
     db.entity_put(&mut tx, legacy_key, serde_json::to_vec(&corrupt).unwrap()).unwrap();
     assert!(sync_round_directory(&db, &mut tx, "ranks", "main", 0, 50,
         head, "", &mut || false).is_err());
-    drop(tx);
-    let mut cursor = Value::Null; let mut repaired = 0;
-    loop {
-        let result = migration::execute(&mut db, 7, 11,
-            "migration.turn.round_heads.upgrade", json!({"cursor": cursor, "limit": 2})).unwrap();
-        repaired += result["repaired"].as_u64().unwrap();
-        cursor = result["cursor"].clone(); if cursor.is_null() { break; }
-    }
-    assert_eq!(repaired, 1);
-    let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-    assert_eq!(sync_head(&db, &mut tx, "ranks").unwrap(), head);
-    let page: Value = serde_json::from_slice(&sync_round_directory(&db, &mut tx,
-        "ranks", "main", 2, 1, head, "", &mut || false).unwrap().unwrap()).unwrap();
-    assert_eq!(page["totalRounds"], 3); assert_eq!(page["entries"][0]["turnId"], "rank-turn-4");
 }

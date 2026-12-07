@@ -154,7 +154,8 @@ fn publication_binding(
         }
         for step in steps {
             let own = positions[item(step, "id")?.as_str().unwrap_or("")];
-            for parent in item(step, "after")?.as_array().expect("checked list") {
+            let Value::Array(after) = item(step, "after")? else { return invalid() };
+            for parent in after {
                 match positions.get(parent.as_str().unwrap_or("")) {
                     Some(position) if *position < own => {}
                     _ => return invalid(),
@@ -299,9 +300,16 @@ fn publish_responsibility(
         return fail("database_conflict", "Responsibility coordination binding changed");
     }
     let assignment = &publication.request["assignment"];
-    let coordinator = assignment["coordinatorId"].as_str().unwrap();
-    let recipient = assignment["recipientId"].as_str().unwrap();
+    let Some(coordinator) = assignment["coordinatorId"].as_str() else {
+        return protocol("Responsibility coordinator is missing");
+    };
+    let Some(recipient) = assignment["recipientId"].as_str() else {
+        return protocol("Responsibility recipient is missing");
+    };
     let source = &assignment["authorizationSource"];
+    let Some(turn_id) = source["turnId"].as_str() else {
+        return protocol("Responsibility source Turn is missing");
+    };
     let Some(created) = publication.created_at(current.as_ref(), &row) else {
         return fail("database_integrity", "Invalid responsibility publication time");
     };
@@ -311,7 +319,7 @@ fn publish_responsibility(
     let actual = session.fetch_one_for_update(
         "SELECT actor, projection_revision FROM storage_conversation_turns
          WHERE conversation_id=? AND user_id=? AND turn_id=?",
-        &crate::params![coordinator, owner, source["turnId"].as_str().unwrap()],
+        &crate::params![coordinator, owner, turn_id],
     )?;
     if !actual.is_some_and(|turn| {
         turn.text("actor") == "human"
@@ -447,7 +455,9 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
     }
     let mut inactive_definition = Value::Null;
     if inactive {
-        let current = current.as_ref().expect("inactive mode has a current definition");
+        let Some(current) = current.as_ref() else {
+            return fail("database_not_found", "Automation definition does not exist");
+        };
         let rule = &current["value"]["definition"];
         let protected = rule["steps"].as_array().is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
         if protected != responsibility_control.is_some() {
@@ -598,7 +608,9 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         value["grant"]["approvedAt"] = seconds(&json!(now));
         value
     };
-    let map = value.as_object_mut().expect("definition value is an object");
+    let Some(map) = value.as_object_mut() else {
+        return fail("database_integrity", "Automation definition value is not an object");
+    };
     map.shift_remove("lastClockFailure");
     if !last_clock_failure.is_null() {
         map.insert("lastClockFailure".into(), last_clock_failure);
@@ -656,7 +668,10 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
             },
             "idempotency_key": clock, "priority": 200, "now_ms": now, "available_at_ms": due,
         });
-        worker_job_enqueue_owned(session, enqueue.as_object().expect("enqueue payload"))?;
+        let Some(enqueue_map) = enqueue.as_object() else {
+            return fail("database_internal", "Automation clock enqueue payload is not an object");
+        };
+        worker_job_enqueue_owned(session, enqueue_map)?;
     }
     let saved = record_put_owned(session, definition_namespace, &key, &value, version)?;
     Ok(with_value(saved, value))

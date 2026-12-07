@@ -1,0 +1,655 @@
+//! Process leases, manager FD watcher, signal handling, watch wake, and atomic control file guards.
+
+use super::*;
+
+pub(super) struct StorageAuthority {
+    pub(super) backend: StorageBackend,
+    pub(super) client: Arc<StorageV2Client>,
+    pub(super) owner_user_id: u64,
+}
+
+pub(super) fn load_storage_config(path: &Path) -> Result<StorageAuthority, String> {
+    let config = tofu_storage_client::read_connection_file(path)?;
+    let owner_user_id = config.owner_id;
+    let backend = config.backend;
+    let client = Arc::new(
+        StorageV2Client::new(config)
+            .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
+    );
+    Ok(StorageAuthority {
+        backend,
+        client,
+        owner_user_id,
+    })
+}
+
+pub(super) fn install_redactor(
+    client: &Arc<StorageV2Client>,
+    data_root: &Path,
+) -> Arc<dyn SettlementRedactor> {
+    let config_dir = if data_root.join("config").is_dir() {
+        data_root.join("config")
+    } else {
+        data_root.to_path_buf()
+    };
+    let redactor = StorageProviderResolver::install_storage_redactor(client, &config_dir);
+    Arc::new(StorageCredentialRedactor(redactor))
+}
+
+pub(super) fn current_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `gethostname` writes a NUL-terminated hostname into `buf`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..len]).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "localhost".to_owned()
+}
+
+pub(super) fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{manager_pid}/stat")) else {
+            return false;
+        };
+        let Some(close_paren) = stat.rfind(')') else {
+            return false;
+        };
+        let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
+        if fields.len() <= 19 {
+            return false;
+        }
+        let state = fields[0];
+        let threads: u64 = fields[17].parse().unwrap_or(1);
+        if matches!(state, "Z" | "X" | "x") && threads <= 1 {
+            return false;
+        }
+        if let Some(expected) = manager_start {
+            if fields[19].parse::<u64>().ok() != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = manager_start;
+        // SAFETY: signal 0 checks process existence without delivering a signal.
+        unsafe { libc::kill(manager_pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (manager_pid, manager_start);
+        true
+    }
+}
+
+pub(super) fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
+    let exe = std::env::current_exe().ok()?;
+    fingerprint_binary(File::open(exe).ok()?)
+}
+
+fn fingerprint_binary(mut file: impl Read) -> Option<RetainedSourceFingerprint> {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex: String = hasher
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(RetainedSourceFingerprint {
+        source_sha256: hex,
+        source_files: 1,
+    })
+}
+
+#[cfg(test)]
+mod source_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn retained_source_fingerprint_hashes_every_byte() {
+        let bytes = b"resident fingerprint evidence\n".repeat(1501);
+        let fingerprint = fingerprint_binary(bytes.as_slice()).unwrap();
+        assert_eq!(fingerprint.source_files, 1);
+        assert_eq!(
+            fingerprint.source_sha256,
+            format!("{:x}", Sha256::digest(&bytes)),
+        );
+    }
+}
+
+/// Read an existing manager-published `tofu.execution-service/v1` record if
+/// present, private (`0600`), and matching this `(service_id, pid)`.
+pub(super) fn read_prepublished_state_record(
+    path: &Path,
+    service_id: &str,
+    self_pid: u32,
+) -> Option<Map<String, Value>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 65536 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let Value::Object(map) = serde_json::from_str::<Value>(&raw).ok()? else {
+        return None;
+    };
+    if map.get("format").and_then(Value::as_str) != Some(EXECUTION_SERVICE_FORMAT) {
+        return None;
+    }
+    if map.get("serviceId").and_then(Value::as_str) != Some(service_id) {
+        return None;
+    }
+    if map.get("pid").and_then(Value::as_u64) != Some(u64::from(self_pid)) {
+        return None;
+    }
+    Some(map)
+}
+
+#[cfg(unix)]
+fn set_cloexec(fd: libc::c_int) {
+    // SAFETY: `fcntl(F_GETFD/F_SETFD)` on an open descriptor prevents children
+    // (`run_command`, `tofu-mcp-host`) from inheriting supervision descriptors.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// Holds the manager-inherited singleton `flock` lease descriptor open for the
+/// exact lifetime of `tofu-engine serve`, setting `FD_CLOEXEC` so child tools
+/// never retain the lease after this process exits.
+#[cfg(unix)]
+pub(super) struct LeaseFdGuard {
+    pub(super) fd: libc::c_int,
+}
+
+#[cfg(unix)]
+impl LeaseFdGuard {
+    pub(super) fn acquire(fd: libc::c_int) -> Result<Self, String> {
+        if fd < 0 {
+            return Err(format!("invalid --lease-fd {fd}"));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` verifies the inherited lease descriptor is open.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(format!(
+                "--lease-fd {fd} is not a valid open descriptor: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        set_cloexec(fd);
+        Ok(Self { fd })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LeaseFdGuard {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: sole owner closing the inherited lease descriptor on exit.
+            unsafe { libc::close(self.fd) };
+            self.fd = -1;
+        }
+    }
+}
+
+/// Dedicated watcher thread observing EOF on the manager-inherited pipe
+/// (`--manager-fd`). When `tofu-manager` closes the writer or dies, pipe EOF
+/// immediately triggers clean graceful drain and exit 0.
+#[cfg(unix)]
+pub(super) struct ManagerFdWatcher {
+    wake_write_fd: libc::c_int,
+    watcher: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl ManagerFdWatcher {
+    pub(super) fn start(
+        manager_fd: libc::c_int,
+        expected_control: Option<&Map<String, Value>>,
+        on_eof: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        if manager_fd < 0 {
+            return Err(format!("invalid --manager-fd {manager_fd}"));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` inspects the inherited manager control pipe.
+        if unsafe { libc::fstat(manager_fd, &mut st) } != 0 {
+            return Err(format!(
+                "--manager-fd {manager_fd} is not a valid open descriptor: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            return Err(format!("--manager-fd {manager_fd} must be a pipe (FIFO)"));
+        }
+        let fl = unsafe { libc::fcntl(manager_fd, libc::F_GETFL) };
+        if fl < 0 || (fl & libc::O_ACCMODE) != libc::O_RDONLY {
+            return Err(format!("--manager-fd {manager_fd} must be open read-only"));
+        }
+        if let Some(control) = expected_control {
+            let dev_ok = control
+                .get("device")
+                .and_then(Value::as_u64)
+                .is_none_or(|d| d == st.st_dev);
+            let ino_ok = control
+                .get("inode")
+                .and_then(Value::as_u64)
+                .is_none_or(|i| i == st.st_ino);
+            if !dev_ok || !ino_ok {
+                return Err(
+                    "manager control pipe device/inode does not match published state record"
+                        .to_owned(),
+                );
+            }
+        }
+        set_cloexec(manager_fd);
+
+        let mut wake_fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "failed creating manager watcher wake pipe: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let (wake_read_fd, wake_write_fd) = (wake_fds[0], wake_fds[1]);
+        set_cloexec(wake_read_fd);
+        set_cloexec(wake_write_fd);
+
+        let watcher = thread::spawn(move || {
+            let mut fds = [
+                libc::pollfd {
+                    fd: manager_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let mut buf = [0u8; 64];
+            loop {
+                fds[0].revents = 0;
+                fds[1].revents = 0;
+                // SAFETY: `poll` blocks on our owned pipe descriptors without busy spinning.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    on_eof();
+                    break;
+                }
+                if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    // Normal shutdown requested by Drop.
+                    break;
+                }
+                let rev = fds[0].revents;
+                if (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    on_eof();
+                    break;
+                }
+                if (rev & libc::POLLIN) != 0 {
+                    let n = unsafe { libc::read(manager_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        on_eof();
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                libc::close(manager_fd);
+                libc::close(wake_read_fd);
+            }
+        });
+
+        Ok(Self {
+            wake_write_fd,
+            watcher: Some(watcher),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ManagerFdWatcher {
+    fn drop(&mut self) {
+        if self.wake_write_fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(self.wake_write_fd, (&byte as *const u8).cast(), 1);
+                libc::close(self.wake_write_fd);
+            }
+            self.wake_write_fd = -1;
+        }
+        if let Some(handle) = self.watcher.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Atomically publish a private (`0600`) JSON file via same-directory temp+rename.
+pub fn write_control_file_atomic(path: &Path, payload: &Value) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("control.json");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        random_hex(8)
+    ));
+    let encoded = serde_json::to_vec_pretty(payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res = (|| -> io::Result<()> {
+        let mut file = open.open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(super) struct ControlFileGuard {
+    pub(super) path: PathBuf,
+}
+
+impl Drop for ControlFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Collect the Linux process owner identity accepted by `tofu-db`'s
+/// `execution_witness` (`host`, `boot`, `pid_namespace`, `pid`, `started`).
+pub(super) fn current_worker_process() -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let pid = std::process::id() as u64;
+        let host = {
+            let mut buf = [0u8; 256];
+            // SAFETY: `gethostname` writes a NUL-terminated hostname into `buf`.
+            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if rc != 0 {
+                return None;
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..len]).trim().to_owned();
+            if s.is_empty() {
+                return None;
+            }
+            s
+        };
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned();
+        if boot.is_empty() {
+            return None;
+        }
+        let ns_link = fs::read_link("/proc/self/ns/pid").ok()?;
+        let ns_text = ns_link.to_string_lossy();
+        let start_idx = ns_text.find('[')?;
+        let end_idx = ns_text[start_idx + 1..].find(']')?;
+        let pid_namespace = ns_text[start_idx + 1..start_idx + 1 + end_idx].to_owned();
+        if pid_namespace.is_empty() || !pid_namespace.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let stat = fs::read_to_string("/proc/self/stat").ok()?;
+        let close_paren = stat.rfind(')')?;
+        // Field 22 (1-indexed) is starttime; after `)` fields begin at field 3.
+        let started = stat[close_paren + 1..]
+            .split_whitespace()
+            .nth(19)?
+            .to_owned();
+        if started.is_empty() || !started.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(json!({
+            "host": host,
+            "boot": boot,
+            "pid_namespace": pid_namespace,
+            "pid": pid,
+            "started": started,
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+pub(super) mod signals {
+    use super::*;
+
+    static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+    static SIGNAL_PIPE_WRITER: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+        SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+        let fd = SIGNAL_PIPE_WRITER.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            // SAFETY: `write` on a non-blocking pipe fd is async-signal-safe.
+            let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        }
+    }
+
+    pub struct SignalGuard {
+        write_fd: libc::c_int,
+        prev_term: libc::sigaction,
+        prev_int: libc::sigaction,
+        watcher: Option<JoinHandle<()>>,
+    }
+
+    impl SignalGuard {
+        pub fn install(on_stop: impl Fn() + Send + 'static) -> io::Result<Self> {
+            SHUTDOWN_SIGNALED.store(false, Ordering::SeqCst);
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `pipe` writes two valid file descriptors on success.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            for fd in [read_fd, write_fd] {
+                // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` on owned pipe fd.
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                }
+            }
+            // SAFETY: `O_NONBLOCK` on write end guarantees signal handler never blocks.
+            unsafe {
+                let flags = libc::fcntl(write_fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            SIGNAL_PIPE_WRITER.store(write_fd, Ordering::Release);
+
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = handle_stop_signal as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+
+            let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: Installing async-signal-safe `handle_stop_signal`.
+            if unsafe { libc::sigaction(libc::SIGTERM, &sa, &mut prev_term) } != 0 {
+                let err = io::Error::last_os_error();
+                SIGNAL_PIPE_WRITER.store(-1, Ordering::Release);
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(err);
+            }
+            if unsafe { libc::sigaction(libc::SIGINT, &sa, &mut prev_int) } != 0 {
+                let err = io::Error::last_os_error();
+                unsafe { libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut()) };
+                SIGNAL_PIPE_WRITER.store(-1, Ordering::Release);
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(err);
+            }
+
+            let watcher = thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                loop {
+                    // SAFETY: blocking read on owned `read_fd`; EOF ends thread on close.
+                    let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n > 0 {
+                        on_stop();
+                    } else if n == 0 {
+                        break;
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                // SAFETY: watcher uniquely owns `read_fd`.
+                unsafe { libc::close(read_fd) };
+            });
+
+            if SHUTDOWN_SIGNALED.load(Ordering::SeqCst) {
+                let byte: u8 = 1;
+                unsafe { libc::write(write_fd, (&byte as *const u8).cast(), 1) };
+            }
+
+            Ok(Self {
+                write_fd,
+                prev_term,
+                prev_int,
+                watcher: Some(watcher),
+            })
+        }
+    }
+
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            // Restore original handlers first so no new signal writes to `write_fd`.
+            unsafe {
+                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+            }
+            SIGNAL_PIPE_WRITER.store(-1, Ordering::SeqCst);
+            if self.write_fd >= 0 {
+                unsafe { libc::close(self.write_fd) };
+                self.write_fd = -1;
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+}
+
+/// Coordinates waking an in-flight `worker_watch` call without permanently
+/// cancelling subsequent watches (used by `wake` RPC as well as shutdown).
+pub(super) struct WatchWake {
+    pub(super) current: Mutex<Option<Arc<Cancellation>>>,
+    pub(super) wake_state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl WatchWake {
+    pub(super) fn new(wake_state: Arc<(Mutex<bool>, Condvar)>) -> Arc<Self> {
+        Arc::new(Self {
+            current: Mutex::new(None),
+            wake_state,
+        })
+    }
+
+    pub(super) fn begin_watch(&self) -> Arc<Cancellation> {
+        let token = Arc::new(Cancellation::new());
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&token));
+        token
+    }
+
+    pub(super) fn end_watch(&self) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(super) fn wake(&self) {
+        if let Some(token) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            token.cancel();
+        }
+        let (lock, cv) = &*self.wake_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        cv.notify_all();
+    }
+
+    pub(super) fn reset_sleep_flag(&self) {
+        let (lock, _) = &*self.wake_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}

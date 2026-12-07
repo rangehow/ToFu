@@ -11,7 +11,7 @@ use crate::envpolicy::Env;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
 use crate::process_owner::{self, RecordExitError};
 use crate::procfs;
-use crate::runtime::FlockLease;
+use crate::flock::FlockLease;
 use crate::timing::{sleep, Deadline};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -194,33 +194,27 @@ pub fn owned_control_descriptor(record: &Object) -> Option<i32> {
     manager_control_matches(record, descriptor, true).then_some(descriptor as i32)
 }
 
-pub fn host_matches(record: &Object, host_module: &str) -> bool {
-    host_matches_kind(record, host_module, false, false)
-}
-
 fn host_matches_kind(
     record: &Object,
-    host_module: &str,
     allow_rust_engine: bool,
     allow_rust_storage: bool,
 ) -> bool {
     if record.str_of("host") != procfs::hostname() {
         return false;
     }
-    let pid = record.i64_of("pid");
-    if !process_matches(pid, record.i64_of("processStartTime")) {
+    let Some(pid) = record.i64_of("pid").filter(|&pid| pid > 0) else {
+        return false;
+    };
+    if !process_matches(Some(pid), record.i64_of("processStartTime")) {
         return false;
     }
-    let Some(args) = procfs::cmdline_args(pid.unwrap()) else {
+    let Some(args) = procfs::cmdline_args(pid) else {
         return false;
     };
     let service_match = args.windows(2).any(|pair| {
         pair[0].as_slice() == b"--service-id"
             && pair[1].as_slice() == record.str_of("serviceId").as_bytes()
     });
-    let python_match = args
-        .iter()
-        .any(|arg| arg.as_slice() == host_module.as_bytes());
     let rust_engine_match = allow_rust_engine
         && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
         && args.iter().any(|arg| arg.as_slice() == b"--state-file");
@@ -230,7 +224,7 @@ fn host_matches_kind(
         && storage_invocation_matches(&args, &record.obj_of("plan"))
         && args.first().map(|arg| arg.as_slice())
             == Some(record.obj_of("plan").str_of("binary").as_bytes());
-    ((python_match || rust_engine_match) && service_match) || rust_storage_match
+    (rust_engine_match && service_match) || rust_storage_match
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -271,12 +265,6 @@ fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, S
     let local = [
         project.join("target/release").join(name),
         project.join("target/debug").join(name),
-        project
-            .join("packages/tofu-sql-authority/target/release")
-            .join(name),
-        project
-            .join("packages/tofu-sql-authority/target/debug")
-            .join(name),
     ];
     let sibling = std::env::current_exe()
         .ok()
@@ -307,11 +295,6 @@ pub fn resolve_execution_runtime(
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
     {
-        if raw.eq_ignore_ascii_case("python") {
-            return Err(format!(
-                "{EXECUTION_ENGINE_BIN_ENV}=python selects the retired Python execution host. Set it to the native tofu-engine binary or unset it."
-            ));
-        }
         let candidate = Path::new(raw);
         let resolved = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -325,8 +308,6 @@ pub fn resolve_execution_runtime(
     for candidate in [
         project.join("target/release/tofu-engine"),
         project.join("target/debug/tofu-engine"),
-        project.join("packages/tofu-core-rs/target/release/tofu-engine"),
-        project.join("packages/tofu-core-rs/target/debug/tofu-engine"),
     ] {
         if let Some(bin) = canonical_executable(&candidate) {
             return Ok(bin);
@@ -343,8 +324,6 @@ pub fn resolve_execution_runtime(
         external_candidates.extend([
             root.join("target/release/tofu-engine"),
             root.join("target/debug/tofu-engine"),
-            root.join("packages/tofu-core-rs/target/release/tofu-engine"),
-            root.join("packages/tofu-core-rs/target/debug/tofu-engine"),
         ]);
     }
     for candidate in external_candidates {
@@ -365,7 +344,7 @@ pub fn resolve_execution_runtime(
     }
 
     Err(format!(
-        "Native execution binary 'tofu-engine' not found. Build it with cargo build --release --manifest-path packages/tofu-core-rs/Cargo.toml --bin tofu-engine or set {EXECUTION_ENGINE_BIN_ENV} to its path."
+        "Native execution binary 'tofu-engine' not found. Build it with cargo build --release -p tofu-core-rs --bin tofu-engine or set {EXECUTION_ENGINE_BIN_ENV} to its path."
     ))
 }
 
@@ -1028,15 +1007,52 @@ fn acquire_service_lock(path: &Path) -> Result<File, ServiceError> {
     Ok(file)
 }
 
-fn new_service_id() -> String {
-    let mut bytes = [0u8; 16];
-    if let Ok(mut random) = File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = random.read_exact(&mut bytes);
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            // SAFETY: `buf[filled..]` is a valid writable byte slice.
+            let rc = unsafe {
+                libc::getrandom(
+                    buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len() - filled,
+                    0,
+                )
+            };
+            if rc > 0 {
+                filled += rc as usize;
+                continue;
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ENOSYS) {
+                    break;
+                }
+                return Err(err);
+            }
+            return Err(std::io::Error::other("getrandom returned 0 bytes"));
+        }
+        if filled == buf.len() {
+            return Ok(());
+        }
     }
+    use std::io::Read;
+    let mut random = File::open("/dev/urandom")?;
+    random.read_exact(buf)
+}
+
+fn new_service_id() -> Result<String, ServiceError> {
+    let mut bytes = [0u8; 16];
+    fill_random_bytes(&mut bytes).map_err(|error| {
+        ServiceError::Failed(format!("failed to generate random service id: {error}"))
+    })?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn clear_cloexec(fd: i32) {
@@ -1083,14 +1099,6 @@ impl ResidentService {
         }
     }
 
-    // Match retired process identities so existing records can be drained.
-    fn host_module(&self) -> &'static str {
-        match self.kind {
-            Kind::Storage => "serverctl_pkg.native_storage_host",
-            Kind::Execution => "serverctl_pkg.execution_host",
-        }
-    }
-
     pub fn connection_path(&self) -> PathBuf {
         self.project.join("data/native-storage-connection.json")
     }
@@ -1114,12 +1122,7 @@ impl ResidentService {
     }
 
     pub fn host_matches(&self, record: &Object) -> bool {
-        host_matches_kind(
-            record,
-            self.host_module(),
-            self.kind == Kind::Execution,
-            self.kind == Kind::Storage,
-        )
+        host_matches_kind(record, self.kind == Kind::Execution, self.kind == Kind::Storage)
     }
 
     pub fn process_environment(&self, environment: &Env) -> Env {
@@ -1319,7 +1322,7 @@ impl ResidentService {
             unsafe {
                 libc::fstat(writer, &mut control_info);
             }
-            let service_id = new_service_id();
+            let service_id = new_service_id()?;
             let (me, ticks) = manager_identity();
             let ticks = ticks.ok_or_else(|| {
                 ServiceError::Failed(format!(
@@ -1403,7 +1406,8 @@ impl ResidentService {
                         return Err(error);
                     }
                 };
-                *self.process.lock().unwrap() = Some(ManagedChild(raw_pid));
+                *self.process.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(ManagedChild(raw_pid));
                 self.wait_for_rust_ready(raw_pid, &service_id)?;
                 published = true;
                 Ok(self.result_path())
@@ -1419,7 +1423,7 @@ impl ResidentService {
                     .truncate(true)
                     .write(true)
                     .open(&log);
-                let token = format!("{}{}", new_service_id(), new_service_id());
+                let token = format!("{}{}", new_service_id()?, new_service_id()?);
                 let mut storage_env = env.clone();
                 storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
                 if backend == "sqlite" {
@@ -1473,7 +1477,8 @@ impl ResidentService {
                         return Err(error);
                     }
                 };
-                *self.process.lock().unwrap() = Some(ManagedChild(raw_pid));
+                *self.process.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(ManagedChild(raw_pid));
                 let publish_ready = || {
                     let ready = await_storage_ready(
                         &log,
@@ -1512,7 +1517,12 @@ impl ResidentService {
                     )
                 };
                 if let Err(error) = publish_ready() {
-                    if let Some(child) = self.process.lock().unwrap().take() {
+                    if let Some(child) = self
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         unsafe {
                             libc::kill(raw_pid, libc::SIGKILL);
                         }
@@ -1584,7 +1594,12 @@ impl ResidentService {
                 while !stop_deadline.expired() && self.try_reap_status().is_none() {
                     sleep(0.05);
                 }
-                if let Some(child) = self.process.lock().unwrap().take() {
+                if let Some(child) = self
+                    .process
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
                     unsafe {
                         libc::kill(pid, libc::SIGKILL);
                     }
@@ -1604,14 +1619,17 @@ impl ResidentService {
     }
 
     fn try_reap_status(&self) -> Option<String> {
-        let mut guard = self.process.lock().unwrap();
+        let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
         let status = guard.as_ref()?.try_wait_exited()?;
         *guard = None;
         Some(status)
     }
 
     fn has_live_child(&self) -> bool {
-        self.process.lock().unwrap().is_some()
+        self.process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     fn reap_process(&self) {
@@ -1631,7 +1649,7 @@ impl ResidentService {
             }
             match ManagedChild(pid as libc::pid_t).poll_exit() {
                 Ok(Some(status)) => {
-                    let mut tracked = self.process.lock().unwrap();
+                    let mut tracked = self.process.lock().unwrap_or_else(|e| e.into_inner());
                     if tracked
                         .as_ref()
                         .is_some_and(|child| i64::from(child.0) == pid)
@@ -1677,7 +1695,9 @@ impl ResidentService {
         close_manager_control(record);
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
-            unsafe { libc::kill(record.i64_of("pid").unwrap() as libc::pid_t, libc::SIGKILL) };
+            if let Some(pid) = record.i64_of("pid").filter(|&p| p > 0) {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
             *deadline = Deadline::after(timeout);
             exit = self.wait_for_native_storage_exit(record, *deadline);
         }
@@ -1735,9 +1755,11 @@ impl ResidentService {
             retired =
                 self.stop_native_storage(&record, timeout, &mut deadline, retire_failed_close)?;
         } else if live_execution {
-            let pid = record.i64_of("pid").unwrap_or(0) as i32;
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
+            let pid = record.i64_of("pid").filter(|&p| p > 0).map(|p| p as i32);
+            if let Some(pid) = pid {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
             }
             while self.host_matches(&record) && !deadline.expired() {
                 self.reap_process();
@@ -1750,8 +1772,10 @@ impl ResidentService {
                         self.service_name()
                     )));
                 }
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
+                if let Some(pid) = pid {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
                 }
                 retired = format!("did not stop within {timeout:.0}s; killed");
                 deadline = Deadline::after(timeout);
@@ -1851,7 +1875,7 @@ impl ResidentService {
         };
         crate::log::write(
             crate::log::Level::Warning,
-            "serverctl_pkg.resident_service",
+            "tofu_manager.resident",
             &format!(
                 "{} exit evidence for pid {} was not recorded: {error}",
                 self.service_name(),
@@ -1935,10 +1959,10 @@ impl ResidentService {
         if plan.get("binarySha256") == serving.get("binarySha256") {
             return Ok(());
         }
+        let probe_id = new_service_id().map_err(|error| error.to_string())?;
         let root = std::env::temp_dir().join(format!(
-            "tofu-engine-probe-{}-{}",
+            "tofu-engine-probe-{}-{probe_id}",
             std::process::id(),
-            new_service_id()
         ));
         let authority = root.join("authority");
         std::fs::DirBuilder::new()
@@ -1986,7 +2010,11 @@ impl ResidentService {
                 .mode(0o600)
                 .open(&log_path)
                 .map_err(|error| error.to_string())?;
-            let token = format!("{}{}", new_service_id(), new_service_id());
+            let token = format!(
+                "{}{}",
+                new_service_id().map_err(|error| error.to_string())?,
+                new_service_id().map_err(|error| error.to_string())?,
+            );
             let mut child = std::process::Command::new(binary)
                 .args(&args[1..])
                 .env_clear()
@@ -2125,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_env_rejects_the_retired_interpreter_and_selects_the_native_binary() {
+    fn explicit_env_validates_and_selects_the_native_binary() {
         let root = temp_dir("explicit-env");
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -2133,13 +2161,6 @@ mod tests {
         write_executable(&bin, "#!/bin/sh\nexit 0\n");
 
         let mut env = Env::new();
-        env.insert(EXECUTION_ENGINE_BIN_ENV.into(), "python".into());
-        let err = resolve_execution_runtime(&project, None, &env).unwrap_err();
-        assert!(
-            err.contains("retired") && err.contains("tofu-engine"),
-            "{err}"
-        );
-
         env.insert(
             EXECUTION_ENGINE_BIN_ENV.into(),
             bin.to_string_lossy().into_owned(),
@@ -2169,10 +2190,22 @@ mod tests {
     }
 
     #[test]
+    fn new_service_id_produces_unique_uuidv4_hex() {
+        let first = new_service_id().unwrap();
+        let second = new_service_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert_ne!(first, second);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(&first[12..13], "4");
+        assert!(matches!(&first[16..17], "8" | "9" | "a" | "b"));
+    }
+
+    #[test]
     fn auto_discovery_uses_native_execution_for_each_storage_backend() {
         let root = temp_dir("auto-discover");
         let source = root.join("source");
-        let source_bin = source.join("packages/tofu-core-rs/target/release/tofu-engine");
+        let source_bin = source.join("target/release/tofu-engine");
         write_executable(&source_bin, "#!/bin/sh\nexit 0\n");
 
         let mut env = Env::new();
@@ -2189,7 +2222,7 @@ mod tests {
         }
 
         // Project-local release binary takes precedence over source_root.
-        let local_bin = project.join("packages/tofu-core-rs/target/release/tofu-engine");
+        let local_bin = project.join("target/release/tofu-engine");
         write_executable(&local_bin, "#!/bin/sh\nexit 0\n");
         assert_eq!(
             resolve_execution_runtime(&project, Some(&source), &env).unwrap(),
@@ -2357,7 +2390,7 @@ mod tests {
         let root = temp_dir("storage-plan");
         let project = root.join("project");
         std::fs::create_dir_all(project.join("data/tofudb-authority")).unwrap();
-        let engine = project.join("packages/tofu-db/target/release/tofu-db");
+        let engine = project.join("target/release/tofu-db");
         write_executable(&engine, "#!/bin/sh\nexit 0\n");
 
         let mut env = Env::new();
@@ -2435,7 +2468,7 @@ mod tests {
     fn sqlite_storage_plan_uses_the_selected_data_root_and_v1_wire_contract() {
         let root = temp_dir("sqlite-storage-plan");
         let project = root.join("project");
-        let binary = project.join("packages/tofu-sql-authority/target/release/tofu-sql-authority");
+        let binary = project.join("target/release/tofu-sql-authority");
         write_executable(&binary, "#!/bin/sh\nexit 0\n");
         let data = root.join("selected/data");
         let env = Env::from([

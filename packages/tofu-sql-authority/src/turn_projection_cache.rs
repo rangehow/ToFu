@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::sync_util::lock_unpoisoned;
+
 pub type ProjectionCacheKey = (String, i64, String, String, String);
 pub const PROJECTION_CACHE_CHARGE_MULTIPLIER: i64 = 3;
 const DEFAULT_MAX_IDLE_SECONDS: f64 = 600.0;
@@ -124,7 +126,7 @@ impl TurnProjectionCache {
     /// Return an exact-revision baseline or a safe cache miss.
     pub fn get(&self, key: &ProjectionCacheKey, revision: i64) -> Option<CachedTurnProjection> {
         let now = Instant::now();
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.prune_expired(now, self.max_idle);
         let Some(entry) = inner.entries.get(key) else {
             inner.metrics.misses += 1;
@@ -161,7 +163,7 @@ impl TurnProjectionCache {
     ) -> bool {
         let charge = charge_bytes.max(1);
         let now = Instant::now();
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.prune_expired(now, self.max_idle);
         inner.remove(key);
         if charge > self.max_bytes {
@@ -198,12 +200,12 @@ impl TurnProjectionCache {
 
     /// Forget one reconstructible baseline.
     pub fn discard(&self, key: &ProjectionCacheKey) -> bool {
-        self.inner.lock().expect("projection cache").remove(key)
+        lock_unpoisoned(&self.inner).remove(key)
     }
 
     /// Release all reconstructible state and return the entry count.
     pub fn clear(&self) -> usize {
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         let count = inner.entries.len();
         inner.entries.clear();
         inner.order.clear();
@@ -213,7 +215,7 @@ impl TurnProjectionCache {
 
     /// Bounded, content-free cache observability.
     pub fn stats(&self) -> Value {
-        let mut inner = self.inner.lock().expect("projection cache");
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.prune_expired(Instant::now(), self.max_idle);
         let metrics = &inner.metrics;
         json!({

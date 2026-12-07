@@ -25,9 +25,6 @@ use crate::generated_tofudb_ir::{
 #[path = "compaction_search_source.rs"]
 pub(crate) mod search_source;
 
-#[path = "compaction_archive_migration.rs"]
-pub(crate) mod migration;
-
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 
 pub(crate) struct CreateRequest {

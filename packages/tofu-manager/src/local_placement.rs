@@ -1,8 +1,8 @@
-//! Fast local placement policy (`serverctl_pkg/local_placement.py`).
+//! Fast local placement policy.
 //!
 //! Classifies the mount holding a path, measures uncached lookup latency when
 //! needed, enforces free-space / inode reserves and age-cleaner exclusion, and
-//! chooses one private local root for runtime replicas and bytecode caches.
+//! chooses one private local root for local storage and build caches.
 
 use crate::envpolicy::Env;
 use crate::json::Object;
@@ -15,7 +15,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const PURPOSE_RUNTIME: &str = "runtime-replica";
 pub const PURPOSE_NATIVE_BUILD: &str = "native-build";
 pub const PURPOSE_WORKSPACES: &str = "task-workspaces";
 pub const PURPOSE_LANES: &str = "agent-lanes";
@@ -471,7 +470,6 @@ pub fn measure_lookup_latency(directory: &Path, samples: usize) -> Option<f64> {
 
 pub fn placement_mode(purpose: &str, environ: &Env) -> &'static str {
     let (knob, default_mode) = match purpose {
-        PURPOSE_RUNTIME | PURPOSE_NATIVE_BUILD => (Some("TOFU_RUNTIME_REPLICA"), "auto"),
         PURPOSE_INDEXES => (Some("TOFU_INDEX_FASTPATH"), "auto"),
         PURPOSE_NATIVE_AUTHORITY => (Some("TOFU_DB_FASTPATH"), "auto"),
         PURPOSE_WORKSPACES | PURPOSE_LANES => (None, "on"),
@@ -498,7 +496,6 @@ pub fn placement_mode(purpose: &str, environ: &Env) -> &'static str {
 
 fn root_leaf(purpose: &str) -> Option<&'static str> {
     match purpose {
-        PURPOSE_RUNTIME => Some("runtime-replicas"),
         PURPOSE_NATIVE_BUILD => Some("native-builds"),
         PURPOSE_WORKSPACES => Some("workspaces"),
         PURPOSE_LANES => Some("lanes"),

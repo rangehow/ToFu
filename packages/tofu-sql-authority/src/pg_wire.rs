@@ -43,6 +43,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme, StreamOwned};
 use serde_json::{json, Value};
+
+use crate::sync_util::{lock_unpoisoned, wait_unpoisoned};
 use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
@@ -1941,7 +1943,7 @@ impl PgPool {
 
     pub fn acquire(&self, deadline: Instant) -> Result<PgLease, StorageError> {
         let slot = {
-            let mut state = self.state.lock().expect("pg pool lock");
+            let mut state = lock_unpoisoned(&self.state);
             if state.closed {
                 return Err(StorageError::new("database_unavailable", "Storage connection is not available"));
             }
@@ -1959,7 +1961,7 @@ impl PgPool {
         let now = Instant::now();
         let acquired = match slot {
             None => self.open_configured_connection(deadline).map(|connection| {
-                let mut state = self.state.lock().expect("pg pool lock");
+                let mut state = lock_unpoisoned(&self.state);
                 state.connections_created += 1;
                 (connection, now)
             }),
@@ -1971,7 +1973,7 @@ impl PgPool {
                     existing.connection.terminate();
                     drop(existing);
                     self.open_configured_connection(deadline).map(|connection| {
-                        let mut state = self.state.lock().expect("pg pool lock");
+                        let mut state = lock_unpoisoned(&self.state);
                         state.connections_created += 1;
                         state.rotations += 1;
                         (connection, now)
@@ -1986,7 +1988,7 @@ impl PgPool {
             Ok((mut connection, created_at)) => {
                 if Instant::now() >= deadline {
                     connection.terminate();
-                    let mut state = self.state.lock().expect("pg pool lock");
+                    let mut state = lock_unpoisoned(&self.state);
                     state.active -= 1;
                     self.condvar.notify_all();
                     return Err(StorageError::retryable("database_timeout", "Storage connection deadline expired", 25));
@@ -1994,7 +1996,7 @@ impl PgPool {
                 Ok(PgLease { connection: Some(connection), created_at, broken: false })
             }
             Err(err) => {
-                let mut state = self.state.lock().expect("pg pool lock");
+                let mut state = lock_unpoisoned(&self.state);
                 state.active -= 1;
                 self.condvar.notify_all();
                 Err(err.to_storage_error())
@@ -2013,7 +2015,7 @@ impl PgPool {
 
         let mut expired: Vec<PooledSlot> = Vec::new();
         let should_terminate = {
-            let mut state = self.state.lock().expect("pg pool lock");
+            let mut state = lock_unpoisoned(&self.state);
             if retire {
                 state.rotations += 1;
             }
@@ -2050,13 +2052,13 @@ impl PgPool {
         if let Some(mut conn) = should_terminate {
             conn.terminate();
         }
-        let mut state = self.state.lock().expect("pg pool lock");
+        let mut state = lock_unpoisoned(&self.state);
         state.active -= 1;
         self.condvar.notify_all();
     }
 
     pub fn begin_close(&self) {
-        let mut state = self.state.lock().expect("pg pool lock");
+        let mut state = lock_unpoisoned(&self.state);
         state.closed = true;
         self.condvar.notify_all();
     }
@@ -2064,9 +2066,9 @@ impl PgPool {
     pub fn close(&self) {
         self.begin_close();
         let idle = {
-            let mut state = self.state.lock().expect("pg pool lock");
+            let mut state = lock_unpoisoned(&self.state);
             while state.active > 0 {
-                state = self.condvar.wait(state).expect("pg pool wait");
+                state = wait_unpoisoned(&self.condvar, state);
             }
             std::mem::take(&mut state.idle)
         };
@@ -2076,7 +2078,7 @@ impl PgPool {
     }
 
     pub fn metrics(&self) -> Value {
-        let state = self.state.lock().expect("pg pool lock");
+        let state = lock_unpoisoned(&self.state);
         let idle = state.idle.len();
         json!({
             "pool_available": idle,

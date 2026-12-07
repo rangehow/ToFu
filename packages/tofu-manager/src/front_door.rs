@@ -76,10 +76,6 @@ pub fn discover_binary(project: &Path, source_root: &Path, env: &Env) -> Option<
     let mut candidates = vec![
         project.join("target/release/tofu-front-host"),
         project.join("target/debug/tofu-front-host"),
-        project.join("packages/tofu-front-rs/target/release/tofu-front-host"),
-        project.join("packages/tofu-front-rs/target/debug/tofu-front-host"),
-        project.join("packages/tofu-front-rs/host/target/release/tofu-front-host"),
-        project.join("packages/tofu-front-rs/host/target/debug/tofu-front-host"),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -89,10 +85,6 @@ pub fn discover_binary(project: &Path, source_root: &Path, env: &Env) -> Option<
     candidates.extend([
         source_root.join("target/release/tofu-front-host"),
         source_root.join("target/debug/tofu-front-host"),
-        source_root.join("packages/tofu-front-rs/target/release/tofu-front-host"),
-        source_root.join("packages/tofu-front-rs/target/debug/tofu-front-host"),
-        source_root.join("packages/tofu-front-rs/host/target/release/tofu-front-host"),
-        source_root.join("packages/tofu-front-rs/host/target/debug/tofu-front-host"),
     ]);
     for candidate in candidates {
         if is_executable_file(&candidate) {

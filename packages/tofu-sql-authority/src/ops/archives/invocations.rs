@@ -84,7 +84,9 @@ fn worker_root_for_task(session: &Session<'_>, task_id: &str, user_id: Option<i6
         let null = Value::Null;
         let conv = identity.get("conversation_id").unwrap_or(&null);
         let parent = identity.get("parent_task_id").unwrap_or(&null);
-        let value_map = value.as_object().expect("child identity implies a mapping");
+        let Some(value_map) = value.as_object() else {
+            return fail("database_integrity", "Child invocation ancestry is malformed");
+        };
         let malformed = !py_eq(identity.get("child_task_id").unwrap_or(&null), &Value::String(current.clone()))
             || !py_eq(value_map.get("user_id").unwrap_or(&null), &Value::from(owner))
             || !py_eq(value_map.get("conv_id").unwrap_or(&null), conv)
@@ -95,7 +97,10 @@ fn worker_root_for_task(session: &Session<'_>, task_id: &str, user_id: Option<i6
             return fail("database_integrity", "Child invocation ancestry is malformed");
         }
         conversation = conv.as_str().map(str::to_owned);
-        current = parent.as_str().expect("validated parent").to_owned();
+        let Some(parent_id) = parent.as_str() else {
+            return fail("database_integrity", "Child invocation ancestry is malformed");
+        };
+        current = parent_id.to_owned();
     }
 }
 
@@ -124,13 +129,17 @@ fn require_conversation_publication_claim(
 ) -> OpResult<()> {
     let proof = match proof {
         Value::Null => None,
-        Value::Object(map)
-            if map.len() == 2
-                && matches!(map.get("worker_id"), Some(Value::String(worker)) if !worker.is_empty() && worker.chars().count() <= 256)
-                && matches!(map.get("fencing_token"), Some(Value::Number(number)) if number.as_i64().is_some_and(|token| token > 0)) =>
-        {
-            Some((map["worker_id"].as_str().unwrap().to_owned(), map["fencing_token"].as_i64().unwrap()))
-        }
+        Value::Object(map) if map.len() == 2 => match (map.get("worker_id"), map.get("fencing_token")) {
+            (Some(Value::String(worker)), Some(Value::Number(number)))
+                if !worker.is_empty() && worker.chars().count() <= 256 =>
+            {
+                let Some(token) = number.as_i64().filter(|token| *token > 0) else {
+                    return fail("database_protocol_error", "Invalid worker publication claim");
+                };
+                Some((worker.clone(), token))
+            }
+            _ => return fail("database_protocol_error", "Invalid worker publication claim"),
+        },
         _ => return fail("database_protocol_error", "Invalid worker publication claim"),
     };
     if task_id != format!("conversation-attempt:{attempt_id}") {

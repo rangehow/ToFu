@@ -1,12 +1,11 @@
 //! Storage engine certification records: read and verify them.
 //!
 //! A record certifies one engine source identity against one storage contract
-//! identity: its exact binary (and embedded library) bytes passed every
-//! required check of the engine gate. Records from the retired certification
-//! runner remain readable and are the only thing that can certify a deployment;
-//! restart preparation never writes one. Reading never changes a record or a
-//! deployment. Contract: docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine
-//! certification gate".
+//! identity: its exact binary bytes passed every required check of the engine
+//! gate. Records from the retired certification runner remain readable and are
+//! the only thing that can certify a deployment; restart preparation never
+//! writes one. Reading never changes a record or a deployment. Contract:
+//! docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine certification gate".
 
 use crate::child::{self, Spec};
 use crate::envpolicy::process_environment;
@@ -19,7 +18,6 @@ use std::path::{Path, PathBuf};
 pub const RECORD_FORMAT: &str = "tofu.engine-certification.v1";
 pub const RECORD_FILE: &str = "certification.json";
 pub const BINARY_NAME: &str = "tofu-db";
-pub const LIBRARY_NAME: &str = "libtofu_db.so";
 pub const REQUIRED_CHECKS: [&str; 8] = [
     "build",
     "certify",
@@ -38,7 +36,6 @@ pub struct CertificationRecord {
     pub source_sha256: String,
     pub binary: PathBuf,
     pub binary_sha256: String,
-    pub library_sha256: Option<String>,
     pub storage_contract_sha256: String,
     pub commit: String,
     pub certified_utc: String,
@@ -78,7 +75,7 @@ pub fn is_sha256(value: &str) -> bool {
 }
 
 pub fn certifications_root(root: &Path) -> PathBuf {
-    root.join("packages/tofu-db/target/engine-certifications")
+    root.join("target/engine-certifications")
 }
 
 pub fn record_directory(root: &Path, source: &str, contract: &str) -> Result<PathBuf, String> {
@@ -215,25 +212,9 @@ pub fn read_record(directory: &Path) -> Result<CertificationRecord, String> {
         ));
     }
     let binary = directory.join(BINARY_NAME);
-    let library = directory.join(LIBRARY_NAME);
-    let library_sha256 = document
-        .get("library_sha256")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     let read_failure = |error: std::io::Error| format!("its engine could not be read: {error}");
     if sha256_file(&binary).map_err(read_failure)? != text_of("binary_sha256") {
         return Err("its engine binary does not match the recorded SHA-256".into());
-    }
-    match &library_sha256 {
-        Some(expected) => {
-            if !library.is_file() || &sha256_file(&library).map_err(read_failure)? != expected {
-                return Err("its embedded library does not match the recorded SHA-256".into());
-            }
-        }
-        None if library.exists() => {
-            return Err("it holds an embedded library the record does not declare".into())
-        }
-        None => {}
     }
     match build_source_identity(&binary) {
         Ok(identity) if identity == source => {}
@@ -249,7 +230,6 @@ pub fn read_record(directory: &Path) -> Result<CertificationRecord, String> {
         source_sha256: source,
         binary,
         binary_sha256: text_of("binary_sha256"),
-        library_sha256,
         storage_contract_sha256: contract,
         commit: text_of_value(document.get("commit")),
         certified_utc: text_of_value(document.get("certified_utc")),
@@ -451,14 +431,8 @@ mod tests {
     }
 
     #[test]
-    fn altered_bytes_missing_checks_and_undeclared_libraries_do_not_certify() {
+    fn altered_bytes_and_missing_checks_do_not_certify() {
         let (root, directory) = fixture("defects", SOURCE);
-        fs::write(directory.join(LIBRARY_NAME), b"lib").unwrap();
-        assert!(read_record(&directory)
-            .err()
-            .unwrap()
-            .contains("embedded library the record does not declare"));
-        fs::remove_file(directory.join(LIBRARY_NAME)).unwrap();
         let mut record: Value =
             serde_json::from_str(&fs::read_to_string(directory.join(RECORD_FILE)).unwrap())
                 .unwrap();

@@ -491,7 +491,7 @@ async fn handle_database_backup(
 }
 
 fn handle_database_backend(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,

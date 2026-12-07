@@ -39,10 +39,11 @@ pub(super) fn settle(session: &Session<'_>, current: &Value, run: &Value, owner:
             let doc = crate::ops::turns::project_birth::assignment_document(session, &key, child)?
                 .ok_or_else(|| conflict("Responsibility child is missing"))?;
             let attempt = match doc.record()["execution"]["attemptId"].as_str() {
-                Some(id) => crate::ops::turns::read::attempt_get(
-                    session,
-                    json!({"user_id":owner,"attempt_id":id}).as_object().unwrap(),
-                )?,
+                Some(id) => {
+                    let query = json!({"user_id": owner, "attempt_id": id});
+                    let query_map = query.as_object().ok_or_else(|| integrity("Invalid attempt query"))?;
+                    crate::ops::turns::read::attempt_get(session, query_map)?
+                }
                 None => Value::Null,
             };
             if !settlement.confirms(doc.record(), &attempt) {
@@ -133,8 +134,13 @@ pub(super) fn reserve(
                 let head = json!({"format":STORAGE_FORMAT,"owner":owner,"projectPath":project,"state":state});
                 project_dispatch::record_put(session, HEADS, &key, head_version as i64, &head)?;
                 for change in changes {
-                    let logical_key =
-                        format!("{key}:{}:{}", change["collection"].as_str().unwrap(), change["id"].as_str().unwrap());
+                    let collection = change["collection"]
+                        .as_str()
+                        .ok_or_else(|| integrity("Responsibility change collection is missing"))?;
+                    let change_id = change["id"]
+                        .as_str()
+                        .ok_or_else(|| integrity("Responsibility change id is missing"))?;
+                    let logical_key = format!("{key}:{collection}:{change_id}");
                     project_dispatch::record_put(session, DOCUMENTS, &logical_key, 0, &change["value"])?;
                 }
                 record

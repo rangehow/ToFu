@@ -67,14 +67,5 @@ copy_bin target/release/tofu-project-cli
 copy_bin target/release/tofu-overleaf-mcp
 copy_bin target/release/tofu-node
 
-# The embedded engine library must sit beside the staged engine.
-if [[ -f target/release/libtofu_db.so ]]; then
-  cp target/release/libtofu_db.so "$STAGE/target/release/libtofu_db.so"
-  strip_debug "$STAGE/target/release/libtofu_db.so"
-elif [[ -f target/release/libtofu_db.dylib ]]; then
-  cp target/release/libtofu_db.dylib "$STAGE/target/release/libtofu_db.dylib"
-  strip_debug "$STAGE/target/release/libtofu_db.dylib"
-fi
-
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"
 echo "staged native bundle: $STAGE (Tofu $VERSION)"

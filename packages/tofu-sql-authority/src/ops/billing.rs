@@ -356,11 +356,12 @@ fn ledger_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         Value::Array(items) if items.len() <= LEDGER_KINDS.len() => items,
         _ => return protocol("Invalid billing ledger kinds"),
     };
+    let mut valid_kinds: Vec<&str> = Vec::with_capacity(kinds.len());
     for kind in kinds {
         match kind {
             // `unhashable in frozenset` is a TypeError in Python.
             Value::Array(_) | Value::Object(_) => return crate::error::internal("TypeError: unhashable type"),
-            Value::String(kind) if LEDGER_KINDS.contains(&kind.as_str()) => {}
+            Value::String(kind) if LEDGER_KINDS.contains(&kind.as_str()) => valid_kinds.push(kind.as_str()),
             _ => return protocol("Invalid billing ledger kinds"),
         }
     }
@@ -369,9 +370,9 @@ fn ledger_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 balance_after_micro, note FROM billing_ledger WHERE user_id = ?",
     );
     let mut parameters = vec![SqlValue::from(user_id)];
-    if !kinds.is_empty() {
-        sql += &format!(" AND kind IN ({})", vec!["?"; kinds.len()].join(","));
-        parameters.extend(kinds.iter().map(|kind| SqlValue::from(kind.as_str().expect("kind"))));
+    if !valid_kinds.is_empty() {
+        sql += &format!(" AND kind IN ({})", vec!["?"; valid_kinds.len()].join(","));
+        parameters.extend(valid_kinds.iter().map(|kind| SqlValue::from(*kind)));
     }
     if !get(payload, "since_ts").is_null() {
         sql += " AND ts >= ?";
@@ -433,12 +434,18 @@ pub(crate) fn apply_model_check_hold(
     let Some([reserve, admission]) = payer.wallet_entries(claim, terms, now_seconds() as u64) else {
         return fail("database_protocol_error", "Invalid timer wallet hold");
     };
-    let reserved = wallet_apply_inner(session, reserve.as_object().unwrap(), true)?;
+    let Some(reserve_map) = reserve.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer wallet reserve");
+    };
+    let Some(admission_map) = admission.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer wallet admission");
+    };
+    let reserved = wallet_apply_inner(session, reserve_map, true)?;
     if reserved["insufficient"] == true {
         return Ok(false);
     }
     if reserved["applied"] != true
-        || wallet_apply_inner(session, admission.as_object().unwrap(), true)?["applied"] != true
+        || wallet_apply_inner(session, admission_map, true)?["applied"] != true
     {
         return fail("database_conflict", "Unexpected timer wallet entry");
     }
@@ -468,7 +475,9 @@ fn wallet_apply_inner(session: &Session<'_>, payload: &Payload, timer_authorized
         }));
     }
     let wallet = current_wallet(session, &user_id)?;
-    let balance = wallet["balance_micro"].as_i64().expect("balance_micro");
+    let Some(balance) = wallet["balance_micro"].as_i64() else {
+        return fail("database_integrity", "Wallet balance is invalid");
+    };
     let updated = balance as i128 + amount as i128;
     if updated < 0 && !allow_negative {
         let needed = match amount.checked_neg() {
@@ -570,17 +579,23 @@ pub(crate) fn settle_model_check(
         "release_id":format!("{}:release", payer.request_id),
         "debit_id":format!("{}:debit", payer.request_id),
     });
+    let Some(invoice_map) = invoice.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer invoice");
+    };
+    let Some(settle_map) = settle.as_object() else {
+        return fail("database_internal", "Expected JSON object for timer settlement");
+    };
     let existing = ledger_find_row(session, &payer.wallet, "request_invoice", "reserve", &payer.request_id)?;
     let entry = match existing {
         Some(row) => ledger_document(&row)?,
-        None => wallet_apply_inner(session, invoice.as_object().unwrap(), true)?["entry"].clone(),
+        None => wallet_apply_inner(session, invoice_map, true)?["entry"].clone(),
     };
     let recorded = entry["note"].as_str()
         .and_then(|note| serde_json::from_str::<Value>(note).ok());
     if recorded.as_ref() != Some(proof) {
         return fail("database_conflict", "Timer invoice differs from its ledger evidence");
     }
-    wallet_settle_inner(session, settle.as_object().unwrap(), true)?;
+    wallet_settle_inner(session, settle_map, true)?;
     let release = ledger_find_row(session, &payer.wallet, "reserve_release", "reserve", &payer.request_id)?;
     let debit = ledger_find_row(session, &payer.wallet, "debit", "task", &payer.request_id)?;
     if release.and_then(|row| row.opt_int("amount_micro")) != Some(held)
@@ -615,7 +630,9 @@ fn wallet_settle_inner(session: &Session<'_>, payload: &Payload, timer_authorize
         return Ok(json!({"applied": false, "wallet": current_wallet(session, &user_id)?}));
     }
     let wallet = current_wallet(session, &user_id)?;
-    let balance = wallet["balance_micro"].as_i64().expect("balance_micro");
+    let Some(balance) = wallet["balance_micro"].as_i64() else {
+        return fail("database_integrity", "Wallet balance is invalid");
+    };
     let prior_release = ledger_find_row(session, &user_id, "reserve_release", "reserve", &ref_id)?;
     let after_release = if prior_release.is_none() {
         let after_release = sqlite_int(balance as i128 + reserved as i128)?;
@@ -702,7 +719,10 @@ fn redeem_code_document(row: &Row) -> OpResult<Map<String, Value>> {
         "redeemed_at": row.int("redeemed_at")?,
         "note": str_or_empty(row, "note")?,
     });
-    Ok(value.as_object().expect("object").clone())
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => fail("database_internal", "Expected redeem code JSON object"),
+    }
 }
 
 /// Python `str(value)` of a column.
@@ -768,7 +788,9 @@ fn redeem_code_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if truthy(&document["redeemed_by"]) {
         return Ok(json!({"status": "already_redeemed", "code": document}));
     }
-    let expires_at = document["expires_at"].as_i64().expect("expires_at");
+    let Some(expires_at) = document["expires_at"].as_i64() else {
+        return fail("database_integrity", "Redemption code expiry is invalid");
+    };
     if expires_at != 0 && expires_at < redeemed_at {
         return Ok(json!({"status": "expired", "code": document}));
     }
@@ -880,7 +902,8 @@ fn payment_find(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 /// `orjson.dumps(dict(raw), option=OPT_SORT_KEYS).decode()`.
 fn raw_text(raw: &Value) -> String {
-    String::from_utf8(pyjson::dumps_sorted(raw)).expect("orjson output is UTF-8")
+    String::from_utf8(pyjson::dumps_sorted(raw))
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 fn payment_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -1011,7 +1034,9 @@ fn payment_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return fail("database_conflict", "Only bound pending payments can settle");
     }
     let now = now_seconds();
-    let credit = payment["credit_micro"].as_i64().expect("credit_micro");
+    let Some(credit) = payment["credit_micro"].as_i64() else {
+        return fail("database_integrity", "Payment credit amount is invalid");
+    };
     if credit > 0 {
         let ref_id = if bound.is_empty() { payment_id.clone() } else { bound.clone() };
         let note = format!("{} payment settled", pyjson::python_str(&payment["provider"]));

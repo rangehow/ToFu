@@ -126,7 +126,5 @@ pub(crate) fn lookup(
     database.receipt_lookup(&mut tx, command_id, operation, request_digest)
 }
 
-pub(crate) mod migration;
-
 #[cfg(test)]
 mod tests;

@@ -949,7 +949,7 @@ pub(crate) async fn handle(
                 ));
             }
             let mut candidate = current_document.clone();
-            let mut account_mutation = false;
+            let account_mutation = true;
             let mut cleanup: Vec<String> = Vec::new();
             match action {
                 "rename" | "default" | "remove" => {
@@ -1065,7 +1065,6 @@ pub(crate) async fn handle(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    account_mutation = true;
                 }
                 "add" => {
                     let method_str = parsed
@@ -1164,7 +1163,6 @@ pub(crate) async fn handle(
                             object.insert("subscription_accounts".to_owned(), rows.clone());
                         }
                     }
-                    account_mutation = true;
                 }
                 _ => {
                     return Some(v4_bad_request(

@@ -30,6 +30,7 @@ build-native: ## Build all production Rust binaries into unified target/release/
 	$(CARGO) build --locked --release \
 		-p tofu-cli --bin tofu \
 		-p tofu-manager --bin tofu-manager \
+		-p tofu-db --bin tofu-db \
 		-p tofu-sql-authority --bin tofu-sql-authority \
 		-p tofu-core-rs --bin tofu-engine \
 		-p tofu-server --bin tofu-server \
@@ -37,7 +38,6 @@ build-native: ## Build all production Rust binaries into unified target/release/
 		-p tofu-project --bin tofu-project-cli \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
 		-p tofu-node --bin tofu-node
-	$(CARGO) build --locked --release -p tofu-db --features embedded-mimalloc
 
 desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
 	bash scripts/build_desktop_bundle.sh

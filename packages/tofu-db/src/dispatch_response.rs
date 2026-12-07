@@ -46,6 +46,7 @@ impl DispatchedResponse {
             IrResponse::from_snapshot_cache(self.response.payload.clone(), admission)
         })
     }
+    #[cfg(test)]
     pub(crate) fn canonical_payload(&self) -> Option<&[u8]> {
         self.canonical
             .as_ref()

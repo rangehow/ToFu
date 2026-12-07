@@ -8,7 +8,7 @@ use crate::engine::tools::ClientOnlyToolPort;
 use crate::engine::types::{ProviderOutcome, ToolRun};
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
 use tofu_contracts::swarm_native_dispatch::{
-    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED, WORKER_JOB_CONTRACT, WORKER_JOB_KIND,
+    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED, WORKER_JOB_CONTRACT,
 };
 
 pub(super) const TOOL: &str = "spawn_agents";

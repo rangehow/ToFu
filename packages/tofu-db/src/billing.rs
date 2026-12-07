@@ -1,7 +1,5 @@
 //! Bounded tenant-global billing wallet and immutable ledger authority.
 
-pub(crate) mod migration;
-
 use crate::generated_tofudb_ir::{
     BILLING_IDEMPOTENCY_NAMESPACE, BILLING_LEDGER_ID_CLAIM_NAMESPACE, BILLING_LEDGER_KINDS,
     BILLING_LEDGER_NAMESPACE, BILLING_NATIVE_ADMISSION_KIND, BILLING_PAYMENT_COUNT_NAMESPACE,

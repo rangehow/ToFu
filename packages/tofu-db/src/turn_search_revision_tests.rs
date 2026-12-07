@@ -23,55 +23,54 @@ enum Revision {
 }
 
 const WRITERS: &[(&str, &str, Revision)] = &[
-    ("turn.rs", "clone_conversation_turns", Revision::Creates),
+    ("turn/mutations.rs", "clone_conversation_turns", Revision::Creates),
     (
-        "turn.rs",
+        "turn/mutations.rs",
         "append_settled_with_config",
         Revision::Creates,
     ),
-    ("turn.rs", "stage_created_turn", Revision::Creates),
-    ("turn.rs", "replace_visible_root", Revision::Advances),
-    ("turn.rs", "stage_projection_update", Revision::Advances),
+    ("turn/mutations.rs", "stage_created_turn", Revision::Creates),
+    ("turn/mutations.rs", "replace_visible_root", Revision::Advances),
+    ("turn/mutations.rs", "stage_projection_update", Revision::Advances),
     // Reparents retained Turns (parentTurnId, updatedAt only) and creates the
     // summary Turn at revision 1.
     (
-        "turn.rs",
+        "turn/mutations.rs",
         "compact",
         Revision::Preserves("reparenting changes parentTurnId and updatedAt only"),
     ),
     (
-        "turn.rs",
+        "turn/attempts.rs",
         "update_attempt_turn_lifecycle",
         Revision::Advances,
     ),
     (
-        "turn.rs",
+        "turn/attempts.rs",
         "stage_attempt_turn_transition",
         Revision::Advances,
     ),
     (
-        "turn.rs",
+        "turn/events_and_recovery.rs",
         "event_record_with_projection",
         Revision::Advances,
     ),
-    ("turn.rs", "recover", Revision::Advances),
-    (
-        "turn/migration.rs",
-        "write_restore",
-        Revision::Preserves("an import restores the source revision exactly once"),
-    ),
+    ("turn/events_and_recovery.rs", "recover", Revision::Advances),
 ];
 
 // Every module that may write a Turn document. `turn/execution_frame.rs`
 // holds only the test-only frame writer (`record`, under `#[cfg(test)]`),
 // which this scan skips like every other test function.
 const SOURCES: &[(&str, &str)] = &[
-    ("turn.rs", include_str!("turn.rs")),
+    ("turn/mutations.rs", include_str!("turn/mutations.rs")),
+    ("turn/attempts.rs", include_str!("turn/attempts.rs")),
+    (
+        "turn/events_and_recovery.rs",
+        include_str!("turn/events_and_recovery.rs"),
+    ),
     (
         "turn/execution_frame.rs",
         include_str!("turn/execution_frame.rs"),
     ),
-    ("turn/migration.rs", include_str!("turn/migration.rs")),
 ];
 
 /// Every top-level production function of `source` that calls the

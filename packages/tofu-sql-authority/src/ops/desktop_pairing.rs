@@ -10,6 +10,13 @@ use crate::ops::identity::{credential_create, credential_revoke};
 use crate::payload::Payload;
 use crate::session::Session;
 
+fn json_object(value: Value) -> OpResult<Payload> {
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => fail("database_internal", "Expected JSON object payload"),
+    }
+}
+
 pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if session.sqlite_connection().is_none() {
         return fail("database_unsupported", "Desktop pairing redemption requires SQLite");
@@ -27,17 +34,14 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         return fail("database_protocol_error", "Invalid desktop pairing redemption");
     }
     let get = |namespace: &str, key: &str| {
-        record_get_owned(session, json!({"namespace": namespace, "key": key}).as_object().unwrap())
+        let req = json_object(json!({"namespace": namespace, "key": key}))?;
+        record_get_owned(session, &req)
     };
     let put = |namespace: &str, key: &str, value: &Value, version| {
-        record_put_owned(
-            session,
-            json!({
-                "namespace": namespace, "key": key, "value": value, "expected_version": version
-            })
-            .as_object()
-            .unwrap(),
-        )
+        let req = json_object(json!({
+            "namespace": namespace, "key": key, "value": value, "expected_version": version
+        }))?;
+        record_put_owned(session, &req)
     };
     let index = get(INDEX, &input.index_key())?;
     let Some(key) = input.indexed_pairing(owner, &index) else {
@@ -66,17 +70,13 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         return fail("database_conflict", "Pairing code or link is unavailable");
     };
     put(RECORDS, key, &consumed.value, consumed.version)?;
-    credential_create(
-        session,
-        json!({
-            "credential_id": input.credential_id, "owner_user_id": owner, "tenant_id": consumed.tenant,
-            "account_user_id": consumed.account, "name": input.credential_name(), "prefix": input.prefix,
-            "secret_hash": input.secret_hash, "scopes": ["agents:bridge"], "rate_limit_rpm": 0,
-            "rate_limit_tpd": 0, "metadata": input.metadata(), "created_at": now,
-        })
-        .as_object()
-        .unwrap(),
-    )?;
+    let create_req = json_object(json!({
+        "credential_id": input.credential_id, "owner_user_id": owner, "tenant_id": consumed.tenant,
+        "account_user_id": consumed.account, "name": input.credential_name(), "prefix": input.prefix,
+        "secret_hash": input.secret_hash, "scopes": ["agents:bridge"], "rate_limit_rpm": 0,
+        "rate_limit_tpd": 0, "metadata": input.metadata(), "created_at": now,
+    }))?;
+    credential_create(session, &create_req)?;
     put(NODES, &node_key, &pending.value, pending.version)?;
     put(
         NODE_CREDENTIALS,
@@ -87,14 +87,10 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         0,
     )?;
     if let Some(credential) = pending.superseded {
-        credential_revoke(
-            session,
-            json!({
-                "credential_id": credential, "owner_user_id": owner, "tenant_id": consumed.tenant, "revoked_at": now
-            })
-            .as_object()
-            .unwrap(),
-        )?;
+        let revoke_req = json_object(json!({
+            "credential_id": credential, "owner_user_id": owner, "tenant_id": consumed.tenant, "revoked_at": now
+        }))?;
+        credential_revoke(session, &revoke_req)?;
         let key = format!("{owner}:{credential}");
         let binding = get(NODE_CREDENTIALS, &key)?;
         if !binding.is_null() {
@@ -103,10 +99,8 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
             else {
                 return fail("database_conflict", "Pairing code or link is unavailable");
             };
-            let deleted = crate::ops::core::records::record_delete_owned(
-                session,
-                json!({"namespace":NODE_CREDENTIALS,"key":key,"expected_version":version}).as_object().unwrap(),
-            )?;
+            let delete_req = json_object(json!({"namespace":NODE_CREDENTIALS,"key":key,"expected_version":version}))?;
+            let deleted = crate::ops::core::records::record_delete_owned(session, &delete_req)?;
             if deleted["deleted"] != true {
                 return fail("database_conflict", "Pairing code or link is unavailable");
             }
@@ -190,9 +184,12 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
         } else {
             return fail("database_forbidden", "Desktop node edit escaped the configured owner");
         };
-    let id = witness["id"].as_str().expect("validated node witness");
+    let Some(id) = witness["id"].as_str() else {
+        return fail("database_integrity", "Desktop node witness id is missing");
+    };
     let key = format!("{owner}:{id}");
-    let row = record_get_owned(session, json!({"namespace":NODES,"key":key}).as_object().unwrap())?;
+    let lookup_req = json_object(json!({"namespace":NODES,"key":key}))?;
+    let row = record_get_owned(session, &lookup_req)?;
     if !allowed(&row, witness) {
         return fail("database_conflict", "Desktop node incarnation changed");
     }
@@ -237,7 +234,10 @@ fn authorize_defaults(session: &Session<'_>, owner: u64, payload: &Payload) -> O
     if !changed {
         return Err(conflict());
     }
-    expected.as_object_mut().unwrap().remove("last_ceiling_write");
+    let Some(expected_map) = expected.as_object_mut() else {
+        return fail("database_integrity", "Invalid desktop defaults policy");
+    };
+    expected_map.remove("last_ceiling_write");
     if expected != *proposed {
         return Err(conflict());
     }
@@ -264,8 +264,8 @@ fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: 
 fn current_policy(session: &Session<'_>, owner: u64) -> OpResult<(u64, Value)> {
     use tofu_contracts::desktop_pairing::{DEVICE_KINDS, DEVICE_POLICY};
 
-    let lookup = json!({"namespace":DEVICE_POLICY, "key":owner.to_string()});
-    let row = record_get_owned(session, lookup.as_object().unwrap())?;
+    let lookup = json_object(json!({"namespace":DEVICE_POLICY, "key":owner.to_string()}))?;
+    let row = record_get_owned(session, &lookup)?;
     let version = row["version"].as_u64().unwrap_or(0);
     let policy = if row.is_null() {
         let defaults: serde_json::Map<String, Value> = DEVICE_KINDS.into_iter()
@@ -307,27 +307,20 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         ))
     };
     let get = |namespace: &str, key: &str| {
-        record_get_owned(session, json!({"namespace":namespace,"key":key}).as_object().unwrap())
+        let req = json_object(json!({"namespace":namespace,"key":key}))?;
+        record_get_owned(session, &req)
     };
     let put = |namespace: &str, key: &str, value: &Value, version: u64| {
-        record_put_owned(
-            session,
-            json!({
-                "namespace":namespace, "key":key, "value":value, "expected_version":version
-            })
-            .as_object()
-            .unwrap(),
-        )
+        let req = json_object(json!({
+            "namespace":namespace, "key":key, "value":value, "expected_version":version
+        }))?;
+        record_put_owned(session, &req)
     };
     let credential = |id: &str| {
-        credential_get(
-            session,
-            json!({
-                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id
-            })
-            .as_object()
-            .unwrap(),
-        )
+        let req = json_object(json!({
+            "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id
+        }))?;
+        credential_get(session, &req)
     };
     let now = crate::ops::core::records::now_ms() as f64 / 1000.0;
     let node_key = format!("{owner}:{}", input.node_id);
@@ -346,29 +339,21 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     {
         return Err(conflict());
     }
-    let revoked = credential_revoke(
-        session,
-        json!({
-            "owner_user_id":owner, "tenant_id":input.tenant,
-            "credential_id":input.old_credential,"revoked_at":now,
-        })
-        .as_object()
-        .unwrap(),
-    )?;
+    let revoke_req = json_object(json!({
+        "owner_user_id":owner, "tenant_id":input.tenant,
+        "credential_id":input.old_credential,"revoked_at":now,
+    }))?;
+    let revoked = credential_revoke(session, &revoke_req)?;
     if revoked["revoked"] != true {
         return Err(conflict());
     }
     put(NODES, &node_key, &node, input.node_version)?;
     put(DEVICE_POLICY, &policy_key, &policy, policy_version)?;
     if !old_binding.is_null() {
-        let deleted = record_delete_owned(
-            session,
-            json!({
-                "namespace":NODE_CREDENTIALS, "key":old_key, "expected_version":old_binding["version"],
-            })
-            .as_object()
-            .unwrap(),
-        )?;
+        let delete_req = json_object(json!({
+            "namespace":NODE_CREDENTIALS, "key":old_key, "expected_version":old_binding["version"],
+        }))?;
+        let deleted = record_delete_owned(session, &delete_req)?;
         if deleted["deleted"] != true {
             return Err(conflict());
         }
@@ -397,21 +382,36 @@ pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     input.apply(
         owner,
         |operation| match operation {
-            Credential(id) => credential_get_for_boundary(session, json!({
-                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
-            }).as_object().unwrap(), true),
-            Revoke(id) => credential_revoke(session, json!({
-                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
-            }).as_object().unwrap()),
-            Record(namespace, key) => record_get_owned(session, json!({
-                "namespace":namespace, "key":key,
-            }).as_object().unwrap()),
-            Put(namespace, key, value, version) => record_put_owned(session, json!({
-                "namespace":namespace, "key":key, "value":value, "expected_version":version,
-            }).as_object().unwrap()),
-            Delete(namespace, key, version) => record_delete_owned(session, json!({
-                "namespace":namespace, "key":key, "expected_version":version,
-            }).as_object().unwrap()),
+            Credential(id) => {
+                let req = json_object(json!({
+                    "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
+                }))?;
+                credential_get_for_boundary(session, &req, true)
+            }
+            Revoke(id) => {
+                let req = json_object(json!({
+                    "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
+                }))?;
+                credential_revoke(session, &req)
+            }
+            Record(namespace, key) => {
+                let req = json_object(json!({
+                    "namespace":namespace, "key":key,
+                }))?;
+                record_get_owned(session, &req)
+            }
+            Put(namespace, key, value, version) => {
+                let req = json_object(json!({
+                    "namespace":namespace, "key":key, "value":value, "expected_version":version,
+                }))?;
+                record_put_owned(session, &req)
+            }
+            Delete(namespace, key, version) => {
+                let req = json_object(json!({
+                    "namespace":namespace, "key":key, "expected_version":version,
+                }))?;
+                record_delete_owned(session, &req)
+            }
         },
         || crate::error::Failure::Storage(crate::error::StorageError::new(
             "database_conflict", "Desktop credential binding changed",

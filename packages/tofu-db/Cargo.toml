@@ -27,10 +27,7 @@ external-inputs = [
 ]
 
 [lib]
-# cdylib: the embedded in-process transport (src/embed_ffi.rs) loads the
-# same crate as a shared library for cffi callers; rlib stays the default
-# for the binary and test targets.
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["native-runtime-checkpoints"]
@@ -71,10 +68,6 @@ zeroize = "1"
 zstd = { version = "0.13", default-features = false }
 libc = "0.2"
 mimalloc = "0.1.52"
-# TofuSQL read-only SQL front: bundled SQLite (no system dependency) provides
-# the statement evaluator over virtual tables backed by the entity B+Tree.
-# Read-only is enforced by the authorizer in tofusql.rs, never by convention.
-rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks", "vtab"] }
 
 [build-dependencies]
 sha2 = "0.10"

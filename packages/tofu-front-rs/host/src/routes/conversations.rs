@@ -51,7 +51,7 @@ use crate::routes::{
     optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_envelope_json, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
-    v4_internal_error, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -77,7 +77,6 @@ mod sync_projection;
 mod chat_control;
 
 use chat_control::{handle_autopilot_arm, handle_autopilot_disarm, handle_autopilot_kick, handle_chat_abort, handle_chat_background_command, handle_chat_flow_trace, handle_chat_human_response, handle_chat_interrupt_command, handle_chat_stdin_response, handle_compact_conversation, handle_usage_recovery_get_v3, handle_usage_recovery_post_v3};
-pub(crate) use export_markdown::render_export_markdown;
 use export_markdown::{handle_export_conversation};
 pub(crate) use helpers::{decode_standard_base64};
 pub(super) use helpers::{native_turn_command_error, prepare_public_point_turn, raw_v3_ok};

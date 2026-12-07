@@ -1004,7 +1004,7 @@ async fn handle_project_write(
 }
 
 fn handle_write_approval(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,

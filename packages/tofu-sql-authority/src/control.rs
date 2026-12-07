@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use tofu_contracts::swarm_result_watch;
 
 use crate::error::StorageError;
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned};
 
 pub const WORKER_FORMAT: &str = "tofu.worker-control/v1";
 pub const WORKER_WATCH_OPERATION: &str = "worker_control.watch";
@@ -94,7 +95,7 @@ impl CommitWatch {
         if changed.is_empty() {
             return;
         }
-        let mut state = self.state.lock().expect("commit watch");
+        let mut state = lock_unpoisoned(&self.state);
         if state.closed {
             return;
         }
@@ -118,7 +119,7 @@ impl CommitWatch {
     }
 
     pub fn close(&self) {
-        self.state.lock().expect("commit watch").closed = true;
+        lock_unpoisoned(&self.state).closed = true;
         self.condition.notify_all();
     }
 
@@ -146,7 +147,7 @@ impl CommitWatch {
             return Err(invalid_request());
         }
         let cursor = &payload["cursor"];
-        let mut state = self.state.lock().expect("commit watch");
+        let mut state = lock_unpoisoned(&self.state);
         if !cursor.is_null() && !self.valid_cursor(&state, cursor) {
             return Err(StorageError::protocol("Invalid commit watch cursor"));
         }
@@ -171,7 +172,7 @@ impl CommitWatch {
                 if now >= deadline {
                     break;
                 }
-                state = self.condition.wait_timeout(state, deadline - now).expect("commit watch").0;
+                state = wait_timeout_unpoisoned(&self.condition, state, deadline - now).0;
             }
             let hints = state.waiters.remove(&waiter).expect("admitted commit watch").observed;
             if cursor["epoch"].as_str() == Some(state.epoch.as_str()) {
@@ -260,7 +261,7 @@ impl Default for WorkerLeaseClock {
 impl WorkerLeaseClock {
     /// `(lease_now_ms, utc_now_ms)`.
     pub fn snapshot(&self) -> (i64, i64) {
-        let mut offset = self.offset_ms.lock().expect("lease clock");
+        let mut offset = lock_unpoisoned(&self.offset_ms);
         let wall = wall_ms();
         let elapsed = self.origin.elapsed().as_millis() as i64;
         *offset = (*offset).max(wall - elapsed);

@@ -4588,7 +4588,6 @@
                     Some(&format!("daily-demand-{date}"))),1000).unwrap();
             }
         }
-        let snapshot = json!({"date":"2026-10-12","cost":2.0,"conversations":{"large":large},"computed_at":1001});
         execute(&mut database,&request("daily_cost.upsert",11,
             json!({"user_id":11,"date":"2026-10-12","cost":2.0,"conversations":{"large":large},"computed_at":1001}),
             Some("daily-demand-large")),1001).unwrap();
@@ -4611,13 +4610,6 @@
         assert_eq!(found,json!({"dates":["2026-10-12","2600-10-12","2970-10-12","2026-10-13"]}));
         assert_eq!(execute(&mut database,&request("daily_cost.month",12,
             json!({"user_id":12,"year":2026,"month":10}),None),1004).unwrap(),json!([]));
-        assert_eq!(crate::daily_cost_migration::execute(&mut database,7,11,"migration.daily.cost.restore",snapshot).unwrap()["inserted"],false);
-        let restored = json!({"date":"2026-11-12","cost":2.0,"conversations":{"large":large},"computed_at":1001});
-        assert_eq!(crate::daily_cost_migration::execute(&mut database,7,11,"migration.daily.cost.restore",restored.clone()).unwrap()["inserted"],true);
-        assert_eq!(crate::daily_cost_migration::execute(&mut database,7,11,"migration.daily.cost.restore",restored).unwrap()["inserted"],false);
-        drop(database);
-        let mut database = AuthorityDatabase::open(directory.path()).unwrap();
-        assert_eq!(execute(&mut database,&request("daily_cost.month",11,json!({"user_id":11,"year":2026,"month":11}),None),1005).unwrap()[0]["conversations"]["large"].as_str().unwrap(),large);
     }
 
     #[test]
@@ -4861,21 +4853,13 @@
         for field in ["pre_metric","outcome_metric","revert_reason","p_title","p_action_args"] {
             assert_eq!(rows[0][field].as_str().unwrap(),large);
         }
-        let mut proposal = execute(&mut database,&request("optimizer.proposal.get",11,
+        let proposal = execute(&mut database,&request("optimizer.proposal.get",11,
             json!({"user_id":11,"proposal_id":"proposal-a"}),None),1005).unwrap();
         for field in ["title","rationale","action_args","evidence","status_reason"] {
             assert_eq!(proposal[field].as_str().unwrap(),large);
         }
-        proposal.as_object_mut().unwrap().remove("user_id");
-        proposal["id"] = json!("proposal-restored-large");
-        let restore = json!({"table":"proposals","document":proposal,"updated_at_ms":1006});
-        assert_eq!(crate::optimizer_migration::execute(&mut database,7,11,"migration.optimizer.restore",restore.clone()).unwrap()["inserted"],true);
-        assert_eq!(crate::optimizer_migration::execute(&mut database,7,11,"migration.optimizer.restore",restore).unwrap()["inserted"],false);
-        let restored = execute(&mut database,&request("optimizer.proposal.get",11,
-            json!({"user_id":11,"proposal_id":"proposal-restored-large"}),None),1007).unwrap();
-        assert_eq!(restored["evidence"].as_str().unwrap(),large);
         assert_eq!(execute(&mut database,&request("optimizer.proposal.get",12,
-            json!({"user_id":12,"proposal_id":"proposal-restored-large"}),None),1008).unwrap(),Value::Null);
+            json!({"user_id":12,"proposal_id":"proposal-a"}),None),1008).unwrap(),Value::Null);
     }
 
     #[test]
@@ -6011,21 +5995,10 @@
         let read = execute(&mut database,&request("project_brain.get",11,
             json!({"owner_user_id":11,"project_key":"/fault-project"}),None),1003).unwrap();
         assert_eq!(read["workItems"][0]["changedPaths"],json!(paths));
-        let mut restored_projection = rebuilt["projection"].clone();
-        restored_projection["projectKey"] = json!("/restored-large");
-        let snapshot = json!({"project_key":"/restored-large","head_sequence":1,"checkpoint_sequence":0,
-            "projection_json":serde_json::to_string(&restored_projection).unwrap(),"updated_at_ms":1004});
-        assert_eq!(crate::project_brain_migration::execute(&mut database,7,11,"migration.project.brain.project.restore",snapshot.clone()).unwrap()["inserted"],true);
-        assert_eq!(crate::project_brain_migration::execute(&mut database,7,11,"migration.project.brain.project.restore",snapshot).unwrap()["inserted"],false);
-        drop(database);
-        let mut database = AuthorityDatabase::open(directory.path()).unwrap();
-        let restored = execute(&mut database,&request("project_brain.get",11,
-            json!({"owner_user_id":11,"project_key":"/restored-large"}),None),1005).unwrap();
-        assert_eq!(restored["workItems"][0]["changedPaths"],json!(paths));
         let foreign = execute(&mut database,&request("project_brain.get",12,
-            json!({"owner_user_id":12,"project_key":"/restored-large"}),None),1006).unwrap();
+            json!({"owner_user_id":12,"project_key":"/fault-project"}),None),1006).unwrap();
         assert!(foreign["workItems"].as_array().unwrap().is_empty());
-        eprintln!("project_payload_demand: {} path bytes, complete replay/reopen/restore",paths.iter().map(String::len).sum::<usize>());
+        eprintln!("project_payload_demand: {} path bytes, complete replay/reopen",paths.iter().map(String::len).sum::<usize>());
     }
 
     #[test]

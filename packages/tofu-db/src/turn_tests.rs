@@ -152,6 +152,14 @@
         }
     }
 
+    #[derive(Serialize)]
+    struct AppendSettledResponse<'a> {
+        attempt: &'a Option<Value>,
+        #[serde(rename = "conversationRevision")]
+        conversation_revision: u64,
+        turn: &'a RawValue,
+    }
+
     #[test]
     fn settled_response_splice_matches_the_derive_encoding_byte_for_byte() {
         let hostile = format!("\"\\\n\u{1f}é{}{}", "y".repeat(90_000), "w".repeat(300));

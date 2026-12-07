@@ -649,7 +649,7 @@ debug/prompt_output.txt
 debug/ask.txt
 
 # ── Logs ──
-logs/
+/logs/
 # Stray root-level run logs (e.g. server_15000.log written by restart_<port>.sh
 # into CWD instead of logs/). Runtime-only, never source.
 *.log

@@ -138,35 +138,6 @@ fn large_event_is_stored_once_and_replay_export_preserve_the_former_envelope() {
     )
     .unwrap();
     assert_eq!(response["events"][0]["payload"]["event"], canonical);
-    let exported = sync_event_migration::execute(
-        &mut database,
-        7,
-        11,
-        "migration.conversation.sync.event.get",
-        json!({
-            "tenant_id":7,"owner_user_id":11,"conversation_id":"ref-conversation",
-            "sync_sequence":cursor}),
-    )
-    .unwrap();
-    let expected_hex: String = expected(&canonical, cursor)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(exported["event_json_hex"], expected_hex);
-    let scan = sync_event_migration::execute(
-        &mut database,
-        7,
-        11,
-        "migration.conversation.sync.event.scan",
-        json!({
-            "tenant_id":7,"owner_user_id":11,"cursor":null}),
-    )
-    .unwrap();
-    assert!(scan["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| row["conversation_id"] == "ref-conversation" && row["sync_sequence"] == cursor));
     drop(tx);
     drop(database);
     let database = AuthorityDatabase::open(directory.path()).unwrap();

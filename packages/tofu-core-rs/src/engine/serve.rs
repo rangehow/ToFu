@@ -1905,7 +1905,7 @@ fn load_initial_messages(
         let mut images = Vec::new();
         let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
-            use tofu_tasks_handlers::conv_message_builder::{
+            use tofu_tasks::message_builder::{
                 format_conversation_references, format_reply_quotes,
             };
             if !content.is_empty() {

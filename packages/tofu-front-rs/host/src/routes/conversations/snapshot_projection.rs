@@ -9,8 +9,9 @@ use tofu_core_lib::turn_projection::{
     projection_with_reference_tool_segments, stable_segments_finalize, stable_segments_prepare,
     turn_without_provider_replay, turns_with_lazy_legacy_images, turns_with_shared_tool_documents,
 };
-use tofu_tasks_handlers::segments::{merge_injected_note_segments, SEG_SYSTEM_NOTE};
-use tofu_tasks_handlers::wave4_pipeline::assemble_archived_rounds_and_tail;
+use tofu_tasks::segments::{
+    assemble_archived_rounds_and_tail, merge_injected_note_segments, SEG_SYSTEM_NOTE,
+};
 
 // TurnSystemNoteSegment.reason in contracts/conversation_sync_v3.yaml.
 const TURN_SYSTEM_NOTE_REASON_MAX_CHARS: usize = 160;

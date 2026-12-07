@@ -18,7 +18,7 @@ regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tofu-contracts = { path = "../tofu-contracts" }
-tofu-tasks-core = { path = "../tofu-tasks-core" }
+tofu-tasks = { path = "../tofu-tasks" }
 
 [lints.rust]
 unsafe_code = "forbid"

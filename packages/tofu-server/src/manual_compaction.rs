@@ -37,7 +37,7 @@ use tofu_execution_host::direct_billing::{
 };
 use tofu_front_host::routes::execution::{CompactionBilling, TaskExecutionFailure};
 use tofu_storage_client::{StorageError, StorageV2Client};
-use tofu_tasks_core::runtime_and_workspace::build_turn_compaction_payload;
+use tofu_tasks::compaction_payload::build_turn_compaction_payload;
 
 const MANUAL_COMPACT_MIN_TOKENS: usize = 4_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4_096;

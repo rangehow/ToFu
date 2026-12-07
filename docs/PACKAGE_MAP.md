@@ -57,16 +57,15 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-server` | [`packages/tofu-server`](../packages/tofu-server) | Rust-only server composition: one process that mounts the native HTTP front, storage-backed routes, SSE/push wake owners, and explicit execution/lifecycle ports without a Python backend | `tofu-server` | root | [AGENTS.md](../packages/tofu-server/AGENTS.md) | `cargo test --locked --offline -p tofu-server` |
 | `tofu-sql-authority` | [`packages/tofu-sql-authority`](../packages/tofu-sql-authority) | Native SQL storage authority (storage.v1) for SQLite and PostgreSQL deployments. | `tofu-sql-authority` | root | [AGENTS.md](../packages/tofu-sql-authority/AGENTS.md) | `cargo test --locked --offline -p tofu-sql-authority` |
 | `tofu-storage-client` | [`packages/tofu-storage-client`](../packages/tofu-storage-client) | Application-side storage.v2 client and request policy. | — | root | [AGENTS.md](../packages/tofu-storage-client/AGENTS.md) | `cargo test --locked --offline -p tofu-storage-client` |
-| `tofu-tasks-core` | [`packages/tofu-tasks-core`](../packages/tofu-tasks-core) | First-party task domains: system prompt, turn trace, request inspector, snapshot delta, wire fingerprint, model config/replay, policies/modes, delivery/events, execution/rounds, runtime/workspace and lifecycle. | — | root | [AGENTS.md](../packages/tofu-tasks-core/AGENTS.md) | `cargo test --locked --offline -p tofu-tasks-core` |
-| `tofu-tasks-handlers` | [`packages/tofu-tasks-handlers`](../packages/tofu-tasks-handlers) | First-party task handlers: segments, conversation message builder, tool display, stream handler, LLM fallback, commit round, executor and manager domains. | — | root | [AGENTS.md](../packages/tofu-tasks-handlers/AGENTS.md) | `cargo test --locked --offline -p tofu-tasks-handlers` |
+| `tofu-tasks` | [`packages/tofu-tasks`](../packages/tofu-tasks) | Pure task-domain helpers: background command formatting, turn compaction payloads, external runtime handoff, message projection, interaction-mode identity, segment assembly, snapshot replay and wire inspection. | — | root | [AGENTS.md](../packages/tofu-tasks/AGENTS.md) | `cargo test --locked --offline -p tofu-tasks` |
 | `tofu-tools` | [`packages/tofu-tools`](../packages/tofu-tools) | First-party tool engine: schema normalization, MFJS projection, contract validation, local Tool Search gateway, result envelopes, surfaces and metadata. | — | root | [AGENTS.md](../packages/tofu-tools/AGENTS.md) | `cargo test --locked --offline -p tofu-tools` |
 | `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | `tofu-turn-lifecycle-cli` | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
 | `tofu-workspace` | [`packages/tofu-workspace`](../packages/tofu-workspace) | Native workspace and immutable revision service, plus the `tofu-git` exchange and `tofu-land` Green Spine landing authority. | `tofu-git`, `tofu-land` | root | [AGENTS.md](../packages/tofu-workspace/AGENTS.md) | `cargo test --locked --offline -p tofu-workspace` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-50 crates. `Role` is the manifest description; `Owner guide` prefers
+49 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-50 crates name an owner guide; 0 do not yet.
+49 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -118,8 +117,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-server` | `dispatch_effects`, `composition`, `config`, `engine`, `execution`, `instance_lock`, `lifecycle`, `logging`, … |
 | `tofu-sql-authority` | `attempt_event_metrics`, `backend`, `backup`, `codec`, `control`, `error`, `fastpath`, `faults`, … |
 | `tofu-storage-client` | `contract`, `policy`, `redaction`, `semantics`, `swarm_archive`, `trading_archive`, `trading_replay_job` |
-| `tofu-tasks-core` | `deep_costs_lifecycle`, `deep_delivery_events`, `deep_execution_rounds`, `deep_policy_modes`, `deep_runtime_workspace`, `deep_trace_replay_inspector`, `delivery_and_events`, `error`, … |
-| `tofu-tasks-handlers` | `commit_round`, `conv_message_builder`, `error`, `executor`, `handlers`, `llm_fallback`, `manager`, `manager_events`, … |
+| `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `wire_inspector` |
 | `tofu-tools` | `background_guidance`, `code_api`, `contracts`, `deep_tools_part2`, `discovery`, `effect_interruption`, `error`, `gateway_schema`, … |
 | `tofu-turn-lifecycle` | `batch`, `commitments`, `continuation`, `conversations_ext`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, … |
 | `tofu-workspace` | `green_spine`, `landing_preview` |

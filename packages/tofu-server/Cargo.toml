@@ -41,7 +41,7 @@ sha2 = "0.10"
 tofu-browser = { path = "../tofu-browser" }
 tofu-media-studio = { path = "../tofu-media-studio" }
 tofu-compaction = { path = "../tofu-compaction" }
-tofu-tasks-core = { path = "../tofu-tasks-core" }
+tofu-tasks = { path = "../tofu-tasks" }
 tofu-project = { path = "../tofu-project" }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"

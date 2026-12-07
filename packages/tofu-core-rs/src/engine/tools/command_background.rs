@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageBackend, StorageV2Client};
-use tofu_tasks_handlers::handlers::gateway_project::build_background_completion_envelope;
+use tofu_tasks::background::build_background_completion_envelope;
 
 use super::command::{CommandOutcome, CommandSpec};
 #[cfg(target_os = "linux")]
@@ -119,7 +119,7 @@ fn poll_owned(
     port: &ProductionToolPort, delivery: &Delivery, name: &str, args: &Value, cancel: &CancelToken,
 ) -> ToolRun {
     use crate::engine::resident::BackgroundCommandScope;
-    use tofu_tasks_handlers::handlers::{gateway_project, presenters};
+    use tofu_tasks::background;
 
     let storage = &delivery.storage;
     let conversation = &delivery.conversation;
@@ -132,7 +132,7 @@ fn poll_owned(
         };
         vec![id.to_owned()]
     } else {
-        presenters::normalize_poll_ids(args)
+        background::normalize_poll_ids(args)
     };
     let read_swarm = || {
         super::swarm_current::read_current_swarm(&super::storage_tools::StorageToolContext {
@@ -148,7 +148,7 @@ fn poll_owned(
         let swarm_agents = read_swarm().map(|swarm| {
             swarm.as_ref().map_or_else(Vec::new, super::swarm_current::CurrentSwarm::agents)
         });
-        let mut output = presenters::format_poll_dashboard(
+        let mut output = background::format_poll_dashboard(
             &active.into_values().collect::<Vec<_>>(),
             swarm_agents.as_deref().unwrap_or(&[]),
             &[],
@@ -161,7 +161,7 @@ fn poll_owned(
         return ToolRun::Finished { output, is_error: false };
     }
 
-    let wait_s = presenters::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
+    let wait_s = background::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(wait_s);
     let wait_all = args["mode"] == "all";
     let requested_run = args["swarm_run_id"].as_str().map(str::trim).filter(|run| !run.is_empty());
@@ -193,7 +193,7 @@ fn poll_owned(
             let key = format!("background:{id}");
             let durable = completed.get(&key).and_then(|row| {
                 let content = row["payload"]["text"].as_str()?;
-                let result = gateway_project::background_completion_body(id, content).unwrap_or(content);
+                let result = background::background_completion_body(id, content).unwrap_or(content);
                 Some(json!({"command_id": id, "status":"completed", "elapsed_s":Value::Null, "result":result}))
             });
             durable.or_else(|| active.get(id).cloned()).map(PolledHandle::Command)
@@ -288,10 +288,10 @@ fn poll_owned(
                 format!("{id}: the command exited and its result is being saved.")
             }
             Some(PolledHandle::Command(info)) if legacy => {
-                gateway_project::format_check_background_result(id, info, &[], 0.0, 0.0, "")["tool_content"]
+                background::format_check_background_result(id, info, &[], 0.0, 0.0, "")["tool_content"]
                     .as_str().unwrap_or_default().to_owned()
             }
-            Some(PolledHandle::Command(info)) => presenters::format_poll_command_section(info, false, None, None),
+            Some(PolledHandle::Command(info)) => background::format_poll_command_section(info, false, None, None),
             None => {
                 unavailable.push(id.as_str());
                 continue;
@@ -400,7 +400,7 @@ fn kill_owned(
             BackgroundStopTarget::Handoff(handoff) => handoff.request(),
         };
         accepted |= signalled;
-        let outcome = tofu_tasks_handlers::handlers::gateway_project::format_kill_handle_outcome(
+        let outcome = tofu_tasks::background::format_kill_handle_outcome(
             id, "command", "running", signalled, false,
         );
         results.push(outcome["line"].as_str().unwrap_or_default().to_owned());

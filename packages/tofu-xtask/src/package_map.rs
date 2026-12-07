@@ -27,8 +27,6 @@ const MIXED_TAIL: &[&str] = &[
     "tofu-business-domains",
     "tofu-core-lib",
     "tofu-core-utils",
-    "tofu-tasks-core",
-    "tofu-tasks-handlers",
 ];
 
 #[derive(Default)]

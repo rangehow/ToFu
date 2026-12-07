@@ -3774,7 +3774,7 @@ async fn handle_task_request_payload(
         }
     };
 
-    let mut replay = tofu_tasks_core::deep_trace_replay_inspector::SnapshotRebuilder::default();
+    let mut replay = tofu_tasks::snapshot_replay::SnapshotRebuilder::default();
     let mut prev_tools_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
     let mut rebuilt: Vec<(i64, Map<String, Value>)> = Vec::new();
     let mut wire_projections: Vec<Value> = Vec::new();

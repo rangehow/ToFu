@@ -845,7 +845,7 @@ fn agent_roles(vu_role_prompt: &str) -> Map<String, Value> {
 }
 
 fn text_role_messages(node: &Value, objective: &str, input_context: &str) -> Vec<Value> {
-    use tofu_tasks_core::runtime_and_workspace::{
+    use tofu_tasks::external_runtime::{
         build_child_objective_content, build_child_worker_policy_text,
     };
 

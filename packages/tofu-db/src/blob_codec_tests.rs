@@ -112,6 +112,34 @@ fn malformed_chunks_do_not_acquire_or_allocate_a_codec() {
 }
 
 #[test]
+fn request_scoped_chunk_memo_reuses_exact_encoded_frame_and_drops_on_exit() {
+    let encoder = ChunkEncoder::default();
+    configure(&encoder, 2, 1024 * 1024 * 1024);
+    let raw = vec![b'a'; 65_536];
+    let expected = crate::blob::encode_chunk(&raw).unwrap();
+    {
+        let _memo = ChunkEncodingMemoGuard::enter();
+        let first = encoder.encode(&raw).unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(encoder.metrics()["createdContexts"], 1);
+        assert_eq!(encoder.metrics()["reusedContexts"], 0);
+
+        // Second and third calls (mirroring exclusive execution + defer_spill replay)
+        // hit the request-scoped memo without leasing a compressor again.
+        let second = encoder.encode(&raw).unwrap();
+        let third = encoder.encode(&raw).unwrap();
+        assert_eq!(second, expected);
+        assert_eq!(third, expected);
+        assert_eq!(encoder.metrics()["createdContexts"], 1);
+        assert_eq!(encoder.metrics()["reusedContexts"], 0);
+    }
+    // After the guard drops, subsequent requests encode normally again.
+    let after = encoder.encode(&raw).unwrap();
+    assert_eq!(after, expected);
+    assert_eq!(encoder.metrics()["reusedContexts"], 1);
+}
+
+#[test]
 fn unwind_preserves_fail_closed_codec_poison_and_releases_the_lease() {
     let encoder = ChunkEncoder::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -2669,6 +2669,7 @@ impl AuthorityDatabase {
 
         let mut transaction = self.begin(tenant_id, owner_user_id)?;
         let mut acknowledged = 0usize;
+        let mut touched_conversations = BTreeSet::new();
         for token in tokens {
             if token.key.tenant_id() != tenant_id
                 || token.key.owner_user_id() != owner_user_id
@@ -2684,9 +2685,39 @@ impl AuthorityDatabase {
             }
             if self.entities.get(&mut transaction.entity, &token.key)? == Some(token.value.clone())
             {
+                if let Ok(conv_id) = std::str::from_utf8(token.key.key_bytes()) {
+                    if !conv_id.is_empty() {
+                        touched_conversations.insert(conv_id.to_owned());
+                    }
+                }
                 self.entities
                     .delete(&mut transaction.entity, token.key.clone())?;
                 acknowledged += 1;
+            }
+        }
+        for conv_id in touched_conversations {
+            let turn_key = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                TURN_SEARCH_DIRTY_NAMESPACE,
+                conv_id.as_bytes(),
+            )?;
+            let conv_key = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+                conv_id.as_bytes(),
+            )?;
+            if self.entities.get(&mut transaction.entity, &turn_key)?.is_none()
+                && self.entities.get(&mut transaction.entity, &conv_key)?.is_none()
+            {
+                crate::search_dirty::clear_hints_in_entities(
+                    &self.entities,
+                    &mut transaction.entity,
+                    tenant_id,
+                    owner_user_id,
+                    &conv_id,
+                )?;
             }
         }
         if acknowledged != 0 {

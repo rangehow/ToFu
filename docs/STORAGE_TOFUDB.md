@@ -2002,4 +2002,51 @@ and read amplification. (b) Replacing `model.continuation.v1` wire payloads
 with delta RPCs — rejected because server-side base+delta segmentation achieves
 the same write-amplification reduction with zero wire-contract breakage.
 
+## TofuDB engine scaling for ultra-long conversations (2026-12-07)
+
+**Problem:** Under sustained Coordinator and long-conversation traffic, four
+engine-level bottlenecks amplified write latency, disk churn, and background
+indexing work: (1) high-frequency commands (`compaction_archive.*`,
+`model_continuation.*`, `turn.steer.commit`, `coordinator_*`,
+`worker_job.enqueue/defer/request_cancel`) remained outside
+`compile_parallel_transaction` and ran exclusively under
+`Mutex<AuthorityDatabase>`, where `rehearse_exclusive_execution` + exclusive
+execution + `defer_spill` replay ran Zstd level-3 blob compression up to 3×
+per request; (2) L1/L2 physical tombstone reclamation defaulted off, leaving
+churn-heavy time-ordered indexes accumulating dead leaves; (3) background
+payload packing iterated staged blocks in random cryptographic `BlockId` order
+instead of staging sequence, mixing short-lived ephemeral rewrites with cold
+settled history, and catalog-pressure consolidation sorted solely by raw file
+size rather than estimated retained bytes; and (4) `turn_search_worker` scanned
+the full `TURN_UPDATED_INDEX` and `ITEM_NAMESPACE` ($O(N)$) on every single
+settled Turn.
+
+**Decision:**
+1. Admit the missing pure-transactional IR steps to
+   `compile_parallel_transaction` so JSON validation and Zstd compression run
+   off-lock under normal OCC, and guard exclusive-lane execution with a
+   strictly request-scoped `ChunkEncodingMemoGuard` (`blob_codec.rs`) so
+   rehearsal compresses chunks once off-lock and exclusive/replay passes reuse
+   exact frames with zero Zstd work under the mutex.
+2. Promote L1/L2 physical tombstone reclamation (`parse_tombstone_reclaim_enabled`)
+   to default-ON (retaining `TOFU_DB_TOMBSTONE_RECLAIM=0` as an escape hatch,
+   matching `TOFU_DB_WRITE_OVERLAY=0`).
+3. Track staging order in `PendingBlocks` so `begin_background_pack` packs
+   oldest-first temporal cohorts (cold with cold, ephemeral bursts together),
+   and prioritize zero-/lowest-retained-byte segments first in online GC
+   `plan_consolidation`.
+4. Maintain `turn_search_dirty_hint` per-turn dirty hints cleared atomically
+   on dirty-token acknowledgement, allowing `turn_search_worker` to run
+   `try_incremental_diff_scope` ($O(\Delta)$ point lookups) for ordinary Turn
+   settlements while falling back to full `diff_scope` on deletes, compactions,
+   archives, title changes, or backfills.
+
+**Alternatives considered:** (a) Adding a global cross-request Zstd cache or
+fixed-size LRU for encoded chunks — rejected under Principle 5 (adds tuning
+memory caps and cross-request retention complexity); a strictly request-scoped
+RAII guard eliminates 2× redundant compression with zero persistent memory.
+(b) Permanently disabling `rehearse_exclusive_execution` — rejected because
+rehearsal warms cold B-tree/blob pages off-lock; memoizing its chunk encodings
+keeps the page-warming win while moving Zstd work off the writer mutex.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

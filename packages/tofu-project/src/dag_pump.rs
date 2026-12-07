@@ -100,6 +100,13 @@ pub enum CoordinatorWakeSignal {
         failed_node_id: String,
         error_summary: String,
     },
+    NodeAwaitingVerification {
+        dag_revision: u64,
+        node_id: String,
+        worker_conv_id: String,
+        #[serde(default)]
+        checkpoint_sha: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,7 +355,7 @@ pub fn evaluate_coordinator_wake_if_settled(
     dag_revision: u64,
     nodes: &BTreeMap<String, DagTaskNode>,
 ) -> Option<CoordinatorWakeSignal> {
-    if nodes.is_empty() || !nodes.values().all(|n| n.state.is_terminal()) {
+    if nodes.is_empty() || !nodes.values().all(|n| n.state.is_settled_or_poisoned()) {
         return None;
     }
     let mut succeeded_count = 0usize;
@@ -358,7 +365,10 @@ pub fn evaluate_coordinator_wake_if_settled(
         match node.state {
             TaskNodeState::Succeeded { .. } => succeeded_count += 1,
             TaskNodeState::Failed { .. } => failed_count += 1,
-            TaskNodeState::Cancelled { .. } => cancelled_count += 1,
+            TaskNodeState::Cancelled { .. }
+            | TaskNodeState::Blocked {
+                blocker: BlockerReason::WaitFailedUpstream { .. },
+            } => cancelled_count += 1,
             _ => {}
         }
     }
@@ -1263,7 +1273,62 @@ mod tests {
                 blocker: BlockerReason::WaitFailedUpstream { .. }
             }
         ));
-        assert!(eff.coordinator_wake.is_none());
+        // No runnable work remains (root is Cancelled and leaf is poisoned by
+        // WaitFailedUpstream), so the coordinator must be woken instead of
+        // stranding the project silently.
+        assert!(matches!(
+            eff.coordinator_wake,
+            Some(CoordinatorWakeSignal::DagAllTerminal {
+                dag_revision: 1,
+                succeeded_count: 0,
+                failed_count: 0,
+                cancelled_count: 2,
+            })
+        ));
+    }
+
+    #[test]
+    fn verifying_stall_is_reaped_by_watchdog_after_lease_ttl() {
+        let mut nodes = compile_dag_plan(1, None, vec![spec("n1", vec![], vec![], vec!["dir_a"])])
+            .unwrap();
+        pump_ready_frontier("/repo", &mut nodes, 2, 1_000);
+        crate::topology_tracker::mark_worker_running(
+            &mut nodes,
+            "n1",
+            "conv-v1".into(),
+            "attempt-v1".into(),
+            1_000,
+        )
+        .unwrap();
+        on_worker_code_complete(&mut nodes, "n1", Some("a".repeat(40)), 2_000).unwrap();
+
+        // Still within DEFAULT_WORKER_LEASE_TTL_MS -> untouched.
+        let report = crate::topology_tracker::sweep_stalled_workers(&mut nodes, 100_000);
+        assert!(report.requeued_node_ids.is_empty());
+        assert!(report.permanently_failed_node_ids.is_empty());
+
+        // Past lease TTL -> requeued on first stall (max_retries = 1).
+        let report = crate::topology_tracker::sweep_stalled_workers(&mut nodes, 200_000);
+        assert_eq!(report.requeued_node_ids, vec!["n1".to_string()]);
+        assert_eq!(report.abort_conv_ids, vec!["conv-v1".to_string()]);
+
+        // Re-enter Verifying and stall a second time -> permanent VERIFICATION_STALLED failure.
+        pump_ready_frontier("/repo", &mut nodes, 2, 200_001);
+        crate::topology_tracker::mark_worker_running(
+            &mut nodes,
+            "n1",
+            "conv-v2".into(),
+            "attempt-v2".into(),
+            200_001,
+        )
+        .unwrap();
+        on_worker_code_complete(&mut nodes, "n1", Some("b".repeat(40)), 201_000).unwrap();
+        let report = crate::topology_tracker::sweep_stalled_workers(&mut nodes, 400_000);
+        assert_eq!(report.permanently_failed_node_ids, vec!["n1".to_string()]);
+        assert!(matches!(
+            &nodes["n1"].state,
+            TaskNodeState::Failed { error_code, .. } if error_code == "VERIFICATION_STALLED"
+        ));
     }
 
     #[test]

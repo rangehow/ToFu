@@ -259,7 +259,16 @@ fn run(
     }
 
     if has("tasks") {
-        if !old_board.is_null() && observed.as_ref() != Some(old_board) {
+        let revision_matched = args
+            .get("expectedBoardRevision")
+            .and_then(Value::as_u64)
+            .is_some_and(|expected| {
+                old_board
+                    .get("revision")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|current| current == expected)
+            });
+        if !old_board.is_null() && !revision_matched && observed.as_ref() != Some(old_board) {
             return Err(reject(contract::CONFLICT));
         }
         progress::check_replacement_removals(head, args).map_err(|error| reject(error.message))?;

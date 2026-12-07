@@ -196,6 +196,34 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Project,
             op: "worktree_remove",
         }),
+        "admit_dag" | "pd_dag_compile_and_pump" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_compile_and_pump",
+        }),
+        "verify_dag_node" | "pd_dag_on_verified" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_on_verified",
+        }),
+        "topology_board" | "pd_dag_board_snapshot" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_board_snapshot",
+        }),
+        "pd_dag_park_redline" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_park_redline",
+        }),
+        "pd_dag_resolve_redline" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_resolve_redline",
+        }),
+        "pd_dag_cancel_directive" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_cancel_directive",
+        }),
+        "pd_dag_watchdog_sweep" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_watchdog_sweep",
+        }),
 
         // Browser automation requires the live extension owner in this process.
         "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
@@ -219,6 +247,26 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "router_route" => Some(ToolRoute::DomainCli {
             domain: DomainKind::ChannelsRouter,
             op: "router_route",
+        }),
+        "evaluate_decision_proposal" | "router_decision_evaluate" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.decision.evaluate",
+        }),
+        "resolve_decision_proposal" | "router_decision_resolve" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.decision.resolve",
+        }),
+        "emit_scoped_directive" | "router_directive_emit" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.directive.emit",
+        }),
+        "revoke_scoped_directive" | "router_directive_revoke" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.directive.revoke",
+        }),
+        "rework_decision_memo" | "router_memo_rework" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.memo.rework",
         }),
 
         // ── Knowledge, translate, skills (`tofu-knowledge-studio-cli`) ────────

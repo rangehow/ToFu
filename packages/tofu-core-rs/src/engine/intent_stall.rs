@@ -88,6 +88,7 @@ pub const NUDGE_TEXT: &str = concat!(
 
 /// The `should_nudge_intent_stall` reasons, spelled as Python returns them.
 pub const REASON_INTENT_STALL: &str = "intent_stall";
+pub const REASON_COORDINATOR_PLAN_STALL: &str = "coordinator_plan_stall";
 pub const REASON_NO_CONTENT: &str = "no_content";
 pub const REASON_HAS_TOOL_CALLS: &str = "has_tool_calls";
 pub const REASON_AWAITING_HUMAN: &str = "awaiting_human";
@@ -151,6 +152,36 @@ pub struct StallInputs<'a> {
     pub nudges_used: u32,
     /// The 1-based round that just completed (for the chip anchor).
     pub round_num: i64,
+    /// When true (e.g. a Coordinator turn with actionable work), a prose-only
+    /// reply announcing future dispatch/delegation without calling any tool is
+    /// nudged instead of settling silently.
+    pub require_action_on_open_work: bool,
+}
+
+const PROSE_ACTION_PROMISE_MARKERS: &[&str] = &[
+    "i will now ",
+    "i'll now ",
+    "next, i will ",
+    "next i will ",
+    "let me dispatch ",
+    "let me delegate ",
+    "i will dispatch ",
+    "i will delegate ",
+    "i'll dispatch ",
+    "i'll delegate ",
+    "接下来我将",
+    "下面我将",
+    "我现在派发",
+    "我将派发",
+    "我马上派发",
+    "接下来派发",
+];
+
+fn promises_unexecuted_action(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    PROSE_ACTION_PROMISE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// `build_stall_nudge_record`: the display-only chip of an injected nudge.
@@ -383,12 +414,18 @@ pub fn should_nudge_intent_stall(inputs: &StallInputs<'_>) -> (bool, &'static st
         return (false, REASON_AWAITING_HUMAN);
     }
     if inputs.tool_rounds.is_empty() {
+        if inputs.require_action_on_open_work && promises_unexecuted_action(inputs.answer_text) {
+            return (true, REASON_COORDINATOR_PLAN_STALL);
+        }
         return (false, REASON_NO_TOOL_ROUNDS);
     }
     if known_external_blocker(inputs.tool_rounds) {
         return (false, REASON_EXTERNAL_BLOCKER);
     }
     let Some(entry) = uncovered_failure(inputs.tool_rounds) else {
+        if inputs.require_action_on_open_work && promises_unexecuted_action(inputs.answer_text) {
+            return (true, REASON_COORDINATOR_PLAN_STALL);
+        }
         return (false, REASON_PREV_TOOL_OK);
     };
     if is_non_retryable(entry) {
@@ -490,7 +527,32 @@ mod tests {
             pending_human_guidance: false,
             nudges_used: 0,
             round_num: 18,
+            require_action_on_open_work: false,
         }
+    }
+
+    #[test]
+    fn coordinator_prose_only_plan_is_nudged_when_open_work_requires_action() {
+        let mut inp = inputs(&[], "I will now dispatch the 4 workers to implement the plan.");
+        assert_eq!(should_nudge_intent_stall(&inp), (false, REASON_NO_TOOL_ROUNDS));
+        inp.require_action_on_open_work = true;
+        assert_eq!(
+            should_nudge_intent_stall(&inp),
+            (true, REASON_COORDINATOR_PLAN_STALL)
+        );
+        // After a successful read-only tool call, announcing delegation without calling tools is also nudged.
+        let ok_read = ToolRoundOutcome {
+            tool_name: "read_files".into(),
+            status: "done".into(),
+            ..Default::default()
+        };
+        let rounds = [ok_read];
+        let mut inp2 = inputs(&rounds, "接下来我将派发并行 worker 执行修改。");
+        inp2.require_action_on_open_work = true;
+        assert_eq!(
+            should_nudge_intent_stall(&inp2),
+            (true, REASON_COORDINATOR_PLAN_STALL)
+        );
     }
 
     fn verdict(rounds: &[ToolRoundOutcome], text: &str) -> (bool, &'static str) {

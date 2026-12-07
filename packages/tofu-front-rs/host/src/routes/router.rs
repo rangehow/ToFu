@@ -31,9 +31,10 @@ use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, local_iso_now, local_now, normalize_project_path, now_millis, now_seconds,
     parse_json_body, parse_query_pairs, random_hex, require_owner_id, resolve_realpath_lexical,
-    sha256_hex, sort_json_value, unix_secs_from_civil, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes, RouteStorageError,
+    sha256_hex, sort_json_value, tenant_id_str, unix_secs_from_civil, update_json_file_atomic,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -645,6 +646,30 @@ async fn handle_worker_model(
 
 const WORKER_THINKING_DEPTHS: [&str; 5] = ["off", "low", "medium", "high", "max"];
 
+async fn owner_catalog_has_model(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant_id: &str,
+    model_id: &str,
+) -> Result<bool, RouteStorageError> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "tenant_id".to_owned(),
+        Value::String(tenant_id.to_owned()),
+    );
+    let row = routes.query("model_routing.get", payload).await?;
+    Ok(row
+        .get("document")
+        .and_then(|document| document.get("models"))
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|model| {
+                model.get("model_id").and_then(Value::as_str) == Some(model_id)
+            })
+        }))
+}
+
 async fn handle_set_worker_model(
     routes: &NativeRoutes,
     method: &Method,
@@ -714,12 +739,44 @@ async fn handle_set_worker_model(
             request_id,
         ));
     }
-    // Non-null model values require full owner model-catalog admission in Python.
-    for key in ["workerModel", "fastWorkerModel", "reviewerModel"] {
-        if let Some(val) = parsed.get(key) {
-            if !val.is_null() {
-                return None;
+    let tenant_id = tenant_id_str(principal);
+    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (req_key, setting_key) in [
+        ("workerModel", "workerModel"),
+        ("fastWorkerModel", "fastWorkerModel"),
+        ("reviewerModel", "reviewerModel"),
+    ] {
+        let Some(val) = parsed.get(req_key) else {
+            continue;
+        };
+        if val.is_null() {
+            updates.push((setting_key, None));
+            continue;
+        }
+        let Some(raw_model) = val.as_str() else {
+            return Some(v4_bad_request(
+                method,
+                &format!("{req_key} must be a model id or null"),
+                path,
+                request_id,
+            ));
+        };
+        let model_id = raw_model.trim();
+        if model_id.is_empty() {
+            updates.push((setting_key, None));
+            continue;
+        }
+        match owner_catalog_has_model(routes, owner_id, &tenant_id, model_id).await {
+            Ok(true) => updates.push((setting_key, Some(model_id.to_owned()))),
+            Ok(false) => {
+                return Some(v4_bad_request(
+                    method,
+                    &format!("Unknown model for {req_key}: {model_id}"),
+                    path,
+                    request_id,
+                ))
             }
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
 
@@ -741,17 +798,6 @@ async fn handle_set_worker_model(
         ));
     }
     let conv_id = binding.conversation_id.as_str();
-
-    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
-    for (req_key, setting_key) in [
-        ("workerModel", "workerModel"),
-        ("fastWorkerModel", "fastWorkerModel"),
-        ("reviewerModel", "reviewerModel"),
-    ] {
-        if parsed.contains_key(req_key) {
-            updates.push((setting_key, None));
-        }
-    }
     if let Some(raw_depth) = parsed.get("workerThinkingDepth") {
         if raw_depth.is_null() || raw_depth.as_str() == Some("") {
             updates.push(("workerThinkingDepth", None));

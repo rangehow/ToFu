@@ -53,7 +53,7 @@ use crate::engine::types::ToolRun;
 use super::browser::BrowserPageReader;
 use super::mcp::McpHostClient;
 use super::web_archive::{ArchivedPage, EvidenceArchive};
-use super::web_evidence::{augment_search, SearchHit};
+use super::web_evidence::{augment_search, prior_evidence_output, SearchHit};
 use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
 /// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
@@ -2397,7 +2397,9 @@ mod evidence_tests {
             "max_chars": 8000,
         }), &CancelToken::new());
         let second = tool_web_search(&config, None, &json!({
-            "query": "controlling value",
+            // A new facet keeps the exact archive preflight from answering,
+            // so this exercises the page revalidation path.
+            "query": "controlling value documented",
             "max_chars": 8000,
         }), &CancelToken::new());
         server.join().unwrap();
@@ -2937,7 +2939,7 @@ mod evidence_tests {
                     )
                 }
             },
-            3,
+            2,
         );
         let root = archive_root("offline");
         let config = archive_config(&base, &root);
@@ -2951,6 +2953,7 @@ mod evidence_tests {
             "max_chars": 8000,
         }), &CancelToken::new());
         server.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "repeat query used the network");
         let ToolRun::Finished { output, is_error: false } = second else {
             panic!("{second:?}");
         };
@@ -2998,7 +3001,9 @@ mod evidence_tests {
         }), &CancelToken::new());
         assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
         let second = tool_web_search(&config, None, &json!({
-            "query": "controlling value",
+            // A new facet keeps the exact archive preflight from answering,
+            // so this exercises the stale-cache fallback.
+            "query": "controlling value documented",
             "max_chars": 8000,
         }), &CancelToken::new());
         server.join().unwrap();
@@ -3474,6 +3479,19 @@ fn execute_single_search(
             ),
             is_error: true,
         };
+    }
+    if spec.depth != "scan" {
+        if let Some(output) = prior_evidence_output(
+            config,
+            trimmed,
+            max_chars,
+            spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS),
+        ) {
+            return ToolRun::Finished {
+                output,
+                is_error: false,
+            };
+        }
     }
     let Some(endpoint) = config
         .search_endpoint

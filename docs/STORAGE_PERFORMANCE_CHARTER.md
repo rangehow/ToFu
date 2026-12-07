@@ -868,7 +868,7 @@ authority at the network mount:
 ```bash
 mkdir -p data/benchmarks/fuse-parent
 python3 scripts/tofudb_perf_compare.py --scale small --engines tofudb \
-  --binary packages/tofu-db/target/certified/tofu-db \
+  --binary target/certified/tofu-db \
   --authority-dir-parent data/benchmarks/fuse-parent \
   --output data/benchmarks/cold-read-fuse-$(date +%F).json
 ```

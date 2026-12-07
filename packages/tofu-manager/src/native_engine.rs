@@ -40,6 +40,7 @@ pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
     "contracts/tofudb_ir_v1.json",
 ];
 pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
+/// The unified workspace target; `tofu-db` is built here by `make build-native`.
 pub const MANAGED_ENGINE_ROOT: &str = "target";
 pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
 pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
@@ -544,7 +545,7 @@ pub fn retention_refusal(root: &Path, plan: &Value) -> String {
     let binary_path = Path::new(binary_raw);
     if binary_path.file_name().is_some() {
         let resolved_binary = realpath_non_strict(binary_path);
-        if resolved_binary.starts_with(root.join(MANAGED_ENGINE_ROOT)) {
+        if resolved_binary.starts_with(managed_engine_root(&root)) {
             let receipt = deployment_receipt(&resolved_binary);
             let receipt_contract = receipt.str_of("storage_contract_sha256");
             if receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(receipt_contract) {
@@ -1272,6 +1273,10 @@ pub fn restore_known_good(
 
 // ── Source-bound engine preparation ────────────────────────────────────
 
+pub fn managed_engine_root(root: &Path) -> PathBuf {
+    root.join(MANAGED_ENGINE_ROOT)
+}
+
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let raw = environment
         .get("TOFUDB_BIN")
@@ -1422,7 +1427,7 @@ pub fn prepare_managed_engine(
     }
 
     let record = certification::passing_record(project, &source, &contract);
-    let manages_destination = binary.starts_with(project.join(MANAGED_ENGINE_ROOT))
+    let manages_destination = binary.starts_with(managed_engine_root(project))
         && !binary.starts_with(realpath_non_strict(&certification::certifications_root(
             project,
         )))

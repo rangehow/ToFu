@@ -110,6 +110,36 @@ impl SearchHit {
     }
 }
 
+/// Reuse prior owner-scoped evidence when it already covers every facet. This
+/// is exact cache reuse, not a stale-answer shortcut: the dossier still carries
+/// the archive source labels, and a query with any uncovered facet falls
+/// through to discovery.
+pub(super) fn prior_evidence_output(
+    config: &WebToolConfig,
+    query: &str,
+    max_chars: usize,
+    limit: usize,
+) -> Option<String> {
+    let archive = EvidenceArchive::open(config)?;
+    let pages: Vec<EvidencePage> = archive
+        .search(query, limit)
+        .into_iter()
+        .map(|cached| {
+            let source = if cached.meta.source.is_empty() {
+                "archive".to_string()
+            } else {
+                format!("archive ({})", cached.meta.source)
+            };
+            page_from_archive(cached, &source, None, Some(&archive))
+        })
+        .collect();
+    if pages.is_empty() || !coverage_complete(query, &pages, max_chars) {
+        return None;
+    }
+    let dossier = build_dossier(query, &pages, max_chars);
+    Some(format_dossier_bounded(&dossier, max_chars))
+}
+
 /// Read the discovered pages and return an evidence dossier followed by the
 /// original discovery receipt. `None` means there was nothing to add.
 pub(super) fn augment_search(

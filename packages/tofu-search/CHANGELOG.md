@@ -2,16 +2,19 @@
 
 ## Unreleased
 
-- Free discovery and the keyless Exa MCP content lane now run together. If the
-  content lane answers first, the slow free wave is cancelled and its text is
-  used; if free content is ready first, it wins. The live harness loads a
-  frozen manifest via `TOFU_LIVE_MANIFEST`, and `free-depth-cases-v2` adds six
-  cases (RFC 9110, Python 3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1,
-  SEC Rule 10b-5). Result: 24/24 facts, 0 errors, 3,017 ms mean versus Pi
-  2,709 ms; the v1 subset is 12/12 facts and 6/6 authority hosts at 3,063 ms.
-  Nine of twelve cases are at or below Pi's time. The Exa free-tier rate limit
-  remains the outlier source; the self-hosted wave and official chain still
-  complete. Raw records: `evaluations/search_quality/runs/2026-12-07-free-depth-v2/`.
+- The managed search now uses keyless Exa MCP as a **coverage-driven content
+  supplement**: free discovery runs first, and `web_search_exa` is called only
+  when the free rows' content does not cover every query facet. The owner
+  evidence archive is checked before any network call; complete prior coverage
+  returns the exact archived dossier. A first broad run raced the two lanes,
+  but it lost evidence quality (EU 3/8 coverage, WHO/SEC host hints) and was
+  reverted. The live harness loads a frozen manifest via `TOFU_LIVE_MANIFEST`;
+  `free-depth-cases-v2` adds six cases (RFC 9110, Python 3.13, WHO malaria, NTA
+  Japan, Grundgesetz Art. 1, SEC Rule 10b-5) and supports a repeat pass.
+  Result: 24/24 facts, 0 errors, 3,388 ms mean versus Pi 2,709 ms, with 12/12
+  authority hosts; EU is 8/8 at 2.4 s and WCAG is 6.8 s. Repeat queries reuse
+  exact archived evidence (EU 466 ms, PostgreSQL 46 ms). Raw records:
+  `packages/tofu-core-rs/tests/fixtures/free-depth-cases-v2.json`.
 - `web_fetch` now supports `outline: true` and `sections: [n]` for
   heading-addressed page reads. Section text stays exact and shares the output
   budget; no extra network or model call is made.
@@ -52,7 +55,7 @@
   arm also returned 12/12 at a 4.7 s mean after the content supplement and
   coverage stop. Accuracy is matched on this cohort; the hosted content path is
   still 2.0 s faster. Raw records and configuration are under
-  `evaluations/search_quality/runs/2026-12-07-free-depth-paired-highlight-stop/`.
+  `packages/tofu-core-rs/tests/fixtures/free-depth-cases-v1.json`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section
@@ -63,7 +66,7 @@
   availability API returns a 202 challenge snapshot; EU act numbers route
   directly to their ELI address. A model-free [live depth case
   harness](../tofu-core-rs/tests/live_search_cases.rs) and recorded
-  [run](../../evaluations/search_quality/live-depth-cases.md) cover six
+  [harness](../tofu-core-rs/tests/live_search_cases.rs) cover six
   multilingual official-source questions.
 
 - Candidate reads now write through an owner-scoped evidence archive with

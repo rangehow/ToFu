@@ -1118,8 +1118,8 @@ path to the same frozen candidate. An invalid explicit path fails without
 falling back to Cargo’s rebuilt binary. Record its SHA256 before and after the
 run; Cargo build outputs alone do not pin release evidence.
 
-The repeatable gate is `python3 scripts/certify_storage_backends.py --binary
-packages/tofu-db/target/release/tofu-db`. It pins both native consumers to one
+The repeatable native certification gate records `target/release/tofu-db`
+before serving. It pins both native consumers to one
 SHA-256, rejects skipped/xfail/deselected coverage, missing required cases,
 executable replacement or changing verification sources, and includes
 abort, reload, multiple turns, new conversation, settings and pending-tool

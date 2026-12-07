@@ -1325,7 +1325,7 @@ first minutes after a deploy. After that, roll back like this:
    `data/tofudb-authority`. The converter takes the authority's `LOCK` lease and
    fails with `another tofu-db process owns the data directory` while a daemon on
    this host holds it.
-2. Use the deployed binary, packages/tofu-db/target/certified/tofu-db (its
+2. Use the deployed binary, target/certified/tofu-db (its
    `--build-info` `source_sha256` is the deployed engine), before preparing the
    older revision replaces it. Call it `NEW`; an older binary cannot open the
    store to convert it.

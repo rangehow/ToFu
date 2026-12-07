@@ -36,7 +36,7 @@ fn cases() -> Vec<Case> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../evaluations/search_quality/free-depth-cases.json")
+                .join("tests/fixtures/free-depth-cases-v1.json")
         });
     let text = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", manifest_path.display()));
@@ -86,6 +86,7 @@ fn live_search_depth_cases() {
     // One long-lived host shares engine health across cases, matching the
     // resident execution host rather than paying first-call latency every time.
     let client = McpHostClient::with_native_network(binary.clone(), 7, config_dir);
+    let repeat = std::env::var("TOFU_LIVE_REPEAT").ok().as_deref() == Some("1");
     let mut summary = String::new();
     let mut records = String::new();
     for case in cases()
@@ -95,80 +96,93 @@ fn live_search_depth_cases() {
         let case_root = root.join(&case.id);
         let archive_root = case_root.join("archive");
         fs::create_dir_all(&case_root).unwrap();
-        let config = WebToolConfig {
-            search_enabled: true,
-            home_resources: Some(HomeResourceEndpoint {
-                data_dir: archive_root,
-                owner: 7,
-            }),
-            timeout: Duration::from_secs(25),
-            max_output_chars: 18_000,
-            proxy_url: proxy.clone(),
-            ..WebToolConfig::default()
-        };
-        let started = Instant::now();
-        let run = tool_web_search(
-            &config,
-            Some((client.as_ref(), 7)),
-            &json!({
-                "query": &case.query,
-                "depth": depth,
-                "max_chars": 18000,
-            }),
-            &CancelToken::new(),
-        );
-        let elapsed_ms = started.elapsed().as_millis();
-        let (output, is_error) = match run {
-            ToolRun::Finished { output, is_error } => (output, is_error),
-            other => (format!("{other:?}"), true),
-        };
-        let lower = output.to_lowercase();
-        let matched = case
-            .expect
-            .iter()
-            .filter(|term| lower.contains(&term.to_lowercase()))
-            .count();
-        let coverage = output
-            .lines()
-            .find(|line| line.starts_with("Coverage:"))
-            .unwrap_or("Coverage: <missing>")
-            .to_string();
-        let sources = output
-            .lines()
-            .filter(|line| line.starts_with("URL: "))
-            .count();
-        let official = output.matches("Source: official").count();
-        let archived = output.matches("Source: Internet Archive").count();
-        let cached = output.matches("Source: cache").count();
-        fs::write(case_root.join("receipt.md"), &output).unwrap();
-        records.push_str(
-            &serde_json::to_string(&json!({
-                "case_id": &case.id,
-                "elapsed_ms": elapsed_ms,
-                "output": &output,
-                "error": is_error,
-                "provider": "tofu-free",
-                "cost_usd": 0,
-            }))
-            .unwrap(),
-        );
-        records.push('\n');
-        let line = format!(
-            "CASE {} error={} elapsed_ms={} chars={} sources={} official={} archived={} cached={} expected={}/{} {}\n",
-            case.id,
-            is_error,
-            elapsed_ms,
-            output.chars().count(),
-            sources,
-            official,
-            archived,
-            cached,
-            matched,
-            case.expect.len(),
-            coverage
-        );
-        eprint!("{line}");
-        summary.push_str(&line);
+        for pass in 0..if repeat { 2 } else { 1 } {
+            let label = if pass == 0 {
+                case.id.clone()
+            } else {
+                format!("{}-repeat", case.id)
+            };
+            let pass_root = if pass == 0 {
+                case_root.clone()
+            } else {
+                root.join(&label)
+            };
+            fs::create_dir_all(&pass_root).unwrap();
+            let config = WebToolConfig {
+                search_enabled: true,
+                home_resources: Some(HomeResourceEndpoint {
+                    data_dir: archive_root.clone(),
+                    owner: 7,
+                }),
+                timeout: Duration::from_secs(25),
+                max_output_chars: 18_000,
+                proxy_url: proxy.clone(),
+                ..WebToolConfig::default()
+            };
+            let started = Instant::now();
+            let run = tool_web_search(
+                &config,
+                Some((client.as_ref(), 7)),
+                &json!({
+                    "query": &case.query,
+                    "depth": depth,
+                    "max_chars": 18000,
+                }),
+                &CancelToken::new(),
+            );
+            let elapsed_ms = started.elapsed().as_millis();
+            let (output, is_error) = match run {
+                ToolRun::Finished { output, is_error } => (output, is_error),
+                other => (format!("{other:?}"), true),
+            };
+            let lower = output.to_lowercase();
+            let matched = case
+                .expect
+                .iter()
+                .filter(|term| lower.contains(&term.to_lowercase()))
+                .count();
+            let coverage = output
+                .lines()
+                .find(|line| line.starts_with("Coverage:"))
+                .unwrap_or("Coverage: <missing>")
+                .to_string();
+            let sources = output
+                .lines()
+                .filter(|line| line.starts_with("URL: "))
+                .count();
+            let official = output.matches("Source: official").count();
+            let archived = output.matches("Source: Internet Archive").count();
+            let cached = output.matches("Source: cache").count();
+            fs::write(pass_root.join("receipt.md"), &output).unwrap();
+            records.push_str(
+                &serde_json::to_string(&json!({
+                    "case_id": &label,
+                    "elapsed_ms": elapsed_ms,
+                    "output": &output,
+                    "error": is_error,
+                    "provider": "tofu-free",
+                    "cost_usd": 0,
+                }))
+                .unwrap(),
+            );
+            records.push('\n');
+            let line = format!(
+                "CASE {} error={} elapsed_ms={} chars={} sources={} official={} archived={} cached={} expected={}/{} {}\n",
+                label,
+                is_error,
+                elapsed_ms,
+                output.chars().count(),
+                sources,
+                official,
+                archived,
+                cached,
+                matched,
+                case.expect.len(),
+                coverage
+            );
+            eprint!("{line}");
+            summary.push_str(&line);
+        }
     }
     client.close();
     fs::write(root.join("summary.txt"), summary).unwrap();

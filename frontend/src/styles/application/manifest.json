@@ -98,18 +98,6 @@
       "responsibility": "shell actions"
     },
     {
-      "path": "02-update-shell.css",
-      "responsibility": "update shell and separated status cards"
-    },
-    {
-      "path": "02-update-steps.css",
-      "responsibility": "update steps"
-    },
-    {
-      "path": "02-update-log.css",
-      "responsibility": "update log"
-    },
-    {
       "path": "02-composer-controls.css",
       "responsibility": "composer controls"
     },
@@ -219,8 +207,7 @@
     },
     {
       "path": "08-program-execution.css",
-      "responsibility": "Program execution status, source and output",
-      "legacyTokenSha256": "62e8a5b1269993d356fc2e27a115176d39e1e402337d5af662a22b39dcd33d20"
+      "responsibility": "Program execution status, source and output"
     },
     {
       "path": "08-round-cards.css",
@@ -240,13 +227,11 @@
     },
     {
       "path": "08-tool-group-timeline.css",
-      "responsibility": "Interleaved prose and theme-specific batch chrome",
-      "legacyTokenSha256": "92b2bcd8d47ba9dcb5ef5dfe79c75bf04db711898a8fe5bd2e6727ca46c59f27"
+      "responsibility": "Interleaved prose and theme-specific batch chrome"
     },
     {
       "path": "08-tool-group-history.css",
-      "responsibility": "Historical tool-tail disclosure",
-      "legacyTokenSha256": "bdb57413ea9c71fa12669e9e7eb125e55717bb55f0f682ee08824d306d31b2bd"
+      "responsibility": "Historical tool-tail disclosure"
     },
     {
       "path": "08-tool-row-shell.css",
@@ -274,8 +259,7 @@
     },
     {
       "path": "08-tool-search-catalog.css",
-      "responsibility": "Matched native tool catalog",
-      "legacyTokenSha256": "37bd2826231ca1969d11814b06b61dd82eb31c703bb162fb6e879a6796d49de7"
+      "responsibility": "Matched native tool catalog"
     },
     {
       "path": "08-tool-search-results.css",
@@ -283,13 +267,11 @@
     },
     {
       "path": "08-tool-search-queries.css",
-      "responsibility": "Per-query search evidence groups",
-      "legacyTokenSha256": "97dcd390a6dafd20eaa391044bec5d23614034ca44cdbcecaf8955ec1a2f2ed1"
+      "responsibility": "Per-query search evidence groups"
     },
     {
       "path": "08-tool-search-motion.css",
-      "responsibility": "Search activity motion",
-      "legacyTokenSha256": "55543f3661e9a79fc6b7f8bad54701a1630cb3b4a3c6b28d8dbbe3437c88877d"
+      "responsibility": "Search activity motion"
     },
     {
       "path": "09-tool-terminal-details.css",
@@ -297,8 +279,7 @@
     },
     {
       "path": "09-command-controls.css",
-      "responsibility": "Interrupt, continuation and stdin controls",
-      "legacyTokenSha256": "c65e6a4474d8733a7c2efec7015a1e1d438ee7901b61811f9c0a3097e8aa667c"
+      "responsibility": "Interrupt, continuation and stdin controls"
     },
     {
       "path": "09-command-output.css",
@@ -334,8 +315,7 @@
     },
     {
       "path": "09-diff-details.css",
-      "responsibility": "Per-edit disclosure, diff detail and approval actions",
-      "legacyTokenSha256": "94db988c6249faec48f0d1107125430c8e21d7ea63ddd70f0baf483b4b8194a3"
+      "responsibility": "Per-edit disclosure, diff detail and approval actions"
     },
     {
       "path": "09-diff-review.css",
@@ -347,18 +327,15 @@
     },
     {
       "path": "09-guidance-input.css",
-      "responsibility": "Free-text answer and translation states",
-      "legacyTokenSha256": "4367fe39f8d9e267e9b925160457104dfa0702c76142dd366c97374d62bd84ea"
+      "responsibility": "Free-text answer and translation states"
     },
     {
       "path": "09-guidance-choices.css",
-      "responsibility": "Option cards, notes and submitted answer",
-      "legacyTokenSha256": "d36f1e0927ac17b3cbe5e221997b585ec02191c89f3048df8e38c72d2ffe0e81"
+      "responsibility": "Option cards, notes and submitted answer"
     },
     {
       "path": "09-guidance-batch.css",
-      "responsibility": "Batch guidance form and skipped state",
-      "legacyTokenSha256": "119710f316f309a2401a16022c42e462b3e8c73f868a161e2d08e026a3517e92"
+      "responsibility": "Batch guidance form and skipped state"
     },
     {
       "path": "09-guidance-chat-reply.css",
@@ -370,8 +347,7 @@
     },
     {
       "path": "09-turn-activity.css",
-      "responsibility": "Turn activity rows and execution failures",
-      "legacyTokenSha256": "286653bdf5d93ede0066ae60f8334c4be474783b9d3d38d8e400acb287439cf1"
+      "responsibility": "Turn activity rows and execution failures"
     },
     {
       "path": "09-workunit.css",
@@ -399,8 +375,7 @@
     },
     {
       "path": "10-project-roots.css",
-      "responsibility": "Workspace root rows and reorder",
-      "legacyTokenSha256": "068b203e72a85742cf9bf3ecd37e01d4d91ffe5041061de07933a2182ec280e7"
+      "responsibility": "Workspace root rows and reorder"
     },
     {
       "path": "10-project-workspace.css",
@@ -420,8 +395,7 @@
     },
     {
       "path": "10-optimizer-preview.css",
-      "responsibility": "Optimizer preview and log-clean comparison",
-      "legacyTokenSha256": "d2692e1995f7b67c89e2f5f1bd7a494fdc41ce9b8f5fe5fb7709e63be1230be8"
+      "responsibility": "Optimizer preview and log-clean comparison"
     },
     {
       "path": "10-theme-pickers.css",
@@ -448,8 +422,7 @@
     },
     {
       "path": "10-theme-animations.css",
-      "responsibility": "Tofu motion vocabulary",
-      "legacyTokenSha256": "4d7b5b9745ba6b793745e989f0ec9dbd363f18b465fffd0503d822acf24b3854"
+      "responsibility": "Tofu motion vocabulary"
     },
     {
       "path": "11-tofu-theme-foundation.css"
@@ -466,8 +439,7 @@
     },
     {
       "path": "14-browser-setup.css",
-      "responsibility": "Browser setup instructions and desktop capability state",
-      "legacyTokenSha256": "dfe74e86c477321a6d2ac6c658e8c7111dccbd1305598c484dc913c9d5e7c2cf"
+      "responsibility": "Browser setup instructions and desktop capability state"
     },
     {
       "path": "14-capability-controls.css",
@@ -510,9 +482,6 @@
     },
     {
       "path": "18-artifacts-knowledge-library.css"
-    },
-    {
-      "path": "19-project-brain.css"
     },
     {
       "path": "21-local-knowledge-plan-mode.css"
@@ -610,67 +579,56 @@
     {
       "path": "03-pdf-reader.css",
       "responsibility": "Shared PDF page, text, link and highlight geometry",
-      "legacyTokenSha256": "438c292e7419afea2dc9402b37440462a0d3b57b44e94e874012486db002081d",
       "featureEntry": "frontend/src/features/paper/pdf-reader.ts"
     },
     {
       "path": "24-paper-preview-shell.css",
       "responsibility": "Shared reader frame, focus dialog and status",
-      "legacyTokenSha256": "870298b08221f8009db78c210eafc0326c75faa9bcfe9a2385297ef5764ca25f",
       "featureEntry": "frontend/src/features/paper/reader-controls.ts"
     },
     {
       "path": "24-paper-preview-controls.css",
       "responsibility": "Shared reader controls, navigation and drawer",
-      "legacyTokenSha256": "e7d407ccc8eccaf0985f587626ee3b74743b8ee46987f3aa6377ff279abcf459",
       "featureEntry": "frontend/src/features/paper/reader-controls.ts"
     },
     {
       "path": "24-paper-preview-responsive.css",
       "responsibility": "Responsive shared reader and chat split",
-      "legacyTokenSha256": "21beae650d2aabbf9ba99fd4d1be0b0dce87aff1d3f9a0b3c7a7a4bdcf8635d9",
       "featureEntry": "frontend/src/features/paper/reader-controls.ts"
     },
     {
       "path": "24-paper-preview-sources.css",
       "responsibility": "Read-only source tree and file display",
-      "legacyTokenSha256": "3806f4e96f93ba8dabb97310213febd1299882cc5e7f2977f9af79fba2b6b3ad",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-problems.css",
       "responsibility": "Structured build diagnostics",
-      "legacyTokenSha256": "926af94d3022fd6b8b98b6721953cc2825730243d9f8be2f36bbae00a67ffd8e",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-layout.css",
       "responsibility": "Page budget and layout evidence",
-      "legacyTokenSha256": "2567d2c3b55aa5e36211d2f05ac791487af1ebf65324be2c1f7b59c875a8350b",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-editor.css",
       "responsibility": "CodeMirror source editor chrome",
-      "legacyTokenSha256": "f5a3d83eb813ba6ab85929a641a8e21a3ea4274e113dcb0bc3778779d9864ddf",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-selection.css",
       "responsibility": "Selection action menu",
-      "legacyTokenSha256": "4f7f96a6985cca058b7ac1a6cb2315fd8ce1cc243655ccad5ec0cda0ee380757",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-error-assist.css",
       "responsibility": "Diagnostic assistance",
-      "legacyTokenSha256": "f794709ef2cedb36c0cac210d29866df21c078226ab927d0f1eed1a0f2c4d2d5",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
       "path": "24-paper-preview-proposal.css",
       "responsibility": "Source-edit proposal review",
-      "legacyTokenSha256": "6dcba4599c671ea8e343a256e1f0a3a2ffde0fa7fae78615ca3bf55b56a085f9",
       "featureEntry": "frontend/src/features/paper/preview-panel.ts"
     },
     {
@@ -792,6 +750,36 @@
       "path": "04-paper-reader-themes.css",
       "responsibility": "Demand-loaded Paper theme overrides",
       "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "05-paper-report-studio.css",
+      "responsibility": "Demand-loaded Paper enhanced report reader and podcast/video studio",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "05-cost-popover.css",
+      "responsibility": "Demand-loaded per-round cost and cache-break breakdown popover",
+      "featureEntry": "frontend/src/features/cost-popover.ts"
+    },
+    {
+      "path": "19-project-brain.css",
+      "responsibility": "Demand-loaded Project Brain workspace overlay",
+      "featureEntry": "frontend/src/features/project-brain.ts"
+    },
+    {
+      "path": "02-update-shell.css",
+      "responsibility": "Demand-loaded update modal shell and status cards",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "02-update-steps.css",
+      "responsibility": "Demand-loaded update modal progress steps",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "02-update-log.css",
+      "responsibility": "Demand-loaded update modal log viewer",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
     }
   ]
 }

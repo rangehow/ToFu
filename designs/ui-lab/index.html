@@ -17,9 +17,11 @@
   <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-evidence.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-studio.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/04-paper-reader-themes.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/05-paper-report-studio.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/27-world-office.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/38-devices.css">
   <link rel="stylesheet" href="/frontend/src/surfaces/command-palette/surface.css">
+  <link rel="stylesheet" href="/frontend/src/surfaces/shortcuts-help/surface.css">
   <link rel="stylesheet" href="/frontend/src/conversation/ui/conversation-surface.css">
   <style>
     /* Lab-only isolation helpers: never affect production CSS tokens or cascades. */
@@ -619,6 +621,138 @@
         </div>
       `;
       document.body.appendChild(dlg);
+    } else if (scene === 'harness-execution') {
+      populateConversationBar(true);
+      const chatInner = document.getElementById('chatInner');
+      if (chatInner) {
+        chatInner.innerHTML = `
+          <div class="message assistant" data-surface="conversation-turn">
+            <div class="message-content">
+              <div class="message-header">
+                <span class="message-sender">Tofu</span>
+                <span class="message-time">03:12</span>
+              </div>
+              <div class="ptool-turn" data-batch-size="3">
+                <div class="ptool-turn-head">
+                  <span class="ptool-turn-rno">#1</span>
+                  <span>${lang === 'en' ? 'Tool round · 3 calls' : '工具执行轮次 · 3 次调用'}</span>
+                </div>
+                <div class="ptool-tool-search-block">
+                  <div class="ptool-tool-search-header">
+                    <span class="ptool-tool-search-name">${lang === 'en' ? 'tool_search · css token gate' : 'tool_search · 样式 Token 门禁'}</span>
+                    <span class="ptool-tool-search-count">2</span>
+                  </div>
+                  <div class="ptool-tool-search-results">
+                    <div class="ptool-tool-search-card">
+                      <div class="ptool-tool-search-card-head">
+                        <span class="ptool-tool-search-name">read_file</span>
+                        <span class="ptool-tool-search-namespace">workspace</span>
+                      </div>
+                      <div class="ptool-tool-search-desc">${lang === 'en' ? 'Read source files cleanly with line bounds.' : '按行范围读取工作区源码文件。'}</div>
+                    </div>
+                    <div class="ptool-tool-search-card">
+                      <div class="ptool-tool-search-card-head">
+                        <span class="ptool-tool-search-name">run_command</span>
+                        <span class="ptool-tool-search-namespace">shell</span>
+                      </div>
+                      <div class="ptool-tool-search-desc">${lang === 'en' ? 'Execute verification gates and tests.' : '执行构建校验与自动化测试门禁。'}</div>
+                    </div>
+                  </div>
+                </div>
+                <div class="code-exec-block code-exec-ok">
+                  <div class="code-exec-header">
+                    <span class="code-exec-label">npm run check:styles</span>
+                    <span class="code-exec-status">exit 0</span>
+                  </div>
+                  <pre class="code-exec-cmd"><code>npm run generate:styles &amp;&amp; npm run check:styles</code></pre>
+                  <pre class="code-exec-output"><code>style-token gate: clean (178 gated files, 10 unchanged legacy copies)</code></pre>
+                </div>
+                <div class="bdiff-block">
+                  <div class="bdiff-line bdiff-ctx"><span class="bdiff-sign"> </span><code>.hg-option-card {</code></div>
+                  <div class="bdiff-line bdiff-del"><span class="bdiff-sign">-</span><code>  color: #e2e8f0; background: rgba(99, 102, 241, 0.06);</code></div>
+                  <div class="bdiff-line bdiff-add"><span class="bdiff-sign">+</span><code>  color: var(--text-primary); background: var(--surface-control);</code></div>
+                  <div class="bdiff-line bdiff-ctx"><span class="bdiff-sign"> </span><code>}</code></div>
+                </div>
+              </div>
+              <div class="hg-card hg-pending" data-surface="human-guidance">
+                <div class="hg-header">
+                  <span class="hg-title">${lang === 'en' ? 'Confirm next optimization wave' : '确认下一阶段优化策略'}</span>
+                  <span class="hg-badge">${lang === 'en' ? 'Decision' : '待确认'}</span>
+                </div>
+                <div class="hg-options-grid">
+                  <div class="hg-option-group">
+                    <button type="button" class="hg-option-card hg-selected">
+                      <span class="hg-opt-label">${lang === 'en' ? 'Tokenize all Agent Harness cards' : '统一全部 Agent 执行卡片 Token'}</span>
+                      <span class="hg-opt-desc">${lang === 'en' ? 'Eliminate hardcoded dark-slate diffs & guidance boxes.' : '消除暗紫硬编码 Diff 与交互卡片。'}</span>
+                    </button>
+                  </div>
+                  <div class="hg-option-group">
+                    <button type="button" class="hg-option-card">
+                      <span class="hg-opt-label">${lang === 'en' ? 'Keep legacy diffs' : '保留旧版 Diff 样式'}</span>
+                      <span class="hg-opt-desc">${lang === 'en' ? 'Skip diff panel unification.' : '仅调整外壳，不改动 Diff 与终端。'}</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="hg-freetext-wrap">
+                  <textarea class="hg-textarea" placeholder="${lang === 'en' ? 'Add extra guidance…' : '补充额外说明…'}"></textarea>
+                  <div class="hg-freetext-actions">
+                    <button type="button" class="hg-submit-btn">${lang === 'en' ? 'Submit Guidance' : '提交回复'}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      const banner = document.getElementById('logCleanBanner');
+      if (banner) {
+        banner.style.display = 'flex';
+        const infoEl = document.getElementById('logCleanInfo');
+        if (infoEl) infoEl.innerHTML = `<strong>${lang === 'en' ? 'Log noise detected' : '检测到冗余日志'}</strong> · ${lang === 'en' ? 'Trim 68% before sending' : '发送前可精简 68% 噪音'}`;
+      }
+    } else if (scene === 'shortcuts-help') {
+      populateConversationBar(true);
+      const dlg = document.createElement('dialog');
+      dlg.id = 'shortcutsHelpDialog';
+      dlg.className = 'sh-dialog';
+      dlg.setAttribute('data-surface', 'shortcuts-help');
+      dlg.setAttribute('data-surface-owner', 'frontend/src/surfaces/shortcuts-help/index.ts');
+      dlg.setAttribute('open', '');
+      dlg.innerHTML = `
+        <div class="sh-shell" data-part="frame">
+          <header class="sh-header" data-part="header">
+            <div class="sh-title-group">
+              <h2 class="sh-title">${lang === 'en' ? 'Keyboard Shortcuts' : '键盘快捷键'}</h2>
+              <span class="ui-badge">⌘/</span>
+            </div>
+            <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${lang === 'en' ? 'Close' : '关闭'}</button>
+          </header>
+          <div class="sh-body" data-part="sections">
+            <section class="sh-section">
+              <h3 class="sh-section-title">${lang === 'en' ? 'Navigation & Commands' : '导航与命令'}</h3>
+              <ul class="sh-list">
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Open Command Palette' : '打开统一命令面板'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>K</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Full-Text Search' : '全文搜索历史对话'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>⇧</kbd><kbd>F</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Toggle Sidebar' : '切换侧边栏显示'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>B</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Open Settings' : '打开设置'}</span><span class="sh-keys"><kbd>⌘</kbd><kbd>,</kbd></span></li>
+              </ul>
+            </section>
+            <section class="sh-section">
+              <h3 class="sh-section-title">${lang === 'en' ? 'Conversation & Composer' : '对话与编辑'}</h3>
+              <ul class="sh-list">
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Send Message' : '发送消息'}</span><span class="sh-keys"><kbd>Enter</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Insert Newline' : '输入框换行'}</span><span class="sh-keys"><kbd>⇧</kbd><kbd>Enter</kbd></span></li>
+                <li class="sh-row"><span class="sh-label">${lang === 'en' ? 'Close Modal / Overlay' : '关闭当前弹窗 / 浮层'}</span><span class="sh-keys"><kbd>Esc</kbd></span></li>
+              </ul>
+            </section>
+          </div>
+          <footer class="sh-footer" data-part="footer">
+            <span>${lang === 'en' ? 'Tip: press ⌘K anytime to search every command' : '提示：随时按 ⌘K 搜索所有命令与设置'}</span>
+            <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${lang === 'en' ? 'Open Command Palette' : '打开命令面板'}</button>
+          </footer>
+        </div>
+      `;
+      document.body.appendChild(dlg);
     } else if (scene === 'modals-parity') {
       populateConversationBar(true);
       const mem = document.getElementById('memoryModal');
@@ -827,6 +961,15 @@
       ['connectivity-action', '.tofu-connectivity-banner__btn'],
       ['cmd-palette-dialog', '#commandPaletteDialog'],
       ['cmd-palette-active-item', '#commandPaletteDialog .cp-item[aria-selected="true"] .cp-item-title'],
+      ['sh-dialog', '#shortcutsHelpDialog'],
+      ['sh-title', '#shortcutsHelpDialog .sh-title'],
+      ['bdiff-block', '.bdiff-block'],
+      ['bdiff-add', '.bdiff-add code'],
+      ['bdiff-del', '.bdiff-del code'],
+      ['tool-search-name', '.ptool-tool-search-card .ptool-tool-search-name'],
+      ['hg-option-label', '.hg-option-card .hg-opt-label'],
+      ['hg-textarea', '.hg-textarea'],
+      ['hg-submit-btn', '.hg-submit-btn'],
       ['memory-modal', '#memoryModal.open .memory-modal'],
       ['memory-title', '#memoryModal.open .memory-modal-title'],
       ['modal-primary-btn', '#memoryModal.open .btn-primary'],
@@ -860,13 +1003,24 @@
       elements.push(entry);
       if (
         theme === 'dark' &&
-        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog'].includes(name) &&
+        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block'].includes(name) &&
         bgLum > 0.35
       ) {
         warnings.push(`DARK_THEME_LIGHT_SURFACE: ${name} has bright bg ${entry.bgHex} (lum=${bgLum}) in dark theme`);
       }
-      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog'].includes(name) && ratio < 4.5) {
+      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block'].includes(name) && ratio < 4.5) {
         warnings.push(`LOW_CONTRAST: ${name} ratio=${ratio}:1 (fg=${entry.fgHex} on bg=${entry.bgHex})`);
+      }
+    }
+
+    // Verify floating connectivity banners never overlap the topbar controls.
+    const topbarEl = document.querySelector('.topbar');
+    const connBanner = document.querySelector('.tofu-connectivity-banner');
+    if (topbarEl && connBanner && isVisible(topbarEl) && isVisible(connBanner)) {
+      const tb = topbarEl.getBoundingClientRect();
+      const cb = connBanner.getBoundingClientRect();
+      if (cb.top < tb.bottom - 1) {
+        warnings.push(`TOPBAR_BANNER_OVERLAP: connectivity banner top=${Math.round(cb.top)} overlaps topbar bottom=${Math.round(tb.bottom)}`);
       }
     }
 

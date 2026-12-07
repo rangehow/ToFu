@@ -22,6 +22,9 @@ npm run audit:ui -- \
 - `shell-welcome` — Main shell (Sidebar + Topbar + Welcome + Composer empty state)
 - `shell-active` — Active conversation reading + populated Composer bar
 - `agent-harness` — Active Agent Harness stream phase, tool approval card, guidance question card, and stacked connectivity banners
+- `harness-execution` — Multi-round tool execution card, local tool search grid, inline code execution, unified code diff, human-guidance choices/textarea, and log-clean banner
+- `command-palette` — Unified `⌘K` Command Palette (`dialog.cp-dialog`) across themes
+- `shortcuts-help` — Keyboard Shortcuts Reference (`⌘/`, `dialog.sh-dialog`) using `ui/lit.ts`
 - `modals-parity` — Memory modal + modal primary CTA parity across themes
 - `settings` — Settings modal (`#settingsModal.open`) across all themes
 - `onboarding` — First-run setup wizard (`#onboardingModal.open`) on desktop & mobile

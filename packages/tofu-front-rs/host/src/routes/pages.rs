@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -453,9 +455,29 @@ fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String
     Ok(tags.join("\n"))
 }
 
+type CssTagCache = HashMap<PathBuf, (SystemTime, u64, String, PathBuf)>;
+
+fn css_tag_cache() -> &'static Mutex<CssTagCache> {
+    static CACHE: OnceLock<Mutex<CssTagCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn css_link_tag(project_root: &Path, stem: &str) -> String {
     let static_dir = project_root.join("static");
     let src_path = static_dir.join(format!("{stem}.css"));
+    let meta = std::fs::metadata(&src_path).ok();
+    let stamp = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+    if let Some((mtime, len)) = stamp {
+        if let Ok(cache) = css_tag_cache().lock() {
+            if let Some((c_mtime, c_len, tag, hashed_path)) = cache.get(&src_path) {
+                if *c_mtime == mtime && *c_len == len && hashed_path.is_file() {
+                    return tag.clone();
+                }
+            }
+        }
+    }
     let Ok(bytes) = std::fs::read(&src_path) else {
         return format!("<link rel=\"stylesheet\" href=\"static/{stem}.css\">");
     };
@@ -465,7 +487,13 @@ fn css_link_tag(project_root: &Path, stem: &str) -> String {
     if !hashed_path.exists() {
         let _ = std::fs::write(&hashed_path, &bytes);
     }
-    format!("<link rel=\"stylesheet\" href=\"static/{hashed_name}\">")
+    let tag = format!("<link rel=\"stylesheet\" href=\"static/{hashed_name}\">");
+    if let Some((mtime, len)) = stamp {
+        if let Ok(mut cache) = css_tag_cache().lock() {
+            cache.insert(src_path, (mtime, len, tag.clone(), hashed_path));
+        }
+    }
+    tag
 }
 
 fn replace_stylesheet_link(html: &str, stem: &str, replacement: &str) -> String {
@@ -940,5 +968,24 @@ mod trading_replay_page_tests {
         assert!(html.contains("src=\"static/vite/assets/trading-replays.js\""));
         assert!(html.contains("\"pushOriginProof\":\"fixture-proof\""));
         assert!(!html.contains("TOFU_TRADING_ASSETS"));
+    }
+
+    #[test]
+    fn css_link_tag_caches_by_mtime_and_invalidates_on_stylesheet_change() {
+        let root = tempfile::tempdir().unwrap();
+        let static_dir = root.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        let css_path = static_dir.join("styles.css");
+        std::fs::write(&css_path, "body{color:red}").unwrap();
+
+        let first = super::css_link_tag(root.path(), "styles");
+        let second = super::css_link_tag(root.path(), "styles");
+        assert_eq!(first, second);
+        assert!(first.contains("static/styles-"));
+
+        std::fs::write(&css_path, "body{color:blue;background:white}").unwrap();
+        let updated = super::css_link_tag(root.path(), "styles");
+        assert_ne!(first, updated);
+        assert!(updated.contains("static/styles-"));
     }
 }

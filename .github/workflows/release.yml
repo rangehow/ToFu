@@ -62,37 +62,9 @@ jobs:
             exit 1
           fi
           asset="tofu-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz"
-          stage="dist/runtime"
           rm -rf dist
-          mkdir -p "${stage}"
-          git archive --format=tar HEAD | tar -x -C "${stage}"
-          # The build generated the validated Vite graph and composed sources
-          # in the working tree; the archive must carry those exact bytes.
-          rm -rf "${stage}/frontend" "${stage}/scripts" "${stage}/static"
-          cp -a frontend scripts static "${stage}/"
-          cp -a package.json package-lock.json tsconfig.json vite.config.mjs "${stage}/"
-          copy_bin() {
-            local destination="$1" source="$2"
-            [[ -x "${source}" ]] || { echo "missing binary ${source}" >&2; exit 1; }
-            mkdir -p "$(dirname -- "${stage}/${destination}")"
-            cp "${source}" "${stage}/${destination}"
-          }
-          copy_bin target/release/tofu target/release/tofu
-          copy_bin target/release/tofu-manager target/release/tofu-manager
-          copy_bin target/release/tofu-db target/release/tofu-db
-          copy_bin target/release/tofu-sql-authority target/release/tofu-sql-authority
-          copy_bin target/release/tofu-engine target/release/tofu-engine
-          copy_bin target/release/tofu-server target/release/tofu-server
-          copy_bin target/release/tofu-mcp-host target/release/tofu-mcp-host
-          copy_bin target/release/tofu-project-cli target/release/tofu-project-cli
-          copy_bin target/release/tofu-overleaf-mcp target/release/tofu-overleaf-mcp
-          # The embedded engine library must sit beside the staged engine.
-          if [[ -f target/release/libtofu_db.so ]]; then
-            cp target/release/libtofu_db.so "${stage}/target/release/libtofu_db.so"
-          elif [[ -f target/release/libtofu_db.dylib ]]; then
-            cp target/release/libtofu_db.dylib "${stage}/target/release/libtofu_db.dylib"
-          fi
-          tar -C "${stage}" -czf "dist/${asset}" .
+          scripts/stage_native_bundle.sh dist/runtime "${version}"
+          tar -C dist/runtime -czf "dist/${asset}" .
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${asset}" > "${asset}.sha256")
           else

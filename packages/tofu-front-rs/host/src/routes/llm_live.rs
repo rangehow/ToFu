@@ -80,6 +80,7 @@ pub(crate) async fn handle(
     }
 }
 
+#[allow(clippy::result_large_err)] // the error is the projected RFC 7807 response
 fn require_scope<'a>(
     principal: Option<&'a AuthContext>,
     scope: &str,

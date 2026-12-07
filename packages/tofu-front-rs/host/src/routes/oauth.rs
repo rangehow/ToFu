@@ -273,7 +273,7 @@ pub(super) async fn run_antigravity_cli(
         None => json!({"state": "missing_cli"}),
     })
     .await
-    .unwrap_or_else(|_| json!({"state":"unavailable"}))
+    .unwrap_or_else(|_| json!({"state": "unsupported", "detail": "native Antigravity ACP handshake not composed"}))
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {

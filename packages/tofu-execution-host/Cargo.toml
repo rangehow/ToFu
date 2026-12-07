@@ -18,6 +18,7 @@ tofu-browser = { path = "../tofu-browser" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-project = { path = "../tofu-project" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

@@ -164,6 +164,38 @@ pub(super) async fn conversation_has_active_worker_job(
     })
 }
 
+/// Stop the resident turn bound to a conversation before deleting it. The
+/// abort is best-effort: the durable delete still proceeds if the task already
+/// settled.
+async fn abort_active_conversation_jobs(routes: &NativeRoutes, owner_id: i64, conv_id: &str) {
+    let Some(port) = routes.task_execution() else {
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
+        return;
+    };
+    for row in rows.iter().filter_map(Value::as_object) {
+        let same_conversation = row
+            .get("conversationId")
+            .or_else(|| row.get("convId"))
+            .and_then(Value::as_str)
+            == Some(conv_id);
+        if !same_conversation {
+            continue;
+        }
+        if let Some(task_id) = row
+            .get("taskId")
+            .or_else(|| row.get("task_id"))
+            .and_then(Value::as_str)
+        {
+            let _ = port.abort_task(owner_id, task_id);
+        }
+    }
+}
+
 async fn cancel_conversation_device_waits(routes: &NativeRoutes, owner_id: i64, conv_id: &str) {
     let prefix = format!("{owner_id}:");
     let mut after_key = String::new();
@@ -322,9 +354,7 @@ pub(super) async fn handle_delete_conversation(
         return Some(v4_unauthorized(method, path, request_id));
     };
     if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
-        // Fall through to Python so `abort_running_tasks_for_conv` cancels the
-        // live resident task before deleting the conversation.
-        return None;
+        abort_active_conversation_jobs(routes, owner_id, conv_id).await;
     }
     let payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     let cmd_id = http_idempotency_command_id(

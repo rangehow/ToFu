@@ -41,6 +41,10 @@ use super::context::{
     DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
+use super::ledger_runtime::{
+    ClientCompactionStorage, CompactionSummarizer, LedgerStorageConfig,
+    ProviderCompactionSummarizer, ResidentCompactionWorker, StorageLedgerPort,
+};
 use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
 use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
 use super::ports::{ProviderPort, ToolPort};
@@ -62,7 +66,8 @@ use super::resident::{
 };
 use super::scratch::{ScratchBinding, ScratchRoot};
 use super::session::{
-    run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
+    run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
+    AUTO_TURN_RETRY_MAX,
 };
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
@@ -827,6 +832,7 @@ struct ProjectionAccumulator {
     file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
+    projection_initialized: bool,
 }
 
 impl LiveProjection {
@@ -852,6 +858,7 @@ impl LiveProjection {
                 file_undo_exclusive,
                 rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
+                projection_initialized: false,
             }),
         }
     }
@@ -881,7 +888,53 @@ impl StorageProjection for LiveProjection {
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match event.get("type").and_then(Value::as_str) {
+        let event_type_str = event.get("type").and_then(Value::as_str);
+        if terminal.is_none() && event_type_str == Some("delta") && guard.projection_initialized {
+            let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
+            let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
+            let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
+            if delta_bytes <= tofu_db::generated_tofudb_ir::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+                if !content_chunk.is_empty() {
+                    guard.content.push_str(content_chunk);
+                }
+                if !thinking_chunk.is_empty() {
+                    guard.thinking.push_str(thinking_chunk);
+                }
+                let mut ops = Vec::with_capacity(2);
+                if !content_chunk.is_empty() {
+                    ops.push(json!({
+                        "op": "append_text",
+                        "path": ["content"],
+                        "value": content_chunk,
+                    }));
+                }
+                if !thinking_chunk.is_empty() {
+                    ops.push(json!({
+                        "op": "append_text",
+                        "path": ["thinking"],
+                        "value": thinking_chunk,
+                    }));
+                }
+                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                return Ok(PreparedTurnEvent {
+                    projection: Map::new(),
+                    patch_operations: Some(ops),
+                    base_revision,
+                    status: "running".to_owned(),
+                    settlement: Map::new(),
+                    error: Value::Null,
+                    event_type: "projection_updated".to_owned(),
+                    event_payload: json!({"updateKind": event["type"]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    sequence: seq,
+                    now_ms: now_unix_ms(),
+                });
+            }
+        }
+        match event_type_str {
             Some("delta") => {
                 if let Some(chunk) = event.get("content").and_then(Value::as_str) {
                     guard.content.push_str(chunk);
@@ -1113,8 +1166,10 @@ impl StorageProjection for LiveProjection {
                 Map::new(),
             )
         };
+        guard.projection_initialized = true;
         Ok(PreparedTurnEvent {
             projection,
+            patch_operations: None,
             base_revision,
             status,
             settlement,
@@ -1621,7 +1676,120 @@ struct ServeContext {
     scratch: Option<ScratchBinding>,
     #[cfg(target_os = "linux")]
     skill_transfer_scratch: std::sync::OnceLock<Result<ScratchRoot, String>>,
+    compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
     shutdown: Arc<AtomicBool>,
+}
+
+impl ServeContext {
+    fn shared_compaction_pool(&self) -> &Arc<ResidentCompactionWorker> {
+        self.compaction_pool.get_or_init(|| {
+            ResidentCompactionWorker::new_shared(Arc::new(ClientCompactionStorage::new(
+                Arc::clone(&self.client),
+            )))
+        })
+    }
+
+    fn build_compaction_summarizer(
+        &self,
+        attempt_config: &Map<String, Value>,
+        provider: &ResidentStreamingProvider,
+        model: &str,
+        trace_id: &str,
+    ) -> Option<Arc<dyn CompactionSummarizer>> {
+        let tenant = self
+            .client
+            .tenant_id()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let config_dir = if self.data_root.join("config").is_dir() {
+            self.data_root.join("config")
+        } else {
+            self.data_root.clone()
+        };
+        let resolver =
+            StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
+                .with_oauth_manager(Arc::clone(&self.oauth_manager));
+        let explicit_model = attempt_config
+            .get("compactionModel")
+            .or_else(|| attempt_config.get("compaction_model"))
+            .or_else(|| attempt_config.get("summaryModel"))
+            .or_else(|| attempt_config.get("summary_model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_cheap = if let Some(explicit) = explicit_model {
+            let lookup = RouteLookup {
+                tenant_id: tenant.clone(),
+                ..RouteLookup::for_model(self.owner_user_id, explicit)
+            };
+            resolver
+                .resolve_all(&lookup)
+                .ok()
+                .filter(|routes| !routes.is_empty())
+                .map(|routes| (explicit.to_owned(), routes))
+        } else {
+            resolver
+                .resolve_cheap_compaction_routes(self.owner_user_id, &tenant)
+                .ok()
+                .flatten()
+        };
+        let (summary_model, targets) = if let Some((cheap_model, routes)) = resolved_cheap {
+            let targets = routes
+                .into_iter()
+                .map(|route| {
+                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                    WireEndpointTarget::from_resolved(route, cap)
+                })
+                .collect::<Vec<_>>();
+            (cheap_model, targets)
+        } else {
+            let fallback_targets: Vec<WireEndpointTarget> = provider
+                .routes
+                .get(model)?
+                .iter()
+                .map(|target| {
+                    let mut cloned = target.clone();
+                    cloned.max_tokens = cloned.max_tokens.min(2048);
+                    cloned
+                })
+                .collect();
+            if fallback_targets.is_empty() {
+                return None;
+            }
+            (model.to_owned(), fallback_targets)
+        };
+        let summary_provider = Arc::new(ResilientStreamingProvider {
+            routes: HashMap::from([(summary_model.clone(), targets)]),
+            transport: Arc::clone(&self.transport),
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 0,
+                max_total_attempts: 1,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            // Background L2/L3 JSON sealing never enables reasoning/thinking.
+            reasoning: None,
+            lineage: provider.lineage.clone(),
+            working_dir: provider.working_dir.clone(),
+            trace_id: format!("{trace_id}-ledger-compaction"),
+            sleep_fn: None,
+            circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
+        });
+        let owner = self.owner_user_id;
+        let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+            .with_usage_hook(Arc::new(move |used_model, usage| {
+                let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let completion = usage
+                    .get("completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                eprintln!(
+                    "tofu-engine serve: ledger compaction usage owner={owner} model={used_model} prompt_tokens={prompt} completion_tokens={completion}"
+                );
+            }));
+        Some(Arc::new(summarizer))
+    }
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1865,6 +2033,50 @@ fn load_initial_messages(
             return parse_checkpoint_messages(raw_messages).map_err(|e| e.to_string());
         }
     }
+    let mut prefetched: HashMap<String, Value> = HashMap::new();
+    if turn.get("laneId").and_then(Value::as_str) == Some("main") {
+        if let Some(target_turn_id) = turn.get("turnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let mut after_turn_id: Option<String> = None;
+            let mut visited_pages = HashSet::new();
+            loop {
+                let mut payload = json!({
+                    "user_id": owner_user_id,
+                    "conversation_id": conversation_id,
+                    "turn_id": target_turn_id,
+                    "replay": false,
+                });
+                if let Some(cursor_id) = &after_turn_id {
+                    payload["after_turn_id"] = json!(cursor_id);
+                }
+                let Ok(context) = client.query("turn.context.read", payload.as_object(), None, None) else {
+                    prefetched.clear();
+                    break;
+                };
+                if context.get("supported") != Some(&Value::Bool(true)) {
+                    prefetched.clear();
+                    break;
+                }
+                if let Some(rows) = context.get("turns").and_then(Value::as_array) {
+                    for row in rows {
+                        // Paged turns arrive as {"pagedTurn": head} and must fall back
+                        // to full turn.get so attachments/content are never truncated.
+                        if row.get("pagedTurn").is_some() {
+                            continue;
+                        }
+                        if let Some(id) = row.get("turnId").and_then(Value::as_str) {
+                            prefetched.insert(id.to_owned(), row.clone());
+                        }
+                    }
+                }
+                match context.get("nextTurnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(next) if visited_pages.insert(next.to_owned()) => {
+                        after_turn_id = Some(next.to_owned());
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     let mut references = HashMap::new();
@@ -1876,12 +2088,20 @@ fn load_initial_messages(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let submitted_parent = cursor.clone();
+    let mut steps = 0usize;
     while let Some(parent_id) = cursor {
-        if chain.len() >= MAX_HISTORY_CHAIN_STEPS || !visited.insert(parent_id.clone()) {
+        if steps >= MAX_HISTORY_CHAIN_STEPS
+            || chain.len() >= MAX_HISTORY_CHAIN_STEPS
+            || !visited.insert(parent_id.clone())
+        {
             break;
         }
-        let parent = read_turn_record(client, owner_user_id, conversation_id, &parent_id)
-            .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?;
+        steps += 1;
+        let parent = match prefetched.remove(&parent_id) {
+            Some(row) => row,
+            None => read_turn_record(client, owner_user_id, conversation_id, &parent_id)
+                .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?,
+        };
         cursor = parent
             .get("parentTurnId")
             .and_then(Value::as_str)
@@ -3503,6 +3723,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.data_root.clone()));
 
+    let frame_id = attempt_config
+        .get("frameId")
+        .or_else(|| attempt_config.get("frame_id"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let mut tools = ProductionToolPort::new(
         workspace_dir,
         ctx.owner_user_id,
@@ -3511,6 +3736,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         ctx.mcp_client.clone(),
     )
     .with_storage(Arc::clone(&ctx.client), conversation_id)
+    .with_frame_id(frame_id)
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli));
     #[cfg(unix)]
@@ -3670,6 +3896,62 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let require_action_on_open_work = matches!(
+        attempt_config.get("sessionRole").and_then(Value::as_str),
+        Some("project_coordinator_l1" | "global_router")
+    ) || attempt_config.get("dagCoordinatorWake") == Some(&Value::Bool(true));
+
+    let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
+        && !conversation_id.is_empty()
+        && consultation.is_none()
+        && file_worker.is_none()
+        && !planner
+        && !staged_automation_agent
+        && configured_window.is_none();
+    let ledger_runtime_handles = if ledger_eligible {
+        let tool_tokens = estimate_tool_schemas_tokens(
+            attempt_config
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
+        );
+        let explicit_policy = attempt_config
+            .get("ledgerPolicy")
+            .or_else(|| attempt_config.get("ledger_policy"))
+            .and_then(Value::as_str);
+        let session_role = attempt_config
+            .get("sessionRole")
+            .or_else(|| attempt_config.get("session_role"))
+            .and_then(Value::as_str);
+        let is_autopilot = require_action_on_open_work
+            || attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true)
+            || attempt_config.get("goalRunId").is_some();
+        let has_tools = attempt_config
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(|tools| !tools.is_empty());
+        let ledger_cfg = LedgerStorageConfig::select(
+            context_window,
+            max_output_tokens,
+            tool_tokens,
+            explicit_policy,
+            session_role,
+            frame_id,
+            is_autopilot,
+            has_tools,
+        );
+        let ledger_port = StorageLedgerPort::new(Arc::clone(&ctx.client), ledger_cfg.clone());
+        let compaction_handle = ctx
+            .build_compaction_summarizer(&attempt_config, &provider, &model, task_id)
+            .map(|summarizer| {
+                ctx.shared_compaction_pool()
+                    .scoped_handle(summarizer, None, ledger_cfg)
+            });
+        Some((ledger_port, compaction_handle))
+    } else {
+        None
+    };
+
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
@@ -3679,6 +3961,8 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
+        ledger: None,
+        require_action_on_open_work,
     };
 
     let pause_cancel = cancel.clone();
@@ -3751,6 +4035,21 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                 resumed_accepted_model: Some(model),
                                 auto_turn_retry_max,
                             };
+                            let adopted_runtime_opts = RuntimeOptions {
+                                ledger: ledger_runtime_handles.as_ref().map(|(port, worker)| {
+                                    LedgerBinding {
+                                        port,
+                                        worker: worker
+                                            .as_deref()
+                                            .map(|w| w as &dyn super::ports::CompactionWorkerPort),
+                                        conversation_id: conversation_id.to_owned(),
+                                        frame_id,
+                                        append_initial: false,
+                                        cold_resume: true,
+                                    }
+                                }),
+                                ..runtime_opts
+                            };
                             Ok(run_with_runtime(
                                 &session_cfg,
                                 adopted.messages,
@@ -3763,7 +4062,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     redactor: ctx.redactor.as_ref(),
                                     pause: &pause,
                                 },
-                                &runtime_opts,
+                                &adopted_runtime_opts,
                                 &cancel,
                             ))
                         }
@@ -3883,10 +4182,25 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         view.scheduled_request_id().map(str::to_owned),
                                     )
                                 });
+                                let use_ledger =
+                                    working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
                                     scheduled_summary: scheduled_scope.as_ref().map(
                                         |scope| scope as &dyn super::context::ScheduledSummarySource,
                                     ),
+                                    ledger: use_ledger
+                                        .then_some(ledger_runtime_handles.as_ref())
+                                        .flatten()
+                                        .map(|(port, worker)| LedgerBinding {
+                                            port,
+                                            worker: worker
+                                                .as_deref()
+                                                .map(|w| w as &dyn super::ports::CompactionWorkerPort),
+                                            conversation_id: conversation_id.to_owned(),
+                                            frame_id,
+                                            append_initial: true,
+                                            cold_resume: false,
+                                        }),
                                     ..runtime_opts
                                 };
                                 store.working_view = working_view;
@@ -4649,6 +4963,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         },
         #[cfg(target_os = "linux")]
         skill_transfer_scratch: std::sync::OnceLock::new(),
+        compaction_pool: std::sync::OnceLock::new(),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -4859,5 +5174,52 @@ mod checkpoint_projection_tests {
             Some(&json!({"status":"completed"}))).unwrap();
         assert_eq!(completed.projection["content"], "New answer");
         assert_eq!(completed.projection["rolledBack"], source);
+    }
+
+    #[test]
+    fn live_projection_emits_append_text_patches_after_initialization() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att".into(),
+        };
+        let first = projection
+            .prepare(&identity, &json!({"type": "delta", "content": "Hello"}), None)
+            .unwrap();
+        assert!(first.patch_operations.is_none());
+        assert_eq!(first.projection["content"], "Hello");
+
+        let second = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": " world", "thinking": "step1"}),
+                None,
+            )
+            .unwrap();
+        let ops = second
+            .patch_operations
+            .expect("second delta should use incremental append_text");
+        assert!(second.projection.is_empty());
+        assert_eq!(
+            ops,
+            vec![
+                json!({"op": "append_text", "path": ["content"], "value": " world"}),
+                json!({"op": "append_text", "path": ["thinking"], "value": "step1"}),
+            ]
+        );
+
+        let completed = projection
+            .prepare(
+                &identity,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert!(completed.patch_operations.is_none());
+        assert_eq!(completed.projection["content"], "Hello world");
+        assert_eq!(completed.projection["thinking"], "step1");
     }
 }

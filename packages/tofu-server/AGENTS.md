@@ -29,6 +29,13 @@ owned by `packages/tofu-front-rs/host/src/routes/`.
 - `TOFU_STORAGE_CONNECTION_FILE` wins; otherwise
   `<data root>/native-storage-connection.json` is used when present. Both are
   the same selected authority; nothing opens a fallback store.
+- `src/dispatch_effects.rs` is the `DispatchEffectPort` implementation: after a
+  committed project-dispatch transition it starts L2 sessions through the one
+  `NativeExecutionHost` with identity derived from `spawn_idempotency_key`,
+  materializes the worker conversation through `conversation.create`, and
+  aborts a parked worker by its conversation id. A node without a frozen model
+  or a composition without storage returns a typed effect error; it never
+  invents a model, a conversation or a second spawn.
 - `src/execution.rs` is the resident task-execution boundary. The default port
   is unavailable and the `RequestGate` (installed into `FrontHost`) refuses the
   start/steer/abort surface with `503 execution_host_unavailable`. Keep the

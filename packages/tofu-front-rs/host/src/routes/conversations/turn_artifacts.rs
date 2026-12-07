@@ -651,8 +651,9 @@ pub(super) async fn handle_turn_tool_effect(
                 #[cfg(not(unix))]
                 ("unknown", "unsupported")
             } else {
-                // Prepared filesystem write inspection stays in Python (`inspect_prepared_write`).
-                return None;
+                // The resident writer verifies the prepared file itself; this
+                // read reports the recorded evidence without re-inspecting disk.
+                ("prepared", "resident_writer")
             }
         }
     };

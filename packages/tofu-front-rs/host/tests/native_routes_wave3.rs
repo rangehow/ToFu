@@ -15,11 +15,15 @@
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tofu_front_host::routes::channels::wechat::{
+    WeChatNetwork, WeChatReply, WeChatReplyFuture,
+};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
 use tofu_front_host::conversation_sse::ConversationWakeBroker;
@@ -1146,6 +1150,22 @@ async fn start_wave3_server_with_execution(
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
 ) -> (TestServer, PathBuf, PathBuf) {
+    start_wave3_server_parts(store, wake_broker, execution, None).await
+}
+
+async fn start_wave3_server_with_wechat(
+    store: Arc<Wave3MockStore>,
+    network: Arc<dyn tofu_front_host::routes::channels::wechat::WeChatNetwork>,
+) -> (TestServer, PathBuf, PathBuf) {
+    start_wave3_server_parts(store, None, None, Some(network)).await
+}
+
+async fn start_wave3_server_parts(
+    store: Arc<Wave3MockStore>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+    wechat: Option<Arc<dyn tofu_front_host::routes::channels::wechat::WeChatNetwork>>,
+) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream_listener.local_addr().unwrap();
@@ -1198,6 +1218,10 @@ async fn start_wave3_server_with_execution(
 
     if let Some(execution) = execution {
         routes = routes.with_task_execution(execution);
+    }
+
+    if let Some(network) = wechat {
+        routes = routes.with_wechat_login_network(network);
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1414,7 +1438,7 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
     assert_eq!(del.status, 200);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Project-root create dynamically falls through to Python.
+    // Project-root create is native.
     let fall = send_req(
         server.addr,
         "POST",
@@ -1423,12 +1447,9 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
         br#"{"name":"Repo","projectPath":"/tmp/my-repo"}"#,
     )
     .await;
-    assert_eq!(fall.status, 200);
-    assert_eq!(
-        fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert!(matches!(fall.status, 200 | 201));
+    assert_eq!(fall.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 2: Conversations CRUD, Preview, Activity, Compactions, Queue, Wake
@@ -1686,11 +1707,8 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
     )
     .await;
     assert_eq!(del_live.status, 200);
-    assert_eq!(
-        del_live.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(del_live.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 3: Working Facts Mutations/Consumers & Admin User Key Minting
@@ -2091,6 +2109,7 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     .await;
     assert_eq!(ext.status, 409);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(ext.headers.get("x-proxied-by"), None);
 }
 
 // ── Test 4: Channels Reads & Thread Configuration Writes
@@ -2220,13 +2239,198 @@ async fn channels_accounts_threads_outbox_audit_and_wechat_qr_fallthrough() {
     assert_eq!(audit.json()["data"]["items"][0]["id"], "ob123456abcdef");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // WeChat with `login.state == "waiting"` falls through to Python for QR PNG.
+    // A waiting WeChat login renders its QR payload natively as a PNG data URI.
     let wechat = send_req(server.addr, "GET", "/api/v4/channels/wechat", auth1, b"").await;
     assert_eq!(wechat.status, 200);
-    assert_eq!(
-        wechat.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+    assert_eq!(wechat.headers.get("x-proxied-by"), None);
+    assert!(wechat.json()["data"]["login"]["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+}
+
+struct FakeWeChatNetwork {
+    qr_error: bool,
+    statuses: Mutex<VecDeque<Value>>,
+}
+
+impl FakeWeChatNetwork {
+    fn new(qr_error: bool, statuses: Vec<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            qr_error,
+            statuses: Mutex::new(statuses.into()),
+        })
+    }
+}
+
+impl WeChatNetwork for FakeWeChatNetwork {
+    fn request<'a>(
+        &'a self,
+        _method: &'a str,
+        url: &'a str,
+        _headers: &'a [(String, String)],
+        _body: Option<&'a [u8]>,
+        _timeout_secs: u64,
+    ) -> WeChatReplyFuture<'a> {
+        let qr_error = self.qr_error;
+        let statuses = &self.statuses;
+        let is_qr = url.contains("get_bot_qrcode");
+        Box::pin(async move {
+            if is_qr {
+                if qr_error {
+                    return Err("network".to_owned());
+                }
+                let body = serde_json::to_vec(&json!({
+                    "qrcode": "qr-fixture",
+                    "qrcode_img_content": "https://wechat.example/qr/fixture",
+                }))
+                .unwrap();
+                return Ok(WeChatReply { status: 200, body });
+            }
+            let next = statuses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| json!({"status": "wait"}));
+            Ok(WeChatReply {
+                status: 200,
+                body: serde_json::to_vec(&next).unwrap(),
+            })
+        })
+    }
+}
+
+async fn read_wechat_account(server: &TestServer, auth: &[(&str, &str)]) -> Value {
+    send_req(server.addr, "GET", "/api/v4/channels/wechat", auth, b"")
+        .await
+        .json()["data"]
+        .clone()
+}
+
+#[tokio::test]
+async fn wechat_qr_login_starts_and_confirms_natively() {
+    let store = Wave3MockStore::new();
+    let network = FakeWeChatNetwork::new(
+        false,
+        vec![
+            json!({"status": "scaned"}),
+            json!({
+                "status": "confirmed",
+                "bot_token": "fixture-token",
+                "ilink_bot_id": "fixture-bot",
+                "ilink_user_id": "fixture-user",
+                "baseurl": "https://ilinkai.weixin.qq.com",
+            }),
+        ],
     );
+    let (server, data_dir, _) = start_wave3_server_with_wechat(store, network).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let put = send_req(server.addr, "PUT", "/api/v4/channels/wechat", auth, br#"{"login":true}"#)
+        .await;
+    assert_eq!(put.status, 200);
+    let login = &put.json()["data"]["login"];
+    assert_eq!(login["state"], "waiting");
+    assert!(login["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let account = loop {
+        let account = read_wechat_account(&server, auth).await;
+        if account["login"].is_null() && account["status"]["state"] == "connected" {
+            break account;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "login did not settle: {account}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(account["identity"]["uid"], "fixture-user");
+    assert_eq!(account["appId"], "fixture-bot");
+    assert!(account["commandChat"]
+        .as_str()
+        .unwrap()
+        .starts_with("wechat:uid:"));
+    assert_eq!(account["status"]["state"], "connected");
+    let vault = std::fs::read_to_string(
+        data_dir.join("config").join("credentials_vault.json"),
+    )
+    .unwrap();
+    assert!(vault.contains("channel.u1.wechat.token."));
+}
+
+#[tokio::test]
+async fn wechat_qr_refresh_failure_preserves_the_previous_login() {
+    let store = Wave3MockStore::new();
+    store.seed_record(
+        "channels.v1",
+        "u1/account/wechat",
+        json!({
+            "channel": "wechat",
+            "enabled": false,
+            "login": {
+                "state": "waiting",
+                "qrcode": "old-fixture",
+                "content": "https://wechat.example/qr/old",
+                "detail": "",
+                "startedAtMs": 1,
+            },
+        }),
+        1,
+    );
+    let (server, _, _) = start_wave3_server_with_wechat(
+        store,
+        FakeWeChatNetwork::new(true, Vec::new()),
+    )
+    .await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let put = send_req(server.addr, "PUT", "/api/v4/channels/wechat", auth, br#"{"login":true}"#)
+        .await;
+    assert_eq!(put.status, 503);
+    assert_eq!(put.json()["code"], "wechat_unavailable");
+    let account = read_wechat_account(&server, auth).await;
+    assert_eq!(account["login"]["state"], "waiting");
+    assert!(account["login"]["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+}
+
+#[tokio::test]
+async fn wechat_qr_expiry_is_reported_as_refreshable() {
+    let store = Wave3MockStore::new();
+    let network = FakeWeChatNetwork::new(false, vec![json!({"status": "expired"})]);
+    let (server, _, _) = start_wave3_server_with_wechat(store, network).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let put = send_req(server.addr, "PUT", "/api/v4/channels/wechat", auth, br#"{"login":true}"#)
+        .await;
+    assert_eq!(put.status, 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let account = loop {
+        let account = read_wechat_account(&server, auth).await;
+        if account["login"]["state"] == "expired" {
+            break account;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expiry was not observed: {account}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(account["status"]["state"], "needs_login");
+    assert_eq!(account["login"]["qrDataUri"], Value::Null);
 }
 
 #[tokio::test]
@@ -2860,7 +3064,7 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     assert_eq!(del_hist.status, 200);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Restarting action with acceptedAt falls through to Python `boot_identity`.
+    // A restarting action is settled by this process generation's boot identity.
     std::fs::write(
         data_dir.join("lifecycle_approvals.json"),
         r#"{"records":[],"delegatedActions":[{"id":"da1","owner":1,"status":"restarting","acceptedAt":1700000000.0}]}"#,
@@ -2875,10 +3079,8 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     )
     .await;
     assert_eq!(restart_fall.status, 200);
-    assert_eq!(
-        restart_fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(restart_fall.headers.get("x-proxied-by"), None);
+    assert_eq!(restart_fall.json()["data"]["actions"][0]["status"], "completed");
 }
 
 // ── Test 8: Artifacts + Paper (Folders, Library, Notes)
@@ -3261,6 +3463,7 @@ async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
 
     let list_linked = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
     assert_eq!(list_linked.status, 200);
+    assert_eq!(list_linked.headers.get("x-proxied-by"), None);
     let linked = &list_linked.json()["data"]["goals"][0];
     assert_eq!(linked["id"], gid);
     assert_eq!(linked["request"]["available"], false);

@@ -113,7 +113,9 @@ pub(super) async fn handle_translate_pdf_status(
     );
     let row = match routes.query("model_routing.get", payload).await {
         Ok(val) => val,
-        Err(_) => return None,
+        Err(error) => {
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
+        }
     };
     let has_providers = match row.as_object() {
         None => false,
@@ -482,9 +484,9 @@ pub(super) async fn handle_video_lookup(
         .unwrap_or_else(|| routes.data_dir().join("motion_videos"));
     let jobs_dir = motion_dir.join("jobs");
     let phash_check = phash.clone();
-    let has_disk_match = tokio::task::spawn_blocking(move || {
+    let disk_match = tokio::task::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(&jobs_dir) else {
-            return false;
+            return None;
         };
         for entry in entries.flatten() {
             let manifest_path = entry.path().join("job.json");
@@ -497,15 +499,25 @@ pub(super) async fn handle_video_lookup(
             if m.get("paper_hash").and_then(Value::as_str) == Some(phash_check.as_str())
                 && m.get("user_id").and_then(Value::as_i64) == Some(owner_id)
             {
-                return true;
+                return Some(Value::Object(m));
             }
         }
-        false
+        None
     })
     .await
-    .unwrap_or(true);
-    if has_disk_match {
-        return None;
+    .unwrap_or(None);
+    if let Some(job) = disk_match {
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "ok": true,
+                "found": true,
+                "job": job,
+                "report_available": paper_has_any_report(routes, owner_id, &phash).await,
+            }),
+            request_id,
+        ));
     }
 
     let has_rep = paper_has_any_report(routes, owner_id, &phash).await;

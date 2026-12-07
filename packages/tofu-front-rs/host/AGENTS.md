@@ -48,6 +48,7 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
 - **Capability gate (`RequestGate`)**: Runs after authentication and before SSE/routes so `tofu-server` returns typed capability errors (e.g. `501`/`503`) rather than `404`.
 - **Streaming & bounded bodies**: Never buffer SSE streams, large static files, or uploads in memory; JSON mutation bodies enforce explicit byte limits (`413` on overflow).
 - **Proxy claim hygiene (`src/proxy_identity.rs`)**: Always strip client-supplied `x-tofu-proxy-*` headers on ingress; accept signed peer/principal claims only when trusted-proxy verification is explicitly configured and passes domain-separated HMAC-SHA256 verification.
+- **Project-dispatch DAG (`src/project_dispatch_service.rs`)**: Plural `/api/v4/projects/*` DAG routes (`topology-board`, `decisions/*/resolve`, `memos/*/rework`, `directives/*/revoke`) run bounded head-CAS transactions (`MAX_HEAD_CAS_RETRIES = 8`), a 15 s `spawn_sweeper` for stale redline/worker recovery, and post-CAS `DispatchEffectPort` (`docs/PROJECT_DISPATCH_DAG.md`). Native 微信 QR login lives in `src/routes/channels/wechat.rs` and local OAuth token lookup in `src/routes/oauth_local_tokens.rs`.
 
 ## Verification
 

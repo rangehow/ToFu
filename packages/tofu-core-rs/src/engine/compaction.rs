@@ -544,6 +544,8 @@ mod tests {
             tool_calls: vec![],
             finish_reason: finish.into(),
             usage: json!({}),
+
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -647,6 +649,8 @@ mod tests {
             }],
             finish_reason: "stop".into(),
             usage: json!({}),
+
+            reasoning_blocks: Vec::new(),
         };
         assert_eq!(summary_verdict(&with_call), Err(SummaryFailure::Incomplete));
     }
@@ -860,7 +864,7 @@ mod tests {
                     arguments: "{}".into(),
                 }],
                 tool_call_id: None,
-                steer_blocks: Vec::new(),
+                ..Message::default()
             },
             Message::tool_result(
                 "t",

@@ -48,6 +48,7 @@
 - **No implicit capacity ceilings**: `entity_pin_registry.rs` tracks exact bytes without admission quotas. `resource_probe.rs` keeps Linux (`/proc`/cgroup), macOS (`sysctl`), and Windows (`GlobalMemoryStatusEx`) `cfg(target_os)` branches disjoint and falls back cleanly on missing observations.
 - **Checkpoint & goal atomicity**: Journal/handoff/goal claims commit all-or-none with explicit dead-writer proof (`tofu-process-identity`) and logical-outbox capture; passive replay never promotes leases or bypasses target outbox checks.
 - **Test isolation**: Specifications pin engine overrides explicitly rather than inheriting `TOFU_DB_*` shell env vars; only launch entry points read the environment.
+- **Unified context ledger (`src/turn/ledger_ops.rs`)**: Owns the 8 owner-scoped operations (`turn.ledger.*`, `turn.compaction.*`, `turn.rule_board.mutate`, `turn.frame.fold`). Full span bodies are versioned documents; inline `SpanMeta` is the write-time projection. Appends update search terms, passive recall, watermarks, and deterministic archive in one transaction; compilation stays a pure read via `select_query_bounds`; `seal_*` preserves `StaleCasRejected` CAS.
 
 ## Verification
 

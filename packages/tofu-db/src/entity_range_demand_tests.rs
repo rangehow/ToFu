@@ -56,7 +56,10 @@ fn both_directions_walk_beyond_retired_leaf_quota_and_find_tail() {
         })
         .collect();
     let root = tree
-        .store(&Page::Internal(InternalPage::from_children(2, children)), &mut written)
+        .store(
+            &Page::Internal(InternalPage::from_children(2, children)),
+            &mut written,
+        )
         .unwrap()
         .block_id;
     let started = std::time::Instant::now();

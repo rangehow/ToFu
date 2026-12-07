@@ -182,18 +182,29 @@ export function normalizeErrorEnvelope(value: unknown): ErrorEnvelope | null {
   if (isErrorEnvelope(value)) return value;
   if (typeof value === 'object' && !Array.isArray(value)) {
     const candidate = value as Record<string, unknown>;
-    if (typeof candidate.kind === 'string'
-        && typeof candidate.message === 'string') {
+    const rawMessage = typeof candidate.message === 'string' && candidate.message.trim()
+      ? candidate.message
+      : (typeof candidate.detail === 'string' && candidate.detail.trim()
+        ? candidate.detail
+        : (typeof candidate.title === 'string' && candidate.title.trim() ? candidate.title : null));
+    if (typeof candidate.kind === 'string' && rawMessage !== null) {
       let serialized = '';
       try { serialized = JSON.stringify(candidate); } catch { /* no-op */ }
+      const ext = candidate.extensions && typeof candidate.extensions === 'object' && !Array.isArray(candidate.extensions)
+        ? candidate.extensions as Record<string, unknown>
+        : null;
+      const storageCode = typeof candidate.storageCode === 'string'
+        ? candidate.storageCode
+        : (typeof ext?.storageCode === 'string' ? ext.storageCode : undefined);
       return {
         ...candidate,
+        ...(storageCode ? { storageCode } : {}),
         kind: candidate.kind,
         severity: typeof candidate.severity === 'string'
           ? candidate.severity : 'error',
         retryable: typeof candidate.retryable === 'boolean'
           ? candidate.retryable : false,
-        message: candidate.message,
+        message: rawMessage,
         hint: typeof candidate.hint === 'string' ? candidate.hint : '',
         // A legacy partial envelope has no occurrence detail. Keep its raw
         // serialization for diagnostics, never invent JSON for user text.

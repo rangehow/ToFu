@@ -1529,9 +1529,19 @@ impl OnlineGarbageCollector {
             return;
         }
         let mut candidates: Vec<_> = epoch.pressure_candidates.clone();
-        // Smallest files first; every victim must confirm its dead set
-        // across two marks, already enforced by the scan above.
-        candidates.sort_by_key(|(reference, _, _)| reference.file_bytes);
+        // Prefer fully-dead and lowest-retained-byte segments first so catalog
+        // pressure frees maximum segment slots and disk space per consolidation.
+        candidates.sort_by_key(|(reference, retained, _)| {
+            let estimated_retained_bytes = if *retained == 0 {
+                0
+            } else {
+                reference
+                    .file_bytes
+                    .saturating_mul(*retained as u64)
+                    / u64::from(reference.block_count.max(1))
+            };
+            (estimated_retained_bytes, reference.file_bytes)
+        });
         let mut victims = Vec::new();
         let mut retained_bytes = 0_u64;
         let mut retained_blocks = 0_usize;
@@ -2438,9 +2448,7 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
             // Bounded join: every epoch phase is crash-safe at any
             // interruption point, so a slow phase never stalls shutdown.
             let (done, cvar) = &*self.done;
-            let guard = done
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = done.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (finished, _) = cvar
                 .wait_timeout_while(guard, DRIVER_STOP_JOIN_BUDGET, |finished| !*finished)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

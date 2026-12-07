@@ -629,3 +629,20 @@ from DOM instead of folding them into a native `<details>` popover would break
 keyboard/diagnostic flows and existing tests; refreshing `legacyTokenSha256`
 digests to hide raw hex colors would defeat the style-token ratchet.
 
+## UI/UX & LLM-maintainability overhaul (2026-12-07)
+
+**Problem:** Four compounding issues degraded both visual craft and LLM velocity:
+1. Dark-mode contrast broke on cream-accent primary buttons (`color: #fff` on `#e6d6c3`, ~1.65:1), Settings capability/OAuth pills, and Memory/My-Day modals stuck on light cream `--tf-*` tokens (`lum 0.939` in dark theme).
+2. Competing Tofu-theme overrides in `11`/`12`/`13-tofu-theme-*.css` silently defeated `39-shell-polish.css` (restoring Neo-Brutalist 3–4px ink frames, 6–10px offset shadows, and purple `.stream-phase` banners), while `static/styles.css` sat at 98.4% of its 1,500,000 B cap due to double-shipped deferred CSS (`33-project-coordination.css`, `34-working-facts.css`) and eagerly bundled Paper Reader CSS.
+3. Power-user Agent Harness ergonomics lacked a unified Command Palette (`⌘K`), glanceable reasoning effort in the composer pill, live Settings tab filtering, and Escape/keyboard parity across dialogs and `[role="button"]` rows.
+4. Visual regression tooling referenced retired Python scripts (`audit.py` / `ui_inspect.py`), and `lit-html` surfaces under `frontend/src/surfaces/` had no declarative adapter over `30-ui-kit.css`.
+
+**Decision:**
+- Fix dark-mode contrast and modal parity via shared semantic tokens (`--text-on-accent`, dark `--success-text`, `--project-frame-width: 1px`, calm editorial borders/shadows), confine model brand tints in `.preset-toggle` to `.ps-icon`, migrate 8 additional frozen-SHA stylesheets (`08-app-dialogs`, `08-optimizer-panel`, `08-timer-panels`, `09-tool-approval`, `09-guidance-question`, `10-light-chrome`, `14-memory-shell`, `14-memory-panel`) to strict tokens, and delete competing Tofu overrides plus dead `08-scheduler-panel.css` (`legacyTokenSha256`: 46 → 37).
+- Move `00-design-tokens.css` to index 0 of `application/manifest.json` and move `33-project-coordination.css`, `34-working-facts.css`, and the 7 Paper Reader stylesheets into `deferredSections` statically imported by their lazy TS owners, reclaiming ~141 KB of critical startup CSS (`1,476 KB` → `1,335 KB`, 89.0% of budget).
+- Add a lazy declarative `lit-html` Command Palette surface (`frontend/src/surfaces/command-palette/`, `⌘K`), live Settings sidebar filter (`features/settings/tab-filter.ts`), composer `#presetEffortBadge`, `[role="button"]` Enter/Space activation in `action-registry.ts`, and `frontend/src/ui/lit.ts` declarative `.ui-*` helpers (kept out of `ui/index.ts` to protect `BUILD_MAIN_MAX_KIB`).
+- Ship a pure-Node headless Chromium CDP visual & WCAG audit harness (`scripts/ui_lab_audit.mjs`, `npm run audit:ui`) replacing the removed Python scripts, with expanded `agent-harness` and `modals-parity` UI Lab scenes.
+
+**Alternatives rejected:** Raising the 1.5 MB CSS budget would mask double-shipped deferred sheets; re-exporting `lit-html` helpers from `ui/index.ts` would pull `lit-html` into the startup chunk; patching dark mode with `[data-theme="dark"]` overrides inside feature sheets would recreate the cascade war instead of fixing tokens.
+
+

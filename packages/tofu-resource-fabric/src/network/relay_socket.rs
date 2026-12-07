@@ -1,17 +1,22 @@
 //! Framing for the private Home resource connection.
 
-use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, PublicWebRead, MAX_REPLY_BYTES};
+use super::public_page::{
+    PublicPage, PublicPageHead, PublicPageReply, PublicWebRead, MAX_REPLY_BYTES,
+};
 use crate::changes::PublicWebReview;
 use crate::observations::ObservationRequest;
 use crate::placement_advice::AdviceRequest;
 use crate::workspace::WorkspaceRequirements;
-use crate::workspace_execution::{CommandServiceReview, CommandServiceReviews, NamedServiceReview, WorkspaceExecReply, WorkspaceExecRequest};
+use crate::workspace_execution::{
+    CommandServiceReview, CommandServiceReviews, NamedServiceReview, WorkspaceExecReply,
+    WorkspaceExecRequest,
+};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::net::Shutdown;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
@@ -36,7 +41,11 @@ struct HomeWorkspaceMetadata {
 
 impl HomeWorkspaceCommand {
     pub fn new(directory: OwnedFd, lease: OwnedFd) -> Self {
-        Self { directory, lease, metadata: HomeWorkspaceMetadata::default() }
+        Self {
+            directory,
+            lease,
+            metadata: HomeWorkspaceMetadata::default(),
+        }
     }
 
     pub fn with_workspace_address(mut self, address: String) -> Self {
@@ -59,18 +68,29 @@ impl HomeWorkspaceCommand {
 
     pub fn reply_payload(&self) -> io::Result<Vec<u8>> {
         let payload = if self.metadata.inherited.is_empty() {
-            self.workspace_address().unwrap_or_default().as_bytes().to_vec()
+            self.workspace_address()
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec()
         } else {
             serde_json::to_vec(&self.metadata).map_err(io::Error::other)?
         };
         if payload.len() > MAX_REPLY_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "The workspace command reply exceeds the resource frame size."));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The workspace command reply exceeds the resource frame size.",
+            ));
         }
         Ok(payload)
     }
 
     pub fn directory_path(&self) -> std::path::PathBuf {
-        format!("/proc/{}/fd/{}", std::process::id(), self.directory.as_raw_fd()).into()
+        format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.directory.as_raw_fd()
+        )
+        .into()
     }
 
     /// Exposed only to the selected runner so its child can retain the flock.
@@ -92,7 +112,12 @@ impl HomeWorkspaceCommand {
         } else {
             b"L"
         };
-        match sendmsg(stream, &[IoSlice::new(tag)], &mut control, SendFlags::NOSIGNAL)? {
+        match sendmsg(
+            stream,
+            &[IoSlice::new(tag)],
+            &mut control,
+            SendFlags::NOSIGNAL,
+        )? {
             1 => Ok(()),
             _ => Err(io::ErrorKind::WriteZero.into()),
         }
@@ -112,21 +137,29 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let frame = recvmsg(
-        &stream, &mut [IoSliceMut::new(&mut first)], &mut control, RecvFlags::CMSG_CLOEXEC,
+        &stream,
+        &mut [IoSliceMut::new(&mut first)],
+        &mut control,
+        RecvFlags::CMSG_CLOEXEC,
     )?;
-    let fds: Vec<_> = control.drain().flat_map(|message| {
-        match message {
-            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
-            _ => None,
-        }.into_iter().flatten()
-    }).collect();
+    let fds: Vec<_> = control
+        .drain()
+        .flat_map(|message| {
+            match message {
+                RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+                _ => None,
+            }
+            .into_iter()
+            .flatten()
+        })
+        .collect();
     if frame.bytes != 1 || frame.flags.contains(ReturnFlags::CTRUNC) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     match first[0] {
         b'L' | b'W' | b'R' => {
-            let [directory, lease] = <[OwnedFd; 2]>::try_from(fds)
-                .map_err(|_| io::ErrorKind::InvalidData)?;
+            let [directory, lease] =
+                <[OwnedFd; 2]>::try_from(fds).map_err(|_| io::ErrorKind::InvalidData)?;
             if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&directory)?.st_mode)
                 != rustix::fs::FileType::Directory
                 || rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&lease)?.st_mode)
@@ -137,7 +170,9 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
             let mut command = HomeWorkspaceCommand::new(directory, lease);
             if first[0] != b'L' {
                 let mut payload = Vec::new();
-                stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut payload)?;
+                stream
+                    .take(MAX_REPLY_BYTES as u64 + 1)
+                    .read_to_end(&mut payload)?;
                 if payload.len() > MAX_REPLY_BYTES {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -145,10 +180,18 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
                     let address = String::from_utf8(payload).map_err(io::Error::other)?;
                     command = command.with_workspace_address(address);
                 } else {
-                    command.metadata = serde_json::from_slice(&payload).map_err(io::Error::other)?;
-                    command.metadata.inherited.validate().map_err(io::Error::other)?;
+                    command.metadata =
+                        serde_json::from_slice(&payload).map_err(io::Error::other)?;
+                    command
+                        .metadata
+                        .inherited
+                        .validate()
+                        .map_err(io::Error::other)?;
                 }
-                if command.workspace_address().is_some_and(|address| crate::workspace::parse_workspace_uri(address).is_err()) {
+                if command
+                    .workspace_address()
+                    .is_some_and(|address| crate::workspace::parse_workspace_uri(address).is_err())
+                {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
             }
@@ -156,11 +199,15 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
         }
         b'{' if fds.is_empty() => {
             let mut reply = Vec::from(first);
-            (&mut stream).take(MAX_REPLY_BYTES as u64).read_to_end(&mut reply)?;
+            (&mut stream)
+                .take(MAX_REPLY_BYTES as u64)
+                .read_to_end(&mut reply)?;
             if reply.len() > MAX_REPLY_BYTES {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            serde_json::from_slice(&reply).map(WorkspaceDispatch::Remote).map_err(io::Error::other)
+            serde_json::from_slice(&reply)
+                .map(WorkspaceDispatch::Remote)
+                .map_err(io::Error::other)
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
@@ -188,13 +235,22 @@ impl CommandNetworkRequest {
     pub fn from_services(services: &crate::command_services::CommandServices) -> Self {
         Self {
             ids: services.service_ids(),
-            pages: services.web().map(|(_, page)| page.target().to_owned()).collect(),
+            pages: services
+                .web()
+                .map(|(_, page)| page.target().to_owned())
+                .collect(),
         }
     }
 
     pub fn validate(&self) -> io::Result<()> {
-        if self.ids.iter().any(|id| crate::ids::validate_alias(id.as_str()).is_err())
-            || self.pages.iter().any(|url| PublicPage::parse(url).is_none())
+        if self
+            .ids
+            .iter()
+            .any(|id| crate::ids::validate_alias(id.as_str()).is_err())
+            || self
+                .pages
+                .iter()
+                .any(|url| PublicPage::parse(url).is_none())
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -276,7 +332,9 @@ pub fn request_public_stream_with_review(
     owner: u64,
     page: &PublicPage,
 ) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream)>> {
-    request_web_stream(stream, owner, page.target(), |review| validate_web_review(review, page))
+    request_web_stream(stream, owner, page.target(), |review| {
+        validate_web_review(review, page)
+    })
 }
 
 pub fn request_http_service(
@@ -292,12 +350,17 @@ pub fn request_http_service_with_review(
     owner: u64,
     id: &crate::ServiceId,
 ) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream), NamedServiceReview>> {
-    request_web_stream(stream, owner, &super::http_service::address(id), |review: &NamedServiceReview| {
-        if !review.for_home() || review.service_id() != id {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(())
-    })
+    request_web_stream(
+        stream,
+        owner,
+        &super::http_service::address(id),
+        |review: &NamedServiceReview| {
+            if !review.for_home() || review.service_id() != id {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        },
+    )
 }
 
 fn request_web_stream<R: serde::de::DeserializeOwned>(
@@ -333,7 +396,9 @@ fn request_web_stream<R: serde::de::DeserializeOwned>(
 
 fn read_web_reply<T: serde::de::DeserializeOwned>(stream: UnixStream) -> io::Result<T> {
     let mut reply = Vec::new();
-    stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut reply)?;
+    stream
+        .take(MAX_REPLY_BYTES as u64 + 1)
+        .read_to_end(&mut reply)?;
     if reply.len() > MAX_REPLY_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -445,7 +510,8 @@ pub fn request_command_network(
             control.read_exact(&mut length)?;
             let mut body = vec![0; usize::from(u16::from_be_bytes(length))];
             control.read_exact(&mut body)?;
-            let reply: CommandNetworkPorts = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let reply: CommandNetworkPorts =
+                serde_json::from_slice(&body).map_err(io::Error::other)?;
             if reply.tcp.values().any(|port| *port == 0)
                 || reply.tcp.keys().any(|id| reply.http.contains(id))
                 || request.ids != reply.http.iter().chain(reply.tcp.keys()).cloned().collect()
@@ -461,18 +527,31 @@ pub fn request_command_network(
         }
         COMMAND_NETWORK_REVIEW_STATUS => {
             let mut body = Vec::new();
-            control.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut body)?;
+            control
+                .take(MAX_REPLY_BYTES as u64 + 1)
+                .read_to_end(&mut body)?;
             if body.len() > MAX_REPLY_BYTES {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let reviews: CommandServiceReviews = serde_json::from_slice(&body).map_err(io::Error::other)?;
-            let reviewed = reviews.0.iter().filter_map(|review| match review {
-                CommandServiceReview::PublicWeb(review) if review.for_home() && request.pages.contains(review.target()) =>
-                    Some(review.target().to_owned()),
-                CommandServiceReview::Named(review) if review.for_home() && request.ids.contains(review.service_id()) =>
-                    Some(crate::network::http_service::address(review.service_id())),
-                _ => None,
-            }).collect::<std::collections::BTreeSet<_>>();
+            let reviews: CommandServiceReviews =
+                serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let reviewed = reviews
+                .0
+                .iter()
+                .filter_map(|review| match review {
+                    CommandServiceReview::PublicWeb(review)
+                        if review.for_home() && request.pages.contains(review.target()) =>
+                    {
+                        Some(review.target().to_owned())
+                    }
+                    CommandServiceReview::Named(review)
+                        if review.for_home() && request.ids.contains(review.service_id()) =>
+                    {
+                        Some(crate::network::http_service::address(review.service_id()))
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
             if reviewed.is_empty() || reviewed.len() != reviews.0.len() {
                 return Err(io::ErrorKind::InvalidData.into());
             }

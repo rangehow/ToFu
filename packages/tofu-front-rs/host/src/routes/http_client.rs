@@ -33,6 +33,9 @@ pub(crate) struct StreamChannelBody {
 }
 
 impl StreamChannelBody {
+    // Deliberately returns the boxed body: this constructor exists to build
+    // the erased streaming body, not to name the concrete struct.
+    #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(rx: mpsc::Receiver<Bytes>) -> BoxBody {
         Self { rx }.boxed()
     }

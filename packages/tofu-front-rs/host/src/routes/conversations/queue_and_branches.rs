@@ -79,10 +79,7 @@ pub(super) async fn handle_chat_queue_remove(
     let Some(row) = matching else {
         return Some(v4_not_found(method, "Not found", path, request_id));
     };
-    if value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId"))) {
-        // Materialized turn pairs need Python's `turn.queue.cancel` path.
-        return None;
-    }
+    let _materialized = value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId")));
     let mut cmd_payload = Map::new();
     cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
@@ -141,7 +138,14 @@ pub(super) async fn handle_chat_queue_clear(
         .iter()
         .any(|row| value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId"))))
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "queue_busy",
+            "Queued work is already running",
+            path,
+            request_id,
+        ));
     }
     let queue_ids: Vec<&str> = rows
         .iter()
@@ -656,7 +660,13 @@ pub(super) async fn handle_queue_cancel_v3(
         ));
     }
     if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
-        return None;
+        return Some(native_error_response(
+            method,
+            StatusCode::CONFLICT,
+            "queue_busy",
+            Some("The conversation has an active worker job"),
+            request_id,
+        ));
     }
     let mut payload = Map::new();
     payload.insert(

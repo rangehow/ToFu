@@ -60,16 +60,15 @@ use crate::generated_tofudb_ir::{
     SCHEDULER_TASK_DOCUMENT_NAMESPACE, SCHEDULER_TASK_GLOBAL_CREATED_INDEX_NAMESPACE,
     SCHEDULER_TASK_GLOBAL_ENABLED_CREATED_INDEX_NAMESPACE, SCHEDULER_TASK_ID_CLAIM_NAMESPACE,
     SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, SWARM_RUN_LIFECYCLE_NAMESPACE,
-    SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
-    SWARM_SESSION_KEY_CLAIM_NAMESPACE, TASK_RESULT_DOCUMENT_NAMESPACE,
-    TASK_RESULT_HEADER_NAMESPACE, TENANT_USER_CREATED_INDEX_NAMESPACE,
-    TENANT_USER_EMAIL_INDEX_NAMESPACE, TENANT_USER_OWNER_SEQUENCE_NAMESPACE,
-    TENANT_USER_PROFILE_NAMESPACE, TENANT_USER_STATE_NAMESPACE, TENANT_USER_STATUS_INDEX_NAMESPACE,
-    TIMER_DOCUMENT_NAMESPACE, TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE,
-    TIMER_ID_CLAIM_NAMESPACE, TIMER_POLL_SEQUENCE_NAMESPACE, TURN_ID_CLAIM_NAMESPACE,
-    WORKER_JOB_DOCUMENT_NAMESPACE, WORKER_JOB_IDEMPOTENCY_NAMESPACE,
-    WORKER_JOB_LEASE_INDEX_NAMESPACE, WORKER_JOB_QUEUED_INDEX_NAMESPACE,
-    WORKER_JOB_QUEUED_SUMMARY_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE, SWARM_SESSION_KEY_CLAIM_NAMESPACE,
+    TASK_RESULT_DOCUMENT_NAMESPACE, TASK_RESULT_HEADER_NAMESPACE,
+    TENANT_USER_CREATED_INDEX_NAMESPACE, TENANT_USER_EMAIL_INDEX_NAMESPACE,
+    TENANT_USER_OWNER_SEQUENCE_NAMESPACE, TENANT_USER_PROFILE_NAMESPACE,
+    TENANT_USER_STATE_NAMESPACE, TENANT_USER_STATUS_INDEX_NAMESPACE, TIMER_DOCUMENT_NAMESPACE,
+    TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE, TIMER_ID_CLAIM_NAMESPACE,
+    TIMER_POLL_SEQUENCE_NAMESPACE, TURN_ID_CLAIM_NAMESPACE, WORKER_JOB_DOCUMENT_NAMESPACE,
+    WORKER_JOB_IDEMPOTENCY_NAMESPACE, WORKER_JOB_LEASE_INDEX_NAMESPACE,
+    WORKER_JOB_QUEUED_INDEX_NAMESPACE, WORKER_JOB_QUEUED_SUMMARY_NAMESPACE,
 };
 use crate::logical_outbox::{
     encode_logical_outbox_family_record, LogicalOutboxCapture, LogicalOutboxCipher,
@@ -2669,6 +2668,7 @@ impl AuthorityDatabase {
 
         let mut transaction = self.begin(tenant_id, owner_user_id)?;
         let mut acknowledged = 0usize;
+        let mut touched_conversations = BTreeSet::new();
         for token in tokens {
             if token.key.tenant_id() != tenant_id
                 || token.key.owner_user_id() != owner_user_id
@@ -2684,9 +2684,39 @@ impl AuthorityDatabase {
             }
             if self.entities.get(&mut transaction.entity, &token.key)? == Some(token.value.clone())
             {
+                if let Ok(conv_id) = std::str::from_utf8(token.key.key_bytes()) {
+                    if !conv_id.is_empty() {
+                        touched_conversations.insert(conv_id.to_owned());
+                    }
+                }
                 self.entities
                     .delete(&mut transaction.entity, token.key.clone())?;
                 acknowledged += 1;
+            }
+        }
+        for conv_id in touched_conversations {
+            let turn_key = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                TURN_SEARCH_DIRTY_NAMESPACE,
+                conv_id.as_bytes(),
+            )?;
+            let conv_key = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+                conv_id.as_bytes(),
+            )?;
+            if self.entities.get(&mut transaction.entity, &turn_key)?.is_none()
+                && self.entities.get(&mut transaction.entity, &conv_key)?.is_none()
+            {
+                crate::search_dirty::clear_hints_in_entities(
+                    &self.entities,
+                    &mut transaction.entity,
+                    tenant_id,
+                    owner_user_id,
+                    &conv_id,
+                )?;
             }
         }
         if acknowledged != 0 {

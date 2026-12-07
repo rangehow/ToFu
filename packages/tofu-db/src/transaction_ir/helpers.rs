@@ -211,6 +211,7 @@ pub(super) fn step_domain(step: &TransactionIrStep) -> StepDomain {
         | TransactionIrStep::TurnImageGet { .. }
         | TransactionIrStep::TurnProjectionPage { .. }
         | TransactionIrStep::TurnContextRead { .. }
+        | TransactionIrStep::TurnLedger { .. }
         | TransactionIrStep::TurnList { .. }
         | TransactionIrStep::TurnListDelta { .. }
         | TransactionIrStep::TurnRevision { .. }

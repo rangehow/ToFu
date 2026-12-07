@@ -2119,7 +2119,10 @@ only when 微信 named another trusted host. The Rust Settings route can
 disable a retained QQ, 企业微信 or 微信 account and cancel pending pairing
 or QR login using the shared account transition. These controls acknowledge
 an accepted storage version and leave existing credentials untouched.
-Starting or reconnecting an account requires the resident platform runtime.
+Starting or reconnecting 企业微信 or QQ requires the resident platform runtime.
+The 微信 ClawBot QR login start, redirect/status polling and token storage run
+natively in the Settings route; a message-bridge session still requires the
+resident platform runtime.
 A bot thread record keeps its
 latest reply context (`botReply`: QQ message ID, time and replies used;
 微信 context token). Each bot platform adds one alias record per received

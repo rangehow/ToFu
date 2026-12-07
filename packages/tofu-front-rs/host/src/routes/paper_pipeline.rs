@@ -715,6 +715,7 @@ async fn save_paper_library_entry(
     Ok(title)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ingest_pdf_bytes_into_library(
     routes: &NativeRoutes,
     owner_id: i64,

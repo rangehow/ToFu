@@ -214,16 +214,38 @@ fn process_conversation_index(
         metrics.removed_conversations = metrics.removed_conversations.saturating_add(1);
         return Ok(ConversationIndexOutcome::Completed);
     };
-    let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
-    let archives =
-        crate::compaction_archive::search_source::archive_ids(replica, &mut source, conversation)?;
-    let diff = projection_lock(projection)?.diff_scope(
-        scope.tenant_id,
-        scope.owner_user_id,
+    let incremental_diff = match crate::search_dirty::read_incremental_hints(
+        replica,
+        &mut source,
         conversation,
-        &turns,
-        &archives,
-    )?;
+    )? {
+        Some(dirty_turns) => projection_lock(projection)?.try_incremental_diff_scope(
+            scope.tenant_id,
+            scope.owner_user_id,
+            conversation,
+            &title,
+            &dirty_turns,
+        )?,
+        None => None,
+    };
+    let diff = match incremental_diff {
+        Some(diff) => diff,
+        None => {
+            let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
+            let archives = crate::compaction_archive::search_source::archive_ids(
+                replica,
+                &mut source,
+                conversation,
+            )?;
+            projection_lock(projection)?.diff_scope(
+                scope.tenant_id,
+                scope.owner_user_id,
+                conversation,
+                &turns,
+                &archives,
+            )?
+        }
+    };
     // Only stop between complete storage operations: a retraction, an index
     // page and the publish each commit whole, and the diff of a later round
     // resumes from the item records; dirty tokens stay until the final ACK.
@@ -328,7 +350,10 @@ fn process_conversation_index(
     Ok(ConversationIndexOutcome::Completed)
 }
 
-fn stopped(metrics: &mut TurnSearchWorkerMetrics, pages: &ScopePages<'_>) -> ConversationIndexOutcome {
+fn stopped(
+    metrics: &mut TurnSearchWorkerMetrics,
+    pages: &ScopePages<'_>,
+) -> ConversationIndexOutcome {
     metrics.source_pages = metrics.source_pages.saturating_add(pages.flushed as u64);
     ConversationIndexOutcome::Stopped
 }
@@ -2385,7 +2410,10 @@ mod tests {
             fn metadata(&self, path: &std::path::Path) -> io::Result<crate::vfs::FileKind> {
                 self.inner.metadata(path)
             }
-            fn read_directory(&self, path: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
+            fn read_directory(
+                &self,
+                path: &std::path::Path,
+            ) -> io::Result<Vec<std::path::PathBuf>> {
                 self.inner.read_directory(path)
             }
             fn read_directory_bounded(
@@ -2411,8 +2439,12 @@ mod tests {
         }
 
         let auth_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        auth_inner.create_dir(std::path::Path::new("/auth")).unwrap();
-        auth_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        auth_inner
+            .create_dir(std::path::Path::new("/auth"))
+            .unwrap();
+        auth_inner
+            .sync_directory(std::path::Path::new("/"))
+            .unwrap();
         let auth_syncs = Arc::new(AtomicU64::new(0));
         let auth_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
             inner: Arc::clone(&auth_inner),
@@ -2420,8 +2452,12 @@ mod tests {
         });
 
         let proj_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        proj_inner.create_dir(std::path::Path::new("/proj")).unwrap();
-        proj_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        proj_inner
+            .create_dir(std::path::Path::new("/proj"))
+            .unwrap();
+        proj_inner
+            .sync_directory(std::path::Path::new("/"))
+            .unwrap();
         let proj_syncs = Arc::new(AtomicU64::new(0));
         let proj_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
             inner: Arc::clone(&proj_inner),

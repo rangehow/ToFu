@@ -4,7 +4,7 @@
 //! cleanly retires legacy Python/pip/conda/mypyc/wheelhouse actions with an
 //! explicit pointer to `tofu install source` or `install.sh`.
 
-mod native_source;
+pub(crate) mod native_source;
 
 use crate::bounded_exec;
 use crate::install_tx;

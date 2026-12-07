@@ -483,7 +483,7 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             content,
             tool_calls,
             tool_call_id,
-            steer_blocks: Vec::new(),
+            ..Message::default()
         });
     }
     if !is_protocol_valid_boundary(&messages) {
@@ -1671,6 +1671,9 @@ pub fn verify_and_adopt_checkpoint(
                 arguments: witness.arguments,
             }],
             tool_call_id: None,
+            reasoning_blocks: Vec::new(),
+            cache_breakpoint: false,
+            is_meta: false,
             steer_blocks: Vec::new(),
         };
         pending_messages = Some([assistant, result]);

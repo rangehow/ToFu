@@ -797,6 +797,15 @@ pub enum TransactionIrStep {
         continue_plan: Option<crate::turn::model_context::ContinuePlanRequest>,
         slot: usize,
     },
+    /// The eight unified-context-ledger operations. Their payload validation
+    /// happened in `semantic_executor`; execution stays inside the one
+    /// authority transaction so the append and its archive effects (or the
+    /// seal and its projection) commit atomically.
+    TurnLedger {
+        operation: String,
+        payload: serde_json::Map<String, serde_json::Value>,
+        slot: usize,
+    },
     TurnList {
         conversation_id: String,
         lane_id: Option<String>,

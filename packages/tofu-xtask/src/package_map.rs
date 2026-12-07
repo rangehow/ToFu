@@ -26,13 +26,63 @@ const MAX_DEPTH: usize = 5;
 const MIXED_TAIL: &[&str] = &["tofu-business-domains", "tofu-core-lib", "tofu-core-utils"];
 
 #[derive(Default)]
-struct Manifest {
-    path: String,
-    name: String,
-    description: String,
-    binaries: Vec<String>,
-    modules: Vec<String>,
-    standalone: bool,
+pub(crate) struct Manifest {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) binaries: Vec<String>,
+    pub(crate) modules: Vec<String>,
+    pub(crate) standalone: bool,
+}
+
+/// Collect every first-party manifest under `packages/`, excluding vendored
+/// trees. Shared with the generated CI matrix. Workspace mode is derived from
+/// the root `members` array, not from whether a manifest repeats `[workspace]`.
+pub(crate) fn first_party_manifests(root: &Path) -> Result<Vec<Manifest>, String> {
+    let mut manifests = Vec::new();
+    collect_manifests(root, &root.join("packages"), 0, &mut manifests)?;
+    let members = workspace_members(root)?;
+    for manifest in &mut manifests {
+        manifest.standalone = !members.contains(&manifest.path);
+    }
+    Ok(manifests)
+}
+
+/// Paths listed in the root workspace's `members` array.
+pub(crate) fn workspace_members(root: &Path) -> Result<BTreeSet<String>, String> {
+    let path = root.join("Cargo.toml");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        // Package-map fixtures may be a manifests-only tree.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut members = BTreeSet::new();
+    let mut in_workspace = false;
+    let mut in_members = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_workspace = line == "[workspace]";
+            in_members = false;
+            continue;
+        }
+        if in_workspace && line.starts_with("members") {
+            in_members = true;
+        }
+        if in_members {
+            for chunk in line.split('"').skip(1).step_by(2) {
+                let value = chunk.trim();
+                if !value.is_empty() && value.starts_with("packages/") {
+                    members.insert(value.to_owned());
+                }
+            }
+            if line.contains(']') {
+                in_members = false;
+            }
+        }
+    }
+    Ok(members)
 }
 
 pub fn run(root: &Path, check: bool, write_guides_baseline: bool) -> Result<ExitCode, String> {
@@ -70,8 +120,7 @@ pub fn run(root: &Path, check: bool, write_guides_baseline: bool) -> Result<Exit
 }
 
 fn render(root: &Path) -> Result<(String, Vec<String>, Vec<Manifest>), String> {
-    let mut manifests = Vec::new();
-    collect_manifests(root, &root.join("packages"), 0, &mut manifests)?;
+    let mut manifests = first_party_manifests(root)?;
     manifests.sort_by(|left, right| left.name.cmp(&right.name));
 
     let mut text = String::new();
@@ -383,6 +432,36 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().expect("manifest parent")).expect("create manifest dir");
         fs::write(path, text).expect("write manifest");
+    }
+
+    #[test]
+    fn workspace_members_decide_root_and_standalone_mode() {
+        let root = tempfile::tempdir().expect("temp root");
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\n    \"packages/root-member\",\n]\n\n[profile.release]\nlto = \"thin\"\n",
+        )
+        .expect("write root manifest");
+        write_manifest(
+            root.path(),
+            "packages/root-member/Cargo.toml",
+            "[package]\nname = \"root-member\"\n",
+        );
+        write_manifest(
+            root.path(),
+            "packages/standalone/Cargo.toml",
+            "[package]\nname = \"standalone\"\n",
+        );
+        let manifests = first_party_manifests(root.path()).expect("manifests");
+        let mode = |name: &str| {
+            manifests
+                .iter()
+                .find(|manifest| manifest.name == name)
+                .expect("manifest")
+                .standalone
+        };
+        assert!(!mode("root-member"));
+        assert!(mode("standalone"));
     }
 
     #[test]

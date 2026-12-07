@@ -78,7 +78,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `goal_runs`, `myday`, `pdf_parser`, `rpc`, … |
 | `tofu-channel-stdio` | `contract`, `link`, `peer`, `pyjson`, `serve` |
 | `tofu-channels-router` | `channels`, `router`, `rpc`, `util` |
-| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `dispatch`, … |
+| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
 | `tofu-compaction` | `anchor`, `budget`, `budget_v2`, `builtin_steps`, `cache_economics`, `cache_evidence`, `common`, `continuity`, … |
 | `tofu-contracts` | `paper_build_viewer`, `acceptance_records`, `account_patch`, `account_read`, `password_session`, `automation_agent`, `automation_flow`, `continuation_policy`, … |
 | `tofu-conversation-sync` | `attempt_identity`, `broker_state`, `command_policy`, `derived_rows`, `dispatch_contract`, `execution_identity`, `resume_plan`, `rpc`, … |
@@ -88,7 +88,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
 | `tofu-desktop` | `config`, `error`, `rpc`, `state` |
 | `tofu-environments` | `docker`, `job_runner`, `job_source`, `jobs`, `mcp`, `repository`, `service`, `storage_repository` |
-| `tofu-execution-host` | `dag_pulse`, `direct_billing`, `engine`, `error`, `host`, `ops`, `storage`, `task` |
+| `tofu-execution-host` | `compaction_worker`, `dag_pulse`, `direct_billing`, `engine`, `error`, `host`, `ops`, `storage`, … |
 | `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `credential`, `llm_wire`, `project_dispatch_service`, `proxy_identity`, … |
 | `tofu-front-push` | `bridge`, `client`, `hub`, `python_json`, `rpc`, `socket` |
 | `tofu-harness-index` | `bm25`, `cache`, `hybrid`, `kv`, `tokenizer`, `vector` |

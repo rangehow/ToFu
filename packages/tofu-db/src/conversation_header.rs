@@ -1219,13 +1219,39 @@ pub(crate) fn advance_for_turn(
     committed_at_ms: u64,
     increment_message_count: bool,
 ) -> io::Result<u64> {
-    advance_for_turns(
+    advance_for_turn_with_search_dirty(
+        database,
+        transaction,
+        conversation_id,
+        now_ms,
+        committed_at_ms,
+        increment_message_count,
+        true,
+    )
+}
+
+/// Variant of `advance_for_turn` allowing mid-stream non-terminal Turn deltas
+/// to advance conversation revision/recency without waking the full-text search
+/// indexer on every token (search is marked dirty on attempt start and terminal
+/// settlement).
+pub(crate) fn advance_for_turn_with_search_dirty(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    now_ms: u64,
+    committed_at_ms: u64,
+    increment_message_count: bool,
+    mark_search_dirty: bool,
+) -> io::Result<u64> {
+    advance_for_turn_changes(
         database,
         transaction,
         conversation_id,
         now_ms,
         committed_at_ms,
         u64::from(increment_message_count),
+        1,
+        mark_search_dirty,
     )
 }
 
@@ -1245,6 +1271,7 @@ pub(crate) fn advance_for_turns(
         committed_at_ms,
         added_main_turns,
         1,
+        true,
     )
 }
 
@@ -1269,9 +1296,11 @@ pub(crate) fn advance_for_turn_event_frame(
         now_ms,
         0,
         revisions,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_for_turn_changes(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1280,6 +1309,7 @@ fn advance_for_turn_changes(
     committed_at_ms: u64,
     added_main_turns: u64,
     revisions: u64,
+    mark_search_dirty: bool,
 ) -> io::Result<u64> {
     let (mut header, physical_version) = load_header(database, transaction, conversation_id)?
         .ok_or_else(|| invalid_data("turn conversation header disappeared"))?;
@@ -1337,12 +1367,9 @@ fn advance_for_turn_changes(
         previous_updated_at_ms,
         now_ms,
     )?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        conversation_id,
-    )?;
+    if mark_search_dirty {
+        crate::search_dirty::mark_recency(database, transaction, conversation_id)?;
+    }
     Ok(revision)
 }
 
@@ -1465,12 +1492,7 @@ pub(crate) fn advance_for_turn_append(
         previous_updated_at_ms,
         now_ms,
     )?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        conversation_id,
-    )?;
+    crate::search_dirty::mark_recency(database, transaction, conversation_id)?;
     Ok((epoch, revision))
 }
 
@@ -3680,7 +3702,9 @@ pub(crate) fn list_encoded(
     };
 
     if request.limit == 0 {
-        return Ok(crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish());
+        return Ok(
+            crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish(),
+        );
     }
     if matches!(request.order, ListOrder::UpdatedDescending) {
         // Covered requests are served from the per-owner recency directory

@@ -50,7 +50,14 @@ pub(super) async fn handle_autopilot_arm(
     if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
         || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "autopilot_busy",
+            "Autopilot cannot be armed while a worker or autopilot queue item is active",
+            path,
+            request_id,
+        ));
     }
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
@@ -139,7 +146,14 @@ pub(super) async fn handle_autopilot_disarm(
     if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
         || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "autopilot_busy",
+            "Autopilot cannot be disarmed while a worker or autopilot queue item is active",
+            path,
+            request_id,
+        ));
     }
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
@@ -309,9 +323,6 @@ pub(super) async fn handle_chat_stdin_response(
                 "execution_host_unavailable", "The execution owner did not confirm stdin input.", path, request_id),
         });
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     Some(v4_not_found(
         method,
         "Stdin request not found or expired",
@@ -392,9 +403,6 @@ pub(super) async fn handle_chat_human_response(
             ),
         });
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     Some(v4_not_found(
         method,
         "Guidance request not found or expired",
@@ -431,9 +439,6 @@ pub(super) async fn handle_chat_abort(
             }
         }
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     let mut payload = Map::new();
     payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -447,12 +452,19 @@ pub(super) async fn handle_chat_abort(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if status == "running" || status == "pending" {
-                return None;
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "task_abort_unavailable",
+                    "The running task is owned by the resident execution host",
+                    path,
+                    request_id,
+                ));
             }
             Some(v4_not_found(method, "Not found", path, request_id))
         }
         Ok(_) => Some(v4_not_found(method, "Not found", path, request_id)),
-        Err(_) => None,
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
 }
 
@@ -476,9 +488,6 @@ pub(super) async fn handle_chat_interrupt_command(
             Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
                 "execution_host_unavailable", "The execution owner did not confirm the interrupt.", path, request_id),
         });
-    }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
     }
     Some(v4_not_found(method, "Not found", path, request_id))
 }
@@ -560,9 +569,6 @@ pub(super) async fn handle_chat_background_command(
                 "execution_host_unavailable", "The execution owner did not confirm the command handoff.", path, request_id),
         });
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     Some(v4_not_found(method, "Not found", path, request_id))
 }
 
@@ -591,16 +597,10 @@ pub(super) async fn handle_autopilot_kick(
             request_id,
         ));
     }
-    if is_split_execution()
-        || routes.has_execution_activity()
-        || conversation_has_active_worker_job(routes, owner_id, &conv_id).await
-    {
-        return None;
-    }
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(true));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
         Err(_) => return None,

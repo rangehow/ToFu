@@ -712,6 +712,7 @@ impl Vfs for RealVfs {
     fn supports_concurrent_file_publication(&self) -> bool {
         true
     }
+    #[allow(clippy::useless_conversion)]
     fn filesystem_capacity(&self, path: &Path) -> io::Result<FilesystemCapacity> {
         let mut probe = path;
         loop {
@@ -2631,7 +2632,9 @@ mod tests {
         sim.sync_directory(Path::new("/")).unwrap();
         let mut sim_file = sim.open(Path::new("/data/item"), writable(true)).unwrap();
         assert!(sim_file.requires_double_sync_barrier());
-        sim_file.write_all_at(0, b"durable-across-drop-sync").unwrap();
+        sim_file
+            .write_all_at(0, b"durable-across-drop-sync")
+            .unwrap();
         sim.arm_operation_fault(Operation::SyncAll, 1, FaultAction::DropSync)
             .unwrap();
         sync_all_barrier(sim_file.as_mut()).unwrap();

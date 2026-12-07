@@ -12,7 +12,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_split_execution, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
-    v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -97,6 +98,17 @@ fn load_owner_mcp_config(routes: &NativeRoutes, owner: i64) -> Map<String, Value
     Map::new()
 }
 
+fn mcp_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "mcp_runtime_unavailable",
+        "This MCP operation needs the resident MCP runtime",
+        path,
+        request_id,
+    )
+}
+
 fn mcp_connect_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
     crate::routes::v4_problem_with_code(
         method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
@@ -104,7 +116,6 @@ fn mcp_connect_unavailable(method: &Method, path: &str, request_id: &str) -> Res
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -229,7 +240,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(mcp_runtime_unavailable(method, path, request_id))
         }
         McpMediaExtRoute::McpUpdatesApply => {
             let parsed = match parse_json_body(body, headers, false, false, Some(&["id"])) {
@@ -258,7 +269,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(mcp_runtime_unavailable(method, path, request_id))
         }
         McpMediaExtRoute::KnowledgeUpload => Some(
             super::knowledge_batch_upload::upload(routes, owner, method, path, headers, body, request_id).await,
@@ -304,7 +315,14 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "desktop_build_unavailable",
+                "Building the desktop app needs the desktop builder",
+                path,
+                request_id,
+            ))
         }
     }
 }

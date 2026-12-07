@@ -1528,7 +1528,7 @@ fn b64_std_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn qr_png_data_uri(payload: &str) -> Option<String> {
+pub(crate) fn qr_png_data_uri(payload: &str) -> Option<String> {
     let matrix = encode_qr_matrix(payload.as_bytes())?;
     let scale = 6usize;
     let border = 3usize;

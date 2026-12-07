@@ -125,7 +125,8 @@
       "path": "contracts/project_dispatch_v1.schema.json"
     },
     {
-      "path": "contracts/project_dispatch_storage_v2.json"
+      "path": "contracts/project_dispatch_storage_v2.json",
+      "guard": "packages/tofu-db/src/semantic_project_dispatch.rs"
     },
     {
       "path": "contracts/project_scope_change_v1.schema.json"
@@ -176,7 +177,8 @@
       "path": "contracts/conversation_search_v2.json"
     },
     {
-      "path": "contracts/api_v4.yaml"
+      "path": "contracts/api_v4.yaml",
+      "guard": "packages/tofu-front-rs/host/tests/project_dispatch_dag.rs"
     },
     {
       "path": "contracts/identity_v1.yaml"
@@ -422,10 +424,12 @@
       "path": "contracts/environment_operations_storage_v1.json"
     },
     {
-      "path": "contracts/episode_seal_payload_v1.schema.json"
+      "path": "contracts/episode_seal_payload_v1.schema.json",
+      "guard": "packages/tofu-core-rs/src/engine/seal_codec.rs"
     },
     {
-      "path": "contracts/era_rollup_payload_v1.schema.json"
+      "path": "contracts/era_rollup_payload_v1.schema.json",
+      "guard": "packages/tofu-core-rs/src/engine/seal_codec.rs"
     },
     {
       "path": "contracts/native_commit_watch_abi_v1.h"

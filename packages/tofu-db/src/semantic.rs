@@ -216,6 +216,7 @@ pub struct AuthenticatedScope {
 
 /// Zero-allocation admission check for borrowed single-frame queries (cache hits
 /// and non-blocking inline published reads). Mirrors `admit_request` exactly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_borrowed_query<'a>(
     owner_id: u64,
     tenant_id: Option<u64>,

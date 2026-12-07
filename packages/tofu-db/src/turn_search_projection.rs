@@ -33,9 +33,7 @@ mod generation_dictionary;
 #[path = "turn_search_query.rs"]
 mod query;
 pub use query::ConversationSearchPage;
-pub(crate) use query::{
-    search_page_with_coverage_in_database, ConversationSearchPageWithCoverage,
-};
+pub(crate) use query::{search_page_with_coverage_in_database, ConversationSearchPageWithCoverage};
 
 const HEADER_NAMESPACE: &str = "search_header_v1";
 const ACTIVE_NAMESPACE: &str = "search_active_v1";
@@ -557,6 +555,7 @@ fn reserved_header_bytes(encoded_bytes: usize, id_bytes: usize) -> io::Result<u6
         })
 }
 
+#[allow(clippy::large_enum_variant)]
 enum HeaderBloomPrecheck<'a> {
     Rejected {
         updated_at_ms: u64,
@@ -1390,10 +1389,7 @@ fn owner_indexing_in_db(
     transaction: &mut AuthorityTransaction,
 ) -> io::Result<bool> {
     let stored_key = key(transaction, USAGE_NAMESPACE, b"indexing")?;
-    Ok(database
-        .entity_get(transaction, &stored_key)?
-        .as_deref()
-        != Some(&[0]))
+    Ok(database.entity_get(transaction, &stored_key)?.as_deref() != Some(&[0]))
 }
 
 fn load_text_in_db(
@@ -2027,6 +2023,56 @@ impl OpenTurnSearchProjection {
     /// always read again. A scope built before the newest explicit backfill
     /// is rebuilt: every recorded item is retracted and every source item
     /// read (`ScopeDiff::rebuild`). Read-only.
+    /// O(Δ) incremental counterpart to `diff_scope` when the authority recorded
+    /// exact per-turn dirty hints and no structural deletion/compaction/archive
+    /// or title change occurred. Point-reads only the hinted turns in
+    /// `ITEM_NAMESPACE` instead of scanning all turns and items. Returns `None`
+    /// when a full scope diff/rebuild is required.
+    pub(crate) fn try_incremental_diff_scope(
+        &self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        conversation_id: &str,
+        title: &str,
+        dirty_turns: &std::collections::BTreeMap<String, u64>,
+    ) -> io::Result<Option<ScopeDiff>> {
+        let mut transaction = self.database.begin(tenant_id, owner_user_id)?;
+        let Some((header, _)) = self.current_scope(&mut transaction, conversation_id)? else {
+            return Ok(None);
+        };
+        if header.built_generation < read_rebuild_generation(&self.database, &mut transaction)?
+            || header.title != title
+        {
+            return Ok(None);
+        }
+        let mut retract = Vec::new();
+        let mut turns = Vec::new();
+        for (turn_id, revision) in dirty_turns {
+            let item = ScopeItemKey::turn(turn_id);
+            let stored_key =
+                item_key(&transaction, &header.conversation_id, &header.scope, &item)?;
+            match self.database.entity_get(&mut transaction, &stored_key)? {
+                Some(raw) => {
+                    let state = decode_item(&raw)?.state;
+                    if state.complete && state.revision == *revision {
+                        continue;
+                    }
+                    retract.push(state.item);
+                    turns.push((turn_id.clone(), *revision));
+                }
+                None => {
+                    turns.push((turn_id.clone(), *revision));
+                }
+            }
+        }
+        Ok(Some(ScopeDiff {
+            retract,
+            turns,
+            archives: Vec::new(),
+            rebuild: false,
+        }))
+    }
+
     pub(crate) fn diff_scope(
         &self,
         tenant_id: u64,
@@ -4794,5 +4840,5 @@ mod shutdown_checkpoint_tests {
 }
 
 // Public runtime owns capacity admission and retryable deferred opening.
-pub use crate::turn_search_runtime::TurnSearchProjection;
 pub(crate) use crate::turn_search_runtime::PublishedSearchView;
+pub use crate::turn_search_runtime::TurnSearchProjection;

@@ -120,7 +120,11 @@ fn content_has_images(content: Option<&Value>) -> bool {
     }))
 }
 
-fn strip_non_api_fields(messages: &[Value], verified_media: bool) -> Result<Vec<Msg>> {
+fn strip_non_api_fields(
+    messages: &[Value],
+    verified_media: bool,
+    allow_engine_reasoning: bool,
+) -> Result<Vec<Msg>> {
     let mut cleaned = Vec::with_capacity(messages.len());
     for message in messages {
         let Some(source) = message.as_object() else {
@@ -135,9 +139,10 @@ fn strip_non_api_fields(messages: &[Value], verified_media: bool) -> Result<Vec<
             return unsupported("unverified video blocks");
         }
         if SIDECARS.iter().any(|key| truthy(source.get(*key)))
-            || truthy(source.get("reasoning_content"))
-            || truthy(source.get("reasoning_details"))
-            || truthy(source.get("thinking_signature"))
+            || (!allow_engine_reasoning
+                && (truthy(source.get("reasoning_content"))
+                    || truthy(source.get("reasoning_details"))
+                    || truthy(source.get("thinking_signature"))))
         {
             return unsupported("reasoning or native replay sidecars");
         }
@@ -807,17 +812,22 @@ fn provider_tool_definitions(tools: &[Value]) -> Vec<Value> {
 
 /// The canonical OpenAI-shaped body `build_body` returns for `messages`.
 pub fn build_body(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
-    build_body_inner(messages, spec, false)
+    build_body_inner(messages, spec, false, false)
 }
 
-pub(crate) fn build_body_with_verified_media(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
-    build_body_inner(messages, spec, true)
+pub(crate) fn build_body_for_engine(
+    messages: &[Value],
+    spec: &BodySpec<'_>,
+    verified_media: bool,
+) -> Result<Msg> {
+    build_body_inner(messages, spec, verified_media, true)
 }
 
 fn build_body_inner(
     messages: &[Value],
     spec: &BodySpec<'_>,
     verified_media: bool,
+    allow_engine_reasoning: bool,
 ) -> Result<Msg> {
     if messages.is_empty() {
         return unsupported("empty message list");
@@ -826,7 +836,7 @@ fn build_body_inner(
         return unsupported("non-ASCII model id (name-based model knowledge)");
     }
     crate::route::check_profile(spec.inference_profile)?;
-    let mut clean = strip_non_api_fields(messages, verified_media)?;
+    let mut clean = strip_non_api_fields(messages, verified_media, allow_engine_reasoning)?;
     strip_empty_text_blocks(&mut clean);
     let clean = fix_tool_call_wire_shape(clean)?;
     let clean = fix_orphaned_tool_calls(clean);

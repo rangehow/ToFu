@@ -350,22 +350,7 @@ pub(super) async fn handle_update_turn_v3(
             request_id,
         ));
     };
-    let cur_proj = cur_obj.get("projection").and_then(Value::as_object);
-    if let Some(cp) = cur_proj {
-        // Fall through if current turn holds committed steers, browser evidence,
-        // or server-owned plan fields that need Python's specialized merger.
-        if cp.contains_key("_userSteerInjects")
-            || cp.contains_key("proposedPlan")
-            || cp.contains_key("planExecution")
-            || cp.contains_key("toolRounds")
-        {
-            return None;
-        }
-    }
     let safe_proj = without_client_plan_authority(raw_proj, false);
-    if safe_proj.contains_key("toolRounds") || safe_proj.contains_key("_userSteerInjects") {
-        return None;
-    }
 
     let actor = cur_obj
         .get("actor")

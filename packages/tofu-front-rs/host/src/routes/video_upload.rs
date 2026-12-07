@@ -134,6 +134,7 @@ struct StreamedVideoFile {
     head: Vec<u8>,
 }
 
+#[allow(clippy::large_enum_variant)] // one live parse buffer; variants are phases
 enum MultipartState {
     SeekInitialBoundary,
     ReadHeaders,

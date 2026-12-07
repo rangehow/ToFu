@@ -4024,6 +4024,11 @@ fn execute_single_search(
                 published: String::new(),
                 snippet: row.snippet.clone(),
                 content: String::new(),
+                source: if row.source.trim().is_empty() || row.source.eq_ignore_ascii_case("web") {
+                    "search".into()
+                } else {
+                    row.source.clone()
+                },
                 verified: false,
             })
             .collect();

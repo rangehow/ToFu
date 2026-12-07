@@ -19,8 +19,11 @@ import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
 import {
   ApiError,
   installLegacyApiBindings,
+  observeAuthExpired,
   request,
 } from './api/transport';
+import { showAuthExpiredBanner } from './connectivity-banner-host';
+import { inspectSurfaceTree } from './surfaces/provenance';
 import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspacePath } from './application-shell/page-host';
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
@@ -364,6 +367,16 @@ setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.g
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 
+/* Unified Command Palette (⌘K): lazy declarative lit-html surface (zero startup bytes). */
+let commandPalettePromise: Promise<typeof import('./surfaces/command-palette')> | null = null;
+const openCommandPaletteAction = (): void => {
+  void (commandPalettePromise ??= import('./surfaces/command-palette'))
+    .then((m) => m.openCommandPalette({ lang: () => _i18nLang }))
+    .catch((error: unknown) => console.warn('[command-palette] load failed', error));
+};
+setRuntimeService('openCommandPalette', openCommandPaletteAction);
+registerAction('openCommandPalette', openCommandPaletteAction);
+
 // The picker remains authoritative in i18n. Only explicit choices write the
 // owner mirror; startup creates it if absent and never overwrites another device.
 const selectableLanguages = new Set<string>(UI_LANGUAGES.map(language => language.code));
@@ -517,6 +530,17 @@ const installIntentFeaturePreload = (): void => {
   }, { passive: true });
 };
 export function startApplication(): Promise<void> {
+  // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)
+  // and read-only live surface provenance inspector for LLM/CDP debugging.
+  observeAuthExpired(({ status }) => {
+    showAuthExpiredBanner({ reason: `http-${status}` });
+  });
+  window.addEventListener('tofu:push-policy-refused', () => {
+    showAuthExpiredBanner({ reason: 'push-1008' });
+  });
+  (window as Window & { __tofuInspect?: { inspectSurfaceTree: typeof inspectSurfaceTree } }).__tofuInspect = {
+    inspectSurfaceTree,
+  };
   return Promise.resolve(runtimeReady).then(() => {
     installIntentFeaturePreload();
     if (!explicitLanguageChoice) {

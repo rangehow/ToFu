@@ -293,6 +293,13 @@ pub(crate) fn map_storage_error(error: io::Error) -> SemanticExecutionError {
     if crate::plugin::is_incompatible(&error) {
         return SemanticExecutionError::PluginStorageIncompatible;
     }
+    if error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::turn::ledger_ops::StaleCasRejected>())
+        .is_some()
+    {
+        return SemanticExecutionError::ConflictFence("StaleCasRejected");
+    }
     if error.to_string().starts_with("storage_payload_too_large:") {
         return SemanticExecutionError::PayloadTooLarge;
     }
@@ -1569,6 +1576,39 @@ fn compile_turn(
         .request
         .tenant_id
         .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+    // The unified context ledger validates its own eight payloads and runs
+    // inside the same authority transaction as any neighboring step.
+    if crate::turn::ledger_ops::parse(admitted.operation.name, &payload, admitted.request.owner_id)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => SemanticExecutionError::AuthorityScopeMismatch,
+            _ => SemanticExecutionError::InvalidPayload,
+        })?
+        .is_some()
+    {
+        let command = admitted.operation.kind
+            == crate::generated_storage_operations::StorageOperationKind::Command;
+        let command_effects = if command {
+            Some(command_effects(admitted, &payload, now_unix_ms)?)
+        } else {
+            None
+        };
+        return Ok(TransactionIr {
+            tenant_id,
+            owner_user_id: admitted.request.owner_id,
+            operation: admitted.operation.name.to_owned(),
+            operation_kind: admitted.operation.kind,
+            steps: vec![TransactionIrStep::TurnLedger {
+                operation: admitted.operation.name.to_owned(),
+                payload,
+                slot: 0,
+            }],
+            result: TransactionIrResult::SlotOrLiteral {
+                slot: 0,
+                missing: b"null".to_vec(),
+            },
+            command_effects,
+        });
+    }
     if admitted.operation.name == "turn.attempt.dispatchable.list" {
         let created_before_ms = payload
             .get("created_before_ms")
@@ -12885,9 +12925,24 @@ pub(crate) fn compile_parallel_transaction(
                 | TransactionIrStep::TurnAttemptBind { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnProjectionUpdate { .. }
+                | TransactionIrStep::TurnSteerCommit { .. }
+                | TransactionIrStep::TurnLedger { .. }
+                | TransactionIrStep::CompactionArchiveCreate { .. }
+                | TransactionIrStep::CompactionArchiveUpdateSummary { .. }
+                | TransactionIrStep::CompactionArchivePrune { .. }
+                | TransactionIrStep::CompactionArchiveDeleteConversation { .. }
+                | TransactionIrStep::ModelContinuation { .. }
+                | TransactionIrStep::CoordinatorBoard { .. }
+                | TransactionIrStep::CoordinatorDeadline { .. }
+                | TransactionIrStep::RecoverCoordinatorDeadline { .. }
+                | TransactionIrStep::CoordinatorReport { .. }
+                | TransactionIrStep::RouterReportNotice { .. }
                 | TransactionIrStep::TurnSyncPrune { .. }
                 | TransactionIrStep::CommandReceiptPrune { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
+                | TransactionIrStep::WorkerJobEnqueue { .. }
+                | TransactionIrStep::WorkerJobDefer { .. }
+                | TransactionIrStep::WorkerJobRequestCancel { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobHeartbeat { .. }
                 | TransactionIrStep::WorkerJobComplete { .. }
@@ -13000,8 +13055,8 @@ fn encode_search_page_result(
 ) -> Result<Vec<u8>, SemanticExecutionError> {
     let encoded = if page_mode {
         let incomplete = result.page.incomplete;
-        let mut value =
-            serde_json::to_value(result.page).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+        let mut value = serde_json::to_value(result.page)
+            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
         let mut reasons = Vec::new();
         if result.source_incomplete {
             reasons.push("oversize_source");

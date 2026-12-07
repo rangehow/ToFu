@@ -34,6 +34,7 @@ pub mod cost;
 pub mod events;
 pub mod fallback;
 pub mod intent_stall;
+pub mod ledger_runtime;
 pub mod limits;
 pub mod memory_store;
 pub mod oauth;

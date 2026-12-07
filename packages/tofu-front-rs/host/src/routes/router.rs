@@ -30,16 +30,18 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, local_iso_now, local_now, normalize_project_path, now_millis, now_seconds,
-    parse_json_body, parse_query_pairs, random_hex, require_owner_id, require_principal, resolve_realpath_lexical,
-    sha256_hex, sort_json_value, unix_secs_from_civil, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes, RouteStorageError,
+    parse_json_body, parse_query_pairs, random_hex, require_owner_id, require_principal,
+    resolve_realpath_lexical, sha256_hex, sort_json_value, tenant_id_str, unix_secs_from_civil,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 mod office_reports;
 pub(super) use office_reports::OfficeReports;
@@ -413,6 +415,15 @@ pub(super) async fn read_coordination_binding(
         .query("record.get", payload)
         .await
         .map_err(BindingError::Storage)?;
+    resolve_coordination_binding_row(routes, owner_id, norm, &row).await
+}
+
+async fn resolve_coordination_binding_row(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    norm: String,
+    row: &Value,
+) -> Result<CoordinationBinding, BindingError> {
     if row.is_null() {
         return Ok(CoordinationBinding {
             project_path: norm,
@@ -645,6 +656,30 @@ async fn handle_worker_model(
 
 const WORKER_THINKING_DEPTHS: [&str; 5] = ["off", "low", "medium", "high", "max"];
 
+async fn owner_catalog_has_model(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant_id: &str,
+    model_id: &str,
+) -> Result<bool, RouteStorageError> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "tenant_id".to_owned(),
+        Value::String(tenant_id.to_owned()),
+    );
+    let row = routes.query("model_routing.get", payload).await?;
+    Ok(row
+        .get("document")
+        .and_then(|document| document.get("models"))
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|model| {
+                model.get("model_id").and_then(Value::as_str) == Some(model_id)
+            })
+        }))
+}
+
 async fn handle_set_worker_model(
     routes: &NativeRoutes,
     method: &Method,
@@ -714,12 +749,44 @@ async fn handle_set_worker_model(
             request_id,
         ));
     }
-    // Non-null model values require full owner model-catalog admission in Python.
-    for key in ["workerModel", "fastWorkerModel", "reviewerModel"] {
-        if let Some(val) = parsed.get(key) {
-            if !val.is_null() {
-                return None;
+    let tenant_id = tenant_id_str(principal);
+    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (req_key, setting_key) in [
+        ("workerModel", "workerModel"),
+        ("fastWorkerModel", "fastWorkerModel"),
+        ("reviewerModel", "reviewerModel"),
+    ] {
+        let Some(val) = parsed.get(req_key) else {
+            continue;
+        };
+        if val.is_null() {
+            updates.push((setting_key, None));
+            continue;
+        }
+        let Some(raw_model) = val.as_str() else {
+            return Some(v4_bad_request(
+                method,
+                &format!("{req_key} must be a model id or null"),
+                path,
+                request_id,
+            ));
+        };
+        let model_id = raw_model.trim();
+        if model_id.is_empty() {
+            updates.push((setting_key, None));
+            continue;
+        }
+        match owner_catalog_has_model(routes, owner_id, &tenant_id, model_id).await {
+            Ok(true) => updates.push((setting_key, Some(model_id.to_owned()))),
+            Ok(false) => {
+                return Some(v4_bad_request(
+                    method,
+                    &format!("Unknown model for {req_key}: {model_id}"),
+                    path,
+                    request_id,
+                ))
             }
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
 
@@ -741,17 +808,6 @@ async fn handle_set_worker_model(
         ));
     }
     let conv_id = binding.conversation_id.as_str();
-
-    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
-    for (req_key, setting_key) in [
-        ("workerModel", "workerModel"),
-        ("fastWorkerModel", "fastWorkerModel"),
-        ("reviewerModel", "reviewerModel"),
-    ] {
-        if parsed.contains_key(req_key) {
-            updates.push((setting_key, None));
-        }
-    }
     if let Some(raw_depth) = parsed.get("workerThinkingDepth") {
         if raw_depth.is_null() || raw_depth.as_str() == Some("") {
             updates.push(("workerThinkingDepth", None));
@@ -1782,6 +1838,71 @@ fn action_needs_boot_identity(record: &Map<String, Value>) -> bool {
         .is_some_and(f64::is_finite)
 }
 
+fn process_boot_ts() -> f64 {
+    static BOOT_TS: OnceLock<f64> = OnceLock::new();
+    *BOOT_TS.get_or_init(now_seconds)
+}
+
+fn process_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", now_millis())))
+}
+
+/// Project the persisted manager restart outcome for a `restarting` action.
+/// The manager's state file is the sole authority for restart settlement; the
+/// current process generation proves a completed handover.
+fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Value {
+    let accepted = record.get("acceptedAt").cloned().unwrap_or(Value::Null);
+    let state = std::fs::read_to_string(routes.data_dir().join("server-manager-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let mut outcome = state
+        .get("lastRestart")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if let (Some(obj), Some(ready)) = (outcome.as_object_mut(), state.get("workerReadyLoggedAt")) {
+        obj.insert("workerReadyLoggedAt".to_owned(), ready.clone());
+    }
+    let served = outcome
+        .get("outcome")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "spawned")
+        && outcome
+            .get("workerReadyLoggedAt")
+            .and_then(Value::as_f64)
+            .zip(outcome.get("settledAt").and_then(Value::as_f64))
+            .is_some_and(|(ready, settled)| ready >= settled);
+    tofu_core_lib::ops_state::la_observed_restart(
+        &accepted,
+        &outcome,
+        process_boot_ts(),
+        process_boot_id(),
+        served,
+    )
+}
+
+/// Apply an observed restart settlement to a stored action record.
+fn settle_observed_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = record.clone();
+    if !action_needs_boot_identity(record) {
+        return out;
+    }
+    if let Value::Object(observed) = observed_delegated_action(routes, record) {
+        if let Some(status) = observed.get("status").cloned() {
+            out.insert("status".to_owned(), status);
+        }
+        out.insert(
+            "code".to_owned(),
+            observed.get("code").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(detail) = observed.get("detail").cloned() {
+            out.insert("detail".to_owned(), detail);
+        }
+    }
+    out
+}
+
 fn requested_at_f64(record: &Map<String, Value>) -> f64 {
     record
         .get("requestedAt")
@@ -1856,10 +1977,7 @@ async fn handle_owner_delegation(
             if obj.get("owner").and_then(is_strict_int) != Some(owner_id) {
                 continue;
             }
-            if action_needs_boot_identity(obj) {
-                return None;
-            }
-            actions.push(obj.clone());
+            actions.push(settle_observed_action(routes, obj));
         }
     }
     actions.sort_by(|a, b| {
@@ -2125,32 +2243,6 @@ async fn handle_owner_delegation_post(
         (provenance, None)
     };
 
-    // Check existing approvals document for any restarting action that requires boot_identity.
-    let pre_doc = match read_approvals_doc(routes) {
-        Ok(d) => d,
-        Err(detail) => {
-            return Some(v4_problem_with_code(
-                method,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                &detail,
-                path,
-                request_id,
-            ));
-        }
-    };
-    if let Some(raw_actions) = pre_doc.get("delegatedActions").and_then(Value::as_array) {
-        for item in raw_actions {
-            if let Some(obj) = item.as_object() {
-                if obj.get("owner").and_then(is_strict_int) == Some(owner_id)
-                    && action_needs_boot_identity(obj)
-                {
-                    return None;
-                }
-            }
-        }
-    }
-
     let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
     let now = now_seconds();
     let owner_key = owner_id.to_string();
@@ -2285,7 +2377,7 @@ async fn handle_owner_delegation_post(
         for item in raw_actions {
             if let Some(obj) = item.as_object() {
                 if obj.get("owner").and_then(is_strict_int) == Some(owner_id) {
-                    actions.push(obj.clone());
+                    actions.push(settle_observed_action(routes, obj));
                 }
             }
         }
@@ -2499,10 +2591,7 @@ async fn handle_owner_delegation_history(
                 continue;
             }
         }
-        if action_needs_boot_identity(&rec) {
-            return None;
-        }
-        pre_status.push(rec);
+        pre_status.push(settle_observed_action(routes, &rec));
     }
 
     let mut actions: Vec<Map<String, Value>> = pre_status
@@ -3805,6 +3894,7 @@ struct OfficeProjection {
     reports: OfficeFactGroup,
     boards: OfficeFactGroup,
     board_bindings: BTreeMap<String, i64>,
+    coordinator_convs: std::collections::BTreeSet<String>,
 }
 
 async fn read_office_facts(
@@ -3815,6 +3905,7 @@ async fn read_office_facts(
     let mut reports = OfficeFactGroup { facts: BTreeMap::new(), coverage: "unsupported" };
     let mut boards = OfficeFactGroup { facts: BTreeMap::new(), coverage: "complete" };
     let mut board_bindings = BTreeMap::new();
+    let mut coordinator_convs = std::collections::BTreeSet::new();
     let mut after_key = String::new();
     loop {
         let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
@@ -3822,21 +3913,43 @@ async fn read_office_facts(
             let project = row["value"]["projectPath"].as_str().expect("validated binding path");
             let project = normalize_project_path(project);
             if project == watchdog {
+                if let Some(conv_id) = row["value"]["conversationId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    coordinator_convs.insert(conv_id.to_owned());
+                }
                 continue;
             }
-            let binding = match read_coordination_binding(routes, owner_id, &project).await {
+            // Reuse the binding row already returned by `coordination_binding_page`
+            // instead of issuing a redundant `record.get` per project.
+            let binding = match resolve_coordination_binding_row(routes, owner_id, project, row).await {
                 Ok(binding) if binding.availability == "available" => binding,
-                Ok(_) => continue,
+                Ok(binding) => {
+                    if !binding.conversation_id.is_empty() {
+                        coordinator_convs.insert(binding.conversation_id);
+                    }
+                    continue;
+                }
                 Err(_) => {
                     reports.coverage = "unavailable";
                     boards.coverage = "unavailable";
                     continue;
                 }
             };
+            coordinator_convs.insert(binding.conversation_id.clone());
             let lead = json!({"conversationId":binding.conversation_id,"projectPath":binding.project_path});
-            match super::projects::read_progress_head(
-                routes, owner_id, &binding.project_path, &binding.conversation_id, binding.revision,
-            ).await {
+            let (head_res, report_res) = tokio::join!(
+                super::projects::read_progress_head(
+                    routes,
+                    owner_id,
+                    &binding.project_path,
+                    &binding.conversation_id,
+                    binding.revision,
+                ),
+                super::projects::coordinator_report_metadata(routes, owner_id, &binding),
+            );
+            match head_res {
                 Ok(Some(head)) => {
                     let revision = head.get("board").and_then(|board| board["revision"].as_u64());
                     if let Some(revision) = revision.filter(|revision| *revision > 0) {
@@ -3851,7 +3964,7 @@ async fn read_office_facts(
                 Ok(None) => {}
                 Err(_) => boards.coverage = "unavailable",
             }
-            match super::projects::coordinator_report_metadata(routes, owner_id, &binding).await {
+            match report_res {
                 Ok(report) if !report["latest"].is_null() => {
                     let mut pointer = report["latest"].clone();
                     pointer["unread"] = report["unread"].clone();
@@ -3869,7 +3982,7 @@ async fn read_office_facts(
             .expect("validated binding key")
             .to_owned();
     }
-    Ok(OfficeProjection { reports, boards, board_bindings })
+    Ok(OfficeProjection { reports, boards, board_bindings, coordinator_convs })
 }
 
 #[cfg(test)]

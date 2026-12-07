@@ -94,15 +94,10 @@ pub(crate) fn prune(
             let command_key: [u8; 32] = raw[8..]
                 .try_into()
                 .expect("receipt retention command key is 32 bytes");
-            let receipt_key = EntityKey::new(
-                tenant_id,
-                owner_user_id,
-                "command_receipt",
-                &command_key,
-            )?;
+            let receipt_key =
+                EntityKey::new(tenant_id, owner_user_id, "command_receipt", &command_key)?;
             let index_bytes = overlay_write_bytes(index_key.encoded().len(), None);
-            let delete_bytes =
-                index_bytes + overlay_write_bytes(receipt_key.encoded().len(), None);
+            let delete_bytes = index_bytes + overlay_write_bytes(receipt_key.encoded().len(), None);
             if delete_bytes > room {
                 has_more = true;
                 break 'retire;

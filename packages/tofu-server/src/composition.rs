@@ -334,13 +334,17 @@ pub fn compose_with_resident(
         push_bridge: None,
         proxy_secret: config.proxy_secret.clone(),
     };
+    let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
+    // The capability is resolved once and never inherited by tool children.
+    std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host
         .with_standalone(true)
         .with_native_push(Arc::clone(&push_hub))
-        .with_auth(Arc::new(AuthGate::new(storage::auth_owner(
-            &storage, owner_id,
-        ))))
+        .with_auth(Arc::new(
+            AuthGate::new(storage::auth_owner(&storage, owner_id))
+                .with_process_agent_token(process_agent_token),
+        ))
         .with_native_routes(Arc::clone(&routes))
         .with_request_gate(ExecutionGate::new(Arc::clone(&execution_port)));
     if let Some(sse) = conversation_sse {

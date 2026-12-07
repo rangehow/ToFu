@@ -150,7 +150,11 @@ fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String 
     parts.join("\n")
 }
 
-fn render_export_markdown(conv_id: &str, messages: &[Value], include_tool_details: bool) -> String {
+pub(crate) fn render_export_markdown(
+    conv_id: &str,
+    messages: &[Value],
+    include_tool_details: bool,
+) -> String {
     let mut lines: Vec<String> = vec![
         format!("# {conv_id}"),
         String::new(),

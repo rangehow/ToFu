@@ -299,6 +299,20 @@ pub(crate) async fn bridge_status(routes: &NativeRoutes, owner: i64) -> Result<V
         .await.unwrap_or(Err(PollError::Unavailable))
 }
 
+/// Read-only bridge status: a missing resident bridge is an empty client set,
+/// never a missing route. Mutations still surface `PollError::Unavailable`.
+async fn bridge_status_for_read(routes: &NativeRoutes, owner: i64) -> Result<Value, PollError> {
+    match bridge_status(routes, owner).await {
+        Ok(status) => Ok(status),
+        Err(PollError::Unavailable) => Ok(json!({
+            "clients": [],
+            "pendingCommands": 0,
+            "bridge": "unavailable",
+        })),
+        Err(error) => Err(error),
+    }
+}
+
 fn bridge_error(method: &Method, error: PollError, request_id: &str) -> Response<BoxBody> {
     let (status, detail) = match error {
         PollError::Upgrade => (StatusCode::UPGRADE_REQUIRED, "Upgrade the browser extension."),
@@ -412,7 +426,7 @@ pub(crate) async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let live = match bridge_status(routes, owner).await {
+        let live = match bridge_status_for_read(routes, owner).await {
             Ok(status) => status,
             Err(error) => return Some(bridge_error(method, error, request_id)),
         };
@@ -504,7 +518,7 @@ pub(crate) async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let live = match bridge_status(routes, owner).await {
+        let live = match bridge_status_for_read(routes, owner).await {
             Ok(status) => status,
             Err(error) => return Some(bridge_error(method, error, request_id)),
         };
@@ -536,7 +550,7 @@ pub(crate) async fn handle(
             return Some(v4_unauthorized(method, path, request_id));
         }
         let owner = require_owner_id(principal).expect("browser quota owner");
-        let live = match bridge_status(routes, owner).await {
+        let live = match bridge_status_for_read(routes, owner).await {
             Ok(status) => status,
             Err(error) => return Some(bridge_error(method, error, request_id)),
         };
@@ -583,7 +597,6 @@ pub(crate) async fn handle(
         Ok(map) => map,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-
 
     let denials_val = parsed
         .get("read_denied_domains")

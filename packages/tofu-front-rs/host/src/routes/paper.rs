@@ -44,7 +44,7 @@ use crate::routes::{
     v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
     JsonFileError, NativeRoutes, RouteStorageError,
 };
-use crate::BoxBody;
+use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,

@@ -3,8 +3,10 @@
 
 export { VERSION } from './version.js';
 export * from './api-v4.generated.js';
+export * from './project-dispatch-contract.js';
 export * from './types.js';
 export { TofuError } from './protocol.js';
 export { Tofu, Tofu as default } from './client.js';
 export { TasksAPI } from './tasks.js';
 export { AgentsAPI } from './agents.js';
+export { ProjectDispatchAPI } from './project-dispatch.js';

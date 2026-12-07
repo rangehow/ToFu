@@ -46,12 +46,12 @@ use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
 mod snapshot_projection;
 use crate::routes::{
-    http_idempotency_command_id, if_none_match_matches, is_split_execution, is_strict_int,
+    http_idempotency_command_id, if_none_match_matches, is_strict_int,
     json_bytes_response, native_error_response, native_storage_error_response, now_millis,
     optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_envelope_json, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_internal_error, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -77,6 +77,7 @@ mod sync_projection;
 mod chat_control;
 
 use chat_control::{handle_autopilot_arm, handle_autopilot_disarm, handle_autopilot_kick, handle_chat_abort, handle_chat_background_command, handle_chat_flow_trace, handle_chat_human_response, handle_chat_interrupt_command, handle_chat_stdin_response, handle_compact_conversation, handle_usage_recovery_get_v3, handle_usage_recovery_post_v3};
+pub(crate) use export_markdown::render_export_markdown;
 use export_markdown::{handle_export_conversation};
 pub(crate) use helpers::{decode_standard_base64};
 pub(super) use helpers::{native_turn_command_error, prepare_public_point_turn, raw_v3_ok};
@@ -112,63 +113,6 @@ pub(super) const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
 const HEADER_X_TOTAL_COUNT: HeaderName = HeaderName::from_static("x-total-count");
 
 const RESERVED_CONVERSATION_SINGLE_SEGMENTS: [&str; 2] = ["pending-resume", "search"];
-
-/// Public projection fields from `lib/turn_projection_patch.py:PUBLIC_PROJECTION_FIELDS`.
-const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
-    "content",
-    "thinking",
-    "toolRounds",
-    "segments",
-    "usage",
-    "usageComplete",
-    "apiRounds",
-    "cost",
-    "lastRoundUsage",
-    "model",
-    "preset",
-    "providerId",
-    "routeSnapshot",
-    "thinkingDepth",
-    "modifiedFiles",
-    "modifiedFileList",
-    "modifiedFilesTruncated",
-    "fileChanges",
-    "todoState",
-    "waitingOn",
-    "fallbackModel",
-    "fallbackFrom",
-    "fallbackReason",
-    "fallbackKind",
-    "translatedContent",
-    "originalContent",
-    "translation",
-    "timestamp",
-    "images",
-    "attachments",
-    "videos",
-    "pdfTexts",
-    "convRefs",
-    "replyQuotes",
-    "_branchLanes",
-    "orchestration",
-    "provenance",
-    "_inboxInjects",
-    "_peerInjects",
-    "_userSteerInjects",
-    "_bgCommandInjects",
-    "backgroundCommand",
-    "_stallNudges",
-    "origin",
-    "contextSnapshot",
-    "compaction",
-    "imageGeneration",
-    "proposedPlan",
-    "planExecution",
-    "usageRecovery",
-    "activityTimeline",
-    "timingTrace",
-    "rolledBack",
-];
 
 const SIDECAR_BLOCK_FIELDS: &[(&str, &str)] = &[
     ("origin", "origin"),
@@ -1288,7 +1232,13 @@ pub(super) async fn get_document(
                 pinned_total = Some(win_total);
                 start + (msgs.len() as i64) != win_total
             }
-            (Some(prev_rev), Some(prev_total)) => rev != prev_rev || win_total != prev_total,
+            (Some(prev_rev), Some(prev_total)) => {
+                // Historical pages strictly below `prev_total` remain consistent
+                // while live tail streaming advances `rev` or appends new turns
+                // past `prev_total`. Reject only truncation/rewind or mismatched
+                // page boundaries (already enforced by `parse_message_page`).
+                rev < prev_rev || win_total < prev_total
+            }
             _ => true,
         };
         if changed {
@@ -1443,6 +1393,45 @@ mod tests {
         let before = live.clone();
         assert!(normalize_public_turn(&mut live));
         assert_eq!(live, before);
+    }
+
+    #[test]
+    fn archived_projection_with_notes_and_missing_tool_round_uses_legacy_assembly() {
+        let mut turn = json!({
+            "turnId": "archived-timeline",
+            "actor": "assistant",
+            "status": "completed",
+            "projection": {
+                "content": "Archived answer",
+                "segments": [
+                    {"type": "system_note", "noteKind": "system-intervention",
+                     "blockId": "historical-note", "text": "A preserved note",
+                     "action": "continue"},
+                    {"type": "system_note", "noteKind": "session-context",
+                     "text": "A note without an ID"},
+                ],
+                "toolRounds": [{
+                    "toolName": "read_files", "toolCallId": "archived-read",
+                    "status": "done", "llmRound": 1,
+                    "toolContent": "Saved tool result",
+                    "assistantContent": "Before the saved tool",
+                    "thinking": "Saved reasoning",
+                }],
+            },
+        });
+        assert!(
+            normalize_public_turn(&mut turn) || snapshot_projection::normalize_legacy(&mut turn)
+        );
+        let segments = turn["projection"]["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 6, "{segments:?}");
+        assert_eq!(segments[0]["text"], "Saved reasoning");
+        assert_eq!(segments[1]["text"], "Before the saved tool");
+        assert_eq!(segments[2]["id"], "archived-read");
+        assert_eq!(segments[3]["blockId"], "historical-note");
+        assert_eq!(segments[3]["action"], "continue");
+        assert_eq!(segments[4]["noteKind"], "session-context");
+        assert_eq!(segments[5]["text"], "Archived answer");
+        assert_eq!(segments[5]["blockId"], "text:terminal");
     }
 
     #[test]

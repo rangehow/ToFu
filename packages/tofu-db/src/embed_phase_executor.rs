@@ -396,10 +396,11 @@ fn drive(
                     }
                 }
             },
-            Phase::Fallback(request) => Some(runtime.execute_serialized_fallback(
-                request,
-                &mut || !poisoned.load(Ordering::Acquire),
-            )?),
+            Phase::Fallback(request) => {
+                Some(runtime.execute_serialized_fallback(request, &mut || {
+                    !poisoned.load(Ordering::Acquire)
+                })?)
+            }
         };
         let _ = job
             .respond

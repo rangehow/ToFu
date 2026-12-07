@@ -20,7 +20,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
+.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check ci-matrix clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -35,8 +35,12 @@ build-native: ## Build all production Rust binaries into unified target/release/
 		-p tofu-server --bin tofu-server \
 		-p tofu-mcp --bin tofu-mcp-host \
 		-p tofu-project --bin tofu-project-cli \
-		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp
+		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+		-p tofu-node --bin tofu-node
 	$(CARGO) build --locked --release -p tofu-db --features embedded-mimalloc
+
+desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
+	bash scripts/build_desktop_bundle.sh
 
 check-rust-locks: ## Verify the unified root Cargo.lock offline for the local host
 	@set -eu; \
@@ -176,6 +180,9 @@ docs-paths-baseline: ## Tighten docs/stale_paths_baseline.json to the current st
 
 docs-paths-check: ## Check the docs path baseline and catalog references
 	$(CARGO) run --locked --offline -p tofu-xtask -- docs-paths --check
+
+ci-matrix: ## Print the generated standalone-crate CI matrix
+	$(CARGO) run --locked --offline -p tofu-xtask -- ci-matrix
 
 clean-caches: ## Remove stray Python-era cache directories (never touches durable stores)
 	@find tests -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true

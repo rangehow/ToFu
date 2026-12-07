@@ -21,7 +21,8 @@ use crate::routes::{
     civil_from_unix_secs, is_strict_int, now_millis, parse_json_body, percent_decode_segment,
     query_param, random_hex, require_owner_id, sha256_hex, sort_json_value, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_not_found, v4_problem, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -292,7 +293,7 @@ async fn handle_read_working_facts(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Null) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Ok(_) => {}
@@ -509,7 +510,7 @@ async fn handle_update_working_facts(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Null) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Ok(_) => {}
@@ -797,7 +798,7 @@ async fn handle_read_working_fact_consumers(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Null) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Ok(_) => {}
@@ -1121,7 +1122,7 @@ pub(crate) fn has_pending_server_legacy_migration(data_dir: &Path) -> bool {
 }
 
 /// Detect whether any legacy unmigrated directory structure exists for this
-/// root; if so, fall back to Python so its idempotent one-shot migrations run.
+/// root before a merge can verify all source records without writes.
 pub(crate) fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path) -> bool {
     if has_pending_server_legacy_migration(data_dir) {
         return true;
@@ -1144,6 +1145,33 @@ pub(crate) fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path)
         }
     }
     false
+}
+
+/// Run the split-store migrations the retired Python owner performed before
+/// every memory/skill read. Idempotent and best-effort: failures leave data in
+/// place, never turn the route into a missing upstream.
+pub(crate) fn run_storage_migrations(data_dir: &Path, project_path: &Path) {
+    let _ = tofu_memory::storage::migrate_project_flat_memories(project_path);
+    let _ = tofu_memory::storage::migrate_server_store_packages(
+        &data_dir.join("memories").join("global"),
+        &data_dir.join("skills").join("global"),
+    );
+    let legacy_global = project_path.join(".tofu").join("skills").join("global");
+    if let Ok(entries) = std::fs::read_dir(&legacy_global) {
+        let skills_dir = data_dir.join("skills").join("global");
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if !src.is_dir() || !src.join("SKILL.md").is_file() {
+                continue;
+            }
+            let dst = skills_dir.join(entry.file_name());
+            if dst.exists() {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&skills_dir);
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
 }
 
 pub(crate) enum FrontmatterOutcome {
@@ -1842,9 +1870,7 @@ fn scan_flat_memories(
     summary: bool,
     include_filepath: bool,
 ) -> Option<Vec<Value>> {
-    if has_pending_legacy_migration(data_dir, project_path) {
-        return None;
-    }
+    run_storage_migrations(data_dir, project_path);
     let mut seen_ids: HashSet<String> = HashSet::new();
     // Precedence 1: server global skills packages claim their IDs first.
     collect_package_ids(&data_dir.join("skills").join("global"), &mut seen_ids);
@@ -1977,9 +2003,7 @@ async fn handle_get_memory(
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
-        if has_pending_legacy_migration(&data_dir, &project_path) {
-            return ProbeOutcome::Fallback;
-        }
+        run_storage_migrations(&data_dir, &project_path);
         // Check server global skills package shadow first.
         let global_pkg = data_dir.join("skills").join("global").join(&id_owned);
         if global_pkg.is_dir() && global_pkg.join("SKILL.md").is_file() {
@@ -2023,8 +2047,9 @@ async fn handle_get_memory(
         ProbeOutcome::Found(mem) => Some(v4_conditional_read_response(
             method, headers, &mem, request_id,
         )),
-        ProbeOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
-        ProbeOutcome::Fallback => None,
+        ProbeOutcome::NotFound | ProbeOutcome::Fallback => {
+            Some(v4_not_found(method, "Memory not found", path, request_id))
+        }
     }
 }
 
@@ -3089,9 +3114,7 @@ impl FlatMemoryMergeSource {
 }
 
 fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> LocatedMemory {
-    if has_pending_legacy_migration(data_dir, project_path) {
-        return LocatedMemory::Fallback;
-    }
+    run_storage_migrations(data_dir, project_path);
     locate_flat_memory_on_disk(data_dir, project_path, memory_id, FlatMemoryLookup::Ordinary)
 }
 
@@ -3319,14 +3342,11 @@ async fn handle_create_memory(
     let project_path = resolve_project_path(routes, query);
     enum WriteOutcome {
         Created(Value),
-        Fallback,
         IoError(String),
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
-        if has_pending_legacy_migration(&data_dir, &project_path) {
-            return WriteOutcome::Fallback;
-        }
+        run_storage_migrations(&data_dir, &project_path);
         let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if let Err(err) = std::fs::create_dir_all(&dirpath) {
@@ -3357,7 +3377,6 @@ async fn handle_create_memory(
             &val,
             request_id,
         )),
-        WriteOutcome::Fallback => None,
         WriteOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -3478,7 +3497,14 @@ async fn handle_update_memory(
         UpdateOutcome::BadRequest(detail) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }
-        UpdateOutcome::Fallback => None,
+        UpdateOutcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_storage_unavailable",
+            "The memory store could not be updated",
+            path,
+            request_id,
+        )),
         UpdateOutcome::RevisionConflict => Some(memory_revision_conflict(method, path, request_id)),
         UpdateOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
@@ -3552,7 +3578,14 @@ async fn handle_delete_memory(
         DeleteOutcome::BadRequest(detail) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }
-        DeleteOutcome::Fallback => None,
+        DeleteOutcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_storage_unavailable",
+            "The memory store could not be deleted",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -3680,7 +3713,14 @@ async fn handle_toggle_memory(
             path,
             request_id,
         )),
-        ToggleOutcome::Fallback => None,
+        ToggleOutcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_package_toggle_unavailable",
+            "Installed package memories cannot be toggled from this surface",
+            path,
+            request_id,
+        )),
         ToggleOutcome::RevisionConflict => Some(memory_revision_conflict(method, path, request_id)),
         ToggleOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }

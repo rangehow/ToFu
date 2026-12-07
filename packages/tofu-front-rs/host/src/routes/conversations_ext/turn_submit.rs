@@ -61,6 +61,91 @@ fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> b
     protected(conversation, &other)
 }
 
+fn without_project_roots(settings: &Map<String, Value>) -> Map<String, Value> {
+    let mut other = settings.clone();
+    other.remove("projectPath");
+    other.remove("projectPaths");
+    other.remove("readOnlyPaths");
+    other
+}
+
+fn has_project_roots(settings: &Map<String, Value>) -> bool {
+    ["projectPath", "projectPaths", "readOnlyPaths"]
+        .iter()
+        .any(|key| settings.get(*key).is_some_and(meaningful))
+}
+
+/// An ordinary attended chat may select the owner's project roots without
+/// becoming that project's Coordinator or Worker. A specialized role, flow,
+/// plan, autopilot or managed mode keeps the declared-owner fence: only the
+/// bound Coordinator may execute it.
+fn ordinary_project_chat(
+    conversation_id: &str,
+    sources: &[Option<&Map<String, Value>>],
+) -> bool {
+    let mut has_roots = false;
+    for settings in sources.iter().flatten() {
+        if has_project_roots(settings) {
+            has_roots = true;
+        }
+        if protected(conversation_id, &without_project_roots(settings)) {
+            return false;
+        }
+    }
+    has_roots
+}
+
+/// Canonicalize an existing owner-selected workspace and its roots. Managed
+/// conversation workspaces stay under the server data directory and are
+/// created separately; a project path is never created by admission.
+fn canonicalize_project_workspace(
+    config: &mut Map<String, Value>,
+) -> Result<(), AdmissionError> {
+    let canonical_directory = |raw: &str| -> Result<PathBuf, AdmissionError> {
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return Err(AdmissionError::BadRequest(
+                "Workspace paths must be absolute",
+            ));
+        }
+        let canonical = path.canonicalize().map_err(|_| {
+            AdmissionError::BadRequest("Workspace path is not available")
+        })?;
+        if !canonical.is_dir() {
+            return Err(AdmissionError::BadRequest(
+                "Workspace path is not a directory",
+            ));
+        }
+        Ok(canonical)
+    };
+    let Some(primary) = config.get("projectPath").and_then(Value::as_str) else {
+        return Err(AdmissionError::Unavailable);
+    };
+    let primary = canonical_directory(primary)?;
+    config.insert(
+        "projectPath".into(),
+        Value::String(primary.to_string_lossy().into_owned()),
+    );
+    for key in ["projectPaths", "readOnlyPaths"] {
+        let Some(values) = config.get(key).and_then(Value::as_array).cloned() else {
+            continue;
+        };
+        let mut canonical_roots = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(raw) = value.as_str() else {
+                return Err(AdmissionError::BadRequest(
+                    "Workspace roots must be path strings",
+                ));
+            };
+            canonical_roots.push(Value::String(
+                canonical_directory(raw)?.to_string_lossy().into_owned(),
+            ));
+        }
+        config.insert(key.into(), Value::Array(canonical_roots));
+    }
+    Ok(())
+}
+
 struct TextInput<'a> {
     text: &'a str,
     quotes: Option<&'a Value>,
@@ -68,6 +153,7 @@ struct TextInput<'a> {
     attachments: Option<&'a Value>,
     images: Option<&'a Value>,
     videos: Option<&'a Value>,
+    folder_id: Option<&'a Value>,
 }
 
 fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
@@ -79,7 +165,15 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
         _ => return None,
     };
     if let Some(text) = input.as_str() {
-        return Some(TextInput { text, quotes: None, references: None, attachments: None, images: None, videos: None });
+        return Some(TextInput {
+            text,
+            quotes: None,
+            references: None,
+            attachments: None,
+            images: None,
+            videos: None,
+            folder_id: None,
+        });
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
@@ -110,6 +204,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             attachments: input.get("attachments"),
             images: input.get("images"),
             videos: input.get("videos"),
+            folder_id: input.get("folderId").filter(|folder| !folder.is_null()),
         })
     }
 }
@@ -262,9 +357,23 @@ pub(super) fn ordinary_config(
         "temperature",
         "maxTokens",
         "systemPrompt",
+        "systemPromptBlocks",
+        "systemPromptMode",
         "preferredProviderId",
         "thinkingDepth",
         "thinkingEnabled",
+        "autoTranslate",
+        "searchMode",
+        "fetchEnabled",
+        "codeExecEnabled",
+        "browserEnabled",
+        "desktopEnabled",
+        "memoryEnabled",
+        "disabledTools",
+        "autoApply",
+        "langCorrectionEnabled",
+        "humanGuidanceEnabled",
+        "uiLang",
     ] {
         if let Some(value) = setting(key) {
             ordinary.insert(key.into(), value.clone());
@@ -273,6 +382,22 @@ pub(super) fn ordinary_config(
     if principal.has_scope("admin") {
         if let Some(enabled) = setting("schedulerEnabled").and_then(Value::as_bool) {
             ordinary.insert("schedulerEnabled".into(), Value::Bool(enabled));
+        }
+    }
+    // Ordinary attended project chats carry the owner's selected roots into
+    // the execution identity. An empty client value never erases a stored
+    // root; the same rule the settings resolver applies to model choices.
+    for key in ["projectPath", "projectPaths", "readOnlyPaths"] {
+        if let Some(value) = config
+            .get(key)
+            .filter(|value| meaningful(value))
+            .or_else(|| {
+                stored_settings
+                    .and_then(|settings| settings.get(key))
+                    .filter(|value| meaningful(value))
+            })
+        {
+            ordinary.insert(key.into(), value.clone());
         }
     }
     if ordinary
@@ -365,8 +490,19 @@ pub(super) fn ordinary_config(
     let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
         return Err(AdmissionError::Unavailable);
     };
-    if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
-        return Err(AdmissionError::Unavailable);
+    if Path::new(workspace).starts_with(&root) {
+        if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
+            return Err(AdmissionError::Unavailable);
+        }
+    } else {
+        // The owner selected an existing project directory. Admission may
+        // verify it, but never creates it and never rewrites it as a managed
+        // conversation workspace. The resident tool host must run in that
+        // directory rather than falling back to the server data root.
+        canonicalize_project_workspace(&mut config)?;
+        if let Some(workspace) = config.get("projectPath").cloned() {
+            config.insert("workspace".into(), workspace);
+        }
     }
     let mut config = config;
     if principal.has_scope("conversations") {
@@ -440,7 +576,7 @@ pub(super) async fn submit(
     }) {
         return bad_request("Invalid Turn lane or parent");
     }
-    let Some(TextInput { text, quotes, references, attachments, images, videos }) = text_input(&parsed) else {
+    let Some(TextInput { text, quotes, references, attachments, images, videos, folder_id }) = text_input(&parsed) else {
         return unsupported("This Turn input requires its declared execution owner");
     };
     if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
@@ -514,6 +650,10 @@ pub(super) async fn submit(
     };
     let protected_selection = [Some(config), raw_settings, stored_settings, metadata]
         .into_iter().flatten().any(|settings| protected_except_plan(conversation_id, settings));
+    let project_ordinary = ordinary_project_chat(
+        conversation_id,
+        &[Some(config), raw_settings, stored_settings, metadata],
+    );
     let external = config.get("externalRuntime")
         .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
         .filter(|value| !value.is_null());
@@ -561,6 +701,7 @@ pub(super) async fn submit(
         None
     };
     let coordinator = if protected_selection
+        && !project_ordinary
         && principal.has_scope("conversations")
         && !conversation_id.starts_with("worker-")
         && parsed.get("laneId").is_none_or(|lane| lane == "main")
@@ -587,7 +728,7 @@ pub(super) async fn submit(
             Ok(None) => return unsupported("This conversation requires its declared execution owner"),
             Err(error) => return project_error_response(method, path, request_id, error),
         }
-    } else if protected_selection {
+    } else if protected_selection && !project_ordinary {
         return unsupported("This conversation requires its declared execution owner");
     } else {
         None
@@ -624,7 +765,7 @@ pub(super) async fn submit(
     };
     let mut defaults = requested_defaults.cloned().unwrap_or_default();
     // Existing owners control saved settings; only public title and creation defaults are caller-owned here.
-    let defaults_settings = [
+    let mut defaults_settings = [
         "model",
         "externalRuntime",
         "modelRef",
@@ -637,10 +778,36 @@ pub(super) async fn submit(
         "temperature",
         "schedulerEnabled",
         "systemPrompt",
+        "systemPromptBlocks",
+        "systemPromptMode",
+        "autoTranslate",
+        "searchMode",
+        "fetchEnabled",
+        "codeExecEnabled",
+        "browserEnabled",
+        "desktopEnabled",
+        "memoryEnabled",
+        "disabledTools",
+        "autoApply",
+        "langCorrectionEnabled",
+        "humanGuidanceEnabled",
+        "uiLang",
     ]
     .into_iter()
     .filter_map(|key| config.get(key).map(|value| (key.to_owned(), value.clone())))
     .collect::<Map<_, _>>();
+    // Creation defaults persist only the server-validated roots, never caller
+    // values that admission did not canonicalize first.
+    if project_ordinary {
+        for key in ["projectPath", "projectPaths", "readOnlyPaths"] {
+            if let Some(value) = config.get(key) {
+                defaults_settings.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    if let Some(folder_id) = folder_id.filter(|folder| !folder.is_null()) {
+        defaults_settings.insert("folderId".into(), folder_id.clone());
+    }
     defaults.insert("settings".into(), Value::Object(defaults_settings));
     let mut private = tofu_storage_client::contract::contract()
         .private_conversation_setting_keys
@@ -992,6 +1159,9 @@ mod tests {
             writes[0].1["input_projection"]["content"],
             "你好，先检查发送链路"
         );
+        let defaults = &writes[0].1["conversation_defaults"]["settings"];
+        assert_eq!(defaults["folderId"], "f_2104c76c6590cb17b78562f2");
+        assert_eq!(defaults["autoTranslate"], true);
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -1057,9 +1227,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_project_chat_is_admitted_with_its_workspace() {
+        let project = std::env::temp_dir().join(format!(
+            "tofu-project-chat-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let store = Arc::new(Store {
+            settings: json!({
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": []
+            }),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!(
+            "tofu-project-chat-data-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["message"]["text"] = json!("Hello");
+        body["config"]["projectPath"] = project_value.clone();
+        body["config"]["projectPaths"] = json!([project_value.clone()]);
+        body["config"]["readOnlyPaths"] = json!([]);
+        body["message"]["folderId"] = json!("f_project_folder");
+        let (status, response) = request(&routes, "project-chat", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        let config = &writes[0].1["config"];
+        assert_eq!(config["projectPath"], project_value);
+        assert_eq!(config["projectPaths"], json!([project_value]));
+        assert_eq!(config["workspace"], project_value);
+        assert!(config.get("_conversationWorkspace").is_none());
+        let defaults = &writes[0].1["conversation_defaults"]["settings"];
+        assert_eq!(defaults["projectPath"], project_value);
+        assert_eq!(defaults["projectPaths"], json!([project_value]));
+        assert_eq!(defaults["folderId"], "f_project_folder");
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[tokio::test]
     async fn denies_protected_and_foreign_browser_sends_before_dispatch() {
         let store = Arc::new(Store {
-            settings: json!({"projectPath":"/owned-project"}),
+            settings: json!({"workerBinding":{"id":"worker-1"}}),
             tenant: 37,
             writes: Mutex::default(),
         });

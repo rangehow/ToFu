@@ -360,6 +360,13 @@ pub(super) fn validate_step(
                     invalid_input("Transaction IR literal byte count overflow")
                 })?;
         }
+        TransactionIrStep::TurnLedger { slot, .. } => {
+            let initialized = ctx.initialized_slots.get_or_insert(*slot);
+            if *initialized {
+                return Err(invalid_input("Transaction IR initializes a slot twice"));
+            }
+            *initialized = true;
+        }
         TransactionIrStep::TurnList {
             conversation_id,
             lane_id,

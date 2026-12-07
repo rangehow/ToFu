@@ -44,8 +44,9 @@ use tofu_project::dag_pump::{
     apply_redline_resolution_to_dag, cancel_directive_subtree, compile_dag_plan,
     compute_project_context_sha256, evaluate_coordinator_wake_if_settled, on_worker_code_complete,
     on_worker_verification_failed, on_worker_verified_success, pump_ready_frontier,
-    AbortWorkerCommand, CoordinatorWakeSignal, NodeInputSpec, RedlineNodeResolution,
-    SpawnWorkerCommand, TransitionEffects,
+    reconcile_dag_revision, refresh_dependency_blockers, AbortWorkerCommand,
+    CoordinatorWakeSignal, NodeInputSpec, RedlineNodeResolution, SpawnWorkerCommand,
+    TransitionEffects,
 };
 use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
 use tofu_project::topology_tracker::{
@@ -53,7 +54,7 @@ use tofu_project::topology_tracker::{
     TaskNodeState,
 };
 
-use crate::routes::{now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError};
+use crate::routes::{local_now, now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError};
 
 /// Maximum head-CAS publication attempts for one logical transition.
 pub const MAX_HEAD_CAS_RETRIES: usize = 8;
@@ -66,6 +67,10 @@ const DAG_STATE_KEY: &str = "dagPump";
 const PROJECT_LIFECYCLE: &str = "projectLifecycle";
 /// Head-state key of the last delivered coordinator wake (durable at-most-once).
 const WAKE_MARKER_KEY: &str = "dispatchLastWake";
+/// Bounded per-revision set of delivered wake markers so multiple distinct wakes
+/// in the same revision (e.g., multiple failed/verifying nodes) do not overwrite
+/// one another's deduplication state.
+const DELIVERED_WAKES_KEY: &str = "dispatchDeliveredWakes";
 const PAGE_ROWS: usize = 64;
 /// The `proposed` directive list is a "recent" projection; the storage page
 /// row bound (an external protocol constant) defines how many rows one page is.
@@ -342,17 +347,17 @@ async fn read_document(
     Ok(Some((version, value)))
 }
 
-async fn read_collection<T, F>(
+async fn read_selected_documents<T, F>(
     routes: &NativeRoutes,
     user_id: i64,
     project_path: &str,
     collection: &str,
+    ids: Vec<String>,
     parse: F,
 ) -> Result<(BTreeMap<String, T>, BTreeMap<String, i64>), DispatchError>
 where
     F: Fn(&Value) -> Result<T, String>,
 {
-    let ids = list_collection_ids(routes, user_id, project_path, collection).await?;
     let mut values = BTreeMap::new();
     let mut versions = BTreeMap::new();
     for id in ids {
@@ -369,6 +374,20 @@ where
     Ok((values, versions))
 }
 
+async fn read_collection<T, F>(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    collection: &str,
+    parse: F,
+) -> Result<(BTreeMap<String, T>, BTreeMap<String, i64>), DispatchError>
+where
+    F: Fn(&Value) -> Result<T, String>,
+{
+    let ids = list_collection_ids(routes, user_id, project_path, collection).await?;
+    read_selected_documents(routes, user_id, project_path, collection, ids, parse).await
+}
+
 /// Read one project's dispatch snapshot. All reads are consistent with the
 /// returned head revision as the optimistic snapshot witness.
 pub async fn load_snapshot(
@@ -377,24 +396,49 @@ pub async fn load_snapshot(
     project_path: &str,
 ) -> Result<DispatchSnapshot, DispatchError> {
     let (head_revision, head_value, head_state) = read_head(routes, user_id, project_path).await?;
-    let (nodes, node_versions) =
-        read_collection(routes, user_id, project_path, "task_nodes", |value| {
-            serde_json::from_value::<DagTaskNode>(value.clone()).map_err(|error| error.to_string())
+    let active_node_ids: Vec<String> = head_state
+        .get(DAG_STATE_KEY)
+        .and_then(Value::as_object)
+        .and_then(|dag| dag.get("nodeIds"))
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
         })
-        .await?;
-    let (decisions, decision_versions) =
-        read_collection(routes, user_id, project_path, "decisions", |value| {
-            serde_json::from_value::<StoredRedlineDecision>(value.clone())
-                .map_err(|error| error.to_string())
-        })
-        .await?;
-    let (memos, memo_versions) =
-        read_collection(routes, user_id, project_path, "decision_memos", |value| {
-            serde_json::from_value::<OptimisticDecisionMemo>(value.clone())
-                .map_err(|error| error.to_string())
-        })
-        .await?;
-    let (directives, directive_versions) = read_collection(
+        .unwrap_or_default();
+
+    let nodes_fut = async {
+        if !active_node_ids.is_empty() {
+            read_selected_documents(
+                routes,
+                user_id,
+                project_path,
+                "task_nodes",
+                active_node_ids,
+                |value| {
+                    serde_json::from_value::<DagTaskNode>(value.clone())
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .await
+        } else {
+            read_collection(routes, user_id, project_path, "task_nodes", |value| {
+                serde_json::from_value::<DagTaskNode>(value.clone())
+                    .map_err(|error| error.to_string())
+            })
+            .await
+        }
+    };
+    let decisions_fut = read_collection(routes, user_id, project_path, "decisions", |value| {
+        serde_json::from_value::<StoredRedlineDecision>(value.clone())
+            .map_err(|error| error.to_string())
+    });
+    let memos_fut = read_collection(routes, user_id, project_path, "decision_memos", |value| {
+        serde_json::from_value::<OptimisticDecisionMemo>(value.clone())
+            .map_err(|error| error.to_string())
+    });
+    let directives_fut = read_collection(
         routes,
         user_id,
         project_path,
@@ -403,8 +447,14 @@ pub async fn load_snapshot(
             serde_json::from_value::<ScopedDirective>(value.clone())
                 .map_err(|error| error.to_string())
         },
-    )
-    .await?;
+    );
+
+    let (
+        (nodes, node_versions),
+        (decisions, decision_versions),
+        (memos, memo_versions),
+        (directives, directive_versions),
+    ) = tokio::try_join!(nodes_fut, decisions_fut, memos_fut, directives_fut)?;
 
     let dag = head_state
         .get(DAG_STATE_KEY)
@@ -795,12 +845,45 @@ pub(crate) async fn change_project_lifecycle(
 pub enum WorkerProbe {
     Unknown,
     Active,
-    Settled { success: bool, detail: String },
+    Stalled,
+    Settled {
+        success: bool,
+        detail: String,
+        checkpoint_sha: Option<String>,
+    },
+}
+
+/// Verification request handed to the execution owner when a writable or
+/// acceptance-checked node enters `Verifying`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyNodeCommand {
+    pub dag_revision: u64,
+    pub node_id: String,
+    pub worker_conv_id: String,
+    pub checkpoint_sha: Option<String>,
+    pub write_scopes: Vec<String>,
+    pub acceptance_checks: Vec<String>,
+}
+
+/// Deterministic verification outcome produced by `DispatchEffectPort::verify_node`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationOutcome {
+    pub passed: bool,
+    pub landed_sha: Option<String>,
+    pub evidence: String,
 }
 
 pub trait DispatchEffectPort: Send + Sync + 'static {
     fn probe_worker(&self, _owner: i64, _conversation: &str) -> Result<WorkerProbe, String> {
         Ok(WorkerProbe::Unknown)
+    }
+    fn verify_node(
+        &self,
+        _owner: i64,
+        _project: &str,
+        _command: &VerifyNodeCommand,
+    ) -> Result<Option<VerificationOutcome>, String> {
+        Ok(None)
     }
     fn wake_coordinator(
         &self,
@@ -868,6 +951,12 @@ fn wake_marker_key(signal: &CoordinatorWakeSignal) -> String {
             failed_node_id,
             ..
         } => format!("node_exhausted_retries:r{dag_revision}:{failed_node_id}"),
+        CoordinatorWakeSignal::NodeAwaitingVerification {
+            dag_revision,
+            node_id,
+            worker_conv_id,
+            ..
+        } => format!("node_awaiting_verification:r{dag_revision}:{node_id}:{worker_conv_id}"),
     }
 }
 
@@ -876,6 +965,9 @@ fn wake_reason(signal: &CoordinatorWakeSignal) -> String {
         CoordinatorWakeSignal::DagAllTerminal { .. } => "dag_all_terminal".to_owned(),
         CoordinatorWakeSignal::NodeExhaustedRetries { failed_node_id, .. } => {
             format!("node_exhausted_retries:{failed_node_id}")
+        }
+        CoordinatorWakeSignal::NodeAwaitingVerification { node_id, .. } => {
+            format!("node_awaiting_verification:{node_id}")
         }
     }
 }
@@ -1046,12 +1138,26 @@ where
                 .head_state
                 .get(WAKE_MARKER_KEY)
                 .and_then(Value::as_str)
-                .is_some_and(|last| last == marker);
+                .is_some_and(|last| last == marker)
+                || next
+                    .head_state
+                    .get(DELIVERED_WAKES_KEY)
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(marker.as_str())));
             if already_delivered {
                 // The durable marker proves this exact wake was delivered by
                 // an earlier successful commit; a replay must not repeat it.
                 effects.coordinator_wake = None;
             } else {
+                let mut delivered: Vec<Value> = next
+                    .head_state
+                    .get(DELIVERED_WAKES_KEY)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                delivered.push(Value::String(marker.clone()));
+                next.head_state
+                    .insert(DELIVERED_WAKES_KEY.to_owned(), Value::Array(delivered));
                 next.head_state
                     .insert(WAKE_MARKER_KEY.to_owned(), Value::String(marker));
             }
@@ -1655,11 +1761,21 @@ async fn sweep_project(
             .await
             .map_err(|error| DispatchError::Unavailable(error.to_string()))?;
         match probe {
-            Ok(WorkerProbe::Active) | Err(_) => {
+            Ok(WorkerProbe::Active) => {
                 live.insert(attempt_id.clone());
             }
-            Ok(WorkerProbe::Settled { success, detail }) => {
+            Ok(WorkerProbe::Settled {
+                success,
+                detail,
+                checkpoint_sha,
+            }) => {
                 let checkpoint_needed = !node.write_scopes.is_empty();
+                let effective_success = success && (!checkpoint_needed || checkpoint_sha.is_some());
+                let detail_msg = if success && checkpoint_needed && checkpoint_sha.is_none() {
+                    "Recovered terminal Turn has no scoped checkpoint receipt"
+                } else {
+                    &detail
+                };
                 settle_dag_worker(
                     routes,
                     user_id,
@@ -1669,18 +1785,22 @@ async fn sweep_project(
                         node_id: &node.node_id,
                         conversation_id: worker_conv_id,
                         attempt_id,
-                        success: success && !checkpoint_needed,
-                        checkpoint_sha: None,
-                        detail: if success && checkpoint_needed {
-                            "Recovered terminal Turn has no scoped checkpoint receipt"
-                        } else {
-                            &detail
-                        },
+                        success: effective_success,
+                        checkpoint_sha,
+                        detail: detail_msg,
                     },
                 )
                 .await?;
             }
-            Ok(WorkerProbe::Unknown) => {}
+            Ok(WorkerProbe::Stalled | WorkerProbe::Unknown) => {}
+            Err(error) => {
+                // Never exempt an expired-lease worker on probe failure: log and
+                // let the lease sweeper evaluate its durable deadline.
+                eprintln!(
+                    "tofu-front-host: probe_worker failed for node {} ({worker_conv_id}): {error}",
+                    node.node_id
+                );
+            }
         }
     }
     let (changed, _snapshot, _effect_report) = commit_dag_transition_with_effects(
@@ -1699,10 +1819,11 @@ async fn sweep_project(
             for decision in &transitioned {
                 if let DecisionLifecycleState::AutoResolvedOnTimeout { .. } = decision.state {
                     let slots = usize::MAX;
+                    let mut active = snapshot.active_nodes();
                     let effects = apply_redline_resolution_to_dag(
                         project_path,
                         snapshot.dag_revision,
-                        &mut snapshot.nodes,
+                        &mut active,
                         &decision.task_node_id,
                         resolution_from_fallback(decision),
                         slots,
@@ -1711,29 +1832,42 @@ async fn sweep_project(
                     .map_err(|error| {
                         DispatchError::Invalid(format!("timeout fallback failed: {error}"))
                     })?;
+                    snapshot.nodes.extend(active);
                     fallback_spawns.extend(effects.spawn_commands);
                     applied += 1;
                 }
             }
-            let before = snapshot.nodes.clone();
-            let mut eligible = snapshot.active_nodes().into_iter().filter(|(_, node)| {
-                !matches!(&node.state, TaskNodeState::Running { attempt_id, .. } if live.contains(attempt_id))
-            }).collect();
+            let before = snapshot.active_nodes();
+            let mut active = before.clone();
+            let mut eligible: BTreeMap<String, DagTaskNode> = active
+                .iter()
+                .filter(|(_, node)| {
+                    !matches!(&node.state, TaskNodeState::Running { attempt_id, .. } if live.contains(attempt_id))
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             let stalled = sweep_stalled_workers(&mut eligible, now_ms);
-            snapshot.nodes.extend(eligible);
+            active.extend(eligible);
+            if !stalled.permanently_failed_node_ids.is_empty()
+                || !stalled.requeued_node_ids.is_empty()
+            {
+                refresh_dependency_blockers(&mut active);
+            }
             let mut abort_commands = Vec::new();
             for conversation_id in &stalled.abort_conv_ids {
                 if let Some(node) = before.values().find(|node| {
                     matches!(
                         &node.state,
                         TaskNodeState::Running { worker_conv_id, .. }
+                            | TaskNodeState::Verifying { worker_conv_id, .. }
                             if worker_conv_id == conversation_id
                     )
                 }) {
                     abort_commands.push(AbortWorkerCommand {
                         node_id: node.node_id.clone(),
                         worker_conv_id: conversation_id.clone(),
-                        reason: "Worker lease stalled; watchdog re-queued the node".to_owned(),
+                        reason: "Worker lease or verification stalled; watchdog recovered the node"
+                            .to_owned(),
                     });
                 }
             }
@@ -1742,18 +1876,26 @@ async fn sweep_project(
                 || !stalled.requeued_node_ids.is_empty()
                 || !stalled.permanently_failed_node_ids.is_empty();
             let slots = usize::MAX;
-            fallback_spawns.extend(pump_ready_frontier(project_path, &mut snapshot.nodes, slots, now_ms));
+            fallback_spawns.extend(pump_ready_frontier(project_path, &mut active, slots, now_ms));
+            snapshot.nodes.extend(active.clone());
             let spawn_commands = fallback_spawns;
-            let coordinator_wake = if let Some(failed) =
-                stalled.permanently_failed_node_ids.first()
-            {
+            let coordinator_wake = if !stalled.permanently_failed_node_ids.is_empty() {
+                let joined = stalled.permanently_failed_node_ids.join(",");
+                let summary = if stalled.permanently_failed_node_ids.len() == 1 {
+                    "Worker lease stalled and exhausted its retries".to_owned()
+                } else {
+                    format!(
+                        "Multiple stalled nodes exhausted retries: {}",
+                        stalled.permanently_failed_node_ids.join(", ")
+                    )
+                };
                 Some(CoordinatorWakeSignal::NodeExhaustedRetries {
                     dag_revision: snapshot.dag_revision,
-                    failed_node_id: failed.clone(),
-                    error_summary: "Worker lease stalled and exhausted its retries".to_owned(),
+                    failed_node_id: joined,
+                    error_summary: summary,
                 })
             } else if changed {
-                evaluate_coordinator_wake_if_settled(snapshot.dag_revision, &snapshot.nodes)
+                evaluate_coordinator_wake_if_settled(snapshot.dag_revision, &active)
             } else {
                 None
             };
@@ -1829,11 +1971,149 @@ pub async fn sweep_active_projects(
 
     let mut changed = 0usize;
     for project_path in projects {
-        if sweep_project(routes, user_id, &project_path, port.clone(), now_ms).await? {
-            changed += 1;
+        match sweep_project(routes, user_id, &project_path, port.clone(), now_ms).await {
+            Ok(true) => changed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                // Isolate per-project corruption/conflict so one bad project
+                // never starves liveness sweeps for remaining projects.
+                eprintln!(
+                    "tofu-front-host: project dispatch sweep error for {project_path}: {}",
+                    error.message()
+                );
+            }
         }
     }
     Ok(changed)
+}
+
+/// Claim and wake due built-in Router watchdog / portfolio cron tasks via the
+/// native storage scheduler (`scheduler.task.claim_due`), closing the post-Python
+/// scheduler execution gap.
+pub async fn sweep_due_router_scheduler_tasks(
+    routes: &NativeRoutes,
+    user_id: i64,
+    port: Arc<dyn DispatchEffectPort>,
+) -> Result<usize, DispatchError> {
+    let mut list_payload = Map::new();
+    list_payload.insert("user_id".to_owned(), Value::from(user_id));
+    let raw = routes.query("scheduler.task.list", list_payload).await?;
+    let Some(tasks) = raw.as_array() else {
+        return Ok(0);
+    };
+    let now = local_now();
+    let now_iso = now.format_iso_no_micros();
+    let mut executed = 0usize;
+    for task in tasks {
+        let enabled = task.get("enabled") == Some(&Value::Bool(true))
+            || task.get("enabled").and_then(Value::as_i64) == Some(1);
+        if !enabled {
+            continue;
+        }
+        let system_key = task
+            .get("system_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(
+            system_key,
+            "router_watchdog_review" | "router_portfolio_review"
+        ) {
+            continue;
+        }
+        let Some(schedule) = task.get("schedule").and_then(Value::as_str) else {
+            continue;
+        };
+        let due = tofu_scheduler::cron::cron_matches_fields(
+            schedule,
+            now.minute as i32,
+            now.hour as i32,
+            now.day as i32,
+            now.month as i32,
+            now.weekday,
+        )
+        .unwrap_or(false);
+        if !due {
+            continue;
+        }
+        let Some(task_id) = task
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut claim_payload = Map::new();
+        claim_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        claim_payload.insert("user_id".to_owned(), Value::from(user_id));
+        claim_payload.insert("lane".to_owned(), Value::String("run".to_owned()));
+        claim_payload.insert("now".to_owned(), Value::String(now_iso.clone()));
+        claim_payload.insert("minimum_interval_seconds".to_owned(), Value::from(55));
+        let claim_cmd = format!("scheduler.claim:{task_id}:{now_iso}:native-front-host");
+        let claimed = match routes
+            .command("scheduler.task.claim_due", claim_payload, Some(claim_cmd))
+            .await
+        {
+            Ok(res) => res.get("claimed") == Some(&Value::Bool(true)),
+            Err(error) => {
+                eprintln!(
+                    "tofu-front-host: scheduler.task.claim_due failed for {task_id}: {}",
+                    error.message
+                );
+                continue;
+            }
+        };
+        if !claimed {
+            continue;
+        }
+
+        let Some(router_conv) =
+            crate::routes::router::global_router_conversation_id(routes, user_id).await
+        else {
+            continue;
+        };
+        let wake_key = format!("sched-wake:{task_id}:{now_iso}");
+        let brief = task
+            .get("command")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Scheduled Router review due; inspect stalled leads and open project boards.")
+            .to_owned();
+        let wake_port = Arc::clone(&port);
+        let wake_conv = router_conv.clone();
+        let wake_project = routes
+            .data_dir()
+            .join("router")
+            .join(user_id.to_string())
+            .to_string_lossy()
+            .into_owned();
+        let wake_res = tokio::task::spawn_blocking(move || {
+            wake_port.wake_coordinator(user_id, &wake_project, &wake_conv, &wake_key, &brief)
+        })
+        .await;
+        let (success, result_msg) = match wake_res {
+            Ok(Ok(())) => {
+                routes.notify_conv_changed(user_id, &router_conv, None, false);
+                executed += 1;
+                (true, format!("Woke {system_key} on {router_conv}"))
+            }
+            Ok(Err(error)) => (false, format!("wake failed: {error}")),
+            Err(error) => (false, format!("wake task panicked: {error}")),
+        };
+        let mut record_payload = Map::new();
+        record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        record_payload.insert("user_id".to_owned(), Value::from(user_id));
+        record_payload.insert("now".to_owned(), Value::String(now_iso.clone()));
+        record_payload.insert("success".to_owned(), Value::Bool(success));
+        record_payload.insert("result".to_owned(), Value::String(result_msg));
+        let _ = routes
+            .command(
+                "scheduler.task.record_result",
+                record_payload,
+                Some(format!("scheduler.result:{task_id}:{now_iso}")),
+            )
+            .await;
+    }
+    Ok(executed)
 }
 
 /// Spawn the 15 s background liveness Tick. The task owns itself; the caller
@@ -1861,6 +2141,14 @@ pub fn spawn_sweeper(
                 // retries every project from its durable state.
                 eprintln!(
                     "tofu-front-host: project dispatch sweep failed: {}",
+                    error.message()
+                );
+            }
+            if let Err(error) =
+                sweep_due_router_scheduler_tasks(&routes, user_id, port.clone()).await
+            {
+                eprintln!(
+                    "tofu-front-host: router scheduler sweep failed: {}",
                     error.message()
                 );
             }

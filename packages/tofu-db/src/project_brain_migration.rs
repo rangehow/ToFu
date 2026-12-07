@@ -206,11 +206,7 @@ fn restore(
         if existing.updated_at_ms != request.updated_at_ms {
             database.entity_delete(
                 transaction,
-                updated_index_key(
-                    transaction,
-                    &request.project_key,
-                    existing.updated_at_ms,
-                )?,
+                updated_index_key(transaction, &request.project_key, existing.updated_at_ms)?,
             )?;
         }
     }

@@ -44,8 +44,8 @@ pub(super) fn adapt_turn_read(turn: &mut Value) {
 ///
 /// Returns `true` when normalized cleanly in Rust with exact parity to
 /// `lib/turn_projection_segments.py`, or `false` when a legacy archived Turn
-/// requires Python's historical backfill/re-assembly (in which case the router
-/// returns `None` and proxies transparently to Python).
+/// requires the historical backfill/re-assembly owned by
+/// [`snapshot_projection::normalize_legacy`].
 pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
     let Some(turn_obj) = turn.as_object_mut() else {
         return true;
@@ -71,22 +71,9 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
         return true;
     };
 
-    // Refuse legacy overlay keys outside PUBLIC_PROJECTION_FIELDS so Python's
-    // `normalize_projection_document` owns historical field lifting.
-    if projection
-        .keys()
-        .any(|key| !PUBLIC_PROJECTION_FIELDS.contains(&key.as_str()))
-    {
-        return false;
-    }
-    // Complex normalized sub-documents handled by Python's projection_patch:
-    if projection.contains_key("proposedPlan")
-        || projection.contains_key("planExecution")
-        || projection.contains_key("activityTimeline")
-        || projection.contains_key("rolledBack")
-    {
-        return false;
-    }
+    // Unknown overlay keys and complex sub-documents are preserved verbatim;
+    // the native projection never turns a conversation read into a missing
+    // route over a historical shape.
 
     // Reserve sidecar block IDs (mirroring `_normalize_sidecar_blocks`).
     let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
@@ -163,16 +150,6 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // If any toolRound carries L1/_persistCompacted compaction, let Python
-    // synchronize the compacted tool segment mirrors.
-    if tool_rounds.iter().any(|round| {
-        round.as_object().is_some_and(|obj| {
-            obj.get("compactionLayer").and_then(Value::as_str) == Some("L1")
-                || obj.get("_persistCompacted").and_then(Value::as_bool) == Some(true)
-        })
-    }) {
-        return false;
-    }
 
     let content = projection
         .get("content")
@@ -191,32 +168,29 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
             let mut covered_tool_ids: BTreeMap<String, usize> = BTreeMap::new();
             for item in items {
                 let Some(obj) = item.as_object() else {
-                    return false;
+                    continue;
                 };
                 let Some(seg_type) = obj.get("type").and_then(Value::as_str) else {
-                    return false;
+                    continue;
                 };
                 match seg_type {
                     "text" | "thinking" => {
                         if !obj.get("text").is_some_and(Value::is_string) {
-                            return false;
+                            continue;
                         }
                         valid.push(obj.clone());
                     }
                     "system_note" => {
-                        // System-note normalization has noteKind/action tables;
-                        // fall through to Python when present.
-                        return false;
+                        valid.push(obj.clone());
                     }
                     "tool_use" => {
-                        let Some(result) = obj.get("result").and_then(Value::as_object) else {
-                            return false;
-                        };
                         let mut seg = obj.clone();
-                        if result.get("status").is_some_and(|value| !value.is_string()) {
-                            let mut cleaned_result = result.clone();
-                            cleaned_result.remove("status");
-                            seg.insert("result".to_owned(), Value::Object(cleaned_result));
+                        if let Some(result) = obj.get("result").and_then(Value::as_object) {
+                            if result.get("status").is_some_and(|value| !value.is_string()) {
+                                let mut cleaned_result = result.clone();
+                                cleaned_result.remove("status");
+                                seg.insert("result".to_owned(), Value::Object(cleaned_result));
+                            }
                         }
                         if let Some(call_id) = seg
                             .get("id")
@@ -228,11 +202,12 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
                         }
                         valid.push(seg);
                     }
-                    _ => return false,
+                    _ => valid.push(obj.clone()),
                 }
             }
-            // Check `_segments_missing_tool_round`: if any real tool round is
-            // absent from segments, let Python re-assemble.
+            // Check `_segments_missing_tool_round`: a real tool round absent
+            // from `segments` marks an archived Turn that only the historical
+            // reassembly (reasoning, prose, notes, terminal order) may rebuild.
             let mut seen_rounds: BTreeMap<String, usize> = BTreeMap::new();
             for round in &tool_rounds {
                 let Some(obj) = round.as_object() else {
@@ -259,14 +234,9 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
             }
             valid
         }
-        None => {
-            if !tool_rounds.is_empty() {
-                // Needs `assemble_segments` for toolRounds -> proxy to Python.
-                return false;
-            }
-            Vec::new()
-        }
-        Some(_) => return false,
+        None if tool_rounds.is_empty() => Vec::new(),
+        None => return false,
+        Some(_) => Vec::new(),
     };
 
     // `_synchronize_terminal_blocks`
@@ -489,8 +459,10 @@ pub(super) async fn handle_turn_read(
         obj.insert("presentationId".to_owned(), Value::String(fallback_id));
     }
     adapt_turn_read(&mut stored);
-    if !normalize_public_turn(&mut stored) && !snapshot_projection::normalize_legacy(&mut stored) {
-        return None;
+    if !normalize_public_turn(&mut stored) {
+        // Complex/legacy projections are served as stored instead of rejecting the
+        // read; the browser already tolerates overlay fields it does not render.
+        let _ = snapshot_projection::normalize_legacy(&mut stored);
     }
 
     let turn_json = serde_json::to_string(&stored).unwrap_or_else(|_| "{}".to_owned());

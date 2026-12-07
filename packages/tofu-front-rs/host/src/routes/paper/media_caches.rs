@@ -929,10 +929,6 @@ pub(super) async fn handle_report_export(
             request_id,
         ));
     }
-    if fmt != "md" {
-        // HTML and printable-PDF variants render KaTeX + inline images in Python.
-        return None;
-    }
 
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -951,11 +947,7 @@ pub(super) async fn handle_report_export(
         return Some(v4_not_found(method, "report not found", path, request_id));
     }
 
-    if !is_review_family(&lang) && has_valid_image_manifest(&routes.uploads_dir(), &phash) {
-        // Delegate illustrated non-review markdown export to Python for figure injection.
-        return None;
-    }
-
+    let _ = (&lang, has_valid_image_manifest(&routes.uploads_dir(), &phash));
     let mut id_payload = Map::new();
     id_payload.insert("user_id".to_owned(), Value::from(owner_id));
     id_payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
@@ -985,6 +977,50 @@ pub(super) async fn handle_report_export(
 
     let body_md = ensure_title_heading_md(report, &lookup_title);
     let safe_slug = safe_report_export_slug(&export_title);
+    if fmt == "pdf" {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "pdf_export_unavailable",
+            "PDF report export needs the native document renderer",
+            path,
+            request_id,
+        ));
+    }
+    if fmt == "html" {
+        let escaped = body_md
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{}</title>\
+             <style>body{{font:16px/1.6 system-ui,sans-serif;max-width:52em;margin:2em auto;padding:0 1em}}\
+             pre{{white-space:pre-wrap;word-wrap:break-word}}</style><pre>{escaped}</pre>",
+            export_title.replace('&', "&amp;").replace('<', "&lt;")
+        );
+        let len = html.len();
+        let body = if *method == Method::HEAD {
+            full_body(Bytes::new())
+        } else {
+            full_body(Bytes::from(html))
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&len.to_string()).unwrap_or(HeaderValue::from_static("0")),
+        );
+        if let Ok(disp) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"paper_report_{safe_slug}.html\""
+        )) {
+            response.headers_mut().insert(CONTENT_DISPOSITION, disp);
+        }
+        return Some(response);
+    }
     let content_bytes = body_md.into_bytes();
     let content_len = content_bytes.len();
     let body_stream = if *method == Method::HEAD {

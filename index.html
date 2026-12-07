@@ -243,12 +243,15 @@
 </script>
 </head>
 <body>
-<aside class="sidebar" id="sidebar" data-surface="sidebar" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+<aside class="sidebar" id="sidebar" data-surface="sidebar" data-surface-owner="frontend/src/application-shell/interactions/sidebar.ts">
   <div class="sidebar-header" data-part="header">
     <h1><img class="sidebar-tofu-icon" src="static/icons/tofu-welcome.svg?v=0.19.4" data-brand-logo="1" alt="Tofu" width="22" height="22"><span class="sidebar-brand"><span class="sidebar-brand-t">T</span><span class="sidebar-brand-o">o</span><span class="sidebar-brand-f">f</span><span class="sidebar-brand-u">u</span></span></h1>
     <div class="sidebar-header-actions">
       <!-- Calm sidebar header: Search and Settings only. Debug mode lives inside
            the Topbar System Status popover so everyday chrome stays quiet. -->
+      <button class="action-btn" id="commandPaletteBtn" data-tofu-action="openCommandPalette()" title="命令面板 (⌘K / Ctrl+K)" aria-label="Command Palette">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+      </button>
       <button class="action-btn" id="sidebarSearchToggle" aria-controls="sidebarSearchWrapper" aria-expanded="false" data-tofu-action="toggleSidebarSearch()" title="搜索对话" data-i18n-title="sidebar.search">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
       </button>
@@ -317,7 +320,7 @@
   </a>
 </aside>
 <main class="main">
-  <div class="topbar" data-surface="topbar" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+  <div class="topbar" data-surface="topbar" data-surface-owner="frontend/src/application-shell/interactions/index.ts">
     <button class="toggle-sidebar-btn" data-tofu-action="toggleSidebar()" aria-label="Toggle sidebar">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
     </button>
@@ -368,7 +371,7 @@
     </div>
     <!-- Quiet system status popover: consolidates network latency, Daily Optimizer,
          and Debug mode behind one calm status dot so topbar chrome stays focused. -->
-    <details class="topbar-status-menu" id="systemStatusMenu" data-surface="system-status" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+    <details class="topbar-status-menu" id="systemStatusMenu" data-surface="system-status" data-surface-owner="frontend/src/network-indicator.ts">
       <summary class="topbar-status-trigger" data-part="trigger" aria-label="System status" title="System status">
         <span class="topbar-status-dot" aria-hidden="true"></span>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
@@ -486,7 +489,7 @@
     </div>
     <div class="chat-container" id="chatContainer">
       <div class="chat-inner" id="chatInner">
-        <div class="welcome" id="welcome" data-surface="welcome" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+        <div class="welcome" id="welcome" data-surface="welcome" data-surface-owner="frontend/src/surfaces/studio-launchpad/index.ts">
           <div class="welcome-icon" aria-hidden="true"><img src="static/icons/tofu-welcome.svg?v=0.19.4" data-brand-logo="1" alt="" width="64" height="64"></div>
           <h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2>
         </div>
@@ -547,7 +550,7 @@
         <div id="composerModelNotice" class="composer-model-notice" hidden></div>
         <div id="pendingQueueContainer"></div>
         <input type="file" id="fileInput" accept="image/*,video/*,.pdf,application/pdf,.docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation,.xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,.ppt,application/vnd.ms-powerpoint,.txt,.md,.csv,.json,.xml,.html,.yaml,.yml,.toml,.py,.js,.ts,.java,.c,.cpp,.go,.rs,.rb,.sh,.sql,.tex,.log,.rst,.ini,.cfg,.zip,.tar,.tgz,.gz,.tar.gz,.tar.bz2,.tar.xz,application/zip,application/x-zip-compressed,application/x-tar,application/gzip" multiple data-tofu-action-change="handleFileUpload(event)" style="display:none">
-        <div class="input-box" data-surface="composer" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
+        <div class="input-box" data-surface="composer" data-surface-owner="frontend/src/application-shell/interactions/composer.ts">
           <!-- The conversation line is the composer card's own top band —
                project, context and reading position, set off by a hairline. -->
           <div class="conv-status-strip" id="convStatusStrip" data-part="status-strip" role="group" data-i18n-aria-label="conversationBar.label" aria-label="Conversation controls">
@@ -582,6 +585,7 @@
                 <button type="button" class="preset-toggle" id="presetToggle" aria-controls="presetDropdown" aria-expanded="false" data-model="" data-tofu-action="togglePresetDropdown(event)" title="Select model">
                   <span class="ps-icon"></span>
                   <span class="ps-label">Model</span>
+                  <span class="ps-effort" id="presetEffortBadge" hidden></span>
                   <span class="ps-arrow"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>
                 </button>
                 <div class="preset-dropdown" id="presetDropdown">
@@ -626,12 +630,12 @@
                   </button>
                   <div class="flow-menu chat-mode-menu" id="chatModeMenu">
                     <div class="flow-menu-list">
-                      <div class="flow-menu-item chat-mode-item" data-mode="chat" role="button" data-tofu-action="setChatMode('chat');closeChatModeMenu()" data-i18n-title="toolbar.modeChatTooltip" title="Chat — 全能助手，默认">
+                      <div class="flow-menu-item chat-mode-item" data-mode="chat" role="button" tabindex="0" data-tofu-action="setChatMode('chat');closeChatModeMenu()" data-i18n-title="toolbar.modeChatTooltip" title="Chat — 全能助手，默认">
                         <span class="flow-menu-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
                         <span class="flow-menu-text"><span class="flow-menu-name">Chat</span><span class="flow-menu-desc" data-i18n="mobile.modeChatDesc">全能助手，默认</span></span>
                         <span class="flow-menu-check icon-box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
                       </div>
-                      <div class="flow-menu-item chat-mode-item" data-mode="studio" role="button" data-tofu-action="setChatMode('studio');closeChatModeMenu()" data-i18n-title="toolbar.modeStudioTooltip" title="Studio — 绑定项目，最强">
+                      <div class="flow-menu-item chat-mode-item" data-mode="studio" role="button" tabindex="0" data-tofu-action="setChatMode('studio');closeChatModeMenu()" data-i18n-title="toolbar.modeStudioTooltip" title="Studio — 绑定项目，最强">
                         <span class="flow-menu-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
                         <span class="flow-menu-text"><span class="flow-menu-name">Studio</span><span class="flow-menu-desc" data-i18n="mobile.modeStudioDesc">绑定项目，最强</span></span>
                         <span class="flow-menu-check icon-box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
@@ -660,24 +664,24 @@
                   <span class="submenu-count" id="submenuExtrasCount"></span>
                 </button>
                 <div class="submenu-dropdown">
-                  <div class="submenu-item" id="translateToggle" data-tofu-action="toggleAutoTranslate();updateSubmenuCounts()" title="Auto-translate: Chinese↔English (Ctrl+J to exclude selected text from translation)">
+                  <div class="submenu-item" id="translateToggle" role="button" tabindex="0" data-tofu-action="toggleAutoTranslate();updateSubmenuCounts()" title="Auto-translate: Chinese↔English (Ctrl+J to exclude selected text from translation)">
                     <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2v3"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg></span>
                     <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.autoTranslate">自动翻译</span><span class="submenu-item-desc" data-i18n="toolbar.autoTranslateDesc">中英互译 · Ctrl+J 跳过选中</span></span>
                     <span class="submenu-item-check icon-box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
                   </div>
-                  <div class="submenu-item" id="humanGuidanceToggle" data-tofu-action="toggleHumanGuidance();updateSubmenuCounts()" title="Human Guidance">
+                  <div class="submenu-item" id="humanGuidanceToggle" role="button" tabindex="0" data-tofu-action="toggleHumanGuidance();updateSubmenuCounts()" title="Human Guidance">
                     <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
                     <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.humanAICollab">人机协作</span><span class="submenu-item-desc" data-i18n="toolbar.humanAICollabDesc">让 AI 可在需要时向你提问</span></span>
                     <span class="submenu-item-check icon-box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
                   </div>
-                  <div class="submenu-item" id="imageGenToggle" data-tofu-action="toggleImageGenTool();updateSubmenuCounts()" title="AI Image Generation">
+                  <div class="submenu-item" id="imageGenToggle" role="button" tabindex="0" data-tofu-action="toggleImageGenTool();updateSubmenuCounts()" title="AI Image Generation">
                     <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></span>
                     <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.aiDrawing">AI 绘图</span><span class="submenu-item-desc" data-i18n="toolbar.aiDrawingDesc">让 AI 更容易主动生成图片</span></span>
                     <span class="submenu-item-check icon-box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
                   </div>
                   <!-- One-shot launcher — creative image canvas. -->
                   <div class="submenu-divider" role="separator"></div>
-                  <div class="submenu-item" id="imageGenModeBtn" data-tofu-action="toggleSubmenu('submenuExtras');enterImageGenMode()" title="Creative image canvas">
+                  <div class="submenu-item" id="imageGenModeBtn" role="button" tabindex="0" data-tofu-action="toggleSubmenu('submenuExtras');enterImageGenMode()" title="Creative image canvas">
                     <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></span>
                     <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.creativeMode">创作模式</span><span class="submenu-item-desc" data-i18n="toolbar.creativeModeDesc">切换到图像创作画布</span></span>
                   </div>
@@ -773,6 +777,9 @@
       <!-- Tab Navigation (left sidebar) -->
       <nav class="settings-tabs" aria-label="Settings" data-i18n-aria-label="settings.title">
         <select class="settings-tab-select" id="settingsTabSelect" aria-label="Settings" data-i18n-aria-label="settings.title"></select>
+        <div class="settings-tab-search-wrap">
+          <input type="search" class="settings-tab-search" id="settingsTabSearch" placeholder="筛选设置…" aria-label="Filter settings" autocomplete="off" spellcheck="false">
+        </div>
         <button class="settings-tab active" data-tab="general" data-tofu-action="switchSettingsTab('general')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
           <span data-i18n="settings.tabGeneral">通用</span>
@@ -1458,13 +1465,11 @@
       </span>
       <span class="mobile-sheet-item-check icon-box" style="opacity:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
     </div>
-    <!-- Context section — the ONLY mobile entry to manual compaction: the
-       desktop context sphere (.ctx-health-bar) is display:none on narrow
-       viewports, so this sheet section must carry "compact now" + "view
-       history". Synced by updateMobileContext() on every sheet open. -->
+  </div>
+  <!-- Context section — sibling mobile sheet section for manual compaction & history. -->
   <div class="mobile-sheet-section" id="mobileContextSection">
     <div class="mobile-sheet-section-title" data-i18n="mobile.context">上下文</div>
-    <div class="mobile-sheet-item" id="mobileCompactNow" data-tofu-action="_mobileCompactNow()">
+    <div class="mobile-sheet-item" id="mobileCompactNow" role="button" tabindex="0" data-tofu-action="_mobileCompactNow()">
       <span class="mobile-sheet-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.47 14.48 20 20"/><path d="M8.12 15.88 12 12"/></svg></span>
       <span class="mobile-sheet-item-text">
         <span class="mobile-sheet-item-name" data-i18n="compactNow.action">立即压缩上下文</span>
@@ -1472,7 +1477,7 @@
       </span>
       <span class="mobile-sheet-item-check icon-box" style="opacity:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
     </div>
-    <div class="mobile-sheet-item" id="mobileCompactHistory" style="display:none" data-tofu-action="closeMobileSheet();_openActiveCompaction()">
+    <div class="mobile-sheet-item" id="mobileCompactHistory" role="button" tabindex="0" style="display:none" data-tofu-action="closeMobileSheet();_openActiveCompaction()">
       <span class="mobile-sheet-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></span>
       <span class="mobile-sheet-item-text">
         <span class="mobile-sheet-item-name" data-i18n="compactNow.viewHistory">查看压缩历史</span>
@@ -1480,7 +1485,6 @@
       </span>
       <span class="mobile-sheet-item-check icon-box" style="opacity:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
     </div>
-  </div>
   </div>
   <!-- Thinking Depth section — only visible when model supports it -->
   <div class="mobile-sheet-section" id="mobileDepthSection" style="display:none">

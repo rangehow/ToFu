@@ -17,8 +17,9 @@ use serde_json::{json, Value};
 use std::io;
 
 use super::{
-    encode_projection, invalid_data, invalid_input, json_record, materialize_record, read_record,
-    read_record_bytes, write_record, CONTINUATION_NAMESPACE, MAX_PROJECTION_BYTES,
+    encode_projection, head_key, invalid_data, invalid_input, json_record, materialize_record,
+    read_record, read_record_bytes, read_updated_at_ms, write_record, CONTINUATION_NAMESPACE,
+    MAX_PROJECTION_BYTES,
 };
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
@@ -160,7 +161,11 @@ fn verify_record(
     let key = continuation_key_from_raw(transaction, &prepared.raw_key)?;
     let stored = read_record_bytes(database, transaction, &key)?
         .ok_or_else(|| invalid_data("continuation snapshot document is missing"))?;
-    if materialize_record(database, transaction, &key, &stored)? != native_record(prepared) {
+    let h_key = head_key(transaction, &prepared.raw_key)?;
+    let is_segmented = database.entity_get(transaction, &h_key)?.is_some();
+    if !is_segmented
+        && materialize_record(database, transaction, &key, &stored)? != native_record(prepared)
+    {
         return Err(invalid_data("continuation snapshot document differs"));
     }
     // The live reader must accept the reconstructed record and return the
@@ -229,7 +234,19 @@ fn restore(
         // divergent occupant fails closed rather than overwriting the live
         // frontier. The derived lane directory entry is idempotently ensured
         // so checkpoints recorded before its introduction still resume.
-        if stored != native_record(&prepared) {
+        let h_key = head_key(transaction, &prepared.raw_key)?;
+        let is_segmented = database.entity_get(transaction, &h_key)?.is_some();
+        let matches_existing = if !is_segmented {
+            stored == native_record(&prepared)
+        } else {
+            read_updated_at_ms(database, transaction, &key)? == Some(prepared.updated_at_ms)
+                && read_record(database, transaction, &key)?.is_some_and(|(frontier, projection)| {
+                    frontier == prepared.frontier
+                        && encode_projection(&Value::Object(projection)).as_deref()
+                            == Some(prepared.value_json.as_slice())
+                })
+        };
+        if !matches_existing {
             return Err(snapshot_conflict());
         }
         database.entity_put(
@@ -269,12 +286,7 @@ fn get(
     let Some((frontier, projection)) = read_record(database, transaction, &key)? else {
         return Ok(Value::Null);
     };
-    let raw = read_record_bytes(database, transaction, &key)?
-        .ok_or_else(|| invalid_data("continuation snapshot document is missing"))?;
-    let raw = materialize_record(database, transaction, &key, &raw)?;
-    let updated_at_ms = serde_json::from_slice::<Value>(&raw)
-        .ok()
-        .and_then(|value| value.get("updatedAtMs").and_then(Value::as_u64))
+    let updated_at_ms = read_updated_at_ms(database, transaction, &key)?
         .ok_or_else(|| invalid_data("continuation snapshot timestamp is malformed"))?;
     let value_json = encode_projection(&Value::Object(projection))
         .ok_or_else(|| invalid_data("continuation snapshot projection is invalid"))?;

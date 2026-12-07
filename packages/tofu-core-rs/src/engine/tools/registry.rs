@@ -105,6 +105,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "subagent_status"
         | "read_artifact"
         | "list_artifacts"
+        | "recall_span"
         | "resource_query"
         | "read_tool_artifact"
         // Checklist read-only
@@ -165,7 +166,9 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | super::device_wait::NAME | super::coordinator_report::NAME | super::coordinator_board::NAME
         | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" | "resource_execute" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "recall_span" | "rule_board" | "resource_query" | "resource_change" | "resource_execute" => {
+            Some(ToolRoute::Storage)
+        }
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
@@ -197,6 +200,34 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Project,
             op: "worktree_remove",
         }),
+        "admit_dag" | "pd_dag_compile_and_pump" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_compile_and_pump",
+        }),
+        "verify_dag_node" | "pd_dag_on_verified" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_on_verified",
+        }),
+        "topology_board" | "pd_dag_board_snapshot" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_board_snapshot",
+        }),
+        "pd_dag_park_redline" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_park_redline",
+        }),
+        "pd_dag_resolve_redline" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_resolve_redline",
+        }),
+        "pd_dag_cancel_directive" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_cancel_directive",
+        }),
+        "pd_dag_watchdog_sweep" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "pd_dag_watchdog_sweep",
+        }),
 
         // Browser automation requires the live extension owner in this process.
         "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
@@ -220,6 +251,26 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "router_route" => Some(ToolRoute::DomainCli {
             domain: DomainKind::ChannelsRouter,
             op: "router_route",
+        }),
+        "evaluate_decision_proposal" | "router_decision_evaluate" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.decision.evaluate",
+        }),
+        "resolve_decision_proposal" | "router_decision_resolve" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.decision.resolve",
+        }),
+        "emit_scoped_directive" | "router_directive_emit" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.directive.emit",
+        }),
+        "revoke_scoped_directive" | "router_directive_revoke" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.directive.revoke",
+        }),
+        "rework_decision_memo" | "router_memo_rework" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router.memo.rework",
         }),
 
         // ── Knowledge, translate, skills (`tofu-knowledge-studio-cli`) ────────
@@ -548,6 +599,32 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
                 "max_results": {"type": "integer"}
             },
             "required": ["query"]
+        }),
+    );
+    map.insert(
+        "recall_span".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "seq_start": {"type": "integer", "minimum": 1},
+                "seq_end": {"type": "integer", "minimum": 1},
+                "child_frame_id": {"type": "integer", "minimum": 0},
+                "byte_offset": {"type": "integer", "minimum": 0},
+                "keyword_filter": {"type": "string"}
+            },
+            "required": ["seq_start"]
+        }),
+    );
+    map.insert(
+        "rule_board".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["set", "remove"]},
+                "key": {"type": "string"},
+                "value": {"type": "string"}
+            },
+            "required": ["op", "key"]
         }),
     );
     map.insert(

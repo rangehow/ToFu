@@ -21,6 +21,12 @@ ignore it.
   domain). Register every operation with its exact catalog kind, receipt policy,
   and timeout from `contracts/storage_operations_v1.json` (enforced by
   `catalog_tests`).
+- Operations owned end-to-end by native TofuDB are declared in
+  `ops::NATIVE_ONLY_OPERATIONS` with their owning doc (`catalog_tests` holds
+  both sides exact); the unified context ledger (`turn.ledger.*`,
+  `turn.compaction.*`, `turn.frame.fold`, `turn.rule_board.mutate`) is the
+  current native-only set (`docs/CONTEXT_COMPACTION.md`). Never use it to hide
+  an unimplemented SQL operation.
 - Preserve exact SQL DDL, parameter ordering, `ORDER BY`/`LIMIT` placement,
   validation order, error codes/messages, and JSON wire types across SQLite and
   PostgreSQL (`src/payload.rs`, `src/json.rs`, `src/codec.rs`, `src/session.rs`).

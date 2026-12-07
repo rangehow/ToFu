@@ -1,0 +1,168 @@
+/* Command Palette surface — colocated token-only styles (zero [data-theme], zero !important). */
+dialog.cp-dialog {
+  width: min(600px, calc(100vw - var(--space-8)));
+  max-height: min(520px, calc(100dvh - var(--space-16)));
+  margin: min(14vh, 112px) auto auto;
+  padding: var(--space-0);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--s-radius-lg);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+dialog.cp-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.cp-dialog::backdrop {
+  background: var(--backdrop);
+}
+.cp-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: inherit;
+}
+.cp-input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-elevated);
+}
+.cp-search-icon {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  display: inline-flex;
+}
+.cp-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xl);
+  line-height: var(--leading-title);
+  outline: none;
+}
+.cp-input::placeholder {
+  color: var(--text-tertiary);
+}
+.cp-esc-hint {
+  padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-panel);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  flex-shrink: 0;
+}
+.cp-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.cp-group-label {
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-tertiary);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.cp-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  min-height: var(--control-h-md);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-md);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.cp-item:hover,
+.cp-item[aria-selected="true"] {
+  background: var(--accent-subtle);
+  border-color: var(--border);
+}
+.cp-item[aria-selected="true"] {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.cp-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0);
+}
+.cp-item-title {
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-item-sub {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-item-kbd {
+  padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-panel);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  flex-shrink: 0;
+}
+.cp-empty {
+  padding: var(--space-8) var(--space-4);
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: var(--font-size-md);
+}
+.cp-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-top: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-panel);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+}
+.cp-footer-hints {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.cp-footer kbd {
+  padding: var(--space-0) var(--space-1);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-elevated);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}

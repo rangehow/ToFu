@@ -72,7 +72,7 @@ fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
         return Err(invalid_data("compressed entity overlay delta is truncated"));
     }
     let logical_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    if logical_len < 4 || logical_len > crate::transaction::MAX_INLINE_BYTES {
+    if !(4..=crate::transaction::MAX_INLINE_BYTES).contains(&logical_len) {
         return Err(invalid_data(
             "compressed entity overlay delta logical length is outside its bound",
         ));

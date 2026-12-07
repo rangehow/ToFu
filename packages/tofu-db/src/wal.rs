@@ -2237,7 +2237,10 @@ mod tests {
         assert_eq!(recovery.records[0].payload, b"first preallocated");
         assert_eq!(recovery.records[1].record_hash, h2);
         assert_eq!(recovery.truncated_bytes, physical_len - logical_len);
-        assert_eq!(std::fs::metadata(crashed.path()).unwrap().len(), logical_len);
+        assert_eq!(
+            std::fs::metadata(crashed.path()).unwrap().len(),
+            logical_len
+        );
         // Clean trim removes any unused preallocated tail before close or seal.
         let (barrier2, driver2) = WalBarrierDriver::start_with_write_buffer(
             Arc::clone(&vfs),
@@ -2258,7 +2261,9 @@ mod tests {
         driver2.stop_and_join().unwrap();
         drop(crashed);
         assert_eq!(
-            std::fs::metadata(dir.path().join("active.wal")).unwrap().len(),
+            std::fs::metadata(dir.path().join("active.wal"))
+                .unwrap()
+                .len(),
             trimmed_len
         );
         let mut clean = ActiveLog::open(dir.path()).unwrap();

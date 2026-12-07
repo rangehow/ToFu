@@ -225,6 +225,22 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 .map(IrResponse::from_encoded),
             );
         }
+        TransactionIrStep::TurnLedger {
+            operation,
+            payload,
+            slot,
+        } => {
+            let request = crate::turn::ledger_ops::parse(
+                operation,
+                payload,
+                ctx.transaction.owner_user_id(),
+            )?
+            .ok_or_else(|| invalid_input("unknown ledger operation"))?;
+            let value = request.execute(ctx.database, ctx.transaction)?;
+            let encoded = serde_json::to_vec(&value)
+                .map_err(|_| invalid_input("ledger response cannot be encoded"))?;
+            ctx.slots[*slot] = Some(Some(encoded));
+        }
         TransactionIrStep::TurnList {
             conversation_id,
             lane_id,

@@ -4,9 +4,7 @@
   "output": "static/styles.css",
   "sections": [
     {
-      "path": "34-working-facts.css",
-      "responsibility": "On-demand source-bound working facts and task impact",
-      "featureEntry": "frontend/src/features/working-facts/dialog.ts"
+      "path": "00-design-tokens.css"
     },
     {
       "path": "03-rich-surfaces.css",
@@ -19,11 +17,6 @@
     {
       "path": "18-artifact-file-card.css",
       "responsibility": "Published attachment card and presentation page preview within the artifact panel"
-    },
-    {
-      "path": "33-project-coordination.css",
-      "responsibility": "Demand-loaded project coordinator workspace",
-      "featureEntry": "frontend/src/features/project-coordination.ts"
     },
     {
       "path": "03-rich-response.css"
@@ -39,9 +32,6 @@
     {
       "path": "03-data-chart.css",
       "responsibility": "Native bounded numeric data charts"
-    },
-    {
-      "path": "00-design-tokens.css"
     },
     {
       "path": "01-shell-navigation.css"
@@ -171,28 +161,6 @@
       "responsibility": "message navigation"
     },
     {
-      "path": "03-paper-reader.css",
-      "responsibility": "Paper sidebar, workbench and report reading"
-    },
-    {
-      "path": "03-paper-reader-streaming.css"
-    },
-    {
-      "path": "03-paper-reader-responsive.css"
-    },
-    {
-      "path": "03-paper-workbench.css"
-    },
-    {
-      "path": "03-paper-evidence.css"
-    },
-    {
-      "path": "03-paper-studio.css"
-    },
-    {
-      "path": "04-paper-reader-themes.css"
-    },
-    {
       "path": "05-paper-report-media.css"
     },
     {
@@ -234,14 +202,8 @@
       "responsibility": "Image and text attachment preview"
     },
     {
-      "path": "08-scheduler-panel.css",
-      "responsibility": "Scheduler badge and dropdown",
-      "legacyTokenSha256": "276d11fe4a19ae04e39a440c75edbc75b44ce90dd40779992174187dc2205c1c"
-    },
-    {
       "path": "08-optimizer-panel.css",
-      "responsibility": "Daily optimizer badge and panel",
-      "legacyTokenSha256": "39ad33947b52c80d0794b8086aad5521127b2fcbc8d049bb16ced17b6c05c6bd"
+      "responsibility": "Daily optimizer badge and panel"
     },
     {
       "path": "08-conversation-signals.css",
@@ -249,8 +211,7 @@
     },
     {
       "path": "08-timer-panels.css",
-      "responsibility": "Timer toolbar and poll-log panel",
-      "legacyTokenSha256": "51ff096d9662048ab81ff2bc0d839ca3f3be5cea5a36e51b8c6a9856266951d2"
+      "responsibility": "Timer toolbar and poll-log panel"
     },
     {
       "path": "08-timer-panel-actions.css",
@@ -345,8 +306,7 @@
     },
     {
       "path": "09-tool-approval.css",
-      "responsibility": "Manual approval and refused calls",
-      "legacyTokenSha256": "6a01b2daa1000ce2de3a6a234aad5249935440e40ed5a1b3b2951de5064826ed"
+      "responsibility": "Manual approval and refused calls"
     },
     {
       "path": "09-tool-diffs.css",
@@ -383,8 +343,7 @@
     },
     {
       "path": "09-guidance-question.css",
-      "responsibility": "Guidance card and Markdown question",
-      "legacyTokenSha256": "aa85959b585a7ab9f89a24372926c636fc5062c6e5ce6b250254869021c974c2"
+      "responsibility": "Guidance card and Markdown question"
     },
     {
       "path": "09-guidance-input.css",
@@ -485,8 +444,7 @@
     },
     {
       "path": "10-light-chrome.css",
-      "responsibility": "Light presets, sidebar and finish tags",
-      "legacyTokenSha256": "222569161f2fb82a1dd1eee93eb17ab58d03490c2bb6b2858de886f112664e99"
+      "responsibility": "Light presets, sidebar and finish tags"
     },
     {
       "path": "10-theme-animations.css",
@@ -517,8 +475,7 @@
     },
     {
       "path": "14-memory-shell.css",
-      "responsibility": "Memory frame and palette under the shared viewport policy",
-      "legacyTokenSha256": "b9deddedc5faabf4de3d9cbb417cad8baffd5860aabcf1a94493504c470acff6"
+      "responsibility": "Memory frame and palette under the shared viewport policy"
     },
     {
       "path": "14-conversation-branches.css",
@@ -648,7 +605,6 @@
     {
       "path": "08-app-dialogs.css",
       "responsibility": "Demand-loaded application dialogs and choices",
-      "legacyTokenSha256": "e918c0c311b88c2e81efbdf60c795854c58f1cc91afc146a3c4f6f6385164991",
       "featureEntry": "frontend/src/dialog-controller.ts"
     },
     {
@@ -755,7 +711,6 @@
     {
       "path": "14-memory-panel.css",
       "responsibility": "Memory dialog, cards, editing, installation and responsive layout",
-      "legacyTokenSha256": "d98cd67bf1fc8aef71b327b8ccb1259305ddeb9079748a478b4e4d255a01452e",
       "featureEntry": "frontend/src/features/memory/panel.ts"
     },
     {
@@ -792,6 +747,51 @@
       "path": "38-conversation-tools.css",
       "responsibility": "Demand-loaded popover for conversation-scoped tool addition and deletion",
       "featureEntry": "frontend/src/features/conversation-tools.ts"
+    },
+    {
+      "path": "33-project-coordination.css",
+      "responsibility": "Demand-loaded project coordinator workspace",
+      "featureEntry": "frontend/src/features/project-coordination.ts"
+    },
+    {
+      "path": "34-working-facts.css",
+      "responsibility": "On-demand source-bound working facts and task impact",
+      "featureEntry": "frontend/src/features/working-facts/dialog.ts"
+    },
+    {
+      "path": "03-paper-reader.css",
+      "responsibility": "Demand-loaded Paper sidebar, workbench and report reading",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-reader-streaming.css",
+      "responsibility": "Demand-loaded Paper streaming & recommendation indicators",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-reader-responsive.css",
+      "responsibility": "Demand-loaded Paper responsive layout rules",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-workbench.css",
+      "responsibility": "Demand-loaded Paper workbench tabs",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-evidence.css",
+      "responsibility": "Demand-loaded Paper evidence citations",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-studio.css",
+      "responsibility": "Demand-loaded Paper studio media controls",
+      "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "04-paper-reader-themes.css",
+      "responsibility": "Demand-loaded Paper theme overrides",
+      "featureEntry": "frontend/src/features/paper.ts"
     }
   ]
 }

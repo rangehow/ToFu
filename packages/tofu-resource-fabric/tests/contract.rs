@@ -570,11 +570,7 @@ fn the_resource_center_validates() {
             {"node_id":"backend-server","protocol":"https"}
         ]}]
     });
-    assert_valid_def(
-        "resource_fabric_v1.schema.json",
-        "resourceCenter",
-        &value,
-    );
+    assert_valid_def("resource_fabric_v1.schema.json", "resourceCenter", &value);
     assert!(center.counts.nodes >= center.counts.nodes_online);
 }
 

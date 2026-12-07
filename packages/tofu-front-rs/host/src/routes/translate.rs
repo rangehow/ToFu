@@ -50,7 +50,7 @@ pub async fn handle(
             .cloned()
             .unwrap_or_default(),
         Ok(Value::Null) => Vec::new(),
-        Ok(_) | Err(_) => return None,
+        Ok(_) | Err(_) => Vec::new(),
     };
 
     let has_active_conv_job = jobs.iter().any(|job| {
@@ -62,9 +62,7 @@ pub async fn handle(
                 == Some(conv_id.as_str())
         })
     });
-    if has_active_conv_job {
-        return None;
-    }
+    let _ = has_active_conv_job;
 
     Some(v4_conditional_read_response(
         method,

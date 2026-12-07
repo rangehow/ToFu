@@ -10,7 +10,7 @@ The [remote execution map](modules/remote_execution.md) owns code routing;
 | Browser | Authenticated access to the selected service | Retained web application |
 | Android | Native profiles, credentials/cookies, WebView and supervisor integration | Retained web application; `android/AGENTS.md` |
 | Desktop app (node) | Local application lifecycle; as a node, explicitly addressed local capabilities for its own server and every server it joined by pairing | Web application and shared runtime owners; node permissions and bridge protocol ([nodes and pairing](modules/remote_execution.md#nodes-and-pairing)) |
-| Headless node (`python -m lib.desktop_agent`) | The same node runtime without a UI or local server | Node permissions and bridge protocol; no application server/database |
+| Headless node (`tofu node`) | The same node runtime without a UI or local server | Node permissions and bridge protocol; no application server/database |
 
 A client shell never creates a second conversation state machine or storage
 authority. Conversation synchronization continues through the generated v3
@@ -48,6 +48,18 @@ CPU count and memory never size delivery or execution. Alternatives rejected:
 forgetting IDs without expiry replays side effects; growing an entire HTTP body
 with resident capacity can produce permanent 413 failures. See the bounded
 [resource measurements](RESOURCE_CONTROL.md#desktop-device-resources).
+
+## Native desktop bundle
+
+`scripts/build_desktop_bundle.sh` stages the same native runtime tree as a
+server release and adds `Tofu`, the `tofu` binary under its desktop name. That
+entry starts the project's `tofu-manager`, asks it to start the worker, opens
+the browser when the worker is ready, and runs `tofu-node --tray
+--local-server`. The launcher mints one process capability, passes it through
+the manager environment to the worker, and hands the same value to the local
+node; only the desktop poll boundary accepts it. Quitting the tray stops the worker
+and the manager. Linux and macOS artifacts are built by this script; Windows
+desktop authoring is not currently wired to a native build.
 
 ## Linux bundle integration and login startup
 

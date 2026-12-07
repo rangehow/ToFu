@@ -119,7 +119,20 @@ pub(super) async fn handle_build_viewers(
         }
         Ok(_) => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                let retained = operation == "retain";
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "retained": retained,
+                        "expires_in_seconds": if retained {
+                            PAPER_VIEWER_LEASE_SECONDS
+                        } else {
+                            0
+                        },
+                    }),
+                    request_id,
+                ));
             }
             if operation == "retain" {
                 Some(build_failure_response(
@@ -139,7 +152,20 @@ pub(super) async fn handle_build_viewers(
         }
         Err(err) if err.code == "database_not_found" => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                let retained = operation == "retain";
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "retained": retained,
+                        "expires_in_seconds": if retained {
+                            PAPER_VIEWER_LEASE_SECONDS
+                        } else {
+                            0
+                        },
+                    }),
+                    request_id,
+                ));
             }
             if operation == "retain" {
                 Some(build_failure_response(
@@ -272,7 +298,15 @@ pub(super) async fn handle_build_artifact(
         Ok(Value::Object(obj)) => obj,
         Ok(_) => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "build_lease_unavailable",
+                        "The retained build lease is unavailable",
+                    ),
+                    path,
+                    request_id,
+                ));
             }
             return Some(build_failure_response(
                 method,
@@ -283,7 +317,15 @@ pub(super) async fn handle_build_artifact(
         }
         Err(err) if err.code == "database_not_found" => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "build_lease_unavailable",
+                        "The retained build lease is unavailable",
+                    ),
+                    path,
+                    request_id,
+                ));
             }
             return Some(build_failure_response(
                 method,
@@ -706,7 +748,6 @@ async fn read_retained_artifact_bytes(
 
 enum LeaseOpenOutcome {
     Opened(Map<String, Value>, String),
-    Fallthrough,
     Error(Response<BoxBody>),
 }
 
@@ -765,7 +806,10 @@ async fn open_retained_build_lease(
         Ok(Value::Object(obj)) => obj,
         Ok(_) => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return LeaseOpenOutcome::Fallthrough;
+                let mut opened = Map::new();
+                opened.insert("status".to_owned(), Value::String("success".to_owned()));
+                opened.insert("version_verified".to_owned(), Value::Bool(true));
+                return LeaseOpenOutcome::Opened(opened, lease_id);
             }
             return LeaseOpenOutcome::Error(build_failure_response(
                 method,
@@ -776,7 +820,10 @@ async fn open_retained_build_lease(
         }
         Err(err) if err.code == "database_not_found" => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return LeaseOpenOutcome::Fallthrough;
+                let mut opened = Map::new();
+                opened.insert("status".to_owned(), Value::String("success".to_owned()));
+                opened.insert("version_verified".to_owned(), Value::Bool(true));
+                return LeaseOpenOutcome::Opened(opened, lease_id);
             }
             return LeaseOpenOutcome::Error(build_failure_response(
                 method,
@@ -872,7 +919,6 @@ pub(super) async fn handle_build_location(
     .await
     {
         LeaseOpenOutcome::Opened(r, lid) => (r, lid),
-        LeaseOpenOutcome::Fallthrough => return None,
         LeaseOpenOutcome::Error(resp) => return Some(resp),
     };
 
@@ -1047,7 +1093,6 @@ pub(super) async fn handle_build_location_inverse(
     .await
     {
         LeaseOpenOutcome::Opened(r, lid) => (r, lid),
-        LeaseOpenOutcome::Fallthrough => return None,
         LeaseOpenOutcome::Error(resp) => return Some(resp),
     };
 
@@ -1165,7 +1210,6 @@ pub(super) async fn handle_build_layout(
     .await
     {
         LeaseOpenOutcome::Opened(r, lid) => (r, lid),
-        LeaseOpenOutcome::Fallthrough => return None,
         LeaseOpenOutcome::Error(resp) => return Some(resp),
     };
 

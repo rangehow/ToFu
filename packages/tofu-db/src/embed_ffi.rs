@@ -881,18 +881,15 @@ unsafe fn execute_mode(
         None
     };
     let (operation, payload) = if !checkpoint_mode && command_id.is_none() {
-        match handle.runtime.try_inline_query_json(
-            operation,
-            payload,
-            deadline_unix_ms,
-            || {
+        match handle
+            .runtime
+            .try_inline_query_json(operation, payload, deadline_unix_ms, || {
                 handle
                     .jobs
                     .try_lock()
                     .ok()
                     .is_some_and(|jobs| jobs.as_ref().is_some_and(JobSender::try_healthy))
-            },
-        ) {
+            }) {
             Ok(Ok(response)) => return write_c_buffer(out, out_cap, &response),
             Ok(Err(error)) => return fail(out, out_cap, &error.to_string()),
             Err(passthrough) => passthrough,

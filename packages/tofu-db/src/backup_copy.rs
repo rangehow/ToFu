@@ -407,8 +407,7 @@ impl ShardBarriers {
         let (ticket, should_spawn) = {
             let mut state = self.state(shard);
             state.requested += 1;
-            let should_spawn =
-                self.threaded && scope.is_some() && !state.spawned && !state.closed;
+            let should_spawn = self.threaded && scope.is_some() && !state.spawned && !state.closed;
             if should_spawn {
                 state.spawned = true;
             }

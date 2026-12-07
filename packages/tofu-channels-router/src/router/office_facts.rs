@@ -725,6 +725,10 @@ fn commit_diff(payload: &Value) -> Value {
 
 pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
     match sub_op {
+        // Single-source human todo projection: only live `PendingOwner`
+        // redline cards from the `decisions` collection may be rendered by the
+        // Studio inbox. No chat text is parsed for todos any more.
+        "pending_decisions" => Ok(pending_decision_projection(payload)?),
         "report_fact" => Ok(json!({
             "fact": report_fact(
                 payload.get("lead").unwrap_or(&Value::Null),
@@ -802,6 +806,66 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
             "router.office_facts.{sub_op}"
         ))),
     }
+}
+
+/// Project the `decisions` collection into the only human-todo view the Studio
+/// inbox is allowed to render: cards still `PendingOwner` at `now_ms` with an
+/// unelapsed TTL. Expired cards are dropped from the projection (the sweeper
+/// still records their auto-fallback durably) so a stale question can never be
+/// shown as actionable.
+fn pending_decision_projection(payload: &Value) -> Result<Value, RpcError> {
+    use crate::router::decision_gate::{pending_owner_decisions, StoredRedlineDecision};
+
+    let now_ms = payload
+        .get("now_ms")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| RpcError::value("now_ms is required"))?;
+
+    let mut store: BTreeMap<String, StoredRedlineDecision> = BTreeMap::new();
+    match payload.get("decisions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let record: StoredRedlineDecision = serde_json::from_value(item.clone())
+                    .map_err(|error| {
+                        RpcError::value(format!("invalid redline decision: {error}"))
+                    })?;
+                store.insert(record.decision_id.clone(), record);
+            }
+        }
+        Some(Value::Object(map)) => {
+            for value in map.values() {
+                let record: StoredRedlineDecision = serde_json::from_value(value.clone())
+                    .map_err(|error| {
+                        RpcError::value(format!("invalid redline decision: {error}"))
+                    })?;
+                store.insert(record.decision_id.clone(), record);
+            }
+        }
+        Some(_) => return Err(RpcError::value("decisions must be an object or array")),
+    }
+
+    let live = pending_owner_decisions(&store, now_ms);
+    let facts: Vec<Value> = live
+        .iter()
+        .map(|record| {
+            json!({
+                "fact": "decision",
+                "key": format!("decision:{}", record.decision_id),
+                "conversationId": record.coordinator_conv_id.clone(),
+                "projectPath": record.project_path.clone(),
+                "decisionId": record.decision_id.clone(),
+                "nodeId": record.task_node_id.clone(),
+                "category": record.category,
+                "state": "pending_owner",
+            })
+        })
+        .collect();
+    Ok(json!({
+        "decisions": live,
+        "facts": facts,
+        "source": "decisions",
+    }))
 }
 
 #[cfg(test)]
@@ -987,5 +1051,57 @@ mod tests {
         }));
         assert_eq!(applied["results"], json!({}));
         assert_eq!(applied["documents"], json!({}));
+    }
+
+    #[test]
+    fn pending_decisions_projection_only_returns_live_owner_cards() {
+        let pending = json!({
+            "decisionId": "dec:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ownerId": 1,
+            "projectPath": "/workspace/p1",
+            "coordinatorConvId": "conv-c1",
+            "taskNodeId": "drop-col",
+            "category": "destructive_data_delete",
+            "redlineEvidence": "DROP COLUMN legacy_blob (irreversible)",
+            "questionTitle": "Drop legacy_blob column?",
+            "options": [
+                {"optionId": "keep", "label": "Keep", "impactSummary": "Safe"},
+                {"optionId": "drop", "label": "Drop", "impactSummary": "Frees 8GB"}
+            ],
+            "timeoutFallback": {"mode": "skip_as_safe_noop", "fallback_note": "Kept intact"},
+            "expectedDagRevision": 2,
+            "contextSha256": "ctx-v2",
+            "createdAtMs": 10000,
+            "state": {"state": "pending_owner", "expires_at_ms": 20000,
+                      "presenter_surface": "studio_unified_inbox"},
+        });
+        let mut settled = pending.clone();
+        settled["decisionId"] = json!("dec:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        settled["state"] = json!({"state": "resolved_by_owner",
+            "chosen_option_id": "keep", "resolved_at_ms": 15000});
+
+        let view = dispatch(
+            "pending_decisions",
+            &json!({
+                "decisions": {"dec:aa": pending, "dec:bb": settled},
+                "now_ms": 15000,
+            }),
+        )
+        .expect("projection");
+        assert_eq!(view["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(view["decisions"][0]["decisionId"], json!("dec:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(view["facts"][0]["fact"], json!("decision"));
+
+        // The same store after the TTL elapses projects nothing.
+        let expired = dispatch(
+            "pending_decisions",
+            &json!({
+                "decisions": {"dec:aa": pending},
+                "now_ms": 20000,
+            }),
+        )
+        .expect("expired projection");
+        assert_eq!(expired["decisions"], json!([]));
+        assert_eq!(expired["facts"], json!([]));
     }
 }

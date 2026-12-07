@@ -705,9 +705,9 @@ impl TurnSearchProjection {
         source: uuid::Uuid,
         authority_activation: Option<uuid::Uuid>,
     ) -> io::Result<(uuid::Uuid, bool)> {
-        let result =
-            self.writable()?
-                .prepare_owner(tenant, owner, source, authority_activation);
+        let result = self
+            .writable()?
+            .prepare_owner(tenant, owner, source, authority_activation);
         self.sync_published_admission();
         result
     }
@@ -741,6 +741,22 @@ impl TurnSearchProjection {
     ) -> io::Result<()> {
         self.writable()?
             .acknowledge_owner_backfill(tenant, owner, source, activation)
+    }
+    pub(crate) fn try_incremental_diff_scope(
+        &self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        conversation_id: &str,
+        title: &str,
+        dirty_turns: &std::collections::BTreeMap<String, u64>,
+    ) -> io::Result<Option<ScopeDiff>> {
+        self.opened()?.try_incremental_diff_scope(
+            tenant_id,
+            owner_user_id,
+            conversation_id,
+            title,
+            dirty_turns,
+        )
     }
     pub(crate) fn diff_scope(
         &self,

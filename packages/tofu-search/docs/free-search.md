@@ -259,19 +259,22 @@ from every following query in the shared host used by the live harness, which
 made HKO fall from 2/2 facts to 1/2 with zero sources. The evidence pass stops
 starting new reads at a 9.5 s search target after discovery; a read already in
 flight may still finish, because discarding a page that is about to supply exact
-evidence is worse than a few extra seconds. HKO now records 2/2 facts, 7 sources
-and 15/19 coverage at 9.4 s. `scan` pays only the discovery budget. The probe
+evidence is worse than a few extra seconds. HKO now records 2/2 facts, 6 sources
+and 15/19 coverage at 9.2 s. `scan` pays only the discovery budget. The probe
 test is `failed_engine_becomes_a_probe_and_does_not_hold_the_wave`; the timeout
 test is `a_wave_timeout_does_not_demote_the_engine_for_later_queries`.
 
-The same six-case run still records one gap: WCAG 2.5.8 returned only the
-Wikipedia overview because Bing's batch was query-unrelated, Brave and
-Marginalia answered HTTP 429, DuckDuckGo answered 202, and Mwmbl had no
-configured shared-network route. Mwmbl's public API does contain the W3C
-"Understanding SC 2.5.8" page; the managed route could not reach it. The
-dossier keeps the overview as one source and reports the missing facets rather
-than treating the overview as support for the criterion. This is an
-engine-availability and route gap, not a passage-selection rule.
+The WCAG gap that run exposed is now covered by two fallbacks rather than a
+global timeout. The managed search retries a keyless engine through the
+ordinary HTTP client when the shared route authority has no route (Mwmbl was
+returning `RoutesExhausted`), and if no self-hosted engine produces an
+established row it calls keyless Exa MCP's `web_search_exa` and admits the
+returned text as provider content. Explicit engine selections never use the Exa
+fallback. All six live cases now return 2/2 facts (12/12, 0 errors, 9.7 s mean);
+WCAG is 2/2 with 8 sources and 10/10 coverage. The fallback is not the primary
+lane: Pi/Exa still returns the same facts in 2.7 s because it gets content in
+one hosted call, while Tofu reads several self-hosted pages for exact passages.
+The Exa free tier is rate-limited and is not a mandatory dependency.
 
 A loopback HTTP proxy is treated as the local network authority: destination
 names are resolved inside its tunnel instead of by the system resolver. On this

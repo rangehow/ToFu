@@ -209,11 +209,8 @@ pub struct Inner {
     monitor_error_count: u64,
     last_log_maintenance: Option<Instant>,
     last_scratch_maintenance: Option<Instant>,
-    /// Replica generation and bytecode namespace leases of the current worker.
+    /// Replica generation and bytecode namespace leases of an adopted legacy worker.
     worker_leases: Vec<crate::runtime::FlockLease>,
-    /// `(root, pythons)` to build once the worker is ready.
-    pending_runtime_build: Option<(String, Vec<String>)>,
-    last_bytecode_sweep_request: Option<Instant>,
 }
 
 pub struct LifecycleManager {
@@ -230,8 +227,6 @@ pub struct LifecycleManager {
     server_env_keys: BTreeSet<String>,
     resource_budget_keys: BTreeSet<String>,
     resource_budget_policy_version: String,
-    bytecode_sweep_interval: f64,
-    bytecode_sweep_marker: String,
     pub monitor_interval: f64,
     pub failure_window: f64,
     pub max_failures: i64,
@@ -276,8 +271,6 @@ impl LifecycleManager {
             resource_budget_keys: resource_policy::resource_budget_keys(),
             resource_budget_policy_version: resource_policy::RESOURCE_BUDGET_POLICY_VERSION
                 .to_owned(),
-            bytecode_sweep_interval: bytecode_cache::SWEEP_INTERVAL_SECONDS,
-            bytecode_sweep_marker: bytecode_cache::SWEEP_MARKER_NAME.to_owned(),
             monitor_interval,
             failure_window,
             max_failures,
@@ -295,8 +288,6 @@ impl LifecycleManager {
                 last_log_maintenance: None,
                 last_scratch_maintenance: None,
                 worker_leases: Vec::new(),
-                pending_runtime_build: None,
-                last_bytecode_sweep_request: None,
             }),
             closed: AtomicBool::new(false),
             restart_preparation: Mutex::new(()),
@@ -3453,7 +3444,7 @@ impl LifecycleManager {
             return;
         }
         let cache = s.state.obj_of("workerBytecodeCache");
-        if cache.truthy("managed") {
+        if cache.truthy("managed") && !self.python.is_empty() {
             match bytecode_cache::reacquire_server_python_cache_lease(
                 &self.project,
                 &self.python,
@@ -3529,62 +3520,6 @@ impl LifecycleManager {
             Warning,
             "worker runtime replica {generation} rejected: it failed before readiness and the source interpreter did not"
         );
-    }
-
-    /// `_request_pending_runtime_build`: copy replicas once the worker no longer needs the volume.
-    fn request_pending_runtime_build(&self, s: &mut Inner) {
-        let Some((root, pythons)) = s.pending_runtime_build.take() else {
-            return;
-        };
-        if crate::runtime::request_build(
-            &pythons,
-            Path::new(&root),
-            &self.python,
-            &self.source_root,
-        ) {
-            mlog!(
-                Info,
-                "worker runtime replica build started for {} in {root}",
-                pythons.join(", ")
-            );
-        }
-    }
-
-    /// `_request_bytecode_sweep`, gated here on the owner's sweep marker so a
-    /// healthy monitor pass starts no helper process while the last sweep is recent.
-    fn request_bytecode_sweep(&self, s: &mut Inner) {
-        let cache = s.state.obj_of("workerBytecodeCache");
-        if !cache.truthy("managed") || self.bytecode_sweep_marker.is_empty() {
-            return;
-        }
-        let interval = Duration::from_secs_f64(self.bytecode_sweep_interval.max(0.0));
-        if s.last_bytecode_sweep_request
-            .is_some_and(|at| at.elapsed() < interval)
-        {
-            return;
-        }
-        let marker = Path::new(cache.str_of("cacheRoot"))
-            .join(cache.str_of("namespace"))
-            .join(&self.bytecode_sweep_marker);
-        if let Ok(modified) = std::fs::symlink_metadata(&marker).and_then(|m| m.modified()) {
-            if modified.elapsed().is_ok_and(|age| age < interval) {
-                return;
-            }
-        }
-        s.last_bytecode_sweep_request = Some(Instant::now());
-        if bytecode_cache::request_bytecode_sweep(
-            cache.str_of("cacheRoot"),
-            cache.str_of("namespace"),
-            self.bytecode_sweep_interval,
-            &self.python,
-            &self.source_root,
-        ) {
-            mlog!(
-                Info,
-                "server bytecode sweep started for {}",
-                cache.str_of("namespace")
-            );
-        }
     }
 
     // ── recovery ───────────────────────────────────────────────────────
@@ -4161,7 +4096,6 @@ impl LifecycleManager {
                                     "bootSeconds": boot.map(|b| (b * 10.0).round() / 10.0), "secondsSinceRequest": since_request})),
                     );
                     self.settle_runtime_suspect(s);
-                    self.request_pending_runtime_build(s);
                     self.remember_known_good(s);
                     let runtime = s.state.obj_of("workerRuntime");
                     let revision = runtime.str_of("sourceRevision");
@@ -4193,7 +4127,6 @@ impl LifecycleManager {
                 s.state.insert("lastError".into(), json!(""));
                 Self::set_observed(s, "running", "");
                 self.save_logged(s);
-                self.request_bytecode_sweep(s);
                 return;
             }
             if probe.truthy("liveness") {

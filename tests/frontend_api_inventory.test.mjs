@@ -27,7 +27,11 @@ test('browser HTTP calls resolve to published operations in the native route con
   const inventory = scanApiSources(collectApiSources(root));
   const contract = JSON.parse(fs.readFileSync(path.join(root, 'contracts/api_endpoint_index_v1.json'), 'utf8'));
   assert.deepEqual(inventory.errors, []);
-  assert.ok(inventory.endpoints.length > 0);
+  const registryEndpoints = inventory.endpoints.filter(e => e.file.includes('/endpoint-registry/'));
+  assert.ok(registryEndpoints.length >= 450,
+    `expected >= 450 endpoint-registry endpoints, saw ${registryEndpoints.length}`);
+  assert.ok(inventory.endpoints.some(e => e.file === 'static/login.html'));
+  assert.ok(inventory.endpoints.some(e => e.file === 'static/dashboard.html'));
   const failures = [];
   for (const { method, path, file, line } of inventory.endpoints) {
     // The separately installed trading plugin owns this URL namespace.
@@ -210,4 +214,83 @@ test('constant aliases of imported and namespace requests remain visible', () =>
     ['/api/v4/one', 'PUT'], ['/api/v4/two', 'DELETE'], ['/api/v4/three', 'POST'],
   ]);
   assert.deepEqual(inventory.errors, []);
+});
+
+test('endpoint-registry destructured ports, dynamic methods, indexed port params and literal unions are inventoried', () => {
+  const inventory = scanApiSources({
+    'frontend/src/api/endpoint-registry/sample.ts': `
+      import type { EndpointPorts } from './contracts';
+      type Platform = 'qq' | 'wechat';
+      function helper(fetchOne: EndpointPorts['get']) {
+        return fetchOne('/api/v4/helper');
+      }
+      export function createSampleEndpoints(ports: EndpointPorts) {
+        const { get, post: create, put, patch, del, stream, _idempotentResponseWrite, _resolve } = ports;
+        const dynamicVerb = (mode: 'post' | 'patch') => ports[mode]('/api/v4/dynamic-union');
+        const unknownVerb = (verb: string) => ports[verb]('/api/v4/dynamic-unknown');
+        return {
+          list: () => get('/api/v4/items'),
+          create: () => create('/api/v4/items'),
+          replace: () => put('/api/v4/items/1'),
+          update: () => patch('/api/v4/items/1'),
+          remove: () => del('/api/v4/items/1'),
+          events: () => stream('/api/v4/items/1/stream'),
+          write: () => _idempotentResponseWrite('/api/v4/items/1/settings', { method: 'PATCH' }),
+          direct: () => ports.post('/api/v4/direct'),
+          url: () => _resolve('/api/v4/items/1/raw'),
+          byPlatform: (p: Platform) => get(\`/api/v4/channels/\${p}\`),
+          dynamicVerb,
+          unknownVerb,
+        };
+      }
+    `,
+  });
+  assert.deepEqual(inventory.errors, []);
+  assert.deepEqual(inventory.deferred, []);
+  assert.deepEqual(inventory.endpoints.map(({ path, method }) => [path, method]), [
+    ['/api/v4/helper', 'GET'],
+    ['/api/v4/dynamic-union', 'POST'],
+    ['/api/v4/dynamic-union', 'PATCH'],
+    ['/api/v4/dynamic-unknown', '<dynamic>'],
+    ['/api/v4/items', 'GET'],
+    ['/api/v4/items', 'POST'],
+    ['/api/v4/items/1', 'PUT'],
+    ['/api/v4/items/1', 'PATCH'],
+    ['/api/v4/items/1', 'DELETE'],
+    ['/api/v4/items/1/stream', 'GET'],
+    ['/api/v4/items/1/settings', 'PATCH'],
+    ['/api/v4/direct', 'POST'],
+    ['/api/v4/items/1/raw', null],
+    ['/api/v4/channels/qq', 'GET'],
+    ['/api/v4/channels/wechat', 'GET'],
+  ]);
+});
+
+test('static HTML inline scripts are inventoried and retired /api/v1 or /api/v3 literals fail audit', () => {
+  const clean = scanApiSources({
+    'static/page.html': `<!DOCTYPE html>
+      <!-- legacy comment mentioning /api/v1/old is ignored -->
+      <script>
+        // JS comment mentioning /api/v3/old is ignored
+        async function api(p, opts) { return fetch(p, opts); }
+        api('/api/v4/billing/wallet');
+        api('/api/v4/users/login', { method: 'POST' });
+      </script>`,
+  });
+  assert.deepEqual(clean.errors, []);
+  assert.deepEqual(clean.endpoints.map(({ file, path, method }) => [file, path, method]), [
+    ['static/page.html', '/api/v4/billing/wallet', 'GET'],
+    ['static/page.html', '/api/v4/users/login', 'POST'],
+  ]);
+
+  const retired = scanApiSources({
+    'static/broken.html': `<!DOCTYPE html>
+      <a href="/api/v3/legacy">old link</a>
+      <script>
+        fetch('/api/v1/users/login', { method: 'POST' });
+      </script>`,
+  });
+  assert.equal(retired.errors.length, 2);
+  assert.ok(retired.errors.some(e => e.file === 'static/broken.html' && e.reason.includes('/api/v3/')));
+  assert.ok(retired.errors.some(e => e.file === 'static/broken.html' && e.reason.includes('/api/v1/')));
 });

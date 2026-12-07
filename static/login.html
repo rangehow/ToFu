@@ -98,19 +98,34 @@ function hideMsgs() {
   document.getElementById('ok').classList.remove('visible');
 }
 
+function unwrapV4(payload) {
+  if (payload && typeof payload === 'object'
+      && Object.prototype.hasOwnProperty.call(payload, 'data')
+      && payload.meta && typeof payload.meta === 'object') {
+    return payload.data;
+  }
+  return payload;
+}
+function extractErrorMessage(payload, status) {
+  if (payload && typeof payload === 'object') {
+    const msg = payload.detail || payload.error || payload.message || payload.title;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  return 'HTTP ' + status;
+}
+
 async function api(path, body) {
   const r = await fetch(path, {
     method: 'POST', credentials: 'same-origin',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
     body: JSON.stringify(body),
   });
-  let data = null;
-  try { data = await r.json(); } catch (_) {}
+  let payload = null;
+  try { payload = await r.json(); } catch (_) {}
   if (!r.ok) {
-    const msg = (data && (data.error || data.message)) || ('HTTP ' + r.status);
-    throw new Error(msg);
+    throw new Error(extractErrorMessage(payload, r.status));
   }
-  return data;
+  return unwrapV4(payload);
 }
 
 async function doLogin() {
@@ -118,7 +133,7 @@ async function doLogin() {
   const password = document.getElementById('loginPassword').value;
   if (!email || !password) { showErr('请填写邮箱和密码'); return; }
   try {
-    await api('/api/v1/users/login', {email, password});
+    await api('/api/v4/users/login', {email, password});
     location.href = '/dashboard';
   } catch (e) { showErr(e.message); }
 }
@@ -131,8 +146,8 @@ async function doSignup() {
     showErr('邮箱必填,密码至少 8 字符'); return;
   }
   try {
-    const r = await api('/api/v1/users/signup', {email, password, display_name});
-    if (r.welcome_credit_micro > 0) {
+    const r = await api('/api/v4/users/signup', {email, password, display_name});
+    if (r && r.welcome_credit_micro > 0) {
       showOk(`注册成功!赠送 ${(r.welcome_credit_micro / 1_000_000).toFixed(2)} 试用 credits。跳转中…`);
     } else {
       showOk('注册成功!跳转中…');

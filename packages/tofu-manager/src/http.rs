@@ -83,10 +83,13 @@ impl Config {
         if configured.trim().is_empty() {
             allowlist.insert(source_root.to_string_lossy().into_owned());
         }
+        // The Python runtime was retired; keep optional TOFU_SUPERVISOR_PYTHON
+        // only for draining adopted legacy workers instead of defaulting to `python3`.
         let python = std::env::var("TOFU_SUPERVISOR_PYTHON")
             .ok()
+            .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "python3".into());
+            .unwrap_or_default();
         let owner_pid =
             parse_owner_pid(std::env::var("TOFU_SUPERVISOR_OWNER_PID").ok().as_deref())?;
         Ok(Config {
@@ -100,7 +103,8 @@ impl Config {
     }
 }
 
-/// `is_allowed`: allow-listed and still a Tofu checkout.
+/// `is_allowed`: allow-listed and still a Tofu checkout (requires both the
+/// native manager manifest sentinel and the compatibility `stop.sh` entry point).
 pub fn is_allowed(project: &str, allowlist: &BTreeSet<String>) -> bool {
     if project.is_empty() {
         return false;

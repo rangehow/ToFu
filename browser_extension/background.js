@@ -122,76 +122,6 @@ try {
 let EXT_VERSION = '';
 try { EXT_VERSION = (chrome.runtime.getManifest() || {}).version || ''; } catch (e) { /* */ }
 
-
-// ── CatPaw Credit Hub quota telemetry ─────────────────────────────────
-// The Credit-Hub console (console.catpaw.internal.example.com) authenticates its
-// quota API with an `access-token` request header carrying a short-lived
-// SSO session token (closure-held, never persisted by the SPA). We cannot
-// reach that origin from the Tofu server, so the bridge piggy-backs on the
-// user's own logged-in tab: sniff the header from the SPA's own quota
-// calls, then poll the same API on a slow cadence and report the numbers
-// with the next bridge poll. Token never leaves this module — only the
-// derived quota snapshot is transmitted.
-const CREDIT_HUB_ORIGIN = 'https://console.catpaw.internal.example.com';
-const CREDIT_HUB_QUOTA_PATH = '/api/console/credit-hub/personal/quota';
-const CREDIT_HUB_POLL_MS = 5 * 60 * 1000;   // 5 min: quota resets daily
-const CREDIT_HUB_ALARM = 'creditHubQuotaRefresh';
-let _creditHubToken = '';         // last SSO access-token sniffed from the SPA
-let _creditHubQuota = null;       // last quota snapshot {total,used,remaining,fetchedAt}
-let _creditHubListenerInstalled = false;
-
-function _creditHubInstallSniffer() {
-  if (_creditHubListenerInstalled) return;
-  _creditHubListenerInstalled = true;
-  if (!chrome.webRequest || !chrome.webRequest.onBeforeSendHeaders) return;
-  chrome.webRequest.onBeforeSendHeaders.addListener(
-    (details) => {
-      const headers = details.requestHeaders || [];
-      const hit = headers.find((h) => /^access-token$/i.test(h.name || ''));
-      if (hit && typeof hit.value === 'string' && hit.value) {
-        if (hit.value !== _creditHubToken) {
-          _creditHubToken = hit.value;
-          _creditHubFetchQuota();   // fresh token ⇒ refresh immediately
-        }
-      }
-    },
-    {urls: [`${CREDIT_HUB_ORIGIN}/api/console/credit-hub/*`]},
-    ['requestHeaders', 'extraHeaders']);
-  if (chrome.alarms && chrome.alarms.create) {
-    chrome.alarms.create(CREDIT_HUB_ALARM, {periodInMinutes: 5});
-    chrome.alarms.onAlarm.addListener((alarm) => {
-      if (alarm && alarm.name === CREDIT_HUB_ALARM) _creditHubFetchQuota();
-    });
-  }
-}
-
-async function _creditHubFetchQuota() {
-  if (!_creditHubToken) return;
-  try {
-    const resp = await fetch(`${CREDIT_HUB_ORIGIN}${CREDIT_HUB_QUOTA_PATH}`, {
-      headers: {'access-token': _creditHubToken},
-    });
-    if (resp.status === 401 || resp.status === 403) {
-      // Token expired — drop it; the next SPA request re-arms the sniffer.
-      _creditHubToken = '';
-      return;
-    }
-    if (!resp.ok) return;
-    const body = await resp.json().catch(() => null);
-    if (!body || typeof body !== 'object') return;
-    _creditHubQuota = {
-      total: Number(body.total ?? body.totalCredit ?? body.quota ?? 0) || 0,
-      used: Number(body.used ?? body.usedCredit ?? 0) || 0,
-      remaining: Number(body.remaining ?? body.remainingCredit ?? body.left ?? 0) || 0,
-      fetchedAt: Date.now(),
-    };
-  } catch (e) { /* network down / SPA origin unreachable — keep last snapshot */ }
-}
-
-function creditHubQuotaSnapshot() {
-  return _creditHubQuota;
-}
-
 /** Capture the transport identity once; an accepted command keeps this scope. */
 function bridgeConnection() {
   return Object.freeze({serverUrl: SERVER_URL, clientId: CLIENT_ID, profile: PROFILE_NAME,
@@ -218,8 +148,7 @@ const bridgeTransport = new BrowserPollTransport({
   connection: bridgeConnection,
   frame: connection => ({clientId: connection.clientId, chromeMajor: CHROME_MAJOR,
     extVersion: EXT_VERSION, protocolVersion: PROTOCOL_VERSION,
-    capabilities: BROWSER_CAPABILITIES, profile: connection.profile,
-    creditHubQuota: creditHubQuotaSnapshot() || undefined}),
+    capabilities: BROWSER_CAPABILITIES, profile: connection.profile}),
   fetch: (...args) => fetch(...args),
   setTimeout: (...args) => setTimeout(...args),
   clearTimeout: timer => clearTimeout(timer),
@@ -355,7 +284,6 @@ chrome.runtime.onStartup.addListener(() => {
 
 // Keep-alive: restart poll if Service Worker was killed and restarted
 chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
-_creditHubInstallSniffer();
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== 'keepAlive') return;

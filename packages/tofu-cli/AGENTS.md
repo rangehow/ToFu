@@ -27,14 +27,17 @@ replacing `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/` entry glue
   `.storage-sidecar-lease.json`, cgroup memory, disk usage, listener PIDs,
   Chromium launch & glyph rendering, static HTML/CDN/ESM asset integrity, and
   the compiled Rust binary inventory.
-- **Native bootstrap, installer & repair (`src/bootstrap.rs`, `src/bootstrap_status.rs`,
+- **Native bootstrap & installer (`src/bootstrap.rs`, `src/bootstrap_status.rs`,
   `src/bootstrap_providers.rs`, `src/bootstrap_install.rs`, `src/bounded_exec.rs`,
   `src/install_tx.rs`, `src/runtime_repair.rs`, `src/python_wheels.rs`)**:
-  `tofu bootstrap`, `tofu status-page`, `tofu install <exec|tx|wheels|artifacts|pip|conda-deps|requirements|mypyc>`,
-  and `tofu repair [--check|--repair]` own foreground native server supervision,
-  loopback SSE status server + API config form, provider template/discovery/staging,
-  bounded subprocess watchdog/redaction, transactional environment commit/cleanup,
-  portable Python wheelhouse admission, and Wasmtime native runtime verification/repair.
+  `tofu bootstrap`, `tofu status-page`, and `tofu install <source|exec|tx>`
+  own foreground native server supervision, loopback SSE status server + API
+  config form, provider template/discovery/staging, native Rust source
+  installation, bounded subprocess watchdog/redaction, and transactional
+  environment marker commit/cleanup. Legacy Python subcommands
+  (`tofu install <pip|conda-deps|requirements|mypyc|wheels|artifacts|deps-json>`
+  and `tofu repair`) are retired and fail closed pointing to
+  `tofu install source` or `install.sh`.
 - **Standalone binary dispatch (`src/dispatch.rs`)**: `serve`, `engine`, `db`,
   `sql-authority`, `node`, `mcp-host`, `channel-stdio-link`, `agent-runtime`,
   `fabric`, and `xtask` discover sibling -> repo `target/{release,debug}` ->

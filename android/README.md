@@ -755,7 +755,7 @@ Run `./test-local.sh`, then `./gradlew test :app:assembleDebug :app:assembleRele
 `routes/api_v1/client_support.py`; reports are appended (JSONL, self-rotating,
 newest-8-segments retained) to `<data_root>/client_reports/`
 (`TOFU_CLIENT_REPORTS_DIR` overrides), and `GET
-/api/v1/mobile/client-report?limit=N` lists the newest ones so the operator can
+/api/v4/mobile/client-report?limit=N` lists the newest ones so the operator can
 read what testers sent. The route is behind the normal auth gate, so on an
 `open`-mode personal server it just works; a `private`-mode server that the app
 has not authenticated to will answer 401/404 and the app degrades to

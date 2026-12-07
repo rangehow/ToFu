@@ -273,11 +273,11 @@ print(resp.choices[0].message.content)
     </div>
     <div class="card">
       <h2>Pricing</h2>
-      <p class="desc">Token prices in micro-credits per million tokens.
-        1 credit = 1,000,000 µ. Final bill = base × (1 + margin).</p>
+      <p class="desc">Token rates per million tokens. Final debit applies
+        the configured relay margin.</p>
       <table>
-        <thead><tr><th>Model</th><th>Input ($/Mtok)</th>
-                   <th>Output ($/Mtok)</th><th>Cache hit</th></tr></thead>
+        <thead><tr><th>Model</th><th>Input</th>
+                   <th>Output</th><th>Cache hit</th></tr></thead>
         <tbody id="pricing-body">
           <tr><td colspan="4" class="empty">Loading…</td></tr>
         </tbody>
@@ -313,18 +313,36 @@ print(resp.choices[0].message.content)
 <script>
 'use strict';
 // ── tiny fetch helper ─────────────────────────────────────────────
+function unwrapV4(payload) {
+  if (payload && typeof payload === 'object'
+      && Object.prototype.hasOwnProperty.call(payload, 'data')
+      && payload.meta && typeof payload.meta === 'object') {
+    return payload.data;
+  }
+  return payload;
+}
+function extractErrorMessage(payload, status) {
+  if (payload && typeof payload === 'object') {
+    const msg = payload.detail || payload.error || payload.message || payload.title;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  return 'HTTP ' + status;
+}
 async function api(path, opts) {
+  opts = opts || {};
+  const headers = Object.assign(
+    {'Content-Type': 'application/json', 'Accept': 'application/json'},
+    opts.headers || {},
+  );
   const r = await fetch(path, Object.assign({
     credentials: 'same-origin',
-    headers: {'Content-Type': 'application/json'},
-  }, opts || {}));
+  }, opts, { headers }));
   let body = null;
   try { body = await r.json(); } catch (_) { /* not JSON */ }
   if (!r.ok) {
-    const msg = (body && (body.error || body.message)) || ('HTTP ' + r.status);
-    throw new Error(msg);
+    throw new Error(extractErrorMessage(body, r.status));
   }
-  return body;
+  return unwrapV4(body);
 }
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -354,7 +372,7 @@ function switchPane(name) {
 // ── pane: wallet ──────────────────────────────────────────────────
 async function refreshWallet() {
   try {
-    const w = await api('/api/v1/billing/wallet');
+    const w = await api('/api/v4/billing/wallet');
     document.getElementById('balance-display').textContent =
       fmtCredits(w.balance_micro);
     document.getElementById('balance-currency').textContent =
@@ -367,14 +385,15 @@ async function refreshWallet() {
       'Failed to load: ' + e.message;
   }
   try {
-    const led = await api('/api/v1/billing/ledger?limit=20');
+    const led = await api('/api/v4/billing/ledger?limit=20');
+    const entries = (led && led.entries) || [];
     const body = document.getElementById('ledger-body');
-    if (!led.entries.length) {
+    if (!entries.length) {
       body.innerHTML =
         '<tr><td colspan="6" class="empty">No transactions yet.</td></tr>';
       return;
     }
-    body.innerHTML = led.entries.map(e => `
+    body.innerHTML = entries.map(e => `
       <tr>
         <td>${esc(fmtTime(e.ts))}</td>
         <td><span class="pill ${e.amount_micro > 0 ? 'credit' : 'debit'}">
@@ -395,7 +414,7 @@ async function doRedeem() {
   const code = document.getElementById('redeem-code').value.trim();
   if (!code) { toast('Enter a code', 'error'); return; }
   try {
-    const r = await api('/api/v1/billing/redeem', {
+    const r = await api('/api/v4/billing/redeem', {
       method: 'POST', body: JSON.stringify({code}),
     });
     document.getElementById('redeem-result').innerHTML =
@@ -412,9 +431,9 @@ async function doRedeem() {
 // ── pane: keys ────────────────────────────────────────────────────
 async function refreshKeys() {
   try {
-    const r = await api('/api/v1/keys');
+    const r = await api('/api/v4/keys');
     const body = document.getElementById('keys-body');
-    if (!r.keys || !r.keys.length) {
+    if (!r || !r.keys || !r.keys.length) {
       body.innerHTML =
         '<tr><td colspan="6" class="empty">No keys yet.</td></tr>';
       return;
@@ -442,7 +461,7 @@ async function doCreateKey() {
   const tpd = parseInt(document.getElementById('new-key-tpd').value || '0', 10);
   if (!name) { toast('Name required', 'error'); return; }
   try {
-    const r = await api('/api/v1/keys', {
+    const r = await api('/api/v4/keys', {
       method: 'POST',
       body: JSON.stringify({
         name, rate_limit_rpm: rpm, rate_limit_tpd: tpd,
@@ -464,7 +483,7 @@ async function doCreateKey() {
 async function doRevokeKey(id) {
   if (!confirm('Revoke this key? Any client using it will start receiving 401.')) return;
   try {
-    await api('/api/v1/keys/' + encodeURIComponent(id), {method: 'DELETE'});
+    await api('/api/v4/keys/' + encodeURIComponent(id), {method: 'DELETE'});
     refreshKeys();
     toast('Key revoked', 'success');
   } catch (e) { toast(e.message, 'error'); }
@@ -473,8 +492,8 @@ async function doRevokeKey(id) {
 // ── pane: usage ────────────────────────────────────────────────────
 async function refreshUsage() {
   try {
-    const u = await api('/api/v1/usage?days=30');
-    const data = (u && u.daily) || [];
+    const u = await api('/api/v4/usage?days=30');
+    const data = (u && (u.days || u.daily)) || [];
     const chart = document.getElementById('usage-chart');
     if (!data.length) {
       chart.innerHTML = '<div class="empty" style="line-height:176px">No usage data yet.</div>';
@@ -482,13 +501,31 @@ async function refreshUsage() {
       const max = Math.max(...data.map(d => d.requests || 0), 1);
       chart.innerHTML = data.map(d => {
         const h = Math.max(2, (d.requests || 0) * 100 / max);
-        return `<div title="${esc(d.day)}: ${d.requests || 0} req"
+        const dayLabel = d.date || d.day || '';
+        return `<div title="${esc(dayLabel)}: ${d.requests || 0} req"
           style="display:inline-block; width:${100/data.length}%;
           height:${h}%; background:var(--accent); opacity:0.6;
           margin-right:1px; vertical-align:bottom;"></div>`;
       }).join('');
     }
-    const byModel = (u && u.by_model) || {};
+    let byModel = (u && u.by_model) || null;
+    if (!byModel) {
+      byModel = {};
+      for (const d of data) {
+        const perDay = (d && d.by_model) || {};
+        for (const [m, raw] of Object.entries(perDay)) {
+          if (!byModel[m]) byModel[m] = { requests: null, tokens: 0 };
+          if (typeof raw === 'number') {
+            byModel[m].tokens += raw;
+          } else if (raw && typeof raw === 'object') {
+            if (raw.requests != null) {
+              byModel[m].requests = (byModel[m].requests || 0) + (raw.requests || 0);
+            }
+            byModel[m].tokens += raw.tokens || 0;
+          }
+        }
+      }
+    }
     const rows = Object.entries(byModel)
       .sort((a, b) => (b[1].tokens || 0) - (a[1].tokens || 0));
     const tbody = document.getElementById('by-model-body');
@@ -496,7 +533,7 @@ async function refreshUsage() {
       tbody.innerHTML = '<tr><td colspan="4" class="empty">No data yet.</td></tr>';
     } else {
       tbody.innerHTML = rows.map(([m, v]) =>
-        `<tr><td>${esc(m)}</td><td>${v.requests || 0}</td>
+        `<tr><td>${esc(m)}</td><td>${v.requests == null ? '—' : v.requests}</td>
               <td>${(v.tokens || 0).toLocaleString()}</td>
               <td>—</td></tr>`).join('');
     }
@@ -509,10 +546,35 @@ async function refreshUsage() {
 // ── pane: docs / pricing ──────────────────────────────────────────
 async function refreshPricing() {
   try {
-    const p = await api('/api/v1/billing/pricing');
-    const rows = Object.entries(p.models || {});
+    const p = await api('/api/v4/billing/pricing');
+    const rows = Object.entries((p && p.models) || {});
+    const fmtRate = (val, currency) => val == null
+      ? '—'
+      : `${Number(val).toFixed(4)} ${esc(currency || 'USD')}/M`;
     const tbody = document.getElementById('pricing-body');
     tbody.innerHTML = rows.map(([m, v]) => {
+      v = v || {};
+      if (v.kind === 'tiered' && Array.isArray(v.contextTiers) && v.contextTiers.length) {
+        return v.contextTiers.map(t => {
+          const label = t.maxPromptTokens
+            ? `${esc(m)} (≤ ${Number(t.maxPromptTokens).toLocaleString()})`
+            : (t.id ? `${esc(m)} (${esc(t.id)})` : esc(m));
+          const cache = t.cacheReadMul != null
+            ? `${Number(t.cacheReadMul).toFixed(2)}× input` : '—';
+          return `<tr><td>${label}</td>
+            <td>${fmtRate(t.input, t.currency)}</td>
+            <td>${fmtRate(t.output, t.currency)}</td>
+            <td>${cache}</td></tr>`;
+        }).join('');
+      }
+      if (v.kind === 'flat' || v.input != null || v.output != null) {
+        const cache = v.cacheReadMul != null
+          ? `${Number(v.cacheReadMul).toFixed(2)}× input` : '—';
+        return `<tr><td>${esc(m)}</td>
+          <td>${fmtRate(v.input, v.currency)}</td>
+          <td>${fmtRate(v.output, v.currency)}</td>
+          <td>${cache}</td></tr>`;
+      }
       const inp = (v.input_per_mtok_micro || 0) / 1_000_000;
       const out = (v.output_per_mtok_micro || 0) / 1_000_000;
       const cache = (v.cache_read_per_mtok_micro || 0) / 1_000_000;
@@ -535,7 +597,7 @@ async function refreshPricing() {
 // ── pane: account ─────────────────────────────────────────────────
 async function refreshAccount() {
   try {
-    const me = await api('/api/v1/keys/whoami');
+    const me = await api('/api/v4/keys/whoami');
     const rows = [];
     rows.push(['Authenticated', me.authenticated ? 'yes' : 'no']);
     if (me.authenticated) {
@@ -554,8 +616,9 @@ async function refreshAccount() {
 }
 
 async function logout() {
-  // Clear the cookie and bounce to /login if it exists; otherwise just
-  // wipe local creds and reload.
+  // Revoke session & clear HttpOnly cookie server-side, then clear fallback
+  // client cookie and reload.
+  try { await api('/api/v4/users/logout', { method: 'POST' }); } catch (_) {}
   document.cookie = 'tofu_session=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
   location.reload();
 }

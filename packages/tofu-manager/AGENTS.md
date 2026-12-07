@@ -20,13 +20,11 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   `certification.rs`), log retention (`log_retention.rs`), lead audit
   (`lead_audit.rs`), process-owner exit records (`process_owner.rs`), and
   execution-plan drift checks (`execution_plan.rs`) all run natively in Rust.
-  Only the external preparation (the retired `serverctl.py` shim forwards to
-  Rust `tofu ctl prepare-frontend`), detached
-  background workers (`runtime_replica build`, `python_bytecode_cache sweep`),
-  resident host children (`resident.rs`), and the
-  optional front-door child (`front_door.rs`, activated only when
-  `TOFU_FRONT_LISTEN` is explicitly set; zero new env knobs) remain subprocess
-  boundaries.
+  Only the external preparation (`tofu ctl prepare-frontend`), resident host
+  children (`resident.rs`), and the optional front-door child (`front_door.rs`,
+  activated only when `TOFU_FRONT_LISTEN` is explicitly set; zero new env knobs)
+  remain subprocess boundaries; detached Python background workers
+  (`runtime_replica build`, `python_bytecode_cache sweep`) are retired no-ops.
 - `resident.rs` starts native storage and independent execution children.
   It preserves the selected storage connection and recognizes old process
   records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.

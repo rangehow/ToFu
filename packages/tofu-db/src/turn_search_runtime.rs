@@ -742,6 +742,22 @@ impl TurnSearchProjection {
         self.writable()?
             .acknowledge_owner_backfill(tenant, owner, source, activation)
     }
+    pub(crate) fn try_incremental_diff_scope(
+        &self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        conversation_id: &str,
+        title: &str,
+        dirty_turns: &std::collections::BTreeMap<String, u64>,
+    ) -> io::Result<Option<ScopeDiff>> {
+        self.opened()?.try_incremental_diff_scope(
+            tenant_id,
+            owner_user_id,
+            conversation_id,
+            title,
+            dirty_turns,
+        )
+    }
     pub(crate) fn diff_scope(
         &self,
         tenant_id: u64,

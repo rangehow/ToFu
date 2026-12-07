@@ -150,6 +150,15 @@ pub use crate::blob_codec::BlobCodecPoolObserver;
 pub(crate) use crate::blob_codec::ChunkEncoder;
 
 pub(crate) fn encode_compressed_chunk(raw: &[u8], compressed: &[u8]) -> io::Result<Vec<u8>> {
+    let raw_hash = *blake3::hash(raw).as_bytes();
+    encode_compressed_chunk_with_hash(raw, &raw_hash, compressed)
+}
+
+pub(crate) fn encode_compressed_chunk_with_hash(
+    raw: &[u8],
+    raw_hash: &[u8; 32],
+    compressed: &[u8],
+) -> io::Result<Vec<u8>> {
     let (codec, payload) = if compressed.len() + COMPRESSION_MINIMUM_SAVING_BYTES < raw.len() {
         (CODEC_ZSTD, compressed)
     } else {
@@ -164,7 +173,7 @@ pub(crate) fn encode_compressed_chunk(raw: &[u8], compressed: &[u8]) -> io::Resu
     encoded.extend_from_slice(&[0; 3]);
     encoded.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     encoded.extend_from_slice(&payload_len.to_le_bytes());
-    encoded.extend_from_slice(blake3::hash(raw).as_bytes());
+    encoded.extend_from_slice(raw_hash);
     encoded.extend_from_slice(payload);
     Ok(encoded)
 }

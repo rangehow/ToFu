@@ -719,6 +719,11 @@ struct PendingBlocks {
     /// the live map. In-flight pack plans retain their own Arc buffers.
     rotation_draining: BTreeMap<BlockId, Arc<Vec<u8>>>,
     sync_only: BTreeSet<BlockId>,
+    /// Monotonic staging sequence per block so background packing groups blocks
+    /// by temporal locality (oldest-first) instead of random cryptographic hash
+    /// order, separating cold immutable history from bursty ephemeral rewrites.
+    staged_order: std::collections::HashMap<BlockId, u64>,
+    next_stage_seq: u64,
     /// Running staged-byte total for the packer's load gate. Maintained
     /// incrementally at every mutation: rescanning the whole set per call
     /// made the gate O(pending) per pack tick on large-write workloads.
@@ -743,6 +748,7 @@ impl PendingBlocks {
             self.staged_bytes = self.staged_bytes.saturating_sub(removed.len() as u64);
         }
         self.sync_only.remove(&id);
+        self.staged_order.remove(&id);
     }
 
     fn insert_staged(&mut self, id: BlockId, payload: Arc<Vec<u8>>) -> bool {
@@ -751,6 +757,8 @@ impl PendingBlocks {
         }
         self.staged_bytes = self.staged_bytes.saturating_add(payload.len() as u64);
         self.payloads.insert(id, payload);
+        self.next_stage_seq = self.next_stage_seq.wrapping_add(1);
+        self.staged_order.entry(id).or_insert(self.next_stage_seq);
         true
     }
 
@@ -3234,17 +3242,38 @@ impl BlockStore {
         let mut ids = Vec::new();
         let mut bytes = 0_u64;
         let mut stopped_on_byte_cap = false;
-        // The covered rotation generation drains first; ordinary staged
-        // blocks follow only when no drain generation owns the batch.
-        for (id, payload) in pending
+        // The covered rotation generation drains first; within each tier,
+        // sort by staging sequence ascending (temporal locality) rather than
+        // random cryptographic BlockId order so cold settled turns pack
+        // together and ephemeral bursts reclaim cleanly as whole segments.
+        let mut draining: Vec<(u64, BlockId, u64)> = pending
             .rotation_draining
             .iter()
-            .chain(pending.payloads.iter())
-        {
+            .map(|(id, payload)| {
+                (
+                    pending.staged_order.get(id).copied().unwrap_or(0),
+                    *id,
+                    payload.len() as u64,
+                )
+            })
+            .collect();
+        draining.sort_unstable_by_key(|(seq, id, _)| (*seq, *id));
+        let mut live: Vec<(u64, BlockId, u64)> = pending
+            .payloads
+            .iter()
+            .map(|(id, payload)| {
+                (
+                    pending.staged_order.get(id).copied().unwrap_or(u64::MAX),
+                    *id,
+                    payload.len() as u64,
+                )
+            })
+            .collect();
+        live.sort_unstable_by_key(|(seq, id, _)| (*seq, *id));
+        for (_, id, len) in draining.into_iter().chain(live.into_iter()) {
             if ids.len() >= crate::payload_segment::MAX_SEGMENT_BLOCKS {
                 break;
             }
-            let len = payload.len() as u64;
             if bytes + len > maximum_bytes {
                 if ids.is_empty() {
                     // A lone payload larger than the segment budget cannot
@@ -3257,7 +3286,7 @@ impl BlockStore {
                 stopped_on_byte_cap = true;
                 break;
             }
-            ids.push(*id);
+            ids.push(id);
             bytes += len;
         }
         if bytes < minimum_bytes && !stopped_on_byte_cap {

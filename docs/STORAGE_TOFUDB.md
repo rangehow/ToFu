@@ -734,10 +734,10 @@ The native integration has three entry points:
    supervisor surfaces, and an unreadable SQLite file also refuses rather
    than assuming it is empty.
 
-   Engine supply paths (newest first): a **bundled binary** inside the frozen
-   application (PyInstaller's `sys._MEIPASS`, then the executable's own
-   directory, using the platform-specific name), the source checkout's
-   packages/tofu-db/target/release/tofu-db, then `PATH`. A valid
+   Engine supply paths (newest first): a **bundled binary** in the native
+   application tree (`packages/tofu-db/`'s release build beside the staged
+   runtime, then the executable's own directory, using the platform-specific
+   name), the source checkout's release build, then `PATH`. A valid
    `TOFUDB_BIN` override is authoritative and never falls back when invalid.
    The drift pin is declared, highest authority first, by
    `TOFUDB_EXPECTED_SHA256`, then by a `<binary>.sha256` sidecar next to the
@@ -745,7 +745,7 @@ The native integration has three entry points:
    drift check. Malformed pins, changed files, and mismatches fail before
    spawn; this check is not a signature or hostile-filesystem fence.
 
-   **Decision (2026-09-17): the pin travels with the artifact.** Problem: a hand-maintained `.env` pin and the deployed binary were upgraded in separate places and one out-of-band deployment desynchronized them, crash-looping the next restart. Decision: `scripts/` is the ONE supported engine-upgrade path — it installs the candidate, writes the sidecar pin and a `build.json` provenance record atomically, rewrites any stale `.env` pin (the env pin outranks the sidecar), and re-verifies before reporting success; a mismatch error names the binary, pin source, provenance, and the exact re-pin remedy. Alternatives rejected: auto-adopting a certified binary after a mismatch (weakens fail-closed), silently falling back to the checkout build (runs an unselected engine), and dropping the pin (it detected the desync). The content pin proves artifact identity only, not semantic compatibility after the contract moves. `python3 scripts/` is the behavioral companion: it resolves the deployment binary exactly like an application restart, launches it against a disposable authority, and replays the contract probe set (semantic round-trip, online-reclaim shape, owner-scoped write/read). Run it after every contract-affecting change; `--binary PATH` certifies a candidate before deployment. **Decision: prepare the matching engine before stopping the application.** Problem: content pins and advisory Git checks allowed GUI restarts to keep running an old engine. Decision: `--build-info` embeds a SHA-256 over the crate manifest, lockfile, build script and Rust sources; source installs require that identity on every launch, including dirty trees and non-Git source archives. `packages/tofu-manager/` prepares native engines during GUI update, restart, managed startup and the cold-boot storage phase: verified matching release download first, isolated source build second, disposable semantic probes before publication. Preparation is serialized and bounded; a failure retains the old serving worker and reports an actionable UI error. Explicit external binaries/pins remain authoritative; SQLite/PostgreSQL never trigger native preparation. Preparation relays download/build/probe output through the CLI subprocess and reports elapsed/remaining time every five seconds without output; lock waits identify the competing preparation. Its shared 600 s work deadline (630 s outer guard), 420 s compiler and 90 s semantic-probe budgets remain bounded. Each command keeps at most an 8 MiB output budget across its stdout and stderr, captured to separate owned temporary files removed on exit, and a failure reports the head and tail of both; the nested CLI/build capture can hold two such captures, with no resident reader thread or persistent log added. Machine-readable results are parsed from stdout only; stderr is diagnostics ([identity probe](NATIVE_STORAGE_LIFECYCLE.md#identity-and-readiness)). Timeouts retain diagnostics, cancellation reaps the command and terminates remaining compiler-group members even after the leader exits. The outer cancellation grace is 15 s so the worker can finish its 5 s compiler cleanup. Matching engines skip downloads/builds; command waits wake on exit rather than imposing a polling sleep on every identity check. Alternatives rejected: silent captured builds (indistinguishable from a hang), unbounded output, and stopping the old worker before preparation succeeds. Search-projection writable probes retain their private temporary filename through flush/close, then unlink it: unlink-before-write fails on some FUSE mounts even when ordinary engine writes are supported. Probe cleanup removes only its own file, never an existing projection or authority. Alternatives rejected: advisory-only freshness, deployment-time Git HEAD as build evidence, and stopping before compiling. Daemon-only releases use the daemon in auto transport; explicit embedded mode requires a verified library pair. Pre-built release packages ship the engine inside the bundle (declared in `tofu.spec`, built per-platform in `build-desktop.yml`), so package users need no extra dependencies. Source installs run a single command: `install.sh` optionally builds the engine with `cargo build --release` when a Rust toolchain is present (skipped silently otherwise; `--no-tofudb` disables it), because until tofu-db is the default backend the engine is an accelerant, not an install blocker. `runtime_guards.DeploymentConfiguration.storage_backend` gaining a `'tofudb'` value is the selection switch; SQLite/PostgreSQL keep the existing sidecar path, and `tofudb_transport` selects the daemon or embedded transport (below). The migration/rollback authority (`packages/tofu-sql-authority/`) streams its declared domains and remains the only supported import path. Its passing fixtures do not prove full production-table coverage: trash graphs, child-scoped archives and sync state still need complete adapters and independent verification before application cutover; preserve the source authority until that verification succeeds.
+   **Decision (2026-09-17): the pin travels with the artifact.** Problem: a hand-maintained `.env` pin and the deployed binary were upgraded in separate places and one out-of-band deployment desynchronized them, crash-looping the next restart. Decision: `scripts/` is the ONE supported engine-upgrade path — it installs the candidate, writes the sidecar pin and a `build.json` provenance record atomically, rewrites any stale `.env` pin (the env pin outranks the sidecar), and re-verifies before reporting success; a mismatch error names the binary, pin source, provenance, and the exact re-pin remedy. Alternatives rejected: auto-adopting a certified binary after a mismatch (weakens fail-closed), silently falling back to the checkout build (runs an unselected engine), and dropping the pin (it detected the desync). The content pin proves artifact identity only, not semantic compatibility after the contract moves. `python3 scripts/` is the behavioral companion: it resolves the deployment binary exactly like an application restart, launches it against a disposable authority, and replays the contract probe set (semantic round-trip, online-reclaim shape, owner-scoped write/read). Run it after every contract-affecting change; `--binary PATH` certifies a candidate before deployment. **Decision: prepare the matching engine before stopping the application.** Problem: content pins and advisory Git checks allowed GUI restarts to keep running an old engine. Decision: `--build-info` embeds a SHA-256 over the crate manifest, lockfile, build script and Rust sources; source installs require that identity on every launch, including dirty trees and non-Git source archives. `packages/tofu-manager/` prepares native engines during GUI update, restart, managed startup and the cold-boot storage phase: verified matching release download first, isolated source build second, disposable semantic probes before publication. Preparation is serialized and bounded; a failure retains the old serving worker and reports an actionable UI error. Explicit external binaries/pins remain authoritative; SQLite/PostgreSQL never trigger native preparation. Preparation relays download/build/probe output through the CLI subprocess and reports elapsed/remaining time every five seconds without output; lock waits identify the competing preparation. Its shared 600 s work deadline (630 s outer guard), 420 s compiler and 90 s semantic-probe budgets remain bounded. Each command keeps at most an 8 MiB output budget across its stdout and stderr, captured to separate owned temporary files removed on exit, and a failure reports the head and tail of both; the nested CLI/build capture can hold two such captures, with no resident reader thread or persistent log added. Machine-readable results are parsed from stdout only; stderr is diagnostics ([identity probe](NATIVE_STORAGE_LIFECYCLE.md#identity-and-readiness)). Timeouts retain diagnostics, cancellation reaps the command and terminates remaining compiler-group members even after the leader exits. The outer cancellation grace is 15 s so the worker can finish its 5 s compiler cleanup. Matching engines skip downloads/builds; command waits wake on exit rather than imposing a polling sleep on every identity check. Alternatives rejected: silent captured builds (indistinguishable from a hang), unbounded output, and stopping the old worker before preparation succeeds. Search-projection writable probes retain their private temporary filename through flush/close, then unlink it: unlink-before-write fails on some FUSE mounts even when ordinary engine writes are supported. Probe cleanup removes only its own file, never an existing projection or authority. Alternatives rejected: advisory-only freshness, deployment-time Git HEAD as build evidence, and stopping before compiling. Daemon-only releases use the daemon in auto transport; explicit embedded mode requires a verified library pair. Pre-built release packages ship the engine inside the native runtime bundle (`scripts/stage_native_bundle.sh`), so package users need no extra dependencies. Source installs run a single command: `install.sh` optionally builds the engine with `cargo build --release` when a Rust toolchain is present (skipped silently otherwise; `--no-tofudb` disables it), because until tofu-db is the default backend the engine is an accelerant, not an install blocker. `runtime_guards.DeploymentConfiguration.storage_backend` gaining a `'tofudb'` value is the selection switch; SQLite/PostgreSQL keep the existing sidecar path, and `tofudb_transport` selects the daemon or embedded transport (below). The migration/rollback authority (`packages/tofu-sql-authority/`) streams its declared domains and remains the only supported import path. Its passing fixtures do not prove full production-table coverage: trash graphs, child-scoped archives and sync state still need complete adapters and independent verification before application cutover; preserve the source authority until that verification succeeds.
 
 ### Transport selection (`TOFUDB_TRANSPORT`, default `auto`)
 
@@ -1955,5 +1955,98 @@ transaction family over the existing Turn/Attempt/session/run lock order, with
 activates the two scripts currently skipped for native, and the swarm runtime
 drops its `uses_sql_lifecycle` branch. That is an authority change, not a
 tuning change, and needs its own certification.
+
+## Long-conversation data-layer scaling (2026-12-07)
+
+**Problem:** Ultra-long conversations (especially Coordinator lanes) suffered
+write and read amplification in the data layer above `tofu-db`: every streaming
+token emitted a full `op: "set"` projection rewrite (`LiveProjection`), marked
+`CONVERSATION_SEARCH_DIRTY`, and invalidated sealed `transcript_archive` pages;
+`load_initial_messages` walked `parentTurnId` sequentially via up to 2,048+
+`turn.get` RPCs; `save_checkpoint` re-issued `compaction_archive.create` and
+marked search dirty on every tool round; `take_steers` materialized multi-MB
+projections on empty-steer rounds; `model.continuation.v1` rewrote the full
+message array on every settled Turn; `legacy_messages` scanned `skip + take + 1`
+rows ($O(N^2)$ across backward pages); complete-read `conversation.get`
+livelocked when live tail streaming advanced `rev`; `OfficeReports` refreshed
+all projects on unrelated chat deltas and duplicated binding lookups; and
+`update_task_progress` paginated the entire task history on every status edit.
+
+**Decision:**
+1. Emit incremental `append_text` patches (`text_tail` fast path) after initial
+   projection setup in `LiveProjection`, gate `CONVERSATION_SEARCH_DIRTY` on
+   attempt start / terminal settlement and non-checkpoint archives, and skip
+   `transcript_archive` invalidation for tail ordinals strictly past
+   `sealedMaxOrdinal`.
+2. Batch-prefetch main-lane history in `load_initial_messages` via
+   `turn.context.read` (`replay: false`) and bound step count including report
+   turns.
+3. Cache `checkpoint_created` and `steers_known_empty_at_rev` (checked via
+   `include_projection: false` metadata reads) on `StorageV2DurableStore`.
+4. Store live `model.continuation.v1` updates using the canonical key as the
+   immutable base document plus a tiny `model.continuation.v1.head` overlay and
+   `model.continuation.v1.delta` append slices, resetting cleanly on prefix
+   rewrites (compaction) and conversation deletion while preserving exact v1
+   offline migration compatibility.
+5. Add a cursor-bounded dense-ordinal $O(\text{page})$ scan in
+   `legacy_messages` and check `transcript_archive` before live reverse scans;
+   tolerate monotonic tail advances during windowed complete reads; classify
+   non-coordinator scopes and reuse binding rows with `tokio::join!` in
+   `OfficeReports`; and point-read active task keys in `coordinator_board` when
+   no new/returning task titles are introduced.
+
+**Alternatives considered:** (a) Increasing client-side caches or adding
+debounce/throttle knobs — rejected under Principle 5 (no tuning
+hyperparameters) and because caches mask rather than eliminate $O(N^2)$ write
+and read amplification. (b) Replacing `model.continuation.v1` wire payloads
+with delta RPCs — rejected because server-side base+delta segmentation achieves
+the same write-amplification reduction with zero wire-contract breakage.
+
+## TofuDB engine scaling for ultra-long conversations (2026-12-07)
+
+**Problem:** Under sustained Coordinator and long-conversation traffic, four
+engine-level bottlenecks amplified write latency, disk churn, and background
+indexing work: (1) high-frequency commands (`compaction_archive.*`,
+`model_continuation.*`, `turn.steer.commit`, `coordinator_*`,
+`worker_job.enqueue/defer/request_cancel`) remained outside
+`compile_parallel_transaction` and ran exclusively under
+`Mutex<AuthorityDatabase>`, where `rehearse_exclusive_execution` + exclusive
+execution + `defer_spill` replay ran Zstd level-3 blob compression up to 3×
+per request; (2) L1/L2 physical tombstone reclamation defaulted off, leaving
+churn-heavy time-ordered indexes accumulating dead leaves; (3) background
+payload packing iterated staged blocks in random cryptographic `BlockId` order
+instead of staging sequence, mixing short-lived ephemeral rewrites with cold
+settled history, and catalog-pressure consolidation sorted solely by raw file
+size rather than estimated retained bytes; and (4) `turn_search_worker` scanned
+the full `TURN_UPDATED_INDEX` and `ITEM_NAMESPACE` ($O(N)$) on every single
+settled Turn.
+
+**Decision:**
+1. Admit the missing pure-transactional IR steps to
+   `compile_parallel_transaction` so JSON validation and Zstd compression run
+   off-lock under normal OCC, and guard exclusive-lane execution with a
+   strictly request-scoped `ChunkEncodingMemoGuard` (`blob_codec.rs`) so
+   rehearsal compresses chunks once off-lock and exclusive/replay passes reuse
+   exact frames with zero Zstd work under the mutex.
+2. Promote L1/L2 physical tombstone reclamation (`parse_tombstone_reclaim_enabled`)
+   to default-ON (retaining `TOFU_DB_TOMBSTONE_RECLAIM=0` as an escape hatch,
+   matching `TOFU_DB_WRITE_OVERLAY=0`).
+3. Track staging order in `PendingBlocks` so `begin_background_pack` packs
+   oldest-first temporal cohorts (cold with cold, ephemeral bursts together),
+   and prioritize zero-/lowest-retained-byte segments first in online GC
+   `plan_consolidation`.
+4. Maintain `turn_search_dirty_hint` per-turn dirty hints cleared atomically
+   on dirty-token acknowledgement, allowing `turn_search_worker` to run
+   `try_incremental_diff_scope` ($O(\Delta)$ point lookups) for ordinary Turn
+   settlements while falling back to full `diff_scope` on deletes, compactions,
+   archives, title changes, or backfills.
+
+**Alternatives considered:** (a) Adding a global cross-request Zstd cache or
+fixed-size LRU for encoded chunks — rejected under Principle 5 (adds tuning
+memory caps and cross-request retention complexity); a strictly request-scoped
+RAII guard eliminates 2× redundant compression with zero persistent memory.
+(b) Permanently disabling `rehearse_exclusive_execution` — rejected because
+rehearsal warms cold B-tree/blob pages off-lock; memoizing its chunk encodings
+keeps the page-warming win while moving Zstd work off the writer mutex.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

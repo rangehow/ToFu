@@ -5,6 +5,8 @@ use std::{path::PathBuf, sync::Arc};
 use futures::future::BoxFuture;
 use reqwest::{Request, RequestBuilder, Response};
 use serde_json::{json, Value};
+use tofu_search_native::formatting::SearchDiagnostics;
+use tofu_search_native::fusion::SearchCandidate;
 use tofu_search_native::host_search::strict_saved_skip_domains;
 use tofu_search_native::http_fetch::{
     RuntimeConfig, SearchHttpTransport, SearchRequest, SearchResponse, SearchRuntime,
@@ -86,29 +88,119 @@ impl ManagedSearch {
             fetch_tool_name: "web_fetch".into(),
             ..SearchRequest::default()
         };
-        let mut result = runtime.web_search(&request).await;
+        // Free discovery and the keyless content lane run together. The free
+        // engines win when they already have content; a slow free wave does
+        // not hold a result that the content lane can already deliver. This
+        // is the same `EvidencePage` contract either way, and the content
+        // lane is ignored when it is rate-limited.
+        let direct_runtime = SearchRuntime::new(fallback_config).ok();
+        let free = runtime.web_search(&request);
+        let exa = async {
+            let direct = direct_runtime.as_ref()?;
+            let rows = direct
+                .search_exa_mcp(&request.query, request.max_results)
+                .await
+                .ok()?;
+            Some(
+                rows.into_iter()
+                    .map(|row| {
+                        let mut candidate = SearchCandidate {
+                            title: row.title,
+                            snippet: row.snippet,
+                            url: row.url,
+                            source: row.source,
+                            full_content: row.full_content,
+                            published_date: row.published_date,
+                            ..SearchCandidate::default()
+                        };
+                        candidate.relevance = "lexical_match".into();
+                        candidate
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        tokio::pin!(free, exa);
+        let mut free_result: Option<SearchResponse> = None;
+        let mut exa_candidates: Option<Vec<SearchCandidate>> = None;
+        let mut free_done = false;
+        let mut exa_done = false;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut free, if !free_done => {
+                    free_done = true;
+                    free_result = Some(result);
+                    if free_result
+                        .as_ref()
+                        .is_some_and(|response| {
+                            response
+                                .results
+                                .iter()
+                                .any(|candidate| !candidate.full_content.trim().is_empty())
+                        })
+                    {
+                        break;
+                    }
+                    if exa_done {
+                        break;
+                    }
+                }
+                rows = &mut exa, if !exa_done => {
+                    exa_done = true;
+                    exa_candidates = rows;
+                    if exa_candidates.is_some() {
+                        break;
+                    }
+                    if free_done {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut result = free_result.unwrap_or_else(|| SearchResponse {
+            results: Vec::new(),
+            diagnostics: SearchDiagnostics::default(),
+            formatted: String::new(),
+        });
 
         // The shared route authority may have no configured route for a
-        // keyless engine (Mwmbl currently returns RoutesExhausted). Search is
-        // the one place where a loopback operator proxy is an admitted direct
-        // route, so retry through the ordinary HTTP client before accepting
-        // an empty result set. Keep whichever response delivered more rows.
+        // keyless engine (Mwmbl currently returns RoutesExhausted). If the
+        // free wave and the content lane both failed, retry the free wave
+        // through the ordinary HTTP client before accepting an empty result.
         let transport_unreachable = result
             .diagnostics
             .engine_errors
             .values()
             .any(|error| error.contains("network_error"));
-        if transport_unreachable {
-            if let Ok(direct) = SearchRuntime::new(fallback_config) {
-                let retry = direct.web_search(&request).await;
-                let score = |response: &SearchResponse| {
-                    response.results.len() + response.diagnostics.unverified_candidates.len()
-                };
-                if score(&retry) > score(&result) {
-                    result = retry;
-                }
+        if result.results.is_empty() && transport_unreachable {
+            if let Some(direct) = direct_runtime.as_ref() {
+                result = direct.web_search(&request).await;
             }
         }
+
+        if let Some(candidates) = exa_candidates {
+            for candidate in candidates {
+                if let Some(existing) = result
+                    .results
+                    .iter_mut()
+                    .find(|existing| existing.url == candidate.url)
+                {
+                    if existing.full_content.trim().is_empty() {
+                        existing.full_content = candidate.full_content;
+                    }
+                    if existing.snippet.trim().is_empty() {
+                        existing.snippet = candidate.snippet;
+                    }
+                    continue;
+                }
+                result.results.push(candidate);
+            }
+        }
+        result
+            .results
+            .sort_by_key(|candidate| candidate.full_content.trim().is_empty());
+        result.results.truncate(request.max_results);
+
         let results: Vec<Value> = result
             .results
             .iter()

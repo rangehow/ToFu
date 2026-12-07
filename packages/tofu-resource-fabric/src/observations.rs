@@ -64,11 +64,17 @@ pub struct ObservationSelection<'a> {
 
 impl ObservationRequest {
     pub fn for_node(node: String) -> Self {
-        Self { node: Some(node), ..Self::default() }
+        Self {
+            node: Some(node),
+            ..Self::default()
+        }
     }
 
     pub fn for_workspace(workspace: String) -> Self {
-        Self { workspace: Some(workspace), ..Self::default() }
+        Self {
+            workspace: Some(workspace),
+            ..Self::default()
+        }
     }
 
     pub fn select(self, inventory: &Inventory) -> Result<ObservationSelection<'_>> {
@@ -76,33 +82,67 @@ impl ObservationRequest {
             return Err(FabricError::invalid("Choose a node or a workspace."));
         }
         let (nodes, workspace_address) = if let Some(reference) = self.workspace {
-            let (id, alias, relative) = WorkspaceSelector::resolve_reference(
-                &reference, None, &inventory.workspaces,
-            )?;
-            let node = inventory.workspace(&id)
+            let (id, alias, relative) =
+                WorkspaceSelector::resolve_reference(&reference, None, &inventory.workspaces)?;
+            let node = inventory
+                .workspace(&id)
                 .and_then(|workspace| workspace.binding_for_alias(&alias))
                 .and_then(|binding| inventory.node(&binding.node_id))
-                .ok_or_else(|| FabricError::new(codes::UNKNOWN_NODE, "The workspace binding node is unavailable."))?;
-            (vec![node], Some(logical_workspace_uri(&id, &alias, &relative)))
+                .ok_or_else(|| {
+                    FabricError::new(
+                        codes::UNKNOWN_NODE,
+                        "The workspace binding node is unavailable.",
+                    )
+                })?;
+            (
+                vec![node],
+                Some(logical_workspace_uri(&id, &alias, &relative)),
+            )
         } else if let Some(reference) = self.node {
-            let (id, _) = select_paired_node(&reference, inventory.nodes.iter().map(|node| {
-                (node.id.as_str(), node.name.as_str())
-            })).map_err(|error| {
+            let (id, _) = select_paired_node(
+                &reference,
+                inventory
+                    .nodes
+                    .iter()
+                    .map(|node| (node.id.as_str(), node.name.as_str())),
+            )
+            .map_err(|error| {
                 if error.code == codes::UNKNOWN_NODE {
                     FabricError::new(codes::UNKNOWN_NODE, "Choose a registered node.")
                 } else {
                     error
                 }
             })?;
-            (inventory.nodes.iter().filter(|node| node.id.as_str() == id).collect(), None)
+            (
+                inventory
+                    .nodes
+                    .iter()
+                    .filter(|node| node.id.as_str() == id)
+                    .collect(),
+                None,
+            )
         } else {
             (inventory.nodes.iter().collect(), None)
         };
-        let network_target = self.network_target.as_deref().map(NetworkTarget::parse).transpose()?;
-        if network_target.is_some() && !self.dimensions.is_empty() && !self.dimensions.contains(&Dimension::Network) {
-            return Err(FabricError::invalid("Include the network dimension to inspect a network target."));
+        let network_target = self
+            .network_target
+            .as_deref()
+            .map(NetworkTarget::parse)
+            .transpose()?;
+        if network_target.is_some()
+            && !self.dimensions.is_empty()
+            && !self.dimensions.contains(&Dimension::Network)
+        {
+            return Err(FabricError::invalid(
+                "Include the network dimension to inspect a network target.",
+            ));
         }
-        Ok(ObservationSelection { nodes, workspace_address, dimensions: self.dimensions, network_target })
+        Ok(ObservationSelection {
+            nodes,
+            workspace_address,
+            dimensions: self.dimensions,
+            network_target,
+        })
     }
 }
 
@@ -167,47 +207,80 @@ impl ObservationSelection<'_> {
         self.dimensions.is_empty() || self.dimensions.contains(&dimension)
     }
 
-    pub fn project(&self, inventory: &Inventory, now: f64, mut local: Option<LocalObservation>) -> Result<Value> {
-        let topology = self.wants(Dimension::Network)
-            .then(|| NetworkTopology::build(inventory, now)).transpose()?;
-        let nodes: Vec<_> = self.nodes.iter().map(|node| {
-            let manifest = inventory.manifest(&node.id);
-            let (report, compute, storage, runtimes) = if node.id == inventory.home.node_id {
-                match local.take() {
-                    Some(observed) => (
-                        Some(ObservationSource {
-                            source: DiscoverySource::Local, observed_at: observed.observed_at, stale: false,
-                            discovery_state: None, memory_source: observed.memory_source,
-                        }),
-                        observed.compute, observed.storage, observed.runtimes,
-                    ),
-                    None => (None, None, None, None),
-                }
-            } else {
-                let report = manifest.map(|manifest| ObservationSource {
-                    source: manifest.inventory.discovery_source, observed_at: manifest.inventory.collected_at,
-                    stale: manifest.is_expired(now), discovery_state: Some(manifest.inventory.discovery_state),
-                    memory_source: None,
-                });
-                let compute = manifest.filter(|_| self.wants(Dimension::Compute)).and_then(|manifest| manifest.compute.clone());
-                let storage = manifest.filter(|_| self.wants(Dimension::Storage))
-                    .and_then(|manifest| manifest.storage.as_ref())
-                    .filter(|storage| storage.disk_free_gib.is_some() || storage.disk_total_gib.is_some())
-                    .map(|storage| StorageObservation {
-                        scope: StorageScope::NodeReport,
-                        disk_total_gib: storage.disk_total_gib, disk_free_gib: storage.disk_free_gib,
+    pub fn project(
+        &self,
+        inventory: &Inventory,
+        now: f64,
+        mut local: Option<LocalObservation>,
+    ) -> Result<Value> {
+        let topology = self
+            .wants(Dimension::Network)
+            .then(|| NetworkTopology::build(inventory, now))
+            .transpose()?;
+        let nodes: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let manifest = inventory.manifest(&node.id);
+                let (report, compute, storage, runtimes) = if node.id == inventory.home.node_id {
+                    match local.take() {
+                        Some(observed) => (
+                            Some(ObservationSource {
+                                source: DiscoverySource::Local,
+                                observed_at: observed.observed_at,
+                                stale: false,
+                                discovery_state: None,
+                                memory_source: observed.memory_source,
+                            }),
+                            observed.compute,
+                            observed.storage,
+                            observed.runtimes,
+                        ),
+                        None => (None, None, None, None),
+                    }
+                } else {
+                    let report = manifest.map(|manifest| ObservationSource {
+                        source: manifest.inventory.discovery_source,
+                        observed_at: manifest.inventory.collected_at,
+                        stale: manifest.is_expired(now),
+                        discovery_state: Some(manifest.inventory.discovery_state),
+                        memory_source: None,
                     });
-                let runtimes = manifest.filter(|_| self.wants(Dimension::Runtime))
-                    .and_then(|manifest| manifest.runtime.as_ref())
-                    .map(|runtime| runtime.toolchains.clone());
-                (report, compute, storage, runtimes)
-            };
-            let network = topology.as_ref().map(|topology| {
-                self.observe_network(topology, &node.id, node.is_reachable(), now)
-            });
-            ObservedNode { node_id: &node.id, name: &node.name, online: node.is_reachable(),
-                report, compute, storage, runtimes, network }
-        }).collect();
+                    let compute = manifest
+                        .filter(|_| self.wants(Dimension::Compute))
+                        .and_then(|manifest| manifest.compute.clone());
+                    let storage = manifest
+                        .filter(|_| self.wants(Dimension::Storage))
+                        .and_then(|manifest| manifest.storage.as_ref())
+                        .filter(|storage| {
+                            storage.disk_free_gib.is_some() || storage.disk_total_gib.is_some()
+                        })
+                        .map(|storage| StorageObservation {
+                            scope: StorageScope::NodeReport,
+                            disk_total_gib: storage.disk_total_gib,
+                            disk_free_gib: storage.disk_free_gib,
+                        });
+                    let runtimes = manifest
+                        .filter(|_| self.wants(Dimension::Runtime))
+                        .and_then(|manifest| manifest.runtime.as_ref())
+                        .map(|runtime| runtime.toolchains.clone());
+                    (report, compute, storage, runtimes)
+                };
+                let network = topology.as_ref().map(|topology| {
+                    self.observe_network(topology, &node.id, node.is_reachable(), now)
+                });
+                ObservedNode {
+                    node_id: &node.id,
+                    name: &node.name,
+                    online: node.is_reachable(),
+                    report,
+                    compute,
+                    storage,
+                    runtimes,
+                    network,
+                }
+            })
+            .collect();
         let mut result = json!({"evidence":"resource_observations","nodes":nodes});
         if let Some(address) = &self.workspace_address {
             result["workspace"] = json!(address);
@@ -219,17 +292,26 @@ impl ObservationSelection<'_> {
     }
 
     fn observe_network(
-        &self, topology: &NetworkTopology, node: &NodeId, online: bool, now: f64,
+        &self,
+        topology: &NetworkTopology,
+        node: &NodeId,
+        online: bool,
+        now: f64,
     ) -> ObservedNetwork {
         let mut states = BTreeMap::new();
         let mut matching = Vec::new();
         for observation in topology.table().observations_for_node(node) {
             let state = observation.effective_state(now, online);
             if let Some(target) = &self.network_target {
-                let Some(scope) = target.match_scope(observation) else { continue; };
+                let Some(scope) = target.match_scope(observation) else {
+                    continue;
+                };
                 matching.push(NetworkMatch {
-                    scope, state, evidence_source: observation.evidence_source,
-                    observed_at: observation.observed_at, latency_ms: observation.latency_ms,
+                    scope,
+                    state,
+                    evidence_source: observation.evidence_source,
+                    observed_at: observation.observed_at,
+                    latency_ms: observation.latency_ms,
                 });
             } else {
                 *states.entry(state).or_insert(0) += 1;
@@ -260,14 +342,20 @@ impl NetworkTarget {
 
     fn match_scope(&self, observation: &NetworkObservation) -> Option<&'static str> {
         match self {
-            Self::Public(page) => public_web_shares(page).find(|share| {
-                share.target() == observation.target && share.page().protocol() == observation.protocol
-            }).map(|share| match share.scope() {
-                PublicWebScope::Page => "page",
-                PublicWebScope::Site => "site",
-            }),
-            Self::Named(id) if observation.protocol == "tcp" => TcpService::from_target(&observation.target)
-                .filter(|service| service.id() == id).map(|_| "tcp"),
+            Self::Public(page) => public_web_shares(page)
+                .find(|share| {
+                    share.target() == observation.target
+                        && share.page().protocol() == observation.protocol
+                })
+                .map(|share| match share.scope() {
+                    PublicWebScope::Page => "page",
+                    PublicWebScope::Site => "site",
+                }),
+            Self::Named(id) if observation.protocol == "tcp" => {
+                TcpService::from_target(&observation.target)
+                    .filter(|service| service.id() == id)
+                    .map(|_| "tcp")
+            }
             Self::Named(id) => HttpService::from_target(&observation.target)
                 .filter(|service| service.id() == id && service.protocol() == observation.protocol)
                 .map(|_| "http"),
@@ -320,7 +408,8 @@ mod tests {
             ]},
             "runtime":{"toolchains":{"cargo":{"available":true,"version":"1.89.0"}}}
         })).unwrap();
-        let mut inventory = registered::project(&serde_json::Map::new(), vec![node], vec![manifest], 20.0).unwrap();
+        let mut inventory =
+            registered::project(&serde_json::Map::new(), vec![node], vec![manifest], 20.0).unwrap();
         inventory.network_observations = [
             ("tcp-service:reports:tcp://private.test:1234", "tcp", "reachable", 18),
             ("https://example.test/page", "https", "degraded", 19),
@@ -330,8 +419,14 @@ mod tests {
             "state":state,"evidence_source":"probe","observed_at":time,"ttl_seconds":10,"detail":"internal probe detail",
         })).unwrap()).collect();
 
-        let inspect = |input| serde_json::from_value::<ObservationRequest>(input).unwrap()
-            .select(&inventory).unwrap().project(&inventory, 20.0, None).unwrap();
+        let inspect = |input| {
+            serde_json::from_value::<ObservationRequest>(input)
+                .unwrap()
+                .select(&inventory)
+                .unwrap()
+                .project(&inventory, 20.0, None)
+                .unwrap()
+        };
         let selected = inspect(json!({
             "node":"Build Node","dimensions":["compute","network"],"network_target":"tofu://service/reports",
         }));
@@ -342,9 +437,12 @@ mod tests {
         assert_eq!(row["report"]["observed_at"], 8.0);
         assert_eq!(row["compute"]["accelerators"][0]["count"], 2);
         assert!(row.get("storage").is_none() && row.get("runtimes").is_none());
-        assert_eq!(row["network"]["matching"], json!([
-            {"scope":"tcp","state":"reachable","evidence_source":"probe","observed_at":18.0}
-        ]));
+        assert_eq!(
+            row["network"]["matching"],
+            json!([
+                {"scope":"tcp","state":"reachable","evidence_source":"probe","observed_at":18.0}
+            ])
+        );
         assert!(!selected.to_string().contains("private.test"));
         assert!(!selected.to_string().contains("internal probe detail"));
 
@@ -352,8 +450,12 @@ mod tests {
         let row = &page["nodes"][0];
         let matching = row["network"]["matching"].as_array().unwrap();
         assert_eq!(matching.len(), 2);
-        assert!(matching.iter().any(|item| item["scope"] == "page" && item["state"] == "degraded"));
-        assert!(matching.iter().any(|item| item["scope"] == "site" && item["state"] == "stale"));
+        assert!(matching
+            .iter()
+            .any(|item| item["scope"] == "page" && item["state"] == "degraded"));
+        assert!(matching
+            .iter()
+            .any(|item| item["scope"] == "site" && item["state"] == "stale"));
         assert_eq!(row["storage"]["disk_free_gib"], 70.0);
         assert_eq!(row["runtimes"]["cargo"]["version"], "1.89.0");
         assert!(!page.to_string().contains("/private/reports"));

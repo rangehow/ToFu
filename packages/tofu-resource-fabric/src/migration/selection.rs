@@ -10,7 +10,10 @@ use crate::{
     error::{codes, FabricError, Result},
     path::RootPath,
     registered::{config_list, declared_workspace_roots},
-    workspace::{binding_uri, parse_workspace_uri, DistributedWorkspace, WorkspaceBinding, WorkspaceRequirements, WORKSPACE_URI_PREFIX},
+    workspace::{
+        binding_uri, parse_workspace_uri, DistributedWorkspace, WorkspaceBinding,
+        WorkspaceRequirements, WORKSPACE_URI_PREFIX,
+    },
     Inventory, NodeId, ResourceId,
 };
 use serde::{Deserialize, Serialize};
@@ -164,13 +167,21 @@ impl WorkspaceMoveReview {
             return Ok(None);
         }
         let mut config = self.stage_destination(config.clone())?;
-        let (id, alias, _) = parse_workspace_uri(&self.address).map_err(|error| error.to_string())?;
+        let (id, alias, _) =
+            parse_workspace_uri(&self.address).map_err(|error| error.to_string())?;
         let mut workspaces: Vec<DistributedWorkspace> = config_list(&config, "workspaces")?;
         let binding = workspaces
             .iter_mut()
             .find(|workspace| workspace.id == id)
-            .and_then(|workspace| workspace.bindings.iter_mut().find(|binding| binding.alias == alias))
-            .filter(|binding| binding.node_id == self.source.node && binding.resource_id == self.source.resource)
+            .and_then(|workspace| {
+                workspace
+                    .bindings
+                    .iter_mut()
+                    .find(|binding| binding.alias == alias)
+            })
+            .filter(|binding| {
+                binding.node_id == self.source.node && binding.resource_id == self.source.resource
+            })
             .ok_or("The workspace binding changed during execution review.")?;
         binding.node_id = self.destination.node.clone();
         binding.resource_id = self.destination.resource.clone();
@@ -178,7 +189,8 @@ impl WorkspaceMoveReview {
         ChangeIntent::EnableWorkspaceExecution {
             workspace: self.address.clone(),
             alias: None,
-        }.review_workspace_execution(&config, now)
+        }
+        .review_workspace_execution(&config, now)
     }
 
     pub fn matches(&self, placement: &WorkspaceMove) -> bool {
@@ -252,7 +264,8 @@ impl WorkspaceMoveSelection {
         inventory: &Inventory,
         now: f64,
     ) -> Result<(ChangeIntent, WorkspaceMoveReview)> {
-        let (workspace, binding, source) = resolve_source(inventory, &self.workspace, self.alias.as_deref(), now)?;
+        let (workspace, binding, source) =
+            resolve_source(inventory, &self.workspace, self.alias.as_deref(), now)?;
         let node = self.destination_node(inventory)?;
         self.resolve_destination(inventory, workspace, binding, &source, node, now)
     }
@@ -382,7 +395,11 @@ impl WorkspaceMoveSelection {
             requirements: workspace.requirements.clone(),
             destination_share,
         };
-        if self.placement_digest.as_ref().is_some_and(|checked| checked != &review.placement_digest()) {
+        if self
+            .placement_digest
+            .as_ref()
+            .is_some_and(|checked| checked != &review.placement_digest())
+        {
             return Err(FabricError::new(
                 codes::NO_CANDIDATE,
                 "The workspace roots or saved requirements changed since preflight. Check the move again before opening a review.",
@@ -474,13 +491,12 @@ fn resolve_source<'a>(
                 "The source binding needs a read grant at its root.",
             )
         })?;
-    let source =
-        ReviewedRoot::from_resource(source_node, source_resource).ok_or_else(|| {
-            FabricError::new(
-                codes::UNKNOWN_RESOURCE,
-                "The source binding has no registered storage root.",
-            )
-        })?;
+    let source = ReviewedRoot::from_resource(source_node, source_resource).ok_or_else(|| {
+        FabricError::new(
+            codes::UNKNOWN_RESOURCE,
+            "The source binding has no registered storage root.",
+        )
+    })?;
     Ok((workspace, binding, source))
 }
 
@@ -501,13 +517,20 @@ pub struct WorkspaceMoveCandidates {
 
 impl WorkspaceMoveSearch {
     pub fn candidates(&self, inventory: &Inventory, now: f64) -> Result<WorkspaceMoveCandidates> {
-        let (workspace, binding, source) = resolve_source(inventory, &self.workspace, self.alias.as_deref(), now)?;
+        let (workspace, binding, source) =
+            resolve_source(inventory, &self.workspace, self.alias.as_deref(), now)?;
         let address = binding_uri(&workspace.id, binding);
         let mut placements = Vec::new();
         let mut unresolved = Vec::new();
         for node in &inventory.nodes {
-            if node.id == source.node || !(node.resources.iter().any(|resource| resource.workspace.is_some())
-                || inventory.manifest(&node.id).is_some_and(|manifest| !declared_workspace_roots(manifest, now).is_empty()))
+            if node.id == source.node
+                || !(node
+                    .resources
+                    .iter()
+                    .any(|resource| resource.workspace.is_some())
+                    || inventory.manifest(&node.id).is_some_and(|manifest| {
+                        !declared_workspace_roots(manifest, now).is_empty()
+                    }))
             {
                 continue;
             }
@@ -526,13 +549,20 @@ impl WorkspaceMoveSearch {
             }
         }
         placements.sort_unstable_by(|(_, left), (_, right)| {
-            let rank = |review: &WorkspaceMoveReview| (
-                review.destination_offer().is_some(),
-                review.destination.node != inventory.home.node_id,
-            );
-            rank(left).cmp(&rank(right)).then_with(|| left.destination.node.cmp(&right.destination.node))
+            let rank = |review: &WorkspaceMoveReview| {
+                (
+                    review.destination_offer().is_some(),
+                    review.destination.node != inventory.home.node_id,
+                )
+            };
+            rank(left)
+                .cmp(&rank(right))
+                .then_with(|| left.destination.node.cmp(&right.destination.node))
         });
-        Ok(WorkspaceMoveCandidates { placements, unresolved })
+        Ok(WorkspaceMoveCandidates {
+            placements,
+            unresolved,
+        })
     }
 }
 
@@ -598,7 +628,9 @@ mod tests {
             workspace_exec: false,
         };
         let search = WorkspaceMoveSearch {
-            workspace: selection.workspace.clone(), alias: None, workspace_exec: false,
+            workspace: selection.workspace.clone(),
+            alias: None,
+            workspace_exec: false,
         };
         let candidates = search.candidates(&inventory, 2.0).unwrap();
         assert!(candidates.placements.is_empty());
@@ -702,9 +734,16 @@ mod tests {
         .unwrap();
         assert!(review.matches(&plan));
         let request = review.review_request();
-        let pinned: WorkspaceMoveSelection = serde_json::from_value(request["selection"].clone()).unwrap();
-        assert_eq!(pinned.resolve(&inventory, 1.0).unwrap().1.view(), review.view());
-        assert!(review.destination_execution_review(config.as_object().unwrap(), 1.0).unwrap().is_none());
+        let pinned: WorkspaceMoveSelection =
+            serde_json::from_value(request["selection"].clone()).unwrap();
+        assert_eq!(
+            pinned.resolve(&inventory, 1.0).unwrap().1.view(),
+            review.view()
+        );
+        assert!(review
+            .destination_execution_review(config.as_object().unwrap(), 1.0)
+            .unwrap()
+            .is_none());
         let mut escalated = pinned.clone();
         escalated.workspace_exec = true;
         assert!(escalated.resolve(&inventory, 1.0).is_err());

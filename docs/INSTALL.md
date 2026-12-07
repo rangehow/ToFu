@@ -41,8 +41,9 @@ into the private `.env` file. You can add a key later from **Settings → Provid
 Set `TOFU_CHROMIUM` to a local executable when Chromium is outside PATH.
 
 In the source path, `make build-native` builds the CLI, manager, server,
-worker, storage authorities, MCP host and frontend build tool. A prebuilt
-bundle carries the same binaries plus the validated Vite graph, so the same
+worker, storage authorities, MCP host, desktop node/tray and frontend build
+tool. A prebuilt bundle carries the same binaries plus the validated Vite
+graph, so the same
 `tofu install source` step revalidates the frontend and prepares storage
 without a compiler, Node or npm. A fresh
 TofuDB authority is initialized through its own binary. On Linux, the manager

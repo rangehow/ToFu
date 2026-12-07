@@ -71,6 +71,7 @@ impl ArchivedPage {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct EvidenceArchive {
     root: PathBuf,
 }

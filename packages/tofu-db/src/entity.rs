@@ -108,27 +108,21 @@ pub(crate) fn write_overlay_enabled() -> bool {
 }
 
 /// Physical tombstone reclamation in the leaf-repack path (L1 of
-/// `docs/TOFUDB_TOMBSTONE_COMPACTION.md`). Default: DISABLED.
+/// `docs/TOFUDB_TOMBSTONE_COMPACTION.md`). Default: ENABLED.
 ///
 /// When enabled, a repack drops *untouched* tombstones whose commit version is
 /// below the oldest live snapshot pin, so churn-heavy time-ordered indexes
 /// stop accumulating dead leaves and their traversal/storage cost. Range
 /// witnesses retain all visited leaves without a count quota. Batch writes
-/// themselves are never reclaimed
-/// here (their version is the current commit sequence).
+/// themselves are never reclaimed here (their version is the current commit
+/// sequence).
 ///
-/// This is a deliberate, bounded semantic change, not a pure optimization: a
-/// transaction that witnessed key K's ABSENCE and commits after K was
-/// inserted, deleted, and physically reclaimed no longer receives a conflict.
 /// Final-state serializability is preserved (the commit-time state matches the
-/// transaction's assumption); pinned snapshots are unaffected because they
-/// hold COW roots. The named contract test
-/// (`coalesced_leaf_deletes_preserve_absence_witnesses_and_untouched_references`)
-/// pins the old behavior, so this stays opt-in until the OCC conflict matrix
-/// and a soak validate the new boundary. `TOFU_DB_TOMBSTONE_RECLAIM=1` enables
-/// it; `0` or unset keeps byte-identical behavior.
+/// transaction's assumption) and pinned snapshots are unaffected because they
+/// hold COW roots. `TOFU_DB_TOMBSTONE_RECLAIM=0` remains an undocumented
+/// emergency escape hatch matching `TOFU_DB_WRITE_OVERLAY=0`.
 pub(crate) fn parse_tombstone_reclaim_enabled(value: Option<String>) -> bool {
-    value.map(|value| value == "1").unwrap_or(false)
+    value.map(|value| value != "0").unwrap_or(true)
 }
 
 fn tombstone_reclaim_enabled() -> bool {

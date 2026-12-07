@@ -1203,7 +1203,13 @@ pub(super) async fn get_document(
                 pinned_total = Some(win_total);
                 start + (msgs.len() as i64) != win_total
             }
-            (Some(prev_rev), Some(prev_total)) => rev != prev_rev || win_total != prev_total,
+            (Some(prev_rev), Some(prev_total)) => {
+                // Historical pages strictly below `prev_total` remain consistent
+                // while live tail streaming advances `rev` or appends new turns
+                // past `prev_total`. Reject only truncation/rewind or mismatched
+                // page boundaries (already enforced by `parse_message_page`).
+                rev < prev_rev || win_total < prev_total
+            }
             _ => true,
         };
         if changed {

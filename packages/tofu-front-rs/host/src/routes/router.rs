@@ -415,6 +415,15 @@ pub(super) async fn read_coordination_binding(
         .query("record.get", payload)
         .await
         .map_err(BindingError::Storage)?;
+    resolve_coordination_binding_row(routes, owner_id, norm, &row).await
+}
+
+async fn resolve_coordination_binding_row(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    norm: String,
+    row: &Value,
+) -> Result<CoordinationBinding, BindingError> {
     if row.is_null() {
         return Ok(CoordinationBinding {
             project_path: norm,
@@ -3881,6 +3890,7 @@ struct OfficeProjection {
     reports: OfficeFactGroup,
     boards: OfficeFactGroup,
     board_bindings: BTreeMap<String, i64>,
+    coordinator_convs: std::collections::BTreeSet<String>,
 }
 
 async fn read_office_facts(
@@ -3891,6 +3901,7 @@ async fn read_office_facts(
     let mut reports = OfficeFactGroup { facts: BTreeMap::new(), coverage: "unsupported" };
     let mut boards = OfficeFactGroup { facts: BTreeMap::new(), coverage: "complete" };
     let mut board_bindings = BTreeMap::new();
+    let mut coordinator_convs = std::collections::BTreeSet::new();
     let mut after_key = String::new();
     loop {
         let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
@@ -3898,21 +3909,43 @@ async fn read_office_facts(
             let project = row["value"]["projectPath"].as_str().expect("validated binding path");
             let project = normalize_project_path(project);
             if project == watchdog {
+                if let Some(conv_id) = row["value"]["conversationId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    coordinator_convs.insert(conv_id.to_owned());
+                }
                 continue;
             }
-            let binding = match read_coordination_binding(routes, owner_id, &project).await {
+            // Reuse the binding row already returned by `coordination_binding_page`
+            // instead of issuing a redundant `record.get` per project.
+            let binding = match resolve_coordination_binding_row(routes, owner_id, project, row).await {
                 Ok(binding) if binding.availability == "available" => binding,
-                Ok(_) => continue,
+                Ok(binding) => {
+                    if !binding.conversation_id.is_empty() {
+                        coordinator_convs.insert(binding.conversation_id);
+                    }
+                    continue;
+                }
                 Err(_) => {
                     reports.coverage = "unavailable";
                     boards.coverage = "unavailable";
                     continue;
                 }
             };
+            coordinator_convs.insert(binding.conversation_id.clone());
             let lead = json!({"conversationId":binding.conversation_id,"projectPath":binding.project_path});
-            match super::projects::read_progress_head(
-                routes, owner_id, &binding.project_path, &binding.conversation_id, binding.revision,
-            ).await {
+            let (head_res, report_res) = tokio::join!(
+                super::projects::read_progress_head(
+                    routes,
+                    owner_id,
+                    &binding.project_path,
+                    &binding.conversation_id,
+                    binding.revision,
+                ),
+                super::projects::coordinator_report_metadata(routes, owner_id, &binding),
+            );
+            match head_res {
                 Ok(Some(head)) => {
                     let revision = head.get("board").and_then(|board| board["revision"].as_u64());
                     if let Some(revision) = revision.filter(|revision| *revision > 0) {
@@ -3927,7 +3960,7 @@ async fn read_office_facts(
                 Ok(None) => {}
                 Err(_) => boards.coverage = "unavailable",
             }
-            match super::projects::coordinator_report_metadata(routes, owner_id, &binding).await {
+            match report_res {
                 Ok(report) if !report["latest"].is_null() => {
                     let mut pointer = report["latest"].clone();
                     pointer["unread"] = report["unread"].clone();
@@ -3945,7 +3978,7 @@ async fn read_office_facts(
             .expect("validated binding key")
             .to_owned();
     }
-    Ok(OfficeProjection { reports, boards, board_bindings })
+    Ok(OfficeProjection { reports, boards, board_bindings, coordinator_convs })
 }
 
 #[cfg(test)]

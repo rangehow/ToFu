@@ -214,16 +214,38 @@ fn process_conversation_index(
         metrics.removed_conversations = metrics.removed_conversations.saturating_add(1);
         return Ok(ConversationIndexOutcome::Completed);
     };
-    let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
-    let archives =
-        crate::compaction_archive::search_source::archive_ids(replica, &mut source, conversation)?;
-    let diff = projection_lock(projection)?.diff_scope(
-        scope.tenant_id,
-        scope.owner_user_id,
+    let incremental_diff = match crate::search_dirty::read_incremental_hints(
+        replica,
+        &mut source,
         conversation,
-        &turns,
-        &archives,
-    )?;
+    )? {
+        Some(dirty_turns) => projection_lock(projection)?.try_incremental_diff_scope(
+            scope.tenant_id,
+            scope.owner_user_id,
+            conversation,
+            &title,
+            &dirty_turns,
+        )?,
+        None => None,
+    };
+    let diff = match incremental_diff {
+        Some(diff) => diff,
+        None => {
+            let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
+            let archives = crate::compaction_archive::search_source::archive_ids(
+                replica,
+                &mut source,
+                conversation,
+            )?;
+            projection_lock(projection)?.diff_scope(
+                scope.tenant_id,
+                scope.owner_user_id,
+                conversation,
+                &turns,
+                &archives,
+            )?
+        }
+    };
     // Only stop between complete storage operations: a retraction, an index
     // page and the publish each commit whole, and the diff of a later round
     // resumes from the item records; dirty tokens stay until the final ACK.

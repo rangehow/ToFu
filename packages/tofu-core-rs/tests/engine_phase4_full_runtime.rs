@@ -1180,6 +1180,7 @@ impl StorageProjection for SimpleProjection {
         };
         Ok(PreparedTurnEvent {
             projection: json!({"content": ""}).as_object().unwrap().clone(),
+            patch_operations: None,
             base_revision: self.rev.fetch_add(1, Ordering::SeqCst),
             status: status.to_owned(),
             settlement: if terminal.is_some() {

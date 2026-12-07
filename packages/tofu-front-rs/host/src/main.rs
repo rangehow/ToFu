@@ -79,9 +79,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Arc::clone(&native_routes),
                 sweeper_owner,
             ));
-            host.with_auth(Arc::new(AuthGate::new(Arc::new(auth))))
-                .with_conversation_sse(sse)
-                .with_native_routes(native_routes)
+            let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
+            std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
+            host.with_auth(Arc::new(
+                AuthGate::new(Arc::new(auth)).with_process_agent_token(process_agent_token),
+            ))
+            .with_conversation_sse(sse)
+            .with_native_routes(native_routes)
         }
         None => host,
     };

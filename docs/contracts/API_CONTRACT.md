@@ -1225,6 +1225,15 @@ rebuilds the Turn config from the server-owned whitelist, so a stale local
 tool preference cannot block an ordinary message. Project, worker, flow and
 plan bindings retain their separate admission rules.
 
+An ordinary attended conversation may also carry the owner's project roots
+(`projectPath`, `projectPaths`, `readOnlyPaths`). Admission verifies every root
+is an existing absolute directory, carries the canonical paths in the
+execution identity, and never creates or rewrites the project directory. Such
+a chat remains an ordinary conversation: it does not become the project
+Coordinator and does not inherit the Coordinator's dispatch scope. Worker,
+flow, plan, autopilot and other declared-owner conversations keep their
+dedicated admission.
+
 Ordinary text submissions accept `replyQuotes` as an array of strings.
 The submitted Turn keeps the message text and quoted excerpts separately.
 The resident worker renders the excerpts as quote blocks in the model prompt,

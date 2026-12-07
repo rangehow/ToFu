@@ -86,7 +86,9 @@ impl PublicPage {
 
     /// An origin-form HTTP target on this page's exact origin.
     pub fn on_same_origin(&self, path: &str) -> Option<Self> {
-        if !path.starts_with('/') || path.starts_with("//") || !path.is_ascii()
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || !path.is_ascii()
             || path.bytes().any(|byte| byte.is_ascii_whitespace())
         {
             return None;
@@ -137,7 +139,11 @@ impl PublicWebScope {
 }
 
 pub(crate) fn page_from_site_service_scope(delegated: bool) -> &'static str {
-    if delegated { DELEGATED_PAGE_FROM_SITE } else { PAGE_FROM_SITE }
+    if delegated {
+        DELEGATED_PAGE_FROM_SITE
+    } else {
+        PAGE_FROM_SITE
+    }
 }
 
 /// The declared target is also the observation key. A site probes its root
@@ -200,12 +206,16 @@ impl PublicWebShare {
 
     pub fn delegates_export(&self, export: &NetworkServiceExport) -> bool {
         export.service_scope == self.scope.delegated_service_scope()
-            || (self.scope == PublicWebScope::Page && export.service_scope == DELEGATED_PAGE_FROM_SITE)
+            || (self.scope == PublicWebScope::Page
+                && export.service_scope == DELEGATED_PAGE_FROM_SITE)
     }
 
     pub(crate) fn uses_site_provider(&self, export: &NetworkServiceExport) -> bool {
         self.scope == PublicWebScope::Page
-            && matches!(export.service_scope.as_str(), PAGE_FROM_SITE | DELEGATED_PAGE_FROM_SITE)
+            && matches!(
+                export.service_scope.as_str(),
+                PAGE_FROM_SITE | DELEGATED_PAGE_FROM_SITE
+            )
     }
 
     pub fn is_declared_by(&self, manifest: &NodeManifest, now: f64) -> bool {
@@ -294,8 +304,12 @@ pub fn place_public_page_for(
     shared_export: bool,
     now: f64,
 ) -> Result<(NetworkPlacementDecision, PublicWebScope, bool)> {
-    PublicWebPlacement::new(inventory, now)?
-        .place_for(consumer, page, provider_supports_scope, shared_export)
+    PublicWebPlacement::new(inventory, now)?.place_for(
+        consumer,
+        page,
+        provider_supports_scope,
+        shared_export,
+    )
 }
 
 /// An observed provider view shared by the public pages in one admission.
@@ -355,15 +369,25 @@ impl<'a> PublicWebPlacement<'a> {
             excluded_provider_nodes,
         };
         let shares: Vec<_> = public_web_shares(page).collect();
-        let site = shares.iter().find(|share| share.scope() == PublicWebScope::Site);
+        let site = shares
+            .iter()
+            .find(|share| share.scope() == PublicWebScope::Site);
         let provider_share = |export: &NetworkServiceExport| {
             let share = shares.iter().find(|share| share.matches_export(export))?;
-            let provider = if share.uses_site_provider(export) { site? } else { share };
+            let provider = if share.uses_site_provider(export) {
+                site?
+            } else {
+                share
+            };
             Some((provider, share.delegates_export(export)))
         };
         let scoped_exports = || {
             shares.iter().flat_map(|share| {
-                self.exports_by_target.get(share.target()).into_iter().flatten().copied()
+                self.exports_by_target
+                    .get(share.target())
+                    .into_iter()
+                    .flatten()
+                    .copied()
             })
         };
         let eligible_exports = scoped_exports().filter(|export| {
@@ -371,7 +395,8 @@ impl<'a> PublicWebPlacement<'a> {
                 && provider_share(export).is_some_and(|(share, delegated)| {
                     provider_supports_scope(&export.provider_node_id, share.scope(), delegated)
                         && (delegated
-                            || inventory.manifest(&export.provider_node_id)
+                            || inventory
+                                .manifest(&export.provider_node_id)
                                 .is_some_and(|manifest| share.is_declared_by(manifest, now)))
                 })
         });
@@ -382,7 +407,9 @@ impl<'a> PublicWebPlacement<'a> {
             now,
             paths,
             |export| provider_share(export).is_some_and(|(_, delegated)| delegated),
-            |export| provider_share(export).map_or(export.target.as_str(), |(share, _)| share.target()),
+            |export| {
+                provider_share(export).map_or(export.target.as_str(), |(share, _)| share.target())
+            },
             eligible_exports,
         )?;
         let (scope, delegated) = scoped_exports()
@@ -451,12 +478,21 @@ pub fn copy_page_body(
     output: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     use std::io;
-    let received = io::copy(body, output)
-        .map_err(|error| io::Error::new(error.kind(), format!("The webpage stream did not finish: {error}")))?;
+    let received = io::copy(body, output).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("The webpage stream did not finish: {error}"),
+        )
+    })?;
     if !matches!(head.status, 204 | 304)
-        && head.content_length.is_some_and(|expected| expected != received)
+        && head
+            .content_length
+            .is_some_and(|expected| expected != received)
     {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "The webpage stream ended before confirming the complete body."));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The webpage stream ended before confirming the complete body.",
+        ));
     }
     Ok(())
 }
@@ -495,7 +531,9 @@ impl<T, R> PublicWebRead<T, R> {
     pub fn map_review<U>(self, map: impl FnOnce(R) -> U) -> PublicWebRead<T, U> {
         match self {
             Self::Response(response) => PublicWebRead::Response(response),
-            Self::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review: map(review) },
+            Self::ApprovalRequired { review } => PublicWebRead::ApprovalRequired {
+                review: map(review),
+            },
             Self::Unavailable => PublicWebRead::Unavailable,
         }
     }

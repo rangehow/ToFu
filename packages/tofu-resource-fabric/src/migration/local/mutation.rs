@@ -1,9 +1,8 @@
 //! Confined atomic writes on a registered POSIX filesystem.
 
 use super::{
-    open_regular_file,
-    invalid, open_relative_directory, permissions, reject_special_modes, FileAccess,
-    ScopedFilesystem,
+    invalid, open_regular_file, open_relative_directory, permissions, reject_special_modes,
+    FileAccess, ScopedFilesystem,
 };
 use crate::{
     path::normalize_relative,
@@ -91,11 +90,16 @@ fn stage_file<'a>(
     requested: Option<&str>,
 ) -> io::Result<(File, StagedFile<'a>)> {
     loop {
-        let name = requested.map_or_else(|| format!(
-            ".tofu-workspace-file.{}.{}",
-            std::process::id(),
-            TEMP_NONCE.fetch_add(1, Ordering::Relaxed),
-        ), str::to_owned);
+        let name = requested.map_or_else(
+            || {
+                format!(
+                    ".tofu-workspace-file.{}.{}",
+                    std::process::id(),
+                    TEMP_NONCE.fetch_add(1, Ordering::Relaxed),
+                )
+            },
+            str::to_owned,
+        );
         if name == filename {
             if requested.is_some() {
                 return Err(invalid("The file name is reserved for its write stage"));
@@ -203,7 +207,10 @@ pub(super) fn replace_journaled_file(
 
 fn require_stage_name(stage: &str) -> io::Result<()> {
     if !stage.strip_prefix(".tofu_atomic_").is_some_and(|suffix| {
-        suffix.len() == 32 && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     }) {
         return Err(invalid("Invalid project write stage name"));
     }
@@ -242,9 +249,13 @@ pub(super) fn resume_journaled_file(
     }
     scope.require(FileAccess::Write(relative))?;
     scope.check_parent(relative, &directory)?;
-    if !same_entry(&before, &statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?)
-        || !same_entry(&staged_before, &statat(&directory, stage, AtFlags::SYMLINK_NOFOLLOW)?)
-    {
+    if !same_entry(
+        &before,
+        &statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?,
+    ) || !same_entry(
+        &staged_before,
+        &statat(&directory, stage, AtFlags::SYMLINK_NOFOLLOW)?,
+    ) {
         return Err(changed());
     }
     renameat(&directory, stage, &directory, name)?;
@@ -263,7 +274,9 @@ fn matches_image(file: &File, expected: &[u8]) -> io::Result<bool> {
 enum FileSource<'a> {
     Mutation(FileMutation),
     Upload(FileUpload, &'a mut dyn Read),
-    ScopedCreate { content: &'a [u8] },
+    ScopedCreate {
+        content: &'a [u8],
+    },
     ScopedEdit {
         previous: &'a [u8],
         content: &'a [u8],
@@ -323,7 +336,12 @@ fn publish_at(
         None
     };
 
-    let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref(), tracked_stage.as_ref().map(|stage| stage.0))?;
+    let (mut output, mut staged) = stage_file(
+        &directory,
+        filename,
+        entry.as_ref(),
+        tracked_stage.as_ref().map(|stage| stage.0),
+    )?;
     let receipt = match source {
         FileSource::Mutation(FileMutation::Write {
             content,
@@ -424,7 +442,8 @@ fn publish_at(
             &directory,
             filename,
             AtFlags::empty(),
-        ).map_err(|error| {
+        )
+        .map_err(|error| {
             if journaled_creation && error == Errno::EXIST {
                 io::Error::new(io::ErrorKind::AlreadyExists, FileCreationConflict)
             } else {

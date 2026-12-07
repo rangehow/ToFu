@@ -104,7 +104,9 @@ pub(super) fn place_network_with_exports(
         paths,
         may_attempt_without_evidence,
         |export| export.target.as_str(),
-        inventory.network_exports.iter()
+        inventory
+            .network_exports
+            .iter()
             .filter(|export| export.protocol == request.protocol && allow_export(export)),
     )
 }
@@ -258,7 +260,10 @@ pub(super) fn place_network_in_topology<'a>(
         }
         // Check provider node online and its reachability to target.
         let provider_state = topology.provider_state(
-            &export.provider_node_id, provider_target(export), &request.target, now,
+            &export.provider_node_id,
+            provider_target(export),
+            &request.target,
+            now,
         );
         if provider_state == ReachabilityState::PolicyDenied {
             policy_blocked = true;

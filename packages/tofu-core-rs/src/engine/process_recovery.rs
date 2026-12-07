@@ -217,6 +217,7 @@ struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    projection_initialized: bool,
 }
 
 impl LiveProjection {
@@ -228,6 +229,7 @@ impl LiveProjection {
                 content: initial_content,
                 thinking: String::new(),
                 tool_rounds: initial_tool_rounds,
+                projection_initialized: false,
             }),
         }
     }
@@ -249,7 +251,45 @@ impl StorageProjection for LiveProjection {
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match event.get("type").and_then(Value::as_str) {
+        let event_type_str = event.get("type").and_then(Value::as_str);
+        if terminal.is_none() && event_type_str == Some("delta") && guard.projection_initialized {
+            let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
+            let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
+            let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
+            if delta_bytes <= tofu_db::generated_tofudb_ir::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+                if !content_chunk.is_empty() {
+                    guard.content.push_str(content_chunk);
+                }
+                if !thinking_chunk.is_empty() {
+                    guard.thinking.push_str(thinking_chunk);
+                }
+                let mut ops = Vec::with_capacity(2);
+                if !content_chunk.is_empty() {
+                    ops.push(json!({"op": "append_text", "path": ["content"], "value": content_chunk}));
+                }
+                if !thinking_chunk.is_empty() {
+                    ops.push(json!({"op": "append_text", "path": ["thinking"], "value": thinking_chunk}));
+                }
+                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                return Ok(PreparedTurnEvent {
+                    projection: Map::new(),
+                    patch_operations: Some(ops),
+                    base_revision,
+                    status: "running".to_owned(),
+                    settlement: Map::new(),
+                    error: Value::Null,
+                    event_type: "projection_updated".to_owned(),
+                    event_payload: json!({"updateKind": event["type"]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    sequence: seq,
+                    now_ms: now_unix_ms(),
+                });
+            }
+        }
+        match event_type_str {
             Some("delta") => {
                 if let Some(chunk) = event.get("content").and_then(Value::as_str) {
                     guard.content.push_str(chunk);
@@ -310,8 +350,10 @@ impl StorageProjection for LiveProjection {
                 Map::new(),
             )
         };
+        guard.projection_initialized = true;
         Ok(PreparedTurnEvent {
             projection,
+            patch_operations: None,
             base_revision,
             status,
             settlement,

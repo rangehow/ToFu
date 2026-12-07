@@ -44,7 +44,8 @@ impl WorkspaceExecutionReview {
                 Some(filesystem) => filesystem == &movement.target.filesystem,
                 None => self.node_id.as_str() == "home",
             }
-            && self.preferred_address.as_deref() == Some(binding_uri(&movement.workspace, &movement.after).as_str())
+            && self.preferred_address.as_deref()
+                == Some(binding_uri(&movement.workspace, &movement.after).as_str())
     }
 
     pub fn apply(
@@ -61,7 +62,12 @@ impl WorkspaceExecutionReview {
     }
 
     pub fn apply_to(&self, config: &mut Map<String, Value>, now: f64) -> Result<(), String> {
-        enable_workspace_execution_in(config, self.node_id.as_str(), self.resource_id.as_str(), Some(now))
+        enable_workspace_execution_in(
+            config,
+            self.node_id.as_str(),
+            self.resource_id.as_str(),
+            Some(now),
+        )
     }
 
     pub(super) fn view(&self, preview: &mut Value) -> Result<Value, String> {

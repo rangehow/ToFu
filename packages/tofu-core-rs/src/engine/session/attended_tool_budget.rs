@@ -1,7 +1,7 @@
 //! Gate a bounded batch before any effect entry, using the shared limit rule.
 use crate::engine::types::ToolCall;
 use serde_json::{json, Value};
-use tofu_agent_core::limits::evaluate_local_limit_reason;
+use crate::engine::limits::evaluate_local_limit_reason;
 use tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX;
 
 pub(in crate::engine) const EXHAUSTED: &str = "execution_tool_budget_exhausted";

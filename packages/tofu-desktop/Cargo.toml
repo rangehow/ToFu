@@ -11,9 +11,6 @@ publish = false
 name = "tofu_desktop"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-desktop-cli"
-path = "src/bin/tofu_desktop_cli.rs"
 
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

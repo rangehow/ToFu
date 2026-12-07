@@ -11,9 +11,6 @@ publish = false
 name = "tofu_core_utils"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-core-utils-cli"
-path = "src/bin/tofu_core_utils_cli.rs"
 
 [dependencies]
 base64 = "0.22"

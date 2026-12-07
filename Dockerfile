@@ -19,11 +19,7 @@ WORKDIR /build
 COPY package.json package-lock.json .npmrc ./
 RUN npm ci
 COPY . .
-COPY --from=rust-builder \
-    /build/target/release/tofu-tasks-runtime-cli \
-    /usr/local/bin/tofu-tasks-runtime-cli
 RUN TOFU_CHROMIUM=/usr/bin/chromium \
-    TOFU_TASKS_RUNTIME_CLI=/usr/local/bin/tofu-tasks-runtime-cli \
     npm run build:frontend
 
 FROM debian:bookworm-slim AS runtime-base

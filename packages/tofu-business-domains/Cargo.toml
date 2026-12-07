@@ -11,9 +11,6 @@ publish = false
 name = "tofu_business_domains"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-business-domains-cli"
-path = "src/bin/tofu_business_domains_cli.rs"
 
 [dependencies]
 base64 = "0.22"

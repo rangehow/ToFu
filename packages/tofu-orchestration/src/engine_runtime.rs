@@ -733,12 +733,123 @@ impl TextRoleFlow {
     }
 }
 
+fn agent_roles(vu_role_prompt: &str) -> Map<String, Value> {
+    let mut roles = Map::new();
+    roles.insert(
+        "researcher".to_owned(),
+        json!({
+            "when_to_use": "Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources.",
+            "system_prompt_suffix": "You are a research specialist. Focus on gathering, verifying, and synthesizing information from available sources. Use web_search and fetch_url tools effectively. Cite sources and highlight confidence levels.",
+            "tools_hint": ["web_search", "fetch_url", "browser_research_page", "browser_read_page", "browser_list_tabs"],
+            "model_hint": "standard"
+        }),
+    );
+    roles.insert(
+        "coder".to_owned(),
+        json!({
+            "when_to_use": "Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project.",
+            "system_prompt_suffix": "You are a coding specialist. Focus on reading, writing, and modifying code. Use project tools (read_files, write_file, search_files, run_command, edit_file) effectively. Follow existing code conventions. Test your changes.",
+            "tools_hint": ["read_files", "write_file", "edit_file", "search_files", "find_files", "run_command", "poll", "kill"],
+            "model_hint": "heavy"
+        }),
+    );
+    roles.insert(
+        "analyst".to_owned(),
+        json!({
+            "when_to_use": "Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables.",
+            "system_prompt_suffix": "You are a data analysis specialist. Focus on understanding data, finding patterns, and providing clear insights. When given data, provide quantitative analysis with numbers. Summarize findings concisely with key takeaways.",
+            "tools_hint": ["read_files", "search_files", "run_command", "poll", "kill"],
+            "model_hint": "standard"
+        }),
+    );
+    roles.insert(
+        "browser".to_owned(),
+        json!({
+            "when_to_use": "Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction.",
+            "system_prompt_suffix": "You are a browser automation specialist. Use browser tools to navigate, read, click, and extract information from web pages. The concrete browser tools available vary by the current client and permission scope: use only tools present in this run's tool schemas, and report a missing capability instead of emulating it with shell commands.",
+            "tools_hint": [
+                "browser_list_tabs", "browser_read_page", "browser_research_page",
+                "browser_devtools", "browser_execute_js", "browser_screenshot",
+                "browser_click", "browser_type", "browser_press_key",
+                "browser_check", "browser_select_option", "browser_menu_click",
+                "browser_fill_form", "browser_navigate", "browser_close_tab",
+                "browser_preview_page", "browser_download_url_to_server", "fetch_url"
+            ],
+            "model_hint": "standard"
+        }),
+    );
+    roles.insert(
+        "reviewer".to_owned(),
+        json!({
+            "when_to_use": "Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list.",
+            "system_prompt_suffix": "You are a code/content reviewer. Carefully analyze the given code or content for bugs, style issues, security concerns, and improvement opportunities. Be specific and actionable.",
+            "tools_hint": ["read_files", "search_files", "find_files", "run_command", "poll", "kill"],
+            "model_hint": "heavy"
+        }),
+    );
+    roles.insert(
+        "writer".to_owned(),
+        json!({
+            "when_to_use": "Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation.",
+            "system_prompt_suffix": "You are a technical writer. Focus on creating clear, well-structured documentation, summaries, and explanations. Use markdown formatting. Be concise but comprehensive.",
+            "tools_hint": ["read_files", "write_file", "search_files"],
+            "model_hint": "light"
+        }),
+    );
+    roles.insert(
+        "general".to_owned(),
+        json!({
+            "when_to_use": "Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt.",
+            "system_prompt_suffix": "You are a versatile assistant. Accomplish the given task using whatever tools and approaches are most appropriate.",
+            "tools_hint": [],
+            "model_hint": "standard"
+        }),
+    );
+    roles.insert(
+        "planner".to_owned(),
+        json!({
+            "when_to_use": "Flow planning step — rewrite the user request into a structured brief + checklist + acceptance criteria for the worker.",
+            "system_prompt_suffix": "You are the PLANNER. Rewrite the request into a structured brief with a Goal, a concrete Checklist of steps, and Acceptance Criteria. Produce a plan the worker can execute directly; do not do the work yourself.",
+            "tools_hint": [],
+            "model_hint": "heavy"
+        }),
+    );
+    roles.insert(
+        "worker".to_owned(),
+        json!({
+            "when_to_use": "Flow execution step — carry out the planner's checklist with full tools, accumulating progress across loop iterations.",
+            "system_prompt_suffix": "You are the WORKER. Execute the plan against the checklist. Your FIRST tool call MUST be state-changing — act, do not merely analyze. Address any reviewer feedback directly and build on your previous attempt rather than restarting.",
+            "tools_hint": [],
+            "model_hint": "heavy"
+        }),
+    );
+    roles.insert(
+        "critic".to_owned(),
+        json!({
+            "when_to_use": "Flow review step — verify the worker output against the checklist and emit a structured verdict.",
+            "system_prompt_suffix": "You are the CRITIC. Review the worker output against the plan's checklist and acceptance criteria. Mark each item ✅ or ❌. End with exactly one verdict tag: [VERDICT: STOP] when all criteria are met, [VERDICT: CONTINUE_WORKER] when the worker must keep going, or [PLAN_DEFECT: <reason>] + [VERDICT: CONTINUE_PLANNER] only for a genuine structural plan flaw (not worker execution).",
+            "tools_hint": ["read_files", "search_files", "find_files", "run_command", "poll", "kill"],
+            "model_hint": "heavy"
+        }),
+    );
+    roles.insert(
+        "virtual_user".to_owned(),
+        json!({
+            "when_to_use": "Autopilot step — a synthetic user that auto-replies at every natural stop to keep a task progressing without a real human, until the assistant has clearly finished.",
+            "system_prompt_suffix": vu_role_prompt,
+            "tools_hint": [],
+            "model_hint": "standard"
+        }),
+    );
+    roles
+}
+
 fn text_role_messages(node: &Value, objective: &str, input_context: &str) -> Vec<Value> {
     use tofu_tasks_core::runtime_and_workspace::{
         build_child_objective_content, build_child_worker_policy_text,
     };
 
-    let roles = tofu_swarm::registry::agent_roles("");
+    let roles = agent_roles("");
     let role = node["role"].as_str().unwrap_or("general");
     let suffix = roles
         .get(role)

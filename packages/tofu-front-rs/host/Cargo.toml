@@ -21,9 +21,7 @@ tofu-contracts = { path = "../../tofu-contracts" }
 tofu-business-domains = { path = "../../tofu-business-domains" }
 tofu-conversation-sync = { path = "../../tofu-conversation-sync" }
 tofu-paper = { path = "../../tofu-paper" }
-tofu-lib-tail = { path = "../../tofu-lib-tail" }
 tofu-research = { path = "../../tofu-research" }
-tofu-server-platform = { path = "../../tofu-server-platform" }
 tofu-licensing = { path = "../../tofu-licensing" }
 tofu-orchestration = { path = "../../tofu-orchestration" }
 tofu-browser = { path = "../../tofu-browser" }
@@ -42,11 +40,9 @@ tofu-channels-router = { path = "../../tofu-channels-router" }
 # Domain owners for settings reads that used to fall through to the retired
 # Python service: model-routing read projection/reasoning controls and the
 # OAuth subscription directory/inventory projections.
-tofu-llm = { path = "../../tofu-llm" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-oauth = { path = "../../tofu-oauth" }
 tofu-agent-runtime = { path = "../../tofu-agent-runtime" }
-tofu-mcp-and-tooling = { path = "../../tofu-mcp-and-tooling" }
 tofu-core-lib = { path = "../../tofu-core-lib" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
@@ -67,6 +63,9 @@ url = "2"
 hmac = "0.12"
 ring = "0.17"
 sha2 = "0.10"
+sha1 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+regex = "1"
 hex = "0.4"
 fs2 = "0.4"
 

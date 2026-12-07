@@ -35,7 +35,6 @@ build-native: ## Build all production Rust binaries into unified target/release/
 		-p tofu-server --bin tofu-server \
 		-p tofu-mcp --bin tofu-mcp-host \
 		-p tofu-project --bin tofu-project-cli \
-		-p tofu-tasks-runtime --bin tofu-tasks-runtime-cli \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp
 	$(CARGO) build --locked --release -p tofu-db --features embedded-mimalloc
 
@@ -144,7 +143,7 @@ test-source-bound: ## Build and verify the native engine and SQL binaries from a
 	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- native-proof sql-wire
 
 build-frontend-tools:
-	$(CARGO) build --locked --offline -p tofu-tasks-runtime --bin tofu-tasks-runtime-cli
+	@true
 
 test-frontend: build-frontend-tools ## Build and test the browser against the Rust contracts
 	npm run check:frontend

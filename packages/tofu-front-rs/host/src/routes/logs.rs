@@ -20,6 +20,8 @@
 
 #[path = "client_log_relay.rs"]
 mod client_relay;
+#[path = "log_fingerprint.rs"]
+mod log_fingerprint;
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -30,12 +32,12 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
+use log_fingerprint::{fingerprint_text, incident_fingerprint, replay_log_lines_slice};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use tofu_server_platform::logging_pkg::{fingerprint_text, incident_fingerprint, replay_log_lines_slice};
 
 const VALID_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 const VALID_SORTS: [&str; 3] = ["count", "last_seen", "level"];

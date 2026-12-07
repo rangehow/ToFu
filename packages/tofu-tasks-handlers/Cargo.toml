@@ -11,9 +11,6 @@ publish = false
 name = "tofu_tasks_handlers"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-tasks-handlers-cli"
-path = "src/bin/tofu_tasks_handlers_cli.rs"
 
 [dependencies]
 base64 = "0.22"

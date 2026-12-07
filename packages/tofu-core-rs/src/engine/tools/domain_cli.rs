@@ -1,14 +1,15 @@
 //! Hybrid in-process and JSON-lines pool for pure-Rust domain engines.
 //!
 //! For every domain crate already linked into `tofu-core-rs` (`project`,
-//! `browser`, `channels-router`, `knowledge-studio`, `paper`, `research`,
-//! `orchestration`, `memory`, `scheduler`, `runtime-ops`, `compaction`,
-//! `oauth`, `tools`), [`DomainCliPool::call`] executes **directly in-process**
-//! against a per-domain Mutex-guarded RPC state — zero subprocess spawn, zero
-//! stdio pipe roundtrip, zero external binary installation required.
+//! `browser`, `channels-router`, `knowledge-studio`, `media-studio`, `paper`,
+//! `research`, `orchestration`, `memory`, `scheduler`, `runtime-ops`,
+//! `compaction`, `oauth`, `model-routing`, `tools`), [`DomainCliPool::call`]
+//! executes **directly in-process** against a per-domain Mutex-guarded RPC
+//! state — zero subprocess spawn, zero stdio pipe roundtrip, zero external
+//! binary installation required.
 //!
-//! Only external/unlinked domain binaries (`media-studio`, `swarm`, `node`,
-//! `mcp-and-tooling`, `model-routing`), or domains explicitly overridden via
+//! Only external/unlinked domain binaries (`swarm`, `node`,
+//! `mcp-and-tooling`), or domains explicitly overridden via
 //! `explicit_bins` (e.g., mock CLIs in tests), fall back to persistent
 //! `<bin> jsonl` stdio worker subprocesses.
 //!
@@ -125,6 +126,7 @@ impl DomainKind {
                 | Self::Browser
                 | Self::ChannelsRouter
                 | Self::KnowledgeStudio
+                | Self::MediaStudio
                 | Self::Paper
                 | Self::Research
                 | Self::Orchestration
@@ -133,6 +135,7 @@ impl DomainKind {
                 | Self::RuntimeOps
                 | Self::Compaction
                 | Self::OAuth
+                | Self::ModelRouting
                 | Self::Tools
         )
     }
@@ -292,6 +295,7 @@ enum InProcessEngine {
     Browser(tofu_browser::rpc::RpcState),
     ChannelsRouter(tofu_channels_router::RpcEngine),
     KnowledgeStudio(tofu_knowledge_studio::rpc::RpcState),
+    MediaStudio(tofu_media_studio::rpc::RpcState),
     Paper(tofu_paper::rpc::RpcState),
     Research(tofu_research::rpc::RpcState),
     Orchestration(tofu_orchestration::rpc::RpcEngine),
@@ -300,6 +304,7 @@ enum InProcessEngine {
     RuntimeOps(tofu_runtime_ops::rpc::RpcState),
     Compaction(tofu_compaction::rpc::RpcState),
     OAuth(tofu_oauth::rpc::RpcState),
+    ModelRouting(tofu_model_routing::rpc::RpcState),
     Tools(tofu_tools::rpc::RpcState),
 }
 
@@ -314,6 +319,9 @@ impl InProcessEngine {
             DomainKind::KnowledgeStudio => Some(Self::KnowledgeStudio(
                 tofu_knowledge_studio::rpc::RpcState::new(),
             )),
+            DomainKind::MediaStudio => {
+                Some(Self::MediaStudio(tofu_media_studio::rpc::RpcState::new()))
+            }
             DomainKind::Paper => Some(Self::Paper(tofu_paper::rpc::RpcState::new())),
             DomainKind::Research => Some(Self::Research(tofu_research::rpc::RpcState::new())),
             DomainKind::Orchestration => Some(Self::Orchestration(
@@ -326,12 +334,11 @@ impl InProcessEngine {
                 Some(Self::Compaction(tofu_compaction::rpc::RpcState::new()))
             }
             DomainKind::OAuth => Some(Self::OAuth(tofu_oauth::rpc::RpcState::new())),
+            DomainKind::ModelRouting => Some(Self::ModelRouting(
+                tofu_model_routing::rpc::RpcState::new(),
+            )),
             DomainKind::Tools => Some(Self::Tools(tofu_tools::rpc::RpcState::new())),
-            DomainKind::MediaStudio
-            | DomainKind::Swarm
-            | DomainKind::Node
-            | DomainKind::McpTooling
-            | DomainKind::ModelRouting => None,
+            DomainKind::Swarm | DomainKind::Node | DomainKind::McpTooling => None,
         }
     }
 
@@ -353,6 +360,8 @@ impl InProcessEngine {
                 tofu_knowledge_studio::rpc::dispatch_op(state, op, payload)
                     .map_err(|err| remote_error_from_map(err.to_response_map()))
             }
+            Self::MediaStudio(state) => tofu_media_studio::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
             Self::Paper(state) => tofu_paper::rpc::dispatch_op(state, op, payload)
                 .map_err(|err| remote_error_from_map(err.to_response_map())),
             Self::Research(state) => tofu_research::rpc::dispatch_op(state, op, payload)
@@ -389,6 +398,8 @@ impl InProcessEngine {
                     message: err.message,
                 }),
             Self::OAuth(state) => tofu_oauth::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::ModelRouting(state) => tofu_model_routing::rpc::dispatch_op(state, op, payload)
                 .map_err(|err| remote_error_from_map(err.to_response_map())),
             Self::Tools(state) => tofu_tools::rpc::dispatch_op(state, op, payload)
                 .map_err(|err| remote_error_from_map(err.to_response_map())),
@@ -726,6 +737,7 @@ done
             (DomainKind::Browser, "version"),
             (DomainKind::ChannelsRouter, "ping"),
             (DomainKind::KnowledgeStudio, "version"),
+            (DomainKind::MediaStudio, "version"),
             (DomainKind::Paper, "version"),
             (DomainKind::Research, "version"),
             (DomainKind::Orchestration, "ping"),
@@ -734,6 +746,7 @@ done
             (DomainKind::RuntimeOps, "version"),
             (DomainKind::Compaction, "version"),
             (DomainKind::OAuth, "version"),
+            (DomainKind::ModelRouting, "version"),
             (DomainKind::Tools, "version"),
         ];
 
@@ -816,13 +829,7 @@ done
     fn unlinked_domains_are_not_in_process_and_report_missing_binary() {
         let pool = DomainCliPool::new(HashMap::new(), Vec::new());
         let cancel = CancelToken::new();
-        for domain in [
-            DomainKind::MediaStudio,
-            DomainKind::Swarm,
-            DomainKind::Node,
-            DomainKind::McpTooling,
-            DomainKind::ModelRouting,
-        ] {
+        for domain in [DomainKind::Swarm, DomainKind::Node, DomainKind::McpTooling] {
             assert!(!domain.is_in_process(), "{domain:?} is not linked in-process");
             let err = pool
                 .call(domain, "version", &json!({}), &cancel)

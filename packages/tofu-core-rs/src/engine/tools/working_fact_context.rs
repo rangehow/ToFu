@@ -3,18 +3,18 @@ use super::{storage_tools::StorageToolContext, working_fact_files::TaskSources, 
 use crate::engine::{
     cancel::CancelToken,
     context::{estimate_message_tokens, estimate_text_tokens},
+    context_registry::{canonical_section, plan_working_facts_text, working_facts_max_tokens},
     ports::WorkingFactInput,
     types::{Message, Role},
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::{sync::OnceLock, time::Instant};
+use std::time::Instant;
 use tofu_contracts::working_facts_records::{ScopedRecord, WORKER_ADMISSION};
 use tofu_memory::working_facts::{
     confirm_consumer_state, max_facts, prepare_consumer_state, sources::acquisition_duration,
     validate_consumer_references,
 };
-use tofu_tasks_runtime::context_composer::{providers_assembly::plan_working_facts_text, registry};
 
 pub(super) fn select(
     ctx: &StorageToolContext<'_>,
@@ -73,15 +73,7 @@ pub(super) fn confirm(
 }
 
 fn max_context_tokens() -> u64 {
-    static TOKENS: OnceLock<u64> = OnceLock::new();
-    *TOKENS.get_or_init(|| {
-        registry::all_specs(None)
-            .into_iter()
-            .find(|spec| spec.id == "working_facts")
-            .and_then(|spec| spec.max_tokens)
-            .and_then(|tokens| u64::try_from(tokens).ok())
-            .expect("working facts input token budget")
-    })
+    working_facts_max_tokens()
 }
 
 fn fit(view: &Value, tokens_available: u64) -> Option<(Message, Map<String, Value>)> {
@@ -113,7 +105,7 @@ fn fit(view: &Value, tokens_available: u64) -> Option<(Message, Map<String, Valu
 }
 
 fn context_section(body: &str) -> String {
-    tofu_tasks_runtime::context_composer::sections::canonical_section("working_facts", body)
+    canonical_section("working_facts", body)
 }
 
 enum Stage {

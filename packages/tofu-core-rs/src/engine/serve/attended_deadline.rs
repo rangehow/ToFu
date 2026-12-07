@@ -3,7 +3,7 @@ use super::super::cancel::CancelToken;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tofu_agent_core::limits::evaluate_local_limit_reason;
+use crate::engine::limits::{evaluate_local_limit_reason, ExecutionLimits};
 
 pub(in crate::engine) const EXCEEDED: &str = "execution_deadline_exceeded";
 
@@ -12,7 +12,7 @@ pub(super) struct Deadline {
 }
 
 impl Deadline {
-    pub(super) fn from_limits(limits: &tofu_agent_core::limits::ExecutionLimits) -> Option<Self> {
+    pub(super) fn from_limits(limits: &ExecutionLimits) -> Option<Self> {
         Some(Self {
             timestamp: limits.deadline?,
         })

@@ -1,6 +1,6 @@
 //! Resolve an explicit saved limit under the attended Turn owner.
 use serde_json::Value;
-use tofu_agent_core::limits::{
+use crate::engine::limits::{
     evaluate_local_limit_reason, validate_execution_limits, ExecutionLimits,
 };
 

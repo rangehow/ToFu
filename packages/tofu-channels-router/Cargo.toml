@@ -11,9 +11,6 @@ publish = false
 name = "tofu_channels_router"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-channels-router-cli"
-path = "src/bin/tofu_channels_router_cli.rs"
 
 [features]
 native-outbox = ["dep:tofu-storage-client"]

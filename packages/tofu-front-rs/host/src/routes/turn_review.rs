@@ -440,6 +440,359 @@ fn review_source_contract() -> &'static Value {
     })
 }
 
+fn py_eq(left: &Value, right: &Value) -> bool {
+    fn numeric(value: &Value) -> Option<f64> {
+        match value {
+            Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+            Value::Number(number) => number.as_f64(),
+            _ => None,
+        }
+    }
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| py_eq(v, other)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| py_eq(x, y))
+        }
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Null, Value::Null) => true,
+        _ => match (numeric(left), numeric(right)) {
+            (Some(a), Some(b)) => match (left.as_i64(), right.as_i64()) {
+                (Some(x), Some(y)) => x == y,
+                _ => a == b,
+            },
+            _ => false,
+        },
+    }
+}
+
+fn py_float_repr(f: f64) -> String {
+    if !f.is_finite() {
+        return if f.is_nan() {
+            "nan".to_owned()
+        } else if f.is_sign_negative() {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_owned()
+        } else {
+            "0.0".to_owned()
+        };
+    }
+    let s = format!("{f}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{s}.0")
+    } else {
+        s
+    }
+}
+
+fn py_str_repr(s: &str) -> String {
+    let use_double = s.contains('\'') && !s.contains('"');
+    let quote = if use_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn py_str(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else {
+                py_float_repr(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => py_str_repr(s),
+                    _ => py_str(v),
+                })
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| {
+                    let vr = match v {
+                        Value::String(s) => py_str_repr(s),
+                        _ => py_str(v),
+                    };
+                    format!("{}: {vr}", py_str_repr(k))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn json_type_matches(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "integer" => {
+            if let Value::Number(n) = value {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            } else {
+                false
+            }
+        }
+        "number" => value.is_number(),
+        _ => true,
+    }
+}
+
+fn validate_review_source_schema(root: &Value, schema: &Value, value: &Value) -> bool {
+    let Some(sch) = schema.as_object() else {
+        return true;
+    };
+    if let Some(ref_str) = sch.get("$ref").and_then(Value::as_str) {
+        let Some(target) = ref_str
+            .strip_prefix("#/$defs/")
+            .and_then(|name| root.get("$defs")?.get(name))
+        else {
+            return false;
+        };
+        return validate_review_source_schema(root, target, value);
+    }
+    if let Some(any_of) = sch.get("anyOf").and_then(Value::as_array) {
+        if !any_of
+            .iter()
+            .any(|branch| validate_review_source_schema(root, branch, value))
+        {
+            return false;
+        }
+    }
+    if let Some(expected_type) = sch.get("type").and_then(Value::as_str) {
+        if !json_type_matches(value, expected_type) {
+            return false;
+        }
+    }
+    if let Some(expected_const) = sch.get("const") {
+        let eq = match (value, expected_const) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
+            _ => py_eq(value, expected_const),
+        };
+        if !eq {
+            return false;
+        }
+    }
+    if let Some(enum_vals) = sch.get("enum").and_then(Value::as_array) {
+        let matched = enum_vals.iter().any(|cand| match (value, cand) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Bool(_), _) | (_, Value::Bool(_)) => false,
+            _ => py_eq(value, cand),
+        });
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(s) = value.as_str() {
+        let char_len = s.chars().count() as u64;
+        if sch
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|min_len| char_len < min_len)
+        {
+            return false;
+        }
+        if sch
+            .get("maxLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|max_len| char_len > max_len)
+        {
+            return false;
+        }
+    }
+    if let Some(n) = value.as_number() {
+        if sch
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|min_v| n.as_f64().is_some_and(|v| v < min_v))
+        {
+            return false;
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        if sch
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|min_items| (arr.len() as u64) < min_items)
+        {
+            return false;
+        }
+        if sch
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|max_items| (arr.len() as u64) > max_items)
+        {
+            return false;
+        }
+        if let Some(item_schema) = sch.get("items") {
+            if !arr
+                .iter()
+                .all(|item| validate_review_source_schema(root, item_schema, item))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(required) = sch.get("required").and_then(Value::as_array) {
+            for req in required {
+                if let Some(key) = req.as_str() {
+                    if !obj.contains_key(key) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let props = sch.get("properties").and_then(Value::as_object);
+        let allow_extra = sch
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        for (k, v) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                if !validate_review_source_schema(root, prop_schema, v) {
+                    return false;
+                }
+            } else if !allow_extra {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate_review_source_step1<'a>(
+    turn_id: &str,
+    conversation: &str,
+    attempt_id: &str,
+    attempt: &'a Value,
+    owner: i64,
+    tenant: &str,
+    config_key: &str,
+    schema: &Value,
+) -> Result<&'a Map<String, Value>, ReviewError> {
+    let config = attempt.get("config").and_then(Value::as_object);
+    let source = config.and_then(|c| c.get(config_key));
+    let Some(source) = source else {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    };
+    let cfg_tenant = config
+        .and_then(|c| c.get("_turnPrincipalTenantId"))
+        .map(py_str)
+        .unwrap_or_default();
+    let owner_val = Value::from(owner);
+    let schema_ok = validate_review_source_schema(schema, schema, source);
+    let src_obj = source.as_object();
+    let valid = attempt.get("attemptId").and_then(Value::as_str) == Some(attempt_id)
+        && attempt.get("turnId").and_then(Value::as_str) == Some(turn_id)
+        && attempt.get("conversationId").and_then(Value::as_str) == Some(conversation)
+        && cfg_tenant == tenant
+        && schema_ok
+        && src_obj.is_some_and(|s| {
+            s.get("owner")
+                .is_some_and(|o| !o.is_boolean() && py_eq(o, &owner_val))
+                && s.get("tenant").and_then(Value::as_str) == Some(tenant)
+                && s.get("conversation").and_then(Value::as_str) == Some(conversation)
+                && s.get("turn").and_then(Value::as_str) != Some(turn_id)
+        });
+    if !valid {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(src_obj.expect("validated review source object"))
+}
+
+fn validate_review_source_step2(
+    source: &Map<String, Value>,
+    original: &Map<String, Value>,
+) -> Result<(), ReviewError> {
+    if original.get("actor").and_then(Value::as_str) != Some("assistant")
+        || original.get("laneId").and_then(Value::as_str) != Some("main")
+        || original.get("currentAttemptId") != source.get("attempt")
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_owned_attempt(
+    attempt: &Value,
+    turn: &Map<String, Value>,
+    tenant: &str,
+) -> Result<(), ReviewError> {
+    let cfg_tenant = attempt
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("_turnPrincipalTenantId"))
+        .map(py_str)
+        .unwrap_or_default();
+    if attempt.get("turnId") != turn.get("turnId")
+        || attempt.get("conversationId") != turn.get("conversationId")
+        || cfg_tenant != tenant
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_review_source_step3(
+    source: &Map<String, Value>,
+    origin_attempt: &Value,
+    config_key: &str,
+) -> Result<(), ReviewError> {
+    let origin_cfg = origin_attempt.get("config").and_then(Value::as_object);
+    if origin_attempt.get("taskId") != source.get("task")
+        || origin_cfg.is_some_and(|c| c.contains_key(config_key))
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    Ok(())
+}
+
 async fn resolve_record_turn_id(
     routes: &NativeRoutes,
     turn: &Map<String, Value>,
@@ -464,23 +817,16 @@ async fn resolve_record_turn_id(
         return Ok(turn_id.to_owned());
     }
     let tenant = tenant.unwrap_or_default();
-    let mut state = tofu_lib_tail::agent_exec::State::default();
-    let mut check = |payload: Value| {
-        tofu_lib_tail::agent_exec::dispatch(&mut state, "acceptance.validate_review_source", &payload)
-            .expect("registered review source validator")
-            .map_err(|error| {
-                if error.error_type == "LifecycleNotFound" {
-                    ReviewError::NotFound("not_found".to_owned())
-                } else {
-                    ReviewError::Internal("Turn review source validation failed".to_owned())
-                }
-            })
-    };
-    let source = check(json!({
-        "step":"source_step1",
-        "turn":{"turnId":turn_id,"conversationId":conversation,"currentAttemptId":attempt_id},
-        "attempt":attempt,"owner":owner,"tenant":tenant,"config_key":key,"schema":contract["schema"],
-    }))?;
+    let source = validate_review_source_step1(
+        turn_id,
+        conversation,
+        attempt_id,
+        &attempt,
+        owner,
+        tenant,
+        key,
+        &contract["schema"],
+    )?;
     let origin_id = source["turn"].as_str().expect("validated review source Turn");
     let original = load_owned_ordinary_turn(routes, conversation, origin_id, owner).await?;
     if original.get("turnId").and_then(Value::as_str) != Some(origin_id)
@@ -488,16 +834,11 @@ async fn resolve_record_turn_id(
     {
         return Err(ReviewError::NotFound("not_found".to_owned()));
     }
-    check(json!({"step":"source_step2","source":source,"original_turn":original}))?;
+    validate_review_source_step2(source, &original)?;
     let origin_attempt_id = source["attempt"].as_str().expect("validated review source Attempt");
     let origin_attempt = load_review_attempt(routes, owner, origin_attempt_id).await?;
-    check(json!({
-        "step":"owned_attempt","attempt":origin_attempt,"turn":original,
-        "tenant":tenant,"require_tenant":true,
-    }))?;
-    check(json!({
-        "step":"source_step3","source":source,"origin_attempt":origin_attempt,"config_key":key,
-    }))?;
+    validate_owned_attempt(&origin_attempt, &original, tenant)?;
+    validate_review_source_step3(source, &origin_attempt, key)?;
     Ok(origin_id.to_owned())
 }
 

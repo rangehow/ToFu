@@ -603,10 +603,10 @@ pub(super) async fn auxiliary_chat_text(
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
         ]);
-        let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
+        let input = crate::llm_wire::responses_outbound::responses_out_messages_to_input(
             messages, &mut Map::new(), &Map::new(), false, false, &Default::default(), false, "auto",
         ).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let mut envelope = tofu_llm::responses_outbound::build_responses_envelope(&json!({
+        let mut envelope = crate::llm_wire::responses_outbound::build_responses_envelope(&json!({
             "body": {"model":target.wire_model,"max_tokens":max_tokens},
             "prof": {},
             "stream": false,
@@ -635,7 +635,7 @@ pub(super) async fn auxiliary_chat_text(
         if body["status"] != "completed" {
             return Err(StatusCode::BAD_GATEWAY);
         }
-        let converted = tofu_llm::responses_inbound::responses_response_to_openai(
+        let converted = crate::llm_wire::responses_inbound::responses_response_to_openai(
             &body, &Default::default(), false, &Default::default(),
         );
         return converted["choices"][0]["message"]["content"]

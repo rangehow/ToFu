@@ -150,11 +150,10 @@
   height: 20px;
   border-radius: 6px;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
   font-size: 10px;
   font-weight: 700;
   flex-shrink: 0;
-  box-shadow: 0 1px 4px rgba(99,102,241,0.3);
 }
 /* Text preview */
 .pending-queue-item .queue-item-text {
@@ -330,14 +329,14 @@
   height: 18px;
   border-radius: 9px;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
   font-size: 10px;
   font-weight: 700;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0 var(--space-1);
-  box-shadow: 0 2px 8px rgba(99,102,241,0.45);
+  box-shadow: var(--shadow-card);
   animation: queueBadgePop 0.3s cubic-bezier(0.22,1,0.36,1);
   pointer-events: none;
 }
@@ -1032,47 +1031,29 @@
    Hard shadows · Thick borders · Physical press-down · Kintsugi gold
    ═══════════════════════════════════════════════════════════ */
 
-/* ── Palette ── */
+/* ── Palette — unified theme-aware editorial tokens across Tofu / Dark / Light ── */
 .myday-modal {
-  /* The tofu itself */
-  --tf-white:     #faf7f2;
-  --tf-cream:     #f0ead6;
-  --tf-skin:      #e8dcc8;
-  /* The cutting board (sidebar) */
-  --tf-board:     #3a322a;
-  --tf-board-lit: #4a4238;
-  /* Kintsugi gold */
-  --tf-gold:      #d4a850;
-  --tf-gold-dim:  #b8923a;
-  /* Ink (borders, text) */
-  --tf-ink:       #1a1814;
-  --tf-ink-soft:  #3a342a;
-  /* Status */
-  --tf-done:      #4ade80;
-  --tf-progress:  #fbbf24;
-  --tf-blocked:   #f87171;
-  /* Brutalist shadow offset */
-  --tf-shadow:    6px 6px 0 var(--tf-ink);
-  --tf-shadow-sm: 4px 4px 0 var(--tf-ink);
-  --tf-shadow-xs: 3px 3px 0 var(--tf-ink);
-  /* Border */
-  --tf-border:    3px solid var(--tf-ink);
-  --tf-border-sm: 2px solid var(--tf-ink);
-}
-
-/* ── Light theme adjustments ── */
-[data-theme="light"] .myday-modal {
-  --tf-white:     #fefcf8;
-  --tf-cream:     #f5f0e0;
-  --tf-skin:      #ede4d2;
-  --tf-board:     #2e2820;
-  --tf-board-lit: #3e3830;
-  --tf-ink:       #141210;
-  --tf-ink-soft:  #302a22;
+  --tf-white:     var(--surface-elevated);
+  --tf-cream:     var(--surface-panel);
+  --tf-skin:      var(--surface-sunken);
+  --tf-board:     var(--s-board);
+  --tf-board-lit: var(--s-board-lit);
+  --tf-gold:      var(--accent);
+  --tf-gold-dim:  var(--accent-hover);
+  --tf-ink:       var(--text-primary);
+  --tf-ink-soft:  var(--text-secondary);
+  --tf-done:      var(--success-text);
+  --tf-progress:  var(--warning-text);
+  --tf-blocked:   var(--error-text);
+  --tf-shadow:    var(--shadow-modal);
+  --tf-shadow-sm: var(--shadow-card);
+  --tf-shadow-xs: none;
+  --tf-border:    1px solid var(--border);
+  --tf-border-sm: 1px solid var(--border);
 }
 
 /* ══════════════════════════════════════
-   MODAL — the tofu block itself
+   MODAL — unified calm editorial dialog
    ══════════════════════════════════════ */
 .myday-modal {
   display: flex;
@@ -1082,38 +1063,24 @@
   max-height: calc(var(--vh100,100vh)*0.88);
   background: var(--tf-white);
   border: var(--tf-border);
-  border-width: 4px;
-  box-shadow: 10px 10px 0 var(--tf-ink);
-  border-radius: 0;
+  box-shadow: var(--tf-shadow);
+  border-radius: var(--s-radius-lg);
   overflow: hidden;
-  font-family: 'Inter', 'SF Pro', -apple-system, system-ui, sans-serif;
+  font-family: var(--font-ui);
   color: var(--tf-ink);
-  animation: tofuSlam 0.25s cubic-bezier(0.2, 1.2, 0.4, 1) both;
+  animation: fadeIn var(--motion-fast) var(--ease-standard) both;
   position: relative;
 }
 .myday-modal * { box-sizing: border-box; }
 
-/* Slam-in: the tofu block drops onto the cutting board */
 @keyframes tofuSlam {
-  0%   { transform: translateY(-40px) scale(0.96); opacity: 0; }
-  60%  { transform: translateY(4px) scale(1.01); opacity: 1; }
-  100% { transform: translateY(0) scale(1); opacity: 1; }
+  from { transform: translateY(6px) scale(0.99); opacity: 0; }
+  to   { transform: translateY(0) scale(1); opacity: 1; }
 }
 
-/* ═══ Kintsugi crack — diagonal gold hairline across the modal ═══ */
 .myday-modal::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
-  pointer-events: none;
-  z-index: 1;
-  background:
-    linear-gradient(135deg,
-      transparent 42%,
-      var(--tf-gold) 42.2%, var(--tf-gold) 42.5%,
-      transparent 42.7%
-    );
-  opacity: 0.12;
+  content: none;
+  display: none;
 }
 
 /* ══════════════════════════════════════
@@ -1128,23 +1095,16 @@
   z-index: 2;
 }
 
-/* ── Header — thick bottom border like a tofu slice line ── */
+/* ── Header — clean hairline editorial band ── */
 .myday-header {
-  padding: var(--space-5) var(--space-6) 14px;
+  padding: var(--space-5) var(--space-6) var(--space-4);
   border-bottom: var(--tf-border);
   background: var(--tf-cream);
   position: relative;
 }
-/* Gold kintsugi line under header */
 .myday-header::after {
-  content: '';
-  position: absolute;
-  bottom: -2px;
-  left: var(--space-5);
-  right: var(--space-5);
-  height: 2px;
-  background: var(--tf-gold);
-  opacity: 0.5;
+  content: none;
+  display: none;
 }
 
 .myday-header-top {
@@ -1160,40 +1120,31 @@
   min-width: 0;
 }
 
-/* ── Tofu face mascot — a little tofu block with a face ── */
 .myday-tofu-face {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--tf-white);
   border: var(--tf-border-sm);
-  box-shadow: var(--tf-shadow-xs);
+  border-radius: var(--radius-sm);
   flex-shrink: 0;
-  transition: transform 0.15s, box-shadow 0.15s;
   color: var(--tf-ink);
-}
-.myday-tofu-face:hover {
-  transform: translate(2px, 2px);
-  box-shadow: 1px 1px 0 var(--tf-ink);
 }
 
 .myday-title {
-  font-size: var(--font-size-3xl);
-  font-weight: 900;
-  letter-spacing: -0.04em;
+  font-size: var(--font-size-2xl);
+  font-weight: var(--weight-bold);
+  letter-spacing: -0.02em;
   color: var(--tf-ink);
-  text-transform: uppercase;
-  line-height: 1.1;
+  line-height: 1.2;
 }
 .myday-subtitle {
   font-size: var(--font-size-sm);
   color: var(--tf-ink-soft);
   margin: 2px 0 0;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
+  font-weight: var(--weight-medium);
 }
 
 /* ── Header action buttons — tofu blocks ── */

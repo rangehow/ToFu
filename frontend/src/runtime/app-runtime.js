@@ -3971,15 +3971,17 @@ const _push = (() => {
       // burn CPU reconnecting in a tight loop — onopen alone is not a
       // sufficient signal that the server is healthy.
       if (!_retireSocket(socket)) return;
-      if (e.code === 1000) return;                  // normal close
       // Policy refusal is terminal. RFC 6455's 1011 is an unexpected server
       // condition, not an authorization denial; it must recover like 1006.
       if (e.code === 1008) {
         console.warn(`[Push] Server closed with permanent code ${e.code} — not reconnecting`);
+        try {
+          window.dispatchEvent(new CustomEvent('tofu:push-policy-refused', { detail: { code: e.code } }));
+        } catch (_e) { /* ignore */ }
         return;
       }
-      // A latency observer may already own a replacement. The retired
-      // lifetime cannot schedule a retry behind that connection's verdict.
+      // Proxy idle timeouts and graceful server restarts send code 1000 on live
+      // tabs; reconnect cleanly instead of leaving push silently dead.
       if (!_ws) _scheduleReconnect();
     };
   }
@@ -16554,10 +16556,21 @@ function _applyModelUI(modelId) {
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (!modelBadge) return;
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else modelBadge.textContent = shortName;
+    if (modelBadge) {
+      if (isThinking && depth !== 'off') {
+        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+      } else modelBadge.textContent = shortName;
+    }
+    const effortBadge = document.getElementById("presetEffortBadge");
+    if (effortBadge) {
+      if (isThinking && depth && depth !== 'off') {
+        effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+        effortBadge.hidden = false;
+      } else {
+        effortBadge.textContent = '';
+        effortBadge.hidden = true;
+      }
+    }
   };
   if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
     _updateDepthButtons(depth);
@@ -17489,7 +17502,14 @@ function _startBuildWatch() {
       reportFailure: error => console.warn('[InputAreaGeometry]', error) },
     shortcuts: {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
+      openCommandPalette: () => runtimeScope.openCommandPalette?.(),
+      openSettings: () => runtimeScope.openSettings?.(),
+      toggleSidebar: () => toggleSidebar(),
       closeApply: closeApplyModal, closePreview,
+      closeMemory: () => runtimeScope.closeMemoryModal?.(),
+      closeUpdate: () => runtimeScope.closeUpdateDialog?.(),
+      closeSysPrompt: () => runtimeScope.closeSysPromptModal?.(),
+      closeProjectBrain: () => runtimeScope.closeProjectBrain?.(),
       closeSettings: () => runtimeScope.closeSettings(), closeProject: () => runtimeScope.closeProjectModal(),
       closeBrowserExtension: () => runtimeScope.closeBrowserExtensionModal(), closeDailyReport: () => runtimeScope.closeDailyReport(),
     },

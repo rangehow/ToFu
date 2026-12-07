@@ -426,6 +426,22 @@ export function createBootSplashController(
     }
   };
 
+  let unavailableStreak = 0;
+
+  const nextPollDelayMs = (kind: BootVerdict['kind']): number => {
+    if (kind !== 'unavailable') {
+      unavailableStreak = 0;
+      return BOOT_SPLASH_POLICY.pollMs;
+    }
+    unavailableStreak += 1;
+    // Preserve fast initial retries (first 3 unavailable probes keep pollMs)
+    // and back off cleanly up to 15s when unreachable or hidden so a dead tab
+    // does not spin /api/v4/boot every 800ms indefinitely.
+    if (unavailableStreak <= 3) return BOOT_SPLASH_POLICY.pollMs;
+    const step = Math.min(unavailableStreak - 3, 5);
+    return Math.min(BOOT_SPLASH_POLICY.pollMs * (2 ** step), 15_000);
+  };
+
   const poll = async (): Promise<void> => {
     if (destroyed || finished) return;
     let verdict: BootVerdict;
@@ -449,7 +465,7 @@ export function createBootSplashController(
     // banners own the fully-unreachable case.
     pollTimer = ports.schedule.setTimeout(() => {
       void poll();
-    }, BOOT_SPLASH_POLICY.pollMs);
+    }, nextPollDelayMs(verdict.kind));
   };
 
   const onRetryClicked = async (): Promise<void> => {
@@ -567,10 +583,17 @@ export function startBootSplash(
         const payload = await request<unknown>('/api/v4/boot', options);
         return verdictFromBootPayload(payload);
       } catch (error) {
-        if (errorStatus(error) === 404) {
+        const status = errorStatus(error);
+        if (status === 404) {
           // Server predates the boot projection: one mode switch, then the
           // storage.ready verdict carries the splash for this page lifetime.
           legacyMode = true;
+          const health = await request<unknown>('/api/health', options);
+          return verdictFromHealthPayload(health);
+        }
+        if (status === 401 || status === 403) {
+          // Outer auth gate denied /api/v4/boot: fall back to public /api/health
+          // so boot-splash does not silently lock sends while auth UI owns recovery.
           const health = await request<unknown>('/api/health', options);
           return verdictFromHealthPayload(health);
         }

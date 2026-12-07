@@ -42,6 +42,8 @@ const CLOSED = 2;
 /** The EventSource surface one conversation's stream consumer uses. */
 export interface ConversationEventSource extends EventTarget {
   readonly readyState: number;
+  readonly lastCloseStatus?: number;
+  readonly lastCloseCode?: string;
   onopen: ((event: Event) => void) | null;
   onerror: ((event: Event) => void) | null;
   onmessage: ((event: MessageEvent) => void) | null;
@@ -79,6 +81,8 @@ interface Connection {
 
 class MultiplexedConversationSource extends EventTarget implements ConversationEventSource {
   readyState = CONNECTING;
+  lastCloseStatus: number | undefined = undefined;
+  lastCloseCode: string | undefined = undefined;
   onopen: ((event: Event) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
@@ -194,6 +198,8 @@ export function createConversationEventMultiplexer(
       if (closed.conversationId !== member.request.conversationId) {
         throw new Error('Conversation stream closure identity mismatch');
       }
+      member.lastCloseStatus = closed.status;
+      member.lastCloseCode = closed.code;
     } catch (error) {
       // The event type alone ends the stream; a malformed body is reported.
       protocolError(error);

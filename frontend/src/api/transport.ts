@@ -62,11 +62,28 @@ type ApiGlobals = Window & typeof globalThis & {
   ) => Promise<T>;
 };
 
+const nativeShellProxy: NativeShellHandle = {
+  requestReauth(reason: string): void {
+    const live = (window as Window & { TofuNative?: NativeShellHandle }).TofuNative;
+    if (typeof live?.requestReauth === 'function') live.requestReauth(reason);
+  },
+};
+
 const nativeReauthGate = createNativeReauthGate({
-  native: (window as Window & { TofuNative?: NativeShellHandle }).TofuNative,
+  native: nativeShellProxy,
   now: () => Date.now(),
   onError: (error) => console.warn('[Api] native reauth request failed:', error),
 });
+
+let authExpiredObserver: ((detail: { status: number; method: string; url: string }) => void) | null = null;
+
+/** Desktop/browser auth-expiry observer: notified when an outer gateway 401/403
+ * rejects a request and no native shell handles re-login. */
+export function observeAuthExpired(
+  observer: ((detail: { status: number; method: string; url: string }) => void) | null,
+): void {
+  authExpiredObserver = observer;
+}
 
 /**
  * A gateway-shaped 401 means the outer edge session is dead; every queued
@@ -81,7 +98,16 @@ function maybeRequestNativeReauth(
   url: string,
 ): void {
   if (!isGatewayAuthRejection(status, envelope, problem)) return;
-  nativeReauthGate.requestReauth(`api ${status} ${method} ${url}`);
+  const live = (window as Window & { TofuNative?: NativeShellHandle }).TofuNative;
+  if (typeof live?.requestReauth === 'function') {
+    nativeReauthGate.requestReauth(`api ${status} ${method} ${url}`);
+  } else {
+    try {
+      authExpiredObserver?.({ status, method, url });
+    } catch (error) {
+      console.warn('[Api] auth-expired observer failed:', error);
+    }
+  }
 }
 
 let storageUnavailableObserver: (() => void) | null = null;
@@ -94,7 +120,20 @@ export function observeStorageUnavailable(observer: (() => void) | null): void {
   storageUnavailableObserver = observer;
 }
 
-function observeHttpFailure(
+function isStorageUnavailableFailure(
+  envelope: ErrorEnvelope | null,
+  problem: ApiProblemDetails | null,
+): boolean {
+  if (envelope?.kind === 'storage_unavailable' || envelope?.storageCode === 'database_unavailable') {
+    return true;
+  }
+  const code = problem?.code;
+  if (code === 'storage_unavailable' || code === 'database_unavailable') return true;
+  if (code === 'service_unavailable' && problem?.detail === 'database_unavailable') return true;
+  return false;
+}
+
+export function observeHttpFailure(
   status: number,
   envelope: ErrorEnvelope | null,
   problem: ApiProblemDetails | null,
@@ -102,8 +141,7 @@ function observeHttpFailure(
   url: string,
 ): void {
   maybeRequestNativeReauth(status, envelope, problem, method, url);
-  if (envelope?.kind !== 'storage_unavailable'
-      && envelope?.storageCode !== 'database_unavailable') return;
+  if (!isStorageUnavailableFailure(envelope, problem)) return;
   try {
     storageUnavailableObserver?.();
   } catch (error) {
@@ -262,9 +300,17 @@ function resolveApiPath(path: string): string {
   return path;
 }
 
+let registeredUrlResolver: ((path: string) => string) | null = null;
+
+/** Explicitly bind URL prefix resolution without waiting for window.apiUrl. */
+export function registerUrlResolver(resolver: ((path: string) => string) | null): void {
+  registeredUrlResolver = resolver;
+}
+
 export function resolvePath(path: string): string {
   if (/^https?:\/\//.test(path)) return path;
   path = resolveApiPath(path);
+  if (registeredUrlResolver) return registeredUrlResolver(path || '');
   if (typeof globals.apiUrl === 'function') return globals.apiUrl(path || '');
   const pathname = globals.location?.pathname || '';
   let entry = '';
@@ -281,7 +327,13 @@ export function resolvePath(path: string): string {
     : /\/(?:index\.html|trading\.html)?$/;
   const base = pathname.replace(pageSuffix, '');
   if (!path) return base;
-  return base + (path.startsWith('/') ? path : `/${path}`);
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  // Idempotent guard: never double-prefix a path that already starts with base
+  // (e.g. generated turnPage calling resolvePath before request()).
+  if (base && (normalized === base || normalized.startsWith(`${base}/`))) {
+    return normalized;
+  }
+  return base + normalized;
 }
 
 function queryString(params?: Record<string, unknown>): string {
@@ -786,6 +838,7 @@ export interface ApiTransport {
   bindTaskAffinity: typeof bindTaskAffinity;
   taskStartAffinityOptions: typeof taskStartAffinityOptions;
   newIdempotencyKey: typeof newIdempotencyKey;
+  observeHttpFailure: typeof observeHttpFailure;
 }
 
 export const apiTransport: ApiTransport = Object.freeze({
@@ -796,6 +849,7 @@ export const apiTransport: ApiTransport = Object.freeze({
   bindTaskAffinity,
   taskStartAffinityOptions,
   newIdempotencyKey,
+  observeHttpFailure,
 });
 
 /** Keep ``instanceof ApiError`` stable while classic domains use this owner. */

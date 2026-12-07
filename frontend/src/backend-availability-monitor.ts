@@ -10,6 +10,7 @@ import type {
   AvailabilityLogger,
   AvailabilitySchedule,
 } from './availability-monitor-ports';
+import { cleanupConnectivityHostIfEmpty, mountConnectivityBanner } from './connectivity-banner-host';
 
 export type BackendAvailabilityPhase = 'online' | 'suspect' | 'offline';
 
@@ -226,6 +227,7 @@ export function createBackendAvailabilityMonitor(
 
   const hideBanner = (): void => {
     state.banner?.remove();
+    cleanupConnectivityHostIfEmpty(browserDocument);
     state.banner = null;
     state.elapsedElement = null;
   };
@@ -258,11 +260,8 @@ export function createBackendAvailabilityMonitor(
   ): HTMLButtonElement => {
     const button = browserDocument.createElement('button');
     button.type = 'button';
+    button.className = 'tofu-connectivity-banner__btn';
     button.textContent = label;
-    button.style.cssText =
-      'background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);' +
-      'color:#fff;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:13px;' +
-      'white-space:nowrap;';
     button.addEventListener('click', onClick);
     return button;
   };
@@ -298,31 +297,26 @@ export function createBackendAvailabilityMonitor(
     browserDocument.getElementById(OFFLINE_BANNER_ID)?.remove();
     const banner = browserDocument.createElement('div');
     banner.id = OFFLINE_BANNER_ID;
+    banner.className = 'tofu-connectivity-banner tofu-connectivity-banner--error';
     banner.setAttribute('role', 'alert');
     banner.setAttribute('aria-live', 'assertive');
-    banner.style.cssText =
-      'position:fixed;top:0;left:0;right:0;z-index:10001;' +
-      'background:linear-gradient(90deg,#991b1b,#b91c1c);color:#fff;padding:10px 16px;' +
-      'font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.4);' +
-      'display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;';
 
     const icon = browserDocument.createElement('span');
-    icon.style.display = 'inline-flex';
+    icon.className = 'tofu-connectivity-banner__icon';
     icon.innerHTML = ports.offlineIconHtml();
     const message = browserDocument.createElement('span');
+    message.className = 'tofu-connectivity-banner__text';
     const title = browserDocument.createElement('strong');
     title.textContent = offlineTitle();
     const elapsed = browserDocument.createElement('span');
     elapsed.className = 'bom-elapsed';
-    elapsed.style.opacity = '.9';
     const description = browserDocument.createElement('span');
     description.className = 'bom-desc';
-    description.style.opacity = '.92';
     description.textContent = offlineDescription();
     message.append(title, ' ', elapsed, description);
-    banner.append(
-      icon,
-      message,
+    const actions = browserDocument.createElement('span');
+    actions.className = 'tofu-connectivity-banner__actions';
+    actions.append(
       createActionButton(
         copyOrFallback(
           ports.copy.retryNow,
@@ -340,7 +334,8 @@ export function createBackendAvailabilityMonitor(
         snooze,
       ),
     );
-    browserDocument.body.prepend(banner);
+    banner.append(icon, message, actions);
+    mountConnectivityBanner(browserDocument, banner);
     state.banner = banner;
     state.elapsedElement = elapsed;
     paintElapsed();

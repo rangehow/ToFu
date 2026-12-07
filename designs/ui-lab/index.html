@@ -9,8 +9,17 @@
   <link rel="stylesheet" href="/static/styles.css">
   <link rel="stylesheet" href="/static/settings.css">
   <link rel="stylesheet" href="/static/project-integration.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/14-memory-panel.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader-streaming.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader-responsive.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-workbench.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-evidence.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-studio.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/04-paper-reader-themes.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/27-world-office.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/38-devices.css">
+  <link rel="stylesheet" href="/frontend/src/surfaces/command-palette/surface.css">
   <link rel="stylesheet" href="/frontend/src/conversation/ui/conversation-surface.css">
   <style>
     /* Lab-only isolation helpers: never affect production CSS tokens or cascades. */
@@ -484,6 +493,156 @@
         const detailsEl = document.getElementById('logCleanDetails');
         if (detailsEl) detailsEl.innerHTML = '<span class="log-clean-tag">• ANSI escapes</span><span class="log-clean-tag">• Repeated trace frames</span>';
       }
+    } else if (scene === 'agent-harness') {
+      populateConversationBar(true);
+      const chatInner = document.getElementById('chatInner');
+      if (chatInner) {
+        chatInner.innerHTML = `
+          <div class="message user" data-surface="conversation-turn">
+            <div class="message-content">
+              <div class="message-header">
+                <span class="message-sender">${lang === 'en' ? 'You' : '你'}</span>
+                <span class="message-time">12:41</span>
+              </div>
+              <div class="message-text"><p>${lang === 'en' ? 'Audit and upgrade the frontend transport, styles, and agent approval cards.' : '帮我重构前端连接层、设计系统与 Agent 审批卡片，降低心智负担。'}</p></div>
+            </div>
+          </div>
+          <div class="message assistant" data-surface="conversation-turn">
+            <div class="message-content">
+              <div class="message-header">
+                <span class="message-sender">Tofu</span>
+                <span class="message-time">12:42</span>
+              </div>
+              <div class="stream-phase"><span>${lang === 'en' ? 'Verifying 3 workspace files · round 4' : '正在验证 3 个工作区文件 · 第 4 轮'}</span></div>
+              <div class="pending-tool-card pending" data-surface="tool-approval">
+                <div class="ptool-header">
+                  <span class="ptool-title">${lang === 'en' ? 'Write file · frontend/src/api/transport.ts' : '写入文件 · frontend/src/api/transport.ts'}</span>
+                  <span class="ptool-badge ptool-badge-pending">${lang === 'en' ? 'Approval required' : '等待批准'}</span>
+                </div>
+                <div class="ptool-body">
+                  <div class="ptool-summary">${lang === 'en' ? 'Update observeHttpFailure to detect RFC 7807 storage_unavailable responses.' : '更新 observeHttpFailure 以识别 RFC 7807 storage_unavailable 响应。'}</div>
+                  <div class="ptool-actions">
+                    <button type="button" class="ptool-btn ptool-btn-approve">${lang === 'en' ? 'Approve' : '批准执行'}</button>
+                    <button type="button" class="ptool-btn ptool-btn-reject">${lang === 'en' ? 'Reject' : '拒绝'}</button>
+                  </div>
+                </div>
+              </div>
+              <div class="hg-card hg-pending" data-surface="human-guidance">
+                <div class="hg-header">
+                  <span class="hg-title">${lang === 'en' ? 'Agent needs a decision' : 'Agent 需要你的决策'}</span>
+                  <span class="hg-badge">${lang === 'en' ? 'Waiting' : '待回复'}</span>
+                </div>
+                <div class="hg-question">${lang === 'en' ? 'Should Command Palette replace ⌘K sidebar search directly?' : '是否将 ⌘K 直接升级为统一命令面板（同时保留侧边栏筛选）？'}</div>
+                <div class="hg-options">
+                  <button type="button" class="hg-opt-btn">${lang === 'en' ? 'Yes, unified ⌘K palette' : '是，升级为统一 ⌘K 命令面板'}</button>
+                  <button type="button" class="hg-opt-btn">${lang === 'en' ? 'Keep separate shortcut' : '保留独立快捷键'}</button>
+                </div>
+              </div>
+              <div class="message-text">
+                <p>${lang === 'en' ? 'All transport contracts and theme tokens are aligned.' : '所有前后端连接契约与三套主题 Token 已完成对齐。'}</p>
+                <div class="code-block-wrapper">
+                  <div class="code-header">
+                    <span class="code-lang">bash</span>
+                    <button type="button" class="code-copy-btn">${lang === 'en' ? 'Copy' : '复制'}</button>
+                  </div>
+                  <pre><code>npm run check:styles && node scripts/ui_lab_audit.mjs --fail-on-warnings</code></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      // Preview the unified connectivity status banner host cleanly stacked at the top edge.
+      const connHost = document.createElement('div');
+      connHost.id = 'tofu-connectivity-host';
+      connHost.className = 'tofu-connectivity-host';
+      connHost.setAttribute('data-surface', 'connectivity-status');
+      connHost.setAttribute('data-surface-owner', 'frontend/src/connectivity-banner-host.ts');
+      connHost.innerHTML = `
+        <div class="tofu-connectivity-banner tofu-connectivity-banner--warning" role="status">
+          <span class="tofu-connectivity-banner__text">${lang === 'en' ? 'Local storage is recovering — writes are paused briefly and will retry automatically.' : '本地数据库正在恢复，短暂暂停写入并将自动重试。'}</span>
+          <div class="tofu-connectivity-banner__actions">
+            <button type="button" class="tofu-connectivity-banner__btn">${lang === 'en' ? 'Retry' : '立即重试'}</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(connHost);
+    } else if (scene === 'command-palette') {
+      populateConversationBar(true);
+      const dlg = document.createElement('dialog');
+      dlg.id = 'commandPaletteDialog';
+      dlg.className = 'cp-dialog';
+      dlg.setAttribute('data-surface', 'command-palette');
+      dlg.setAttribute('data-surface-owner', 'frontend/src/surfaces/command-palette/index.ts');
+      dlg.setAttribute('open', '');
+      dlg.innerHTML = `
+        <div class="cp-shell" data-part="frame">
+          <div class="cp-input-row" data-part="search">
+            <span class="cp-search-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </span>
+            <input type="search" class="cp-input" value="" placeholder="${lang === 'en' ? 'Jump to conversation, setting, mode, or action…' : '搜索对话、设置项、模式或快捷操作…'}" aria-label="Command palette">
+            <kbd class="cp-esc-hint">Esc</kbd>
+          </div>
+          <div class="cp-list" role="listbox" data-part="results">
+            <div class="cp-group-label">${lang === 'en' ? 'Quick Actions' : '快捷操作'}</div>
+            <button type="button" class="cp-item" role="option" aria-selected="true">
+              <span class="cp-item-main">
+                <span class="cp-item-title">${lang === 'en' ? 'New Chat' : '新建对话'}</span>
+                <span class="cp-item-sub">${lang === 'en' ? 'Start a fresh conversation' : '开始一段新的对话'}</span>
+              </span>
+              <kbd class="cp-item-kbd">⌘N</kbd>
+            </button>
+            <button type="button" class="cp-item" role="option" aria-selected="false">
+              <span class="cp-item-main">
+                <span class="cp-item-title">${lang === 'en' ? 'Open Settings' : '打开设置'}</span>
+                <span class="cp-item-sub">${lang === 'en' ? 'Models, MCP tools, providers & themes' : '模型路由、MCP 工具、供应商与主题'}</span>
+              </span>
+              <kbd class="cp-item-kbd">⌘,</kbd>
+            </button>
+            <div class="cp-group-label">${lang === 'en' ? 'Conversations' : '最近对话'}</div>
+            <button type="button" class="cp-item" role="option" aria-selected="false">
+              <span class="cp-item-main">
+                <span class="cp-item-title">${lang === 'en' ? 'Frontend Architecture & Design Audit' : '前端架构与交互视觉升级'}</span>
+                <span class="cp-item-sub">Tofu · 14 turns</span>
+              </span>
+            </button>
+          </div>
+          <div class="cp-footer" data-part="footer">
+            <div class="cp-footer-hints">
+              <span><kbd>↑↓</kbd> ${lang === 'en' ? 'Navigate' : '选择'}</span>
+              <span><kbd>↵</kbd> ${lang === 'en' ? 'Run' : '执行'}</span>
+              <span><kbd>Esc</kbd> ${lang === 'en' ? 'Close' : '关闭'}</span>
+            </div>
+            <span>3 ${lang === 'en' ? 'results' : '项结果'}</span>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(dlg);
+    } else if (scene === 'modals-parity') {
+      populateConversationBar(true);
+      const mem = document.getElementById('memoryModal');
+      if (mem) {
+        mem.classList.add('open');
+        const body = document.getElementById('memoryBody');
+        if (body) {
+          body.innerHTML = `
+            <div class="memory-section">
+              <div class="memory-section-header">
+                <span class="memory-section-title">${lang === 'en' ? 'Working Preferences' : '工作偏好与约束'}</span>
+              </div>
+              <div class="memory-card">
+                <div class="memory-card-title">${lang === 'en' ? 'Warm editorial design language' : '温润克制的编辑室视觉语言'}</div>
+                <div class="memory-card-body">${lang === 'en' ? 'Prefer semantic tokens across Tofu, Dark, and Light themes.' : '三套主题严格走语义 Token，杜绝高对比度暗色刺眼弹窗。'}</div>
+              </div>
+            </div>
+            <div class="modal-actions" style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end;">
+              <button type="button" class="btn btn-secondary">${lang === 'en' ? 'Cancel' : '取消'}</button>
+              <button type="button" class="btn btn-primary">${lang === 'en' ? 'Save changes' : '保存修改'}</button>
+            </div>
+          `;
+        }
+      }
     } else if (scene === 'paper-empty') {
       document.body.dataset.workspace = 'paper';
       const paper = document.getElementById('paperModeContainer');
@@ -658,6 +817,19 @@
       ['context-fwd-banner', '.forwarded-msg-banner .forwarded-msg-label'],
       ['context-ref-chip', '.conv-ref-chip-title'],
       ['log-clean-banner', '#logCleanBanner .log-clean-banner-info'],
+      ['approval-card', '.pending-tool-card'],
+      ['approval-title', '.pending-tool-card .ptool-title'],
+      ['approval-approve-btn', '.pending-tool-card .ptool-btn-approve'],
+      ['guidance-card', '.hg-card'],
+      ['guidance-question', '.hg-card .hg-question'],
+      ['stream-phase', '.stream-phase'],
+      ['connectivity-banner', '.tofu-connectivity-banner'],
+      ['connectivity-action', '.tofu-connectivity-banner__btn'],
+      ['cmd-palette-dialog', '#commandPaletteDialog'],
+      ['cmd-palette-active-item', '#commandPaletteDialog .cp-item[aria-selected="true"] .cp-item-title'],
+      ['memory-modal', '#memoryModal.open .memory-modal'],
+      ['memory-title', '#memoryModal.open .memory-modal-title'],
+      ['modal-primary-btn', '#memoryModal.open .btn-primary'],
       ['world-empty', '.w-empty'],
       ['world-classic', '.w-classic'],
     ];
@@ -688,12 +860,12 @@
       elements.push(entry);
       if (
         theme === 'dark' &&
-        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card'].includes(name) &&
+        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog'].includes(name) &&
         bgLum > 0.35
       ) {
         warnings.push(`DARK_THEME_LIGHT_SURFACE: ${name} has bright bg ${entry.bgHex} (lum=${bgLum}) in dark theme`);
       }
-      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card'].includes(name) && ratio < 4.5) {
+      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog'].includes(name) && ratio < 4.5) {
         warnings.push(`LOW_CONTRAST: ${name} ratio=${ratio}:1 (fg=${entry.fgHex} on bg=${entry.bgHex})`);
       }
     }

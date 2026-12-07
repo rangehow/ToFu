@@ -19,6 +19,7 @@ import {
   materializeSnapshotReferences,
 } from '../conversation/domain/tool-segment-references';
 import { createLifecycleScope, type LifecycleScope } from '../lifecycle';
+import { isTransientApiFailure } from '../api/errors';
 import { conversationConnectionHealth, SERVER_REPORTED_DEGRADATION } from './connection-health';
 import {
   CONVERSATION_STREAM_EVENT_NAMES,
@@ -574,7 +575,17 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
       if (!this.closed) {
         this.retryCount += 1;
         this.protocolError(cause);
-        this.scheduleSnapshotRetry(reason);
+        const status = cause && typeof cause === 'object' && 'status' in cause
+          ? Number((cause as { status?: unknown }).status)
+          : 0;
+        const definitiveRejection = status === 401 || status === 403 || status === 404 || status === 410;
+        if (definitiveRejection && !isTransientApiFailure(cause)) {
+          this.shouldConnect = false;
+          this.clearReconnectTimer();
+          this.publishHealth('offline', `http-${status}`);
+        } else {
+          this.scheduleSnapshotRetry(reason);
+        }
       }
       throw cause;
     }).finally(() => { this.snapshotPromise = null; });
@@ -653,6 +664,16 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     source.onerror = () => {
       if (this.closed || sourceGeneration !== this.generation) return;
       if (source.readyState === 2 /* EventSource.CLOSED */) {
+        // Permanent 401/403/404/410 stream closure: stop polling forever and
+        // publish truthful offline state instead of burning snapshot retries.
+        const closeStatus = source.lastCloseStatus;
+        if (closeStatus === 401 || closeStatus === 403 || closeStatus === 404 || closeStatus === 410) {
+          this.shouldConnect = false;
+          this.closeSource();
+          this.clearReconnectTimer();
+          this.publishHealth('offline', source.lastCloseCode || `stream-closed-${closeStatus}`);
+          return;
+        }
         // HTTP 204 and fatal transport refusals stop native retry permanently.
         // Repair the displayed authority before opening a replacement. Retain
         // backoff across successful snapshots so persistent refusal cannot

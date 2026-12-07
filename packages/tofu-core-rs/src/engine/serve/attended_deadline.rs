@@ -21,7 +21,7 @@ impl Deadline {
     fn now() -> f64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("valid wall clock for an execution deadline")
+            .unwrap_or_default()
             .as_secs_f64()
     }
 

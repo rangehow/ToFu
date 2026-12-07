@@ -2,7 +2,7 @@
 
 Authority record for ToFu's commercial positioning, Open Core vs Pro/Lab/Enterprise
 packaging boundary, Rust-first offline licensing and entitlements contract
-(`packages/tofu-licensing/`, `contracts/commercial_entitlements_v1.schema.json`),
+(`packages/tofu-front-rs/host/src/licensing/`, `contracts/commercial_entitlements_v1.schema.json`),
 first-minute Studio conversion surfaces, and 90-day go-to-market execution.
 
 ## Problem
@@ -43,7 +43,7 @@ Deliverable Studio**:
   companion API credit overflow), and logged-in browser automation. High visual
   shareability keeps customer acquisition cost near zero.
 - **Primary revenue wedge (first cash-flow engine):** the **Paper & Research
-  Studio** (`packages/tofu-research/src/longform/`, `packages/tofu-paper/`, `packages/tofu-research/`,
+  Studio** (`packages/tofu-research/src/research/`, `packages/tofu-paper/`, `packages/tofu-research/`,
   lib/pdf_translate/, `packages/tofu-media-studio/`, `lib/motion_video/`). Academic researchers,
   PhD students, faculty, and R&D teams worldwide share one English-first, high-urgency
   workflow where hallucinated numbers or fabricated citations are fatal — a vertical
@@ -64,7 +64,7 @@ Deliverable Studio**:
 | **Research Lab / Team** | Annual license (`$2,900–$5,900/yr` · `¥19,800–¥49,800/yr`) | Air-gapped / intranet multi-user deployment (`AuthContext` + PostgreSQL), unlimited GPU/SSH Resource Fabric nodes, shared lab templates & citation corpora, 10–50 seats, priority support |
 | **Enterprise Overlay** | Annual contract (`¥50k–¥300k/yr` or custom USD) | Private IM/SSO/gateway overlay bundle (`tofu.bundles`), custom compliance & SLA |
 
-### 3. Rust-first offline licensing authority (`packages/tofu-licensing/` & `tofu-front-host`)
+### 3. Rust-first offline licensing authority (`packages/tofu-front-rs/host/src/licensing/` & `tofu-front-host`)
 
 Per the 2026-11-30 Rust-first backend decision, commercial tier evaluation,
 cryptographic license verification, owner-scoped persistence, and HTTP routes
@@ -80,7 +80,7 @@ live exclusively in Rust with schema authority at
   `grace_period` so work in progress is never interrupted mid-deadline; past
   `grace_until`, evaluation fails closed to `community` preview entitlements.
 - **Owner-scoped atomic persistence & O(1) exact-invalidation cache**
-  (`packages/tofu-licensing/src/store.rs`, `LicenseStore`): stores each owner's
+  (`packages/tofu-front-rs/host/src/licensing/store.rs`, `LicenseStore`): stores each owner's
   signed token at `<data_dir>/licensing/owners/<owner_id>.json` (`0o600` on Unix,
   atomic temp-file + `sync_all` + `rename`) and loads trusted Ed25519 public keys
   from `TOFU_LICENSE_PUBLIC_KEYS` and `<data_dir>/licensing/public_keys.json`
@@ -90,13 +90,13 @@ live exclusively in Rust with schema authority at
   (`expires_at` / `grace_until` / `u64::MAX`), eliminating disk reads and
   Ed25519 re-verification on hot reads while invalidating immediately on any file
   change or grace/expiry boundary without tuning knobs.
-- **Workstation seat enforcement (`packages/tofu-licensing/src/devices.rs`):**
+- **Workstation seat enforcement (`packages/tofu-front-rs/host/src/licensing/devices.rs`):**
   owner-scoped atomic `<data_dir>/licensing/devices/<owner_id>.json` (`0o600`),
   enforcing `max_devices` (`Community: 1`, `Pro: 5`, `Lab/Enterprise: unlimited`)
   with idempotent workstation heartbeats, fail-closed `409 device_seat_limit_reached`,
   and 1-click seat revocation.
 - **Tamper-evident Deliverable Provenance Ledger & Studio Certificate
-  (`packages/tofu-licensing/src/ledger.rs`):** append-only owner ledger
+  (`packages/tofu-front-rs/host/src/licensing/ledger.rs`):** append-only owner ledger
   `<data_dir>/licensing/ledger/<owner_id>.jsonl` with O(1) file-stamp-cached
   counters (`total_exports`, `clean_exports`, `preview_exports`, `by_kind`,
   `recent`) and `ring::digest::SHA256` provenance receipts plus machine-verifiable
@@ -167,7 +167,7 @@ live exclusively in Rust with schema authority at
   `628.3 KiB` to `626.1 KiB` gzip (keeping strict `enforce` mode under the
   `628 KiB` ceiling while preserving on-demand SQL highlighting).
 - **Zero-code Commercial Operations Console (`/admin`)**
-  (`packages/tofu-licensing/src/admin.rs`,
+  (`packages/tofu-front-rs/host/src/licensing/admin.rs`,
   `packages/tofu-front-rs/host/src/routes/licensing.rs`,
   `frontend/src/admin/studio-console.ts`, `static/admin.html`):
   pure-Rust admin-scoped routes (`/api/v4/licensing/admin/{overview,init-key,mint,revoke,unrevoke}`)

@@ -268,7 +268,16 @@ async fn handle_list_vault_credentials(
         Some(rows)
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten();
+    let Some(result) = result else {
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "Credential vault could not be read.",
+            "/api/v4/credentials",
+            request_id,
+        ));
+    };
     Some(v4_conditional_read_response(
         method,
         headers,

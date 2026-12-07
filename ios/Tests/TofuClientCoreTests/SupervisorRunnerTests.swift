@@ -119,7 +119,7 @@ final class SupervisorRunnerTests: XCTestCase {
             isCurrent: { true }
         )
         XCTAssertTrue(outcome.failed)
-        XCTAssertTrue(outcome.message?.contains("supervisor.py") ?? false)
+        XCTAssertTrue(outcome.message?.contains("tofu-manager") ?? false)
     }
 
     func test_stop_never_polls_and_never_hands_off() async throws {

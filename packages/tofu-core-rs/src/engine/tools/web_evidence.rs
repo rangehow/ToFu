@@ -46,6 +46,7 @@ pub(super) struct SearchHit {
     /// True for an established search result; false for a discovery hint the
     /// lexical classifier could not establish. Both are read, but the dossier
     /// keeps the distinction in its `Source:` label.
+    #[allow(dead_code)]
     pub verified: bool,
 }
 

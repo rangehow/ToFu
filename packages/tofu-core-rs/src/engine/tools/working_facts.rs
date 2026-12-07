@@ -32,7 +32,7 @@ pub(super) fn tool_schemas() -> impl Iterator<Item = (String, Value)> {
     SCHEMAS
         .get_or_init(|| {
             let project: Value =
-                serde_json::from_str(tofu_tools::tool_catalog_data::PROJECT_CATALOG_JSON)
+                serde_json::from_str(crate::tools_catalog::tool_catalog_data::PROJECT_CATALOG_JSON)
                     .expect("native project tool schemas");
             [
                 (

@@ -15,13 +15,11 @@ own gate.
 | Concern | Owner |
 |---|---|
 | Shell/Git command analysis, guards, write lease, project topology | `packages/tofu-project/src/` |
-| Native workspace manifests and immutable revisions | `packages/tofu-workspace/src/lib.rs` |
-| Git exchange (`tofu-git`) and Green Spine landing (`tofu-land`) | `packages/tofu-workspace/src/service.rs`, `green_spine.rs`, `src/bin/` |
 | Landing publisher and recovery | `packages/tofu-project/` (`tofu-project-cli land`, `recover-landing`) |
 | Project-dispatch DAG, write lease, topology tracker | `packages/tofu-project/src/write_lease_arbiter.rs`, `topology_tracker.rs`, `dag_pump.rs` |
 | Native project/coordination routes | `packages/tofu-front-rs/host/src/routes/projects.rs`, `project_dispatch_service.rs` |
 | Router/lead decisions | `packages/tofu-channels-router/src/router/` |
-| Task workspace binding and delivery | `packages/tofu-execution-host/`, `packages/tofu-core-rs/src/engine/session.rs` |
+| Task workspace binding and delivery | `packages/tofu-server/src/execution_host/`, `packages/tofu-core-rs/src/engine/session.rs` |
 | Durable integration state | `packages/tofu-storage-client/` → `tofu-db` or `tofu-sql-authority` |
 
 The authoritative runtime design is `docs/CONTINUOUS_DELIVERY.md` and
@@ -129,9 +127,8 @@ before changing the checkout.
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.
 Build it with `cargo build --release --manifest-path
-packages/tofu-project/Cargo.toml` when absent; the executable is under that
-crate's `target/release/` directory. The preview binary is built from
-`packages/tofu-workspace/` the same way. `--into <checkout>` selects the target
+packages/tofu-project/Cargo.toml` when absent; the executable is under the
+workspace `target/release/` directory. `--into <checkout>` selects the target
 explicitly from another directory.
 
 The publisher plans the committed merge and local carry-forward outside the
@@ -288,5 +285,4 @@ make test-server
 make contracts-check
 ```
 
-Focused publisher tests live in `packages/tofu-project/tests/`; workspace and
-Green Spine tests live in `packages/tofu-workspace/tests/`.
+Focused publisher and workspace tests live in `packages/tofu-project/tests/`.

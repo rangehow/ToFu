@@ -11,8 +11,8 @@
 | Concern | Owner |
 |---|---|
 | Serving process | `packages/tofu-server/` |
-| HTTP/SSE/WS front door | `packages/tofu-front-rs/host/`, `push/` |
-| Resident task execution | `packages/tofu-execution-host/` |
+| HTTP/SSE/WS front door | `packages/tofu-front-rs/host/` (including `src/push/`) |
+| Resident task execution | `packages/tofu-server/src/execution_host/` |
 | Agent rounds, tools, settlement | `packages/tofu-core-rs/src/engine/` |
 | Native storage | `packages/tofu-db/` |
 | SQL authority | `packages/tofu-sql-authority/` |
@@ -62,7 +62,7 @@ is the storage import/migration code under `packages/tofu-db/` and
 A document worker's source map is bounded to the accepted source snapshot.
 The local comparison bridge records the input/output pair and the comparison
 result; it does not become an alternate document renderer. The Rust owners are
-`packages/tofu-paper/`, `packages/tofu-paper-build/` and
+`packages/tofu-paper/`, `packages/tofu-paper/src/build_runner/` and
 `packages/tofu-research/`; golden inputs live under `tests/fixtures/`.
 
 ## Verification

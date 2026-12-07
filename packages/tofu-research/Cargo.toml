@@ -15,14 +15,12 @@ crate-type = ["rlib"]
 [dependencies]
 base64 = "0.22"
 crc32fast = "1.5"
-fancy-regex = "0.17"
 flate2 = "1.1"
 hex = "0.4"
 percent-encoding = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-serde_yaml = "0.9"
 sha2 = "0.10"
 url = "2"
 

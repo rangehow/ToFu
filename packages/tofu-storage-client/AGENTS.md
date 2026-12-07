@@ -10,8 +10,9 @@ and connection policy live in `docs/STORAGE.md`.
 
 - `src/cancel.rs` binds a socket for the whole authenticated exchange,
   including the `Hello` handshake; keep cold connects cancellable.
-- Framing, message types, and the `Hello` token come from `tofu_db::protocol`
-  and `tofu_db::daemon`; never copy engine types. Every policy constant comes
+- Framing, message types, and the `Hello` token come from
+  `tofu_contracts::storage_protocol`; never copy protocol types. Every policy
+  constant comes
   from `contracts/*.json` via `src/contract.rs`; never restate constants by hand.
 - Write-time credential redaction stays in `command()` (`WriteRedactor`,
   `src/redaction.rs`, `src/model_routing_secrets.rs`). `command()` refuses

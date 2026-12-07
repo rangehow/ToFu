@@ -13,9 +13,9 @@ crate-type = ["rlib"]
 [features]
 
 [dependencies]
-# Framing, message types and the Hello token derivation come from the engine
-# crate itself; the checkpoint runtime feature is not needed by a client.
-tofu-db = { path = "../tofu-db", default-features = false }
+# Framing, message types, operation catalog, and Hello token derivation live in
+# tofu-contracts so clients never link the TofuDB storage engine.
+tofu-contracts = { path = "../tofu-contracts" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"

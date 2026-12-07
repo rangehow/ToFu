@@ -86,7 +86,7 @@ fn run_listener(
         // identifies this connection even if the application port is reused.
         let key = Arc::as_ptr(&sockets) as usize;
         {
-            let mut active = active.lock().unwrap();
+            let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = active.as_mut() else { break };
             active.insert(key, sockets.clone());
         }
@@ -114,7 +114,7 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Some(connections) = self.active.lock().unwrap().as_mut() {
+        if let Some(connections) = self.active.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             connections.remove(&self.key);
         }
     }
@@ -122,7 +122,7 @@ impl Drop for Registration {
 
 impl Drop for CommandForwarders {
     fn drop(&mut self) {
-        if let Some(connections) = self.active.lock().unwrap().take() {
+        if let Some(connections) = self.active.lock().unwrap_or_else(|e| e.into_inner()).take() {
             for (_, sockets) in connections {
                 sockets.close();
             }

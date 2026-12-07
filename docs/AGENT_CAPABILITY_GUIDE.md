@@ -1,7 +1,7 @@
 # 新 Agent 能力上手指南 — 挂在共享底盘上,不要重造轮子
 
 > **铁律(charter 2026-07-27,owner 拍板):** 新增任何 agent 驱动的功能 MUST 建在共享底盘上:
-> agent 循环用 `packages/tofu-core-lib/` 的 `run_agent_loop`(+ `AbortSignal`),
+> agent 循环用 `packages/tofu-core-rs/` 的会话引擎(+ `AbortSignal`),
 > 「一句话 → 成品」类能力用 `packages/tofu-media-studio/` 的 ProductionRuntime +
 > `AgentToolWorkflow` 固定节点契约，编译到共享阶段图。
 > **禁止**新增私有的多轮工具调用循环、私有的中止逻辑、私有的崩溃恢复。

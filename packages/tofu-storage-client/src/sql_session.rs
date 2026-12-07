@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_db::coordinator_report;
-use tofu_db::coordinator_board_contract as coordinator_board;
-use tofu_db::coordinator_deadline_contract as coordinator_deadline;
-use tofu_db::router_report_notice;
-use tofu_db::live_guidance::{
+use tofu_contracts::coordinator_report;
+use tofu_contracts::coordinator_board;
+use tofu_contracts::coordinator_deadline;
+use tofu_contracts::router_report_notice;
+use tofu_contracts::live_guidance::{
     SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE, SQLITE_MANAGED_CAPABILITY, SQLITE_MANAGED_SCOPE,
 };
-use tofu_db::pending_guidance::{SQLITE_MANAGED_LATE_CAPABILITY, SQLITE_MANAGED_LATE_SCOPE};
+use tofu_contracts::pending_guidance::{SQLITE_MANAGED_LATE_CAPABILITY, SQLITE_MANAGED_LATE_SCOPE};
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -182,7 +182,7 @@ impl SessionConnector for SqlConnector {
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.native_swarm = self.backend == "sqlite" && session.worker_owner_scope
-            && health[tofu_db::swarm_native_dispatch::SQLITE_CAPABILITY] == 1;
+            && health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1;
         session.swarm_status_reads = self.backend == "sqlite" && health["ownerScopedSwarmStatus"] == 1;
         session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
@@ -205,7 +205,7 @@ impl SessionConnector for SqlConnector {
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.settled_turn_edit = self.backend == "sqlite" && session.worker_owner_scope
-            && health[tofu_db::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] == 1;
+            && health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
             && health[automation::CAPABILITY] == 1;
         session.conversation_attempt_bounds = self.backend == "sqlite"
@@ -219,22 +219,22 @@ impl SessionConnector for SqlConnector {
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
-        session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
+        session.billing_read = self.backend == "sqlite" && health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] == 1;
         session.wallet_ledger_read = self.backend == "sqlite"
-            && health[tofu_db::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
-        session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+            && health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
+        session.admin_user_read = self.backend == "sqlite" && health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
         session.admin_user_directory = self.backend == "sqlite"
-            && health[tofu_db::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
+            && health[tofu_contracts::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
-            && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
+            && health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.admin_user_key_mint = self.backend == "sqlite"
-            && health[tofu_db::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
+            && health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
         session.operator_keys = self.backend == "sqlite"
-            && health[tofu_db::account_patch::OPERATOR_KEY_HEALTH_FIELD] == 1;
+            && health[tofu_contracts::account_patch::OPERATOR_KEY_HEALTH_FIELD] == 1;
         session.admin_user_create = self.backend == "sqlite"
-            && health[tofu_db::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] == 1;
+            && health[tofu_contracts::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] == 1;
         session.password_session = self.backend == "sqlite"
-            && health[tofu_db::password_session::HEALTH_FIELD] == 1;
+            && health[tofu_contracts::password_session::HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -249,17 +249,17 @@ impl SessionConnector for SqlConnector {
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
         session.blocking_chat_completion = self.backend == "sqlite"
-            && health[tofu_db::headless_completion_sqlite::CAPABILITY] == 1;
+            && health[tofu_contracts::headless_completion_sqlite::CAPABILITY] == 1;
         session.blocking_chat_events = session.blocking_chat_completion
-            && health[tofu_db::headless_completion_sqlite::EVENTS_CAPABILITY] == 1;
+            && health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] == 1;
         session.chat_stream_checkpoint = session.blocking_chat_events
-            && health[tofu_db::headless_completion_sqlite::STREAM_CAPABILITY] == 1;
+            && health[tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY] == 1;
         session.chat_stream_stop = session.chat_stream_checkpoint
-            && health[tofu_db::headless_completion_sqlite::STOP_CAPABILITY] == 1;
+            && health[tofu_contracts::headless_completion_sqlite::STOP_CAPABILITY] == 1;
         session.free_agent_checkpoint = session.blocking_chat_events
-            && health[tofu_db::headless_completion_sqlite::FREE_AGENT_CAPABILITY] == 1;
+            && health[tofu_contracts::headless_completion_sqlite::FREE_AGENT_CAPABILITY] == 1;
         session.headless_client_tools = session.blocking_chat_events
-            && health[tofu_db::headless_client_sqlite::CAPABILITY] == 1;
+            && health[tofu_contracts::headless_client_sqlite::CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -678,9 +678,9 @@ fn scheduled_compaction_kind(owner: u64, operation: &str, payload: &Map<String, 
     if operation == "record.get" {
         return Some("query");
     }
-    if payload.contains_key(tofu_db::scheduled_compaction::CLAIM) {
+    if payload.contains_key(tofu_contracts::scheduled_compaction::CLAIM) {
         return (operation == "record.put"
-            && tofu_db::scheduled_compaction::MarkerClaim::parse(payload).is_some())
+            && tofu_contracts::scheduled_compaction::MarkerClaim::parse(payload).is_some())
             .then_some("command");
     }
     let version = payload.get("expected_version")?.as_u64()?;
@@ -767,7 +767,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
                 | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
-                | tofu_db::RESPONSIBILITIES_NAMESPACE
+                | tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE
         )
     ) && suffix.len() == 64
         && suffix
@@ -968,11 +968,11 @@ fn project_coordination_read_scope(
     let contract = crate::contract::project_coordination();
     let progress = &contract["taskProgress"];
     let reporting = &contract["reporting"];
-    let report_links = tofu_db::coordinator_report::link_namespace();
+    let report_links = tofu_contracts::coordinator_report::link_namespace();
     if namespace == report_links && operation == "record.get" {
         return Some(
             payload.get("key").and_then(Value::as_str)
-                .is_some_and(|key| tofu_db::coordinator_report::owned_link_key(owner, key))
+                .is_some_and(|key| tofu_contracts::coordinator_report::owned_link_key(owner, key))
                 && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
                 && payload.get("tenant_id").is_none_or(|tenant| tenant == ""),
         );
@@ -1073,14 +1073,14 @@ fn desktop_read_scope(
         return None;
     }
     let namespace = payload.get("namespace");
-    let registry = namespace.and_then(Value::as_str) == Some(tofu_db::desktop_pairing_contract::NODES);
+    let registry = namespace.and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::NODES);
     let policy = namespace == Some(crate::contract::desktop_device_policy_namespace());
     let in_partition = match operation {
         "record.get" if policy => {
             payload.get("key").and_then(Value::as_str) == Some(owner.to_string().as_str())
         }
         "record.get" | "record.list" if registry => {
-            tofu_db::desktop_pairing_contract::sqlite_record(owner, operation, payload)
+            tofu_contracts::desktop_pairing::sqlite_record(owner, operation, payload)
         }
         _ => return None,
     };
@@ -1133,7 +1133,7 @@ fn resource_record_kind(
     operation: &str,
     payload: &Map<String, Value>,
 ) -> Option<&'static str> {
-    use tofu_db::desktop_pairing_contract::node_id;
+    use tofu_contracts::desktop_pairing::node_id;
 
     if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
         || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
@@ -1161,7 +1161,7 @@ fn resource_record_kind(
         let value = payload.get("value")?.as_object()?;
         let stream = value.get("stream")?.as_str()?;
         return (operation == "record.put"
-            && tofu_db::desktop_pairing_contract::lower_hex(stream, 32)
+            && tofu_contracts::desktop_pairing::lower_hex(stream, 32)
             && value.get("sequence").and_then(Value::as_u64).is_some_and(|n| n > 0)
             && value.get("pending").is_some_and(|pending| pending.is_null() || pending.is_object())
             && payload.get("expected_version").and_then(Value::as_u64).is_some())
@@ -1339,7 +1339,7 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar can register an owned local paper source only",
             ));
         }
-        use tofu_db::account_patch::{
+        use tofu_contracts::account_patch::{
             AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
             ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
             ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD, OperatorKeyMutation,
@@ -1411,7 +1411,7 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        use tofu_db::password_session::{self, PasswordSessionMint};
+        use tofu_contracts::password_session::{self, PasswordSessionMint};
         let password_authentication = operation == password_session::AUTHENTICATION;
         let password_session_mint = if operation == "credential.create" && payload.contains_key("password_record_digest") {
             if !self.password_session {
@@ -1441,7 +1441,7 @@ impl SessionTransport for SqlSession {
         }
         let account_command = account_patch.is_some() || admin_user_key_mint.is_some()
             || password_session_mint.is_some() || admin_user_create.is_some() || operator_key.is_some();
-        use tofu_db::account_read::{
+        use tofu_contracts::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
         };
@@ -1499,7 +1499,7 @@ impl SessionTransport for SqlSession {
         let worker_watch = self.worker_owner_scope
             && operation == crate::contract::contract().worker_watch_operation
             && command_id.is_none() && payload.len() == 1 && payload.contains_key("cursor");
-        let swarm_watch = operation == tofu_db::swarm_result_watch::OPERATION;
+        let swarm_watch = operation == tofu_contracts::swarm_result_watch::OPERATION;
         if swarm_watch && (!self.worker_owner_scope || command_id.is_some() || payload.len() != 2
             || !payload.contains_key("cursor")
             || payload.get("scope").and_then(|scope| scope["user_id"].as_u64()) != Some(self.owner))
@@ -1553,7 +1553,7 @@ impl SessionTransport for SqlSession {
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
-        use tofu_db::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
+        use tofu_contracts::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
         let client_tool_replay_page = operation == client_tools::REPLAY_PAGE_OPERATION;
         if client_tool_replay_page {
             if !self.headless_client_tools {
@@ -1617,7 +1617,7 @@ impl SessionTransport for SqlSession {
             "orchestration.run.create" if human_opening => Some("command"),
             "orchestration.run.create" if self.automation_execution
                 && payload.len() == 9
-                && payload.get(tofu_db::automation_flow::ADMISSION).is_some_and(Value::is_object)
+                && payload.get(tofu_contracts::automation_flow::ADMISSION).is_some_and(Value::is_object)
                 && payload.get("completed_control_flow").is_some_and(Value::is_object)
                 && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
                 && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
@@ -1641,7 +1641,7 @@ impl SessionTransport for SqlSession {
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
         }).flatten();
-        use tofu_db::ui_language::{owned_mirror_request, UI_LANGUAGE_NAMESPACE};
+        use tofu_contracts::ui_language::{owned_mirror_request, UI_LANGUAGE_NAMESPACE};
         let ui_language_record = matches!(operation, "record.get" | "record.put")
             && payload.get("namespace").and_then(Value::as_str) == Some(UI_LANGUAGE_NAMESPACE);
         if ui_language_record && !owned_mirror_request(self.owner, operation, payload) {
@@ -1695,9 +1695,9 @@ impl SessionTransport for SqlSession {
         }
         let report_read_update = operation == "record.put"
             && payload.get("namespace").and_then(Value::as_str)
-                == Some(tofu_db::coordinator_report::head_namespace());
+                == Some(tofu_contracts::coordinator_report::head_namespace());
         if report_read_update
-            && !tofu_db::coordinator_report::owned_read_update(self.owner, payload, |path| {
+            && !tofu_contracts::coordinator_report::owned_read_update(self.owner, payload, |path| {
                 format!("{:x}", Sha256::digest(path.as_bytes()))
             })
         {
@@ -1705,9 +1705,9 @@ impl SessionTransport for SqlSession {
         }
         let report_link_create = operation == "record.put"
             && payload.get("namespace").and_then(Value::as_str)
-                == Some(tofu_db::coordinator_report::link_namespace());
+                == Some(tofu_contracts::coordinator_report::link_namespace());
         if report_link_create
-            && !tofu_db::coordinator_report::owned_link_create(self.owner, payload, |scope| {
+            && !tofu_contracts::coordinator_report::owned_link_create(self.owner, payload, |scope| {
                 format!("{:x}", Sha256::digest(scope.as_bytes()))
             })
         {
@@ -1790,9 +1790,9 @@ impl SessionTransport for SqlSession {
             None
         };
         let scheduler_kind = match operation {
-            "scheduler.task.ensure" if tofu_db::optimizer_run::builtin_ensure(payload) => Some("command"),
+            "scheduler.task.ensure" if tofu_contracts::optimizer_run::builtin_ensure(payload) => Some("command"),
             "scheduler.task.record_result"
-                if payload.get(tofu_db::optimizer_run::BUILTIN_FIELD).and_then(Value::as_bool) == Some(true) =>
+                if payload.get(tofu_contracts::optimizer_run::BUILTIN_FIELD).and_then(Value::as_bool) == Some(true) =>
             {
                 Some("command")
             }
@@ -1882,10 +1882,10 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "Conversation diagnostic escaped the configured owner"));
         }
         let optimizer_run = payload.get("namespace").and_then(Value::as_str)
-            == Some(tofu_db::optimizer_run::NAMESPACE);
-        if payload.contains_key(tofu_db::optimizer_run::SQLITE_SCOPE)
+            == Some(tofu_contracts::optimizer_run::NAMESPACE);
+        if payload.contains_key(tofu_contracts::optimizer_run::SQLITE_SCOPE)
             || (optimizer_run && (self.backend != "sqlite"
-                || !tofu_db::optimizer_run::owns_record(self.owner, operation, payload)))
+                || !tofu_contracts::optimizer_run::owns_record(self.owner, operation, payload)))
         {
             return Ok(refusal("database_forbidden", "Optimizer run escaped the configured owner"));
         }
@@ -1914,7 +1914,7 @@ impl SessionTransport for SqlSession {
                 || !fields.iter().all(|field| payload.contains_key(*field))
                 || payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || !payload.get("proposal_id").and_then(Value::as_str)
-                    .is_some_and(tofu_db::optimizer_run::native_proposal_id)
+                    .is_some_and(tofu_contracts::optimizer_run::native_proposal_id)
                 || payload.get("status").and_then(Value::as_str) != Some("pending_review")
             {
                 return Ok(refusal(
@@ -1923,7 +1923,7 @@ impl SessionTransport for SqlSession {
                 ));
             }
         }
-        use tofu_db::optimizer_fetch_quality as quality;
+        use tofu_contracts::optimizer_fetch_quality as quality;
         let native_fetch_quality = payload.contains_key(quality::FLAG);
         if native_fetch_quality
             && (self.backend != "sqlite" || !quality::owns_operation(self.owner, operation, payload))
@@ -2002,7 +2002,7 @@ impl SessionTransport for SqlSession {
             && payload.get("worker_claim").is_some_and(Value::is_object)
             && payload.get("tenant_id").is_none_or(|value| value == "")
             && research_keyed_record(self.owner, payload);
-        use tofu_db::desktop_pairing_contract as desktop;
+        use tofu_contracts::desktop_pairing as desktop;
         let desktop_record = desktop_read.is_none()
             && self.desktop_pairing
             && desktop::sqlite_record(self.owner, operation, payload);
@@ -2016,28 +2016,28 @@ impl SessionTransport for SqlSession {
             && desktop::sqlite_defaults(self.owner, operation, payload);
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
-        let desktop_observation = operation == "credential.touch" && payload.contains_key(tofu_db::desktop_device_waits::OBSERVE);
+        let desktop_observation = operation == "credential.touch" && payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE);
         if desktop_observation {
             if !self.desktop_connection_observation {
                 return Ok(refusal("database_unsupported", "SQL Sidecar desktop observation is unavailable"));
             }
-            if tofu_db::desktop_device_waits::observed_sqlite(self.owner, payload).is_none() {
+            if tofu_contracts::desktop_device_waits::observed_sqlite(self.owner, payload).is_none() {
                 return Ok(refusal("database_forbidden", "Desktop observation escaped the configured owner"));
             }
         }
         let device_wait_kind = if operation.starts_with("record.")
-            && tofu_db::desktop_device_waits::namespace(payload).is_some()
+            && tofu_contracts::desktop_device_waits::namespace(payload).is_some()
         {
             if !self.desktop_device_waits {
                 return Ok(refusal("database_unsupported", "SQL Sidecar desktop waits are unavailable"));
             }
-            if payload.contains_key(tofu_db::desktop_device_waits::REGISTER) && !self.desktop_device_wait_registration {
+            if payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER) && !self.desktop_device_wait_registration {
                 return Ok(refusal("database_unsupported", "SQL Sidecar desktop wait registration is unavailable"));
             }
-            if payload.contains_key(tofu_db::desktop_device_waits::DELIVER) && !self.desktop_device_wait_delivery {
+            if payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER) && !self.desktop_device_wait_delivery {
                 return Ok(refusal("database_unsupported", "SQL Sidecar desktop wait delivery is unavailable"));
             }
-            let scope = tofu_db::desktop_device_waits::sqlite_kind(self.owner, operation, payload);
+            let scope = tofu_contracts::desktop_device_waits::sqlite_kind(self.owner, operation, payload);
             if scope.is_none() {
                 return Ok(refusal("database_forbidden", "Desktop wait request escaped the configured owner"));
             }
@@ -2045,7 +2045,7 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        use tofu_db::conversation_task_read::{
+        use tofu_contracts::conversation_task_read::{
             attempt_id, NATIVE_BOUNDS_SCOPE, NATIVE_EVENTS_SCOPE, NATIVE_ROUND_RECEIPTS_SCOPE,
             ROUND_RECEIPT_TYPES,
         };
@@ -2090,7 +2090,7 @@ impl SessionTransport for SqlSession {
             "event.inspector_summary" => payload.keys().all(|field| {
                 matches!(field.as_str(), "conversation_id" | "user_id" | "task_ids")
             }),
-            "event.list" => payload.get("types") == Some(&json!(tofu_db::conversation_task_read::WIRE_SNAPSHOT_TYPES))
+            "event.list" => payload.get("types") == Some(&json!(tofu_contracts::conversation_task_read::WIRE_SNAPSHOT_TYPES))
                 && payload.keys().all(|field| matches!(
                     field.as_str(), "conversation_id" | "user_id" | "task_id" | "types" | "after_sequence" | "limit"
                 )),
@@ -2121,8 +2121,8 @@ impl SessionTransport for SqlSession {
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
         }
-        let tool_archive_kind = if payload.contains_key(tofu_db::tool_archive_records::CONVERSATION) {
-            let Some(scope) = tofu_db::tool_archive_records::scope(
+        let tool_archive_kind = if payload.contains_key(tofu_contracts::tool_archive_records::CONVERSATION) {
+            let Some(scope) = tofu_contracts::tool_archive_records::scope(
                 self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
             ) else {
                 return Ok(refusal("database_forbidden", "Tool archive escaped its configured scope"));
@@ -2132,8 +2132,8 @@ impl SessionTransport for SqlSession {
             None
         };
         let tool_archive = tool_archive_kind.is_some();
-        let working_facts_kind = if tofu_db::working_facts_records::owns(payload) {
-            let Some((kind, _)) = tofu_db::working_facts_records::sqlite_scope(
+        let working_facts_kind = if tofu_contracts::working_facts_records::owns(payload) {
+            let Some((kind, _)) = tofu_contracts::working_facts_records::sqlite_scope(
                 self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
             ) else {
                 return Ok(refusal("database_forbidden", "Working facts record escaped its owner or conversation"));
@@ -2142,8 +2142,8 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let acceptance_kind = if tofu_db::acceptance_records::owns(payload) {
-            let Some((kind, _)) = tofu_db::acceptance_records::sqlite_scope(
+        let acceptance_kind = if tofu_contracts::acceptance_records::owns(payload) {
+            let Some((kind, _)) = tofu_contracts::acceptance_records::sqlite_scope(
                 self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
             ) else {
                 return Ok(refusal("database_forbidden", "Review record escaped its owner or target"));
@@ -2193,7 +2193,7 @@ impl SessionTransport for SqlSession {
             && payload.get("operation").and_then(Value::as_str) == Some("answer_guidance")
             && payload.get("conversation_id").and_then(Value::as_str).is_some_and(|conversation| {
                 payload.get("config").and_then(Value::as_object).is_some_and(|config| {
-                    tofu_db::live_guidance::managed_source(config, self.owner, conversation)
+                    tofu_contracts::live_guidance::managed_source(config, self.owner, conversation)
                 })
             });
         let resume_plan_read = self.turn_event_owner_scope && operation == "turn.resume.plan.read"
@@ -2226,7 +2226,7 @@ impl SessionTransport for SqlSession {
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
             && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
         {
-            if payload.contains_key(tofu_db::scheduled_compaction::CLAIM)
+            if payload.contains_key(tofu_contracts::scheduled_compaction::CLAIM)
                 && !self.turn_event_owner_scope
             {
                 return Ok(refusal("database_unsupported", "Scheduled compaction requires the scoped Worker authority"));
@@ -2389,7 +2389,7 @@ impl SessionTransport for SqlSession {
         let swarm_archive_read = self.swarm_status_reads && swarm_archive_read;
         let swarm_dispatch = operation == "swarm.session.save"
             && matches!(payload.get("save_mode").and_then(Value::as_str),
-                Some(tofu_db::swarm_native_dispatch::LAUNCH_MODE | "native_worker_start" | "native_worker_complete"));
+                Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE | "native_worker_start" | "native_worker_complete"));
         if swarm_dispatch
             && (payload.get("user_id").is_some_and(|owner| owner.as_u64() != Some(self.owner))
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
@@ -2425,9 +2425,9 @@ impl SessionTransport for SqlSession {
                 | "billing.wallet.settle"
         );
         let draft_record = matches!(operation, "record.get" | "record.put")
-            && payload.get("namespace").and_then(Value::as_str) == Some(tofu_db::research_protocol_draft::NAMESPACE);
+            && payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::research_protocol_draft::NAMESPACE);
         if draft_record && (!payload.get("key").and_then(Value::as_str)
-            .is_some_and(|key| tofu_db::research_protocol_draft::owned_key(self.owner, key))
+            .is_some_and(|key| tofu_contracts::research_protocol_draft::owned_key(self.owner, key))
             || (operation == "record.put" && payload.get("value").and_then(|value| value["owner"].as_u64()) != Some(self.owner)))
         {
             return Ok(refusal("database_forbidden", "Research protocol draft escaped the configured owner"));
@@ -2585,16 +2585,16 @@ impl SessionTransport for SqlSession {
             body.insert(scope.into(), Value::Bool(true));
         }
         if report_read_update {
-            body.insert(tofu_db::coordinator_report::mark_read_flag().into(), Value::Bool(true));
+            body.insert(tofu_contracts::coordinator_report::mark_read_flag().into(), Value::Bool(true));
         }
         if report_link_create {
-            body.insert(tofu_db::coordinator_report::create_link_flag().into(), Value::Bool(true));
+            body.insert(tofu_contracts::coordinator_report::create_link_flag().into(), Value::Bool(true));
         }
         if conversation_wire_read {
-            body.insert(tofu_db::conversation_task_read::NATIVE_WIRE_SCOPE.into(), Value::Bool(true));
+            body.insert(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE.into(), Value::Bool(true));
         }
         if device_wait_kind.is_some() || desktop_observation {
-            body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
+            body.insert(tofu_contracts::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if desktop_policy || desktop_replacement || desktop_defaults || desktop_record || desktop_read == Some(true) {
@@ -2604,7 +2604,7 @@ impl SessionTransport for SqlSession {
             body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
         }
         if optimizer_run {
-            body.insert(tofu_db::optimizer_run::SQLITE_SCOPE.into(), json!(self.owner));
+            body.insert(tofu_contracts::optimizer_run::SQLITE_SCOPE.into(), json!(self.owner));
         }
         if draft_record {
             body.insert("_nativeManualCompaction".into(), Value::Bool(true));

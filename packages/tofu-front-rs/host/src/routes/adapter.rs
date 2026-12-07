@@ -24,6 +24,13 @@ use std::collections::BTreeSet;
 
 const DESKTOP_NODE_NAMESPACE: &str = "desktop.node.v1";
 
+fn json_map(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     matches!(
         (method, path),
@@ -156,10 +163,7 @@ async fn live_status(
         {
             let query = json!({"owner_user_id":owner,"tenant_id":tenant});
             routes
-                .query(
-                    "model_routing.get",
-                    query.as_object().cloned().expect("catalog lookup"),
-                )
+                .query("model_routing.get", json_map(query))
                 .await
                 .ok()
                 .and_then(|row| {
@@ -211,7 +215,7 @@ fn adapter_identity(agent: &Value) -> Option<(String, String)> {
 }
 
 fn project_adapter(agent: &str, status: Option<&Value>, catalog: Option<&Value>) -> (Value, Value) {
-    use tofu_desktop::adapter_operation as adapter;
+    use crate::desktop_domain::adapter_operation as adapter;
     let Some(status) =
         status.filter(|status| status["installed"].is_boolean() && status["running"].is_boolean())
     else {
@@ -316,7 +320,7 @@ async fn stop_adapter(
     let Some((_, credential)) = binding else {
         let query = json!({"namespace":DESKTOP_NODE_NAMESPACE,"key":format!("{owner}:{node}"),"user_id":owner});
         return match routes
-            .query("record.get", query.as_object().unwrap().clone())
+            .query("record.get", json_map(query))
             .await
         {
             Ok(row) if row["value"]["owner"] == owner && row["value"]["nodeId"] == node => failure(
@@ -395,7 +399,7 @@ async fn retire_adapter_catalog(
     };
     let query = json!({"owner_user_id":owner,"tenant_id":tenant});
     let row = routes
-        .query("model_routing.get", query.as_object().unwrap().clone())
+        .query("model_routing.get", json_map(query))
         .await?;
     if row.is_null() {
         return Ok(());
@@ -403,7 +407,7 @@ async fn retire_adapter_catalog(
     let (revision, document) =
         super::model_routing::validate_stored_document(&row).ok_or_else(invalid)?;
     let provider =
-        tofu_desktop::adapter_operation("desktop_adapter_provider_id", &json!({"agent_id":node}))
+        crate::desktop_domain::adapter_operation("desktop_adapter_provider_id", &json!({"agent_id":node}))
             .map_err(|_| invalid())?;
     let provider_id = provider.as_str().ok_or_else(invalid)?;
     let owned: BTreeSet<_> = document["provider_accesses"]
@@ -452,7 +456,7 @@ async fn retire_adapter_catalog(
     let reply = routes
         .command(
             "model_routing.commit",
-            payload.as_object().unwrap().clone(),
+            json_map(payload),
             Some(format!("adapter-stop-catalog:{owner}:{nonce}")),
         )
         .await?;
@@ -465,7 +469,7 @@ async fn retire_adapter_catalog(
         let _ = routes
             .command(
                 "model_routing.secret.delete",
-                payload.as_object().unwrap().clone(),
+                json_map(payload),
                 Some(format!("adapter-stop-secret:{owner}:{nonce}:{index}")),
             )
             .await;
@@ -705,7 +709,7 @@ pub(crate) async fn handle(
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }
-            None
+            Some(adapter_runtime_unavailable(method, path, request_id))
         }
         _ => None,
     }

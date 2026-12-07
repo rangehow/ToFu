@@ -22,7 +22,7 @@ tool receives no ambient database, project or filesystem authority.
 
 ## 2. The central object — `ToolEnvironment`
 
-`packages/tofu-tools/` owns a single per-request object that holds **both**
+`packages/tofu-core-rs/src/tools_catalog/` owns a single per-request object that holds **both**
 the custom schemas and their handlers. It is created in the route, attached to
 the task as `task['_tool_env']`, and disposed when the task reaches a terminal
 state. **No process-global registry is ever mutated by a request.**
@@ -293,8 +293,8 @@ POST /api/v4/tasks/{task_id}/tool_result
 
 | File | Change |
 |---|---|
-| `packages/tofu-tools/` | `ToolEnvironment`, `_CustomTool`, `ToolLimits`, three backends, `mint_tool_env` / `dispose_tool_env`, client-result registry, validation |
-| `packages/tofu-tools/` | `ToolSpec('custom', _build_custom, …)` registered last |
+| `packages/tofu-core-rs/src/tools_catalog/` | `ToolEnvironment`, `_CustomTool`, `ToolLimits`, three backends, `mint_tool_env` / `dispose_tool_env`, client-result registry, validation |
+| `packages/tofu-core-rs/src/tools_catalog/` | `ToolSpec('custom', _build_custom, …)` registered last |
 | `packages/tofu-tasks/` | per-task resolver consulted before global lookup in `_execute_tool_one` |
 | `packages/tofu-core-rs/src/engine/tools/` | `_task_partitions(task)` — per-task write/idempotent union |
 | `packages/tofu-front-rs/host/src/routes/swarm/` | `RunArtifactTools`: the run's artifact tools in front of the parent's `_tool_env`, whose flag and handoff attributes it passes through |

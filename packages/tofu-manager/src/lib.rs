@@ -9,22 +9,22 @@
 //! Entry points: [`http::serve`] (the `tofu-manager manager` subcommand) and
 //! [`manager::LifecycleManager`]. Dependencies: the standard library, libc,
 //! serde_json, sha2 and rustls. All lifecycle policy, resource composition,
-//! placement, bytecode cache, runtime replica selection, storage contract
-//! binding, known-good retention/rollback, and source-bound engine preparation
-//! run natively in Rust; only the external preparation and resident
-//! host children remain subprocess boundaries ([`preparation`], [`resident`]).
+//! placement, storage contract binding, known-good retention/rollback, and
+//! source-bound engine preparation run natively in Rust; only the external
+//! preparation and resident host children remain subprocess boundaries
+//! ([`preparation`], [`resident`]).
 //!
 //! Threads: one accept loop, one monitor per project, one thread per accepted
 //! control request (demand-driven, never sized from the host) and the joined
 //! children of a preparation. Nothing here reads the CPU count.
 
-pub mod bytecode_cache;
 pub mod certification;
 pub mod child;
 pub mod datapaths;
 pub mod envpolicy;
 pub mod execution_plan;
 pub mod fingerprint;
+pub mod flock;
 pub mod front_door;
 pub mod http;
 pub mod json;
@@ -43,7 +43,6 @@ pub mod procfs;
 pub mod resident;
 pub mod resource_policy;
 pub mod restart_preparation;
-pub mod runtime;
 pub mod scratch_retention;
 pub mod server_binary;
 mod source_identity;

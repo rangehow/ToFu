@@ -20,7 +20,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
+.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -30,6 +30,7 @@ build-native: ## Build all production Rust binaries into unified target/release/
 	$(CARGO) build --locked --release \
 		-p tofu-cli --bin tofu \
 		-p tofu-manager --bin tofu-manager \
+		-p tofu-db --bin tofu-db \
 		-p tofu-sql-authority --bin tofu-sql-authority \
 		-p tofu-core-rs --bin tofu-engine \
 		-p tofu-server --bin tofu-server \
@@ -37,7 +38,6 @@ build-native: ## Build all production Rust binaries into unified target/release/
 		-p tofu-project --bin tofu-project-cli \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
 		-p tofu-node --bin tofu-node
-	$(CARGO) build --locked --release -p tofu-db --features embedded-mimalloc
 
 desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
 	bash scripts/build_desktop_bundle.sh
@@ -54,16 +54,13 @@ check-rust-locks: ## Verify the unified root Cargo.lock offline for the local ho
 	$(CARGO) metadata --locked --offline --filter-platform "$$host" --format-version 1 > /dev/null; \
 	printf 'Verified unified root Cargo.lock for %s\n' "$$host"
 
-test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, licensing, fabric)
-	$(RUST_TEST) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-licensing -p tofu-process-identity -p tofu-contracts
+test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fabric)
+	$(RUST_TEST) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
 
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	RUST_TEST_THREADS=8 $(RUST_TEST) --workspace
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index ## Run the composed native runtime suites
-
-test-environment-runner: ## Verify the native environment SDK, storage checkpoints and batch runner
-	$(RUST_TEST) -p tofu-environments
+test-native: test-api test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
 
 test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST) -p tofu-trading
@@ -72,8 +69,8 @@ test-unit: test ## Alias for fast core workspace tests
 
 test-api: test-api-core test-server ## Test native HTTP, SSE, WebSockets and production composition
 
-test-api-core: ## Run the front-host HTTP/SSE suite
-	$(RUST_TEST) -p tofu-front-host -p tofu-front-push
+test-api-core: ## Run the front-host HTTP/SSE/push/desktop/licensing suite
+	$(RUST_TEST) -p tofu-front-host
 
 test-server: ## Run the composed server suite
 	@set -eu; \
@@ -83,8 +80,8 @@ test-server: ## Run the composed server suite
 	fi; \
 	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS=8 $(RUST_TEST) -p tofu-server
 
-test-execution-host: ## Run the native task owner suite
-	$(RUST_TEST) -p tofu-execution-host
+test-execution-host: ## Run the native task owner suite (hosted in tofu-server)
+	$(RUST_TEST) -p tofu-server --lib execution_host --test native_host --test storage_backed
 
 test-engine: ## Run the resident Rust engine suite
 	RUST_TEST_THREADS=8 $(RUST_TEST) -p tofu-core-rs
@@ -98,19 +95,13 @@ test-sql-authority: ## Run the SQL authority suite
 	$(RUST_TEST) -p tofu-sql-authority
 
 test-project: ## Run native Git workspace and publication tests
-	$(RUST_TEST) -p tofu-project -p tofu-workspace
+	$(RUST_TEST) -p tofu-project
 
 test-contracts: ## Verify generated HTTP and event wire contracts
 	$(RUST_TEST) -p tofu-contracts
 
-test-channel-stdio: ## Exercise native stdio peer, link and adapter behavior
-	$(RUST_TEST) -p tofu-channel-stdio
-
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
 	$(RUST_TEST) -p tofu-mcp
-
-test-ops-tools: ## Verify native packaging and operational tools
-	$(RUST_TEST) -p tofu-ops-tools
 
 test-runtime-ops: ## Verify native process, desktop and rootless runtime tools
 	$(RUST_TEST) -p tofu-runtime-ops

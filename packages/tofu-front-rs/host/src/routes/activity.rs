@@ -2,8 +2,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_split_execution, require_owner_id, v4_conditional_read_response, v4_problem,
-    v4_service_unavailable, v4_unauthorized, NativeRoutes,
+    is_split_execution, require_owner_id, v4_conditional_read_response,
+    v4_native_runtime_unavailable, v4_problem, v4_service_unavailable, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
@@ -47,8 +48,13 @@ pub(crate) async fn handle(
             },
         );
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
+    if is_split_execution() {
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Resident execution host is required to inspect live background activity.",
+            path,
+            request_id,
+        ));
     }
 
     let mut payload = Map::new();
@@ -63,10 +69,25 @@ pub(crate) async fn handle(
             .cloned()
             .unwrap_or_default(),
         Ok(Value::Null) => Vec::new(),
-        Ok(_) | Err(_) => return None,
+        Ok(_) => {
+            return Some(v4_native_runtime_unavailable(
+                method,
+                "Background activity state could not be decoded.",
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => {
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
+        }
     };
     if !active_jobs.is_empty() {
-        return None;
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Active execution host is required to inspect running background activity.",
+            path,
+            request_id,
+        ));
     }
 
     Some(v4_conditional_read_response(

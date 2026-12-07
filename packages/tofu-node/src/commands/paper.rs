@@ -4,7 +4,7 @@
 //!
 //! Commands resolve this node's declared share roots again (`project::resolve`);
 //! no Home path is accepted. The frozen snapshot, latexmk policy, SyncTeX and
-//! bounded bundle live in `tofu-paper-build`, shared with the host executor;
+//! bounded bundle live in `tofu_paper::build_runner`, shared with the host executor;
 //! desktop builds install the node's process supervisor there so cancellation
 //! still retires the whole process tree.
 
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tofu_paper_build::{
+use tofu_paper::build_runner::{
     bundle, check_cancelled, compiler, contract, relative_posix, sources, synctex,
     Cancel, Emit, Fault, Outcome, Supervisor, TemporaryDirectory,
 };
@@ -111,7 +111,7 @@ pub struct PaperBuildWorker {
 
 impl PaperBuildWorker {
     pub fn new(stop: Stop, connected: Connected) -> Self {
-        tofu_paper_build::install_supervisor(Arc::new(NodeSupervisor));
+        tofu_paper::build_runner::install_supervisor(Arc::new(NodeSupervisor));
         Self {
             stop,
             connected,

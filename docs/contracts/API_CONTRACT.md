@@ -951,7 +951,7 @@ rejects `providers`, `models`, and
 `/api/v4/model-catalog` surface is not registered.
 
 The same response carries `environment`, this kernel's environment-capability
-snapshot (owner `packages/tofu-tools/`; schema
+snapshot (owner `packages/tofu-core-rs/src/tools_catalog/`; schema
 `ENVIRONMENT_SECTION_SCHEMA`, the handler's declared response):
 `{revision, local_kernel, capabilities}`, where `capabilities` has one
 `{available, reason}` entry for each of `shell`, `git`, `python`, `uv`,
@@ -1788,7 +1788,7 @@ headers; 409 means no transport is configured, 422 means unusable source or a
 failed translation-mode gate, and 404 means no owner-scoped stored PDF. The
 browser entry never acts on an unconfigured transport. Contract and transport
 binding: [PDF translation render](../PDF_TRANSLATION_RENDER.md#http-entry-point),
-`packages/tofu-paper-build/`.
+`packages/tofu-paper/src/build_runner/`.
 
 ## 3. Request parsing
 

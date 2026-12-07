@@ -312,7 +312,7 @@ pub(crate) async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            if routes.has_recent_orch_run_start() || !is_personal_deployment() {
+            if !is_personal_deployment() {
                 return Some(orchestration_runtime_unavailable(method, path, request_id));
             }
             let mutation = orch_mutation_envelope(
@@ -1473,7 +1473,7 @@ async fn handle_abort_task(
             ));
         }
     }
-    None
+    Some(orchestration_runtime_unavailable(method, path, request_id))
 }
 
 async fn handle_resume_task(

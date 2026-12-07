@@ -151,7 +151,8 @@ pub(crate) use envelopes::{
     parse_json_body, raw_json_response, require_owner_id, require_principal, require_str,
     sort_json_value, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_envelope_json, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_json_response_with_headers, v4_not_found, v4_payload_too_large, v4_problem,
+    v4_json_response_with_headers, v4_native_route_unavailable, v4_native_runtime_unavailable,
+    v4_not_found, v4_payload_too_large, v4_problem,
     v4_problem_with_code, v4_problem_with_headers, v4_service_unavailable, v4_status_problem,
     v4_storage_problem, v4_unauthorized,
 };
@@ -175,7 +176,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
-use tofu_front_push::hub::PushHub;
+use crate::push::hub::PushHub;
 use tofu_storage_client::StorageV2Client;
 
 const VERSION_FILE: &str = include_str!("../../../../../VERSION");
@@ -216,23 +217,7 @@ pub struct NativeRoutes {
     oauth_device: oauth_device::Flights,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
-    last_mcp_activity_ms: AtomicU64,
-    last_daily_report_generate_ms: AtomicU64,
     myday_decompositions: myday::decomposition::Flights,
-    last_probe_cells_start_ms: AtomicU64,
-    last_vlm_parse_start_ms: AtomicU64,
-    last_oauth_accounts_cmd_ms: AtomicU64,
-    last_db_migration_mutation_ms: AtomicU64,
-    last_paper_translate_start_ms: AtomicU64,
-    last_paper_report_start_ms: AtomicU64,
-    last_paper_podcast_start_ms: AtomicU64,
-    last_paper_qa_start_ms: AtomicU64,
-    last_paper_recommend_start_ms: AtomicU64,
-    last_paper_deepen_start_ms: AtomicU64,
-    last_motion_start_ms: AtomicU64,
-    last_orch_run_start_ms: AtomicU64,
-    last_execution_activity_ms: AtomicU64,
-    last_proxied_api_traffic_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     office_reports: router::OfficeReports,
@@ -253,7 +238,7 @@ pub struct NativeRoutes {
     /// caller wait for "something changed" instead of polling a fixed count.
     paper_build_settlements: Arc<tokio::sync::Notify>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
-    license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
+    license_store: OnceLock<Arc<crate::licensing::LicenseStore>>,
 }
 
 impl NativeRoutes {
@@ -293,23 +278,7 @@ impl NativeRoutes {
             oauth_device: oauth_device::Flights::default(),
             antigravity_installer: None,
             resource_oci_runtime: None,
-            last_mcp_activity_ms: AtomicU64::new(0),
-            last_daily_report_generate_ms: AtomicU64::new(0),
             myday_decompositions: myday::decomposition::Flights::default(),
-            last_probe_cells_start_ms: AtomicU64::new(0),
-            last_vlm_parse_start_ms: AtomicU64::new(0),
-            last_oauth_accounts_cmd_ms: AtomicU64::new(0),
-            last_db_migration_mutation_ms: AtomicU64::new(0),
-            last_paper_translate_start_ms: AtomicU64::new(0),
-            last_paper_report_start_ms: AtomicU64::new(0),
-            last_paper_podcast_start_ms: AtomicU64::new(0),
-            last_paper_qa_start_ms: AtomicU64::new(0),
-            last_paper_recommend_start_ms: AtomicU64::new(0),
-            last_paper_deepen_start_ms: AtomicU64::new(0),
-            last_motion_start_ms: AtomicU64::new(0),
-            last_orch_run_start_ms: AtomicU64::new(0),
-            last_execution_activity_ms: AtomicU64::new(0),
-            last_proxied_api_traffic_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
             office_reports: router::OfficeReports::default(),
@@ -627,15 +596,15 @@ impl NativeRoutes {
     /// Attach a preconfigured commercial license store (used by deterministic tests).
     pub fn with_license_store(
         self: Arc<Self>,
-        store: Arc<tofu_licensing::LicenseStore>,
+        store: Arc<crate::licensing::LicenseStore>,
     ) -> Arc<Self> {
         let _ = self.license_store.set(store);
         self
     }
 
-    pub(crate) fn license_store(&self) -> &Arc<tofu_licensing::LicenseStore> {
+    pub(crate) fn license_store(&self) -> &Arc<crate::licensing::LicenseStore> {
         self.license_store
-            .get_or_init(|| Arc::new(tofu_licensing::LicenseStore::from_env(self.data_dir())))
+            .get_or_init(|| Arc::new(crate::licensing::LicenseStore::from_env(self.data_dir())))
     }
 
     /// Override the resolved `logs/` directory (used by deterministic tests).

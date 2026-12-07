@@ -13,7 +13,7 @@ use tofu_core_rs::engine::{
     provider_wire::StreamingTransportPort,
     types::{Message, ProviderOutcome, Role},
 };
-use tofu_execution_host::direct_billing::{
+use crate::execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
 use tofu_front_host::routes::execution::research_draft_contract::{

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::channels::contracts::channels_contract;
 use crate::channels::model::{channel_has_traits, channel_trait_bool, ThreadKey};
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 pub fn is_command_chat(thread_str: &str, account: Option<&Value>) -> bool {
     account

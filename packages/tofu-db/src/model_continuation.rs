@@ -19,8 +19,6 @@ use crate::versioned_document::{
     materialize_stored_document_bounded, put_with_blob_owner_bounded, PutRequest,
 };
 
-pub(crate) mod migration;
-
 pub(crate) const CONTINUATION_NAMESPACE: &str = "model.continuation.v1";
 /// Tiny mutable frontier/meta overlay for delta-segmented live checkpoints so
 /// pure tail appends never rewrite the multi-MB base document at

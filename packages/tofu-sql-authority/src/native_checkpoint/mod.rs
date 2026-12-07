@@ -1,11 +1,9 @@
 //! Native SQL checkpoint controller and service (`contracts/native_checkpoint_storage_abi_v1.json`).
 //!
-//! Ports `lib/storage_authority_sql/native_checkpoint*.py` and
-//! `lib/native_binary/__init__.py::_seal`: strict environment admission,
-//! sealed `memfd_create` + SHA-256 + `dlopen` C ABI v3 loading, lazy
-//! condvar-joined initialization, active-call teardown barrier, thread-local
-//! reentrancy refusal, SQLite row/handoff/Goal transaction callbacks, and
-//! transactional logical outbox proof capture.
+//! Direct statically linked `tofu-runtime` C ABI v3 integration with strict
+//! environment admission, lazy condvar-joined initialization, active-call
+//! teardown barrier, thread-local reentrancy refusal, SQLite row/handoff/Goal
+//! transaction callbacks, and transactional logical outbox proof capture.
 
 pub mod callbacks;
 pub mod config;

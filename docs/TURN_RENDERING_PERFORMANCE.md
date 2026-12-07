@@ -134,7 +134,7 @@ the owning crate's test suite and
 `test_unchanged_rerender_rewrites_no_block_attribute` in
 the owning crate's test suite.
 
-The browser fixture in `tests/support/turn_pipeline_browser.ts` sends valid wire
+The retired browser fixture (`turn_pipeline_browser.ts`, archived in Git history) sent valid wire
 events through the actual sync coordinator, TurnRuntime, scheduled controller,
 selector, rich Markdown renderers and Surface. The real Chromium MutationObserver
 records when the expected content reaches DOM. The shipped stylesheet and the

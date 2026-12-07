@@ -20,7 +20,7 @@ This domain is the shared execution layer for long-running “prompt to delivera
 | Finite background model/image transport budgets | `packages/tofu-media-studio/`, `packages/tofu-media-studio/` |
 | Generic task discovery and streaming | `packages/tofu-front-rs/host/src/routes/`, task runtime |
 | Shared candidate critic and blind A/B (slides, film, documents) | `packages/tofu-media-studio/` |
-| Capability recipes | `lib/motion_video/`, `packages/tofu-media-studio/`, `packages/tofu-research/src/longform/` (reports; staged papers/resumes in `packages/tofu-research/src/longform/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `packages/tofu-research/`, `packages/tofu-paper/` |
+| Capability recipes | `lib/motion_video/`, `packages/tofu-media-studio/`, `packages/tofu-research/src/research/` (reports; staged papers/resumes in `packages/tofu-research/src/research/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `packages/tofu-research/`, `packages/tofu-paper/` |
 | Binary publication | each capability’s artifact/deliverable service |
 | Headless launch contract, model-free preflight, run outcome taxonomy | `packages/tofu-media-studio/`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/ run` ([below](#headless-deliverable-launch-contract)) |
 

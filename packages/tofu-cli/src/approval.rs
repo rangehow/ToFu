@@ -366,7 +366,9 @@ fn consume_or_register_pending(
         .and_then(|rec| rec.get("id").and_then(Value::as_str))
         .map(str::to_owned)
     {
-        let _ = save_document_atomic(&path, &doc);
+        if let Err(err) = save_document_atomic(&path, &doc) {
+            return ApprovalDecision::StoreError(err);
+        }
         return ApprovalDecision::PendingRequired {
             request_id: existing_id,
             reason: format!("no approved {} request", action.as_str()),

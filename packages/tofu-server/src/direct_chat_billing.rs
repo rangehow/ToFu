@@ -5,7 +5,7 @@ use std::sync::Arc;
 use http::StatusCode;
 use serde_json::{json, Value};
 use tofu_core_rs::engine::provider_routing::ProviderDialect;
-use tofu_execution_host::direct_billing::{
+use crate::execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
 use tofu_front_host::routes::execution::{

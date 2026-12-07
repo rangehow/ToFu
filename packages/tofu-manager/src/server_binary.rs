@@ -15,8 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const EXPLICIT_ENV: &str = "TOFU_SERVER_BINARY";
-pub const BUILD_HINT: &str =
-    "cargo build --release --manifest-path packages/tofu-server/Cargo.toml";
+pub const BUILD_HINT: &str = "cargo build --release -p tofu-server";
 const MANIFEST: &str = "packages/tofu-server/Cargo.toml";
 
 fn build_root(project: &Path) -> PathBuf {
@@ -48,8 +47,6 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         build_root(project).join("current/tofu-server"),
         project.join("target/release/tofu-server"),
         project.join("target/debug/tofu-server"),
-        project.join("packages/tofu-server/target/release/tofu-server"),
-        project.join("packages/tofu-server/target/debug/tofu-server"),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -59,8 +56,6 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
     candidates.extend([
         source_root.join("target/release/tofu-server"),
         source_root.join("target/debug/tofu-server"),
-        source_root.join("packages/tofu-server/target/release/tofu-server"),
-        source_root.join("packages/tofu-server/target/debug/tofu-server"),
     ]);
     for candidate in candidates {
         if is_executable_file(&candidate) {
@@ -434,7 +429,7 @@ mod tests {
         let release = root.join("data/releases/current/tofu-server");
         make_exec(&release);
         make_exec(&root.join("target/release/tofu-server"));
-        make_exec(&root.join("packages/tofu-server/target/release/tofu-server"));
+        make_exec(&root.join("target/debug/tofu-server"));
         assert_eq!(discover(&root, &root, &Env::new()), Some(release));
         let _ = fs::remove_dir_all(&root);
     }
@@ -456,7 +451,7 @@ mod tests {
     #[test]
     fn checkout_outputs_are_preferred_over_path() {
         let root = scratch("outputs");
-        let package = root.join("packages/tofu-server/target/release/tofu-server");
+        let package = root.join("target/release/tofu-server");
         make_exec(&package);
         let path_dir = root.join("path");
         let path_binary = path_dir.join("tofu-server");

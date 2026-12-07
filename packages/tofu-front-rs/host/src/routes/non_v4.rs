@@ -541,7 +541,6 @@ async fn handle_inline_artifact(
     }
     let preview = action == "view";
     let mime = if preview || pdf_export {
-        let mut state = tofu_core_utils::rpc::RpcState;
         let render_failed = || {
             plain_json_error(
                 method,
@@ -550,18 +549,9 @@ async fn handle_inline_artifact(
             )
         };
         if format == "svg" {
-            let Ok(Value::String(stripped)) = tofu_core_utils::artifacts::dispatch(
-                &mut state,
-                "art_pdf_strip_scripts",
-                &json!({"html":content}),
-            ) else {
-                return render_failed();
-            };
-            content = stripped;
+            content = tofu_core_utils::artifacts::strip_scripts(&content);
         }
-        let Ok(Value::String(rendered)) = tofu_core_utils::artifacts::dispatch(
-            &mut state,
-            "art_pdf_build_print_html",
+        let Ok(Value::String(rendered)) = tofu_core_utils::artifacts::build_print_html(
             &json!({"format":format,"title":row.get("title"),"content":content}),
         ) else {
             return render_failed();
@@ -664,12 +654,7 @@ fn published_response_file_info(
             && matches!(format, "markdown" | "file") => {}
         _ => return None,
     }
-    tofu_core_utils::artifacts::dispatch(
-        &mut tofu_core_utils::rpc::RpcState,
-        "art_public_file_info",
-        &json!({"info":info}),
-    )
-    .ok()
+    tofu_core_utils::artifacts::public_file_info(&json!({"info":info})).ok()
 }
 
 enum PublishedFileDelivery {
@@ -689,9 +674,7 @@ fn published_response_file(
         return missing();
     };
     if let PublishedFileDelivery::Download { interactive } = delivery {
-        let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
-            &mut tofu_core_utils::rpc::RpcState,
-            "art_download_metadata",
+        let Ok(metadata) = tofu_core_utils::artifacts::download_metadata(
             &json!({"source":"response_file","info":decoded.info,"interactive":interactive}),
         ) else {
             return missing();
@@ -721,16 +704,12 @@ fn inline_artifact_download(
     content: String,
     interactive: bool,
 ) -> Response<BoxBody> {
-    let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
-        &mut tofu_core_utils::rpc::RpcState,
-        "art_download_metadata",
-        &json!({
-            "artifact_id": artifact_id,
-            "format": row.get("format"),
-            "title": row.get("title"),
-            "interactive": interactive,
-        }),
-    ) else {
+    let Ok(metadata) = tofu_core_utils::artifacts::download_metadata(&json!({
+        "artifact_id": artifact_id,
+        "format": row.get("format"),
+        "title": row.get("title"),
+        "interactive": interactive,
+    })) else {
         return plain_json_error(
             method,
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -3,6 +3,7 @@
 //!
 //! Replaces `bootstrap_pkg/providers.py` natively inside `tofu`.
 
+use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -10,8 +11,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
@@ -553,118 +554,134 @@ pub fn check_ssrf_target(url: &str, env: &Env) -> Result<ParsedHttpUrl, String> 
     Ok(parsed)
 }
 
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+fn discovery_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS config failed: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .clone()
+}
+
+fn decode_chunked_body(mut body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "malformed chunked response".to_owned())?;
+        let size_text = String::from_utf8_lossy(&body[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "malformed chunk size".to_owned())?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(size) > limit {
+            return Err("model discovery response exceeded 4 MiB".into());
+        }
+        if body.len() < size {
+            return Err("truncated chunked response".into());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = body.get(size + 2..).unwrap_or(&[]);
+    }
+}
+
 fn http_get_models(
     parsed: &ParsedHttpUrl,
     api_key: &str,
     timeout_secs: u64,
 ) -> Result<(u16, Vec<u8>), String> {
+    if api_key.contains(['\r', '\n']) {
+        return Err("API key contains invalid HTTP header characters".into());
+    }
     let duration = Duration::from_secs(timeout_secs.clamp(1, 60));
-    if parsed.scheme == "http" {
-        let mut addrs = (parsed.host.as_str(), parsed.port)
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())?;
-        let addr = addrs
-            .next()
-            .ok_or_else(|| "DNS returned no addresses".to_owned())?;
-        let mut stream = TcpStream::connect_timeout(&addr, duration).map_err(|e| e.to_string())?;
-        let _ = stream.set_read_timeout(Some(duration));
-        let _ = stream.set_write_timeout(Some(duration));
-        let host_hdr = if parsed.port == 80 {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {api_key}\r\nUser-Agent: Tofu-Bootstrap/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            parsed.path_and_query
-        );
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
-                        return Err("model discovery response exceeded 4 MiB".into());
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("missing HTTP header terminator".into());
-        };
-        let head = String::from_utf8_lossy(&raw[..end]);
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .ok_or_else(|| "missing HTTP status code".to_owned())?;
-        let body = raw[end + 4..].to_vec();
-        if body.len() > MAX_DISCOVERY_BYTES {
-            return Err("model discovery response exceeded 4 MiB".into());
-        }
-        return Ok((status, body));
-    }
-
-    // HTTPS without following redirects; pass Authorization via curl stdin config (-K -)
-    // so the bearer token never appears in process argv.
-    let url = format!(
-        "{}://{}:{}{}",
-        parsed.scheme, parsed.host, parsed.port, parsed.path_and_query
-    );
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-redirs",
-            "0",
-            "--max-time",
-            &timeout_secs.clamp(1, 60).to_string(),
-            "--max-filesize",
-            &(MAX_DISCOVERY_BYTES + 1).to_string(),
-            "-K",
-            "-",
-            "-w",
-            "\n%{http_code}",
-            &url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut addrs = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
         .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let escaped_key = api_key.replace('\\', "\\\\").replace('"', "\\\"");
-        let cfg = format!(
-            "header = \"Authorization: Bearer {escaped_key}\"\n\
-             header = \"User-Agent: Tofu-Bootstrap/1.0\"\n\
-             header = \"Accept: application/json\"\n"
-        );
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("curl exit {}", output.status.code().unwrap_or(1))
-        } else {
-            err
-        });
-    }
-    let Some(split) = output.stdout.iter().rposition(|&b| b == b'\n') else {
-        return Err("malformed curl output".into());
+    let addr = addrs
+        .next()
+        .ok_or_else(|| "DNS returned no addresses".to_owned())?;
+    let tcp = TcpStream::connect_timeout(&addr, duration).map_err(|e| e.to_string())?;
+    let _ = tcp.set_read_timeout(Some(duration));
+    let _ = tcp.set_write_timeout(Some(duration));
+
+    let mut stream: Box<dyn ReadWrite> = if parsed.scheme == "https" {
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|err| format!("invalid TLS server name {:?}: {err}", parsed.host))?;
+        let conn = rustls::ClientConnection::new(discovery_tls_config()?, server_name)
+            .map_err(|e| e.to_string())?;
+        Box::new(rustls::StreamOwned::new(conn, tcp))
+    } else {
+        Box::new(tcp)
     };
-    let status = std::str::from_utf8(&output.stdout[split + 1..])
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
+
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    let host_authority = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    let host_hdr = if parsed.port == default_port {
+        host_authority
+    } else {
+        format!("{host_authority}:{}", parsed.port)
+    };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {api_key}\r\nUser-Agent: Tofu-Bootstrap/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        parsed.path_and_query
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > MAX_DISCOVERY_BYTES + 65536 {
+                    return Err("model discovery response exceeded 4 MiB".into());
+                }
+            }
+            // A TLS peer closing without close_notify still finishes the response.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("missing HTTP header terminator".into());
+    };
+    let head = String::from_utf8_lossy(&raw[..end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| "missing HTTP status code".to_owned())?;
-    let body = output.stdout[..split].to_vec();
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let mut body = raw[end + 4..].to_vec();
+    if chunked {
+        body = decode_chunked_body(&body, MAX_DISCOVERY_BYTES)?;
+    }
     if body.len() > MAX_DISCOVERY_BYTES {
         return Err("model discovery response exceeded 4 MiB".into());
     }

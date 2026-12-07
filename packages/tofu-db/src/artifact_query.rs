@@ -140,11 +140,11 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
     let object = v.as_object().ok_or_else(fail)?;
     let fields = CONTRACT["manifestRequired"]
         .as_array()
-        .expect("required manifest fields");
+        .ok_or_else(|| invalid_data("Invalid tool-result query contract"))?;
     if object.len() != fields.len()
         || fields
             .iter()
-            .any(|key| !object.contains_key(key.as_str().unwrap()))
+            .any(|key| key.as_str().is_none_or(|k| !object.contains_key(k)))
     {
         return Err(fail());
     }
@@ -154,7 +154,7 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
     }
     if !CONTRACT["executionStatuses"]
         .as_array()
-        .unwrap()
+        .ok_or_else(|| invalid_data("Invalid tool-result query contract"))?
         .contains(&v["executionStatus"])
     {
         return Err(fail());
@@ -192,7 +192,7 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
             }
             if !CONTRACT["manifestOptionalPartFields"]
                 .as_array()
-                .unwrap()
+                .ok_or_else(|| invalid_data("Invalid tool-result query contract"))?
                 .contains(&json!(k))
             {
                 return Err(fail());
@@ -214,20 +214,31 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
                 return Err(fail());
             }
         }
-        match part["kind"].as_str().unwrap() {
+        match part.get("kind").and_then(Value::as_str).ok_or_else(fail)? {
             "json" => {
-                serde_json::from_str::<Value>(part["text"].as_str().unwrap())
-                    .map_err(|_| fail())?;
+                let text = part.get("text").and_then(Value::as_str).ok_or_else(fail)?;
+                serde_json::from_str::<Value>(text).map_err(|_| fail())?;
             }
             "artifact" => {
-                parse_artifact_ref(part["artifactRef"].as_str().unwrap())?;
+                let artifact_ref = part
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
+                    .ok_or_else(fail)?;
+                parse_artifact_ref(artifact_ref)?;
             }
             "media" => {
-                let reference = part["reference"].as_str().unwrap();
+                let reference = part
+                    .get("reference")
+                    .and_then(Value::as_str)
+                    .ok_or_else(fail)?;
+                let mime_type = part
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .ok_or_else(fail)?;
                 if (reference.is_empty()
                     && part.get("status").and_then(Value::as_str) != Some("unavailable"))
                     || reference.chars().count() > 2048
-                    || part["mimeType"].as_str().unwrap().chars().count() > 128
+                    || mime_type.chars().count() > 128
                 {
                     return Err(fail());
                 }
@@ -244,12 +255,19 @@ pub(crate) fn validate_manifest(text: &str) -> io::Result<Value> {
         {
             return Err(fail());
         }
-        if child["name"].as_str().unwrap().chars().count() > 200
-            || child["callId"].as_str().unwrap().chars().count() > 200
-        {
+        let name = child.get("name").and_then(Value::as_str).ok_or_else(fail)?;
+        let call_id = child
+            .get("callId")
+            .and_then(Value::as_str)
+            .ok_or_else(fail)?;
+        let artifact_ref = child
+            .get("artifactRef")
+            .and_then(Value::as_str)
+            .ok_or_else(fail)?;
+        if name.chars().count() > 200 || call_id.chars().count() > 200 {
             return Err(fail());
         }
-        parse_artifact_ref(child["artifactRef"].as_str().unwrap())?;
+        parse_artifact_ref(artifact_ref)?;
     }
     Ok(v)
 }
@@ -265,26 +283,25 @@ struct Position {
     expiry: u64,
     partial: bool,
 }
-fn position_bytes(position: &Position) -> Vec<u8> {
+fn position_bytes(position: &Position) -> io::Result<Vec<u8>> {
+    let contract_err = || invalid_data("Invalid tool-result query contract");
     let policy = &CONTRACT["cursor"]["positionEncoding"];
+    let byte_offset_flag = policy["byteOffsetFlag"].as_u64().ok_or_else(contract_err)?;
+    let partial_flag = policy["partialFlag"].as_u64().ok_or_else(contract_err)?;
     let mut values = vec![
-        policy["byteOffsetFlag"].as_u64().unwrap()
-            | if position.partial {
-                policy["partialFlag"].as_u64().unwrap()
-            } else {
-                0
-            },
+        byte_offset_flag | if position.partial { partial_flag } else { 0 },
         position.r.len() as u64,
     ];
     values.extend(position.r.iter().map(|n| *n as u64));
-    for field in policy["fields"].as_array().unwrap() {
-        values.push(match field.as_str().unwrap() {
+    let fields = policy["fields"].as_array().ok_or_else(contract_err)?;
+    for field in fields {
+        values.push(match field.as_str().ok_or_else(contract_err)? {
             "p" => position.p as u64,
             "b" => position.b as u64,
             "o" => position.o as u64,
             "skip" => position.skip as u64,
             "expiry" => position.expiry,
-            _ => unreachable!("declared position field"),
+            _ => return Err(contract_err()),
         });
     }
     let mut bytes = Vec::with_capacity(values.len());
@@ -295,11 +312,12 @@ fn position_bytes(position: &Position) -> Vec<u8> {
         }
         bytes.push(value as u8);
     }
-    bytes
+    Ok(bytes)
 }
 
 fn position_from_bytes(bytes: &[u8]) -> io::Result<Position> {
     let fail = || query_failure("invalid_cursor", "Invalid continuation cursor");
+    let contract_err = || invalid_data("Invalid tool-result query contract");
     let mut offset = 0;
     let mut integer = || -> io::Result<u64> {
         let mut value = 0;
@@ -317,8 +335,8 @@ fn position_from_bytes(bytes: &[u8]) -> io::Result<Position> {
         Err(fail())
     };
     let policy = &CONTRACT["cursor"]["positionEncoding"];
-    let partial = policy["partialFlag"].as_u64().unwrap();
-    let byte_offset = policy["byteOffsetFlag"].as_u64().unwrap();
+    let partial = policy["partialFlag"].as_u64().ok_or_else(contract_err)?;
+    let byte_offset = policy["byteOffsetFlag"].as_u64().ok_or_else(contract_err)?;
     let flags = integer()?;
     let count = usize::try_from(integer()?).map_err(|_| fail())?;
     if flags & !(partial | byte_offset) != 0
@@ -336,19 +354,20 @@ fn position_from_bytes(bytes: &[u8]) -> io::Result<Position> {
             .r
             .push(usize::try_from(integer()?).map_err(|_| fail())?);
     }
-    for field in policy["fields"].as_array().unwrap() {
+    let fields = policy["fields"].as_array().ok_or_else(contract_err)?;
+    for field in fields {
         let value = integer()?;
         if field == "expiry" {
             position.expiry = value;
             continue;
         }
         let value = usize::try_from(value).map_err(|_| fail())?;
-        match field.as_str().unwrap() {
+        match field.as_str().ok_or_else(contract_err)? {
             "p" => position.p = value,
             "b" => position.b = value,
             "o" => position.o = value,
             "skip" => position.skip = value,
-            _ => unreachable!("declared position field"),
+            _ => return Err(contract_err()),
         }
     }
     if offset != bytes.len() {
@@ -377,7 +396,7 @@ fn scoped_mac(
     Ok(mac)
 }
 fn sign(key: &[u8], binding: &Value, position: &Position) -> io::Result<String> {
-    let bytes = position_bytes(position);
+    let bytes = position_bytes(position)?;
     let signature = scoped_mac(key, binding, &bytes, false)?
         .finalize()
         .into_bytes();
@@ -607,8 +626,14 @@ impl Walker<'_> {
                     self.issue(&path, key);
                 }
             }
-            let parts = manifest["parts"].as_array().unwrap();
-            let children = manifest["children"].as_array().unwrap();
+            let parts = manifest
+                .get("parts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_data("Invalid result manifest"))?;
+            let children = manifest
+                .get("children")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_data("Invalid result manifest"))?;
             if self.state.r.len() <= depth {
                 self.state.r.push(0);
             }
@@ -638,11 +663,19 @@ impl Walker<'_> {
                         frames,
                     });
                 }
-                reference = parts[index]["artifactRef"].as_str().unwrap().to_owned();
+                reference = parts[index]
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?
+                    .to_owned();
             } else {
                 let child = &children[index - parts.len()];
                 path.push(json!({"name":child["name"], "callId":child["callId"]}));
-                reference = child["artifactRef"].as_str().unwrap().to_owned();
+                reference = child
+                    .get("artifactRef")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?
+                    .to_owned();
             }
             depth += 1;
         }
@@ -652,7 +685,9 @@ impl Walker<'_> {
         self.state.b = 0;
         while let Some(size) = frames.pop() {
             self.state.r.truncate(frames.len() + 1);
-            let last = self.state.r.last_mut().unwrap();
+            let Some(last) = self.state.r.last_mut() else {
+                break;
+            };
             *last += 1;
             if *last < size {
                 return false;
@@ -686,8 +721,10 @@ impl Walker<'_> {
             }
             Err(_) => return Err(invalid_data("Tool-result content is not UTF-8")),
         };
+        let chunk = std::str::from_utf8(&bytes[..length])
+            .map_err(|_| invalid_data("Tool-result content is not UTF-8"))?;
         Ok((
-            std::str::from_utf8(&bytes[..length]).unwrap().to_owned(),
+            chunk.to_owned(),
             offset + length as u64 == document.size_bytes,
         ))
     }
@@ -782,7 +819,9 @@ pub(crate) fn run(
         issues: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(bound("scanSeconds") as u64),
     };
-    let first = walker.load(root)?.unwrap();
+    let first = walker.load(root)?.ok_or_else(|| {
+        query_failure("continuation_unavailable", "Continuation root unavailable")
+    })?;
     let mut result = json!({"artifactRef":root});
     if let Some(manifest) = first.manifest {
         for key in [
@@ -841,7 +880,10 @@ pub(crate) fn run(
             }
             Segment::Part(manifest, index) => {
                 let part = &manifest["parts"][index];
-                let kind = part["kind"].as_str().unwrap();
+                let kind = part
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?;
                 if kind == "media" {
                     if query.is_none() {
                         let mut descriptor = part.clone();
@@ -857,7 +899,11 @@ pub(crate) fn run(
                     finished = walker.advance(resolved.frames);
                     continue;
                 }
-                let Some(text) = selected(part["text"].as_str().unwrap(), selector) else {
+                let raw_text = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_data("Invalid result manifest"))?;
+                let Some(text) = selected(raw_text, selector) else {
                     walker.issue(&resolved.path, "selector_unavailable");
                     finished = walker.advance(resolved.frames);
                     continue;
@@ -881,7 +927,9 @@ pub(crate) fn run(
                 end -= 1;
             }
             if end == skip && skip < piece.len() && content.is_empty() {
-                end += piece[skip..].chars().next().unwrap().len_utf8();
+                if let Some(ch) = piece[skip..].chars().next() {
+                    end += ch.len_utf8();
+                }
             }
             // A partially filled page may have less than one codepoint left.
             // Yield immediately; rescanning that segment wastes the scan budget.
@@ -1134,7 +1182,7 @@ mod tests {
                 partial: true,
             };
             assert_eq!(
-                position_from_bytes(&position_bytes(&position)).unwrap(),
+                position_from_bytes(&position_bytes(&position).unwrap()).unwrap(),
                 position
             );
         }

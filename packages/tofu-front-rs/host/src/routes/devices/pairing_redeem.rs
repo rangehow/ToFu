@@ -37,7 +37,7 @@ impl Attempts {
 }
 
 fn attempt_policy(operation: &str, current: &Value, now: f64) -> Value {
-    tofu_desktop::pairing_operation(
+    crate::desktop_domain::pairing_operation(
         operation,
         &json!({
             "now": now, "fails": current["fails"], "blocked_until": current["blocked_until"],

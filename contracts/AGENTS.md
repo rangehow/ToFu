@@ -55,13 +55,12 @@ Authority by surface:
 | `contracts/api_v1.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
 | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
 | `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (26), `contracts/fixtures/sync_v3/*.json` (9) |
-| `contracts/storage_operations_v1.json` | `packages/tofu-db/src/generated_storage_operations.rs` |
-| `contracts/storage_v2.json` | `packages/tofu-db/src/generated_storage_v2.rs` |
+| `contracts/storage_operations_v1.json` | `packages/tofu-contracts/src/generated_storage_operations.rs` |
+| `contracts/storage_v2.json` | `packages/tofu-contracts/src/generated_storage_v2.rs` |
 | `contracts/api_v4.yaml` | `clients/typescript/src/api-v4.generated.ts`, `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`, `ios/Sources/TofuClientCore/ApiV4Generated.swift` |
 | `contracts/api_v1_model_routing.yaml` (+ `contracts/model_routing_v2.schema.json`, `contracts/provider_offering_recipe_v1.schema.json`) | `frontend/src/api/api-v1-model-routing.generated.ts` |
 | `contracts/conversation_sync_v3.yaml` (+ `contracts/api_v4.yaml`) | `packages/tofu-db/src/generated_system_note_vocabulary.rs`, `packages/tofu-db/src/generated_conversation_change_page.rs`, `frontend/src/api/conversation-sync.generated.ts` |
 | `contracts/tofudb_ir_v1.json` (+ `contracts/storage_operations_v1.json`, `contracts/conversation_search_v2.json`, `contracts/worker_job_lifecycle_v1.json`, `contracts/paper_build_v1.schema.json`, `contracts/automation_*.json`) | `packages/tofu-db/src/generated_paper_build.rs`, `packages/tofu-db/src/generated_tofudb_ir.rs`, `packages/tofu-db/src/generated_conversation_search.rs`, `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h` |
-| `contracts/tofusql_catalog_v1.json` (+ `contracts/tofudb_ir_v1.json`) | `packages/tofu-db/src/generated_tofusql_catalog.rs` |
 | `contracts/automation_v1.schema.json` (+ `contracts/automation_actions_v1.json`, `contracts/automation_management_v1.schema.json`) | `frontend/src/api/automation.generated.ts` |
 | `contracts/oauth_accounts_v1.schema.json`, `contracts/oauth_usage_v1.schema.json` | `frontend/src/api/oauth-accounts.generated.ts`, `frontend/src/api/oauth-usage.generated.ts` |
 | `contracts/project_dispatch_v1.schema.json` | `frontend/src/api/project-dispatch.generated.ts` |
@@ -80,11 +79,7 @@ Authority by surface:
 | `contracts/request_inspector_projection_v1.json` | `packages/tofu-db/src/generated_request_inspector_projection.rs` |
 | `contracts/native_checkpoint_control_v1.schema.json` | `packages/tofu-db/src/generated_checkpoint_transport.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json` |
 | `contracts/tool_result_surfaces_v1.json` | `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts` |
-| `contracts/native_token_count_abi_v1.json` | `packages/tofu-runtime/src/generated_token_count_abi.rs` |
-| `contracts/native_flow_abi_v1.json` | `packages/tofu-runtime/src/generated_flow_abi.rs` |
 | `contracts/native_checkpoint_storage_abi_v1.json` | `contracts/native_checkpoint_storage_abi_v1.h`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs` |
-| `contracts/native_html_projection_abi_v1.json` | `packages/tofu-runtime/src/generated_html_projection_abi.rs` |
-| `contracts/native_agent_stdio_v1.schema.json` | `packages/tofu-runtime/src/generated_usage_aggregate.rs` |
 
 Frontend-only contract scripts in `package.json` (`npm run generate:i18n`,
 `npm run generate:note-presentation`, `npm run generate:rich-response`,

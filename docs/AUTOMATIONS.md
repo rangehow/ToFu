@@ -1,7 +1,7 @@
 # Automation contract
 
 Responsibility: rule admission, trigger evidence, durable runs and fenced steps;
-entry points are `packages/tofu-front-rs/host/src/routes/automations.rs` and
+entry points are `packages/tofu-front-rs/host/src/routes/automations/` and
 `packages/tofu-core-rs/src/engine/serve/automation.rs`.
 Authorities: [automation v1](../contracts/automation_v1.schema.json),
 [action I/O](../contracts/automation_actions_v1.json), [execution owners](modules/scheduling_ops.md).

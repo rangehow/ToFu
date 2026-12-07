@@ -322,7 +322,7 @@ fn finish_paper_task(task_id: &str, outcome: Result<Option<Value>, String>) -> O
 }
 
 fn push_paper_event(
-    hub: Option<&Arc<tofu_front_push::hub::PushHub>>,
+    hub: Option<&Arc<crate::push::hub::PushHub>>,
     owner_id: i64,
     channel: &str,
     task_id: &str,

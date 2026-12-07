@@ -5,6 +5,12 @@ use serde_json::{json, Value};
 pub const DUE_CLAIM_INTERVAL_SECONDS: i64 = 55;
 pub const TIMER_LIVE_CAPACITY: i64 = 0;
 
+/// Schedulable task types recognized across contract boundaries.
+///
+/// Note: `"python"` is retained intentionally for historical stored-row
+/// decoding, creator-grant attribution (`tofu-contracts/src/scheduler_owner_control.rs`),
+/// `SCHEDULER_ALLOW_CODE_EXEC` enforcement on pre-existing rows, and parity with
+/// `tofu-core-rs`'s `ALLOWED_TASK_TYPES`.
 pub const SCHEDULABLE_TASK_TYPES: [&str; 4] = ["command", "python", "prompt", "agent"];
 pub const CODE_EXEC_TASK_TYPES: [&str; 2] = ["command", "python"];
 pub const TOOL_UPDATABLE_FIELDS: [&str; 6] = [
@@ -17,6 +23,8 @@ pub const TOOL_UPDATABLE_FIELDS: [&str; 6] = [
 ];
 
 pub const PROJECT_WAKE_TYPE: &str = "project_wake";
+/// Retained with `"python"` for historical stored-row creator-grant decoding
+/// and parity with `tofu-contracts/src/scheduler_owner_control.rs`.
 pub const ROLE_CODE_TASK_TYPES: [&str; 2] = ["command", "python"];
 pub const ROLE_CREATE_TASK_TYPES: [&str; 4] = ["project_wake", "prompt", "command", "python"];
 pub const ROLE_SCHEDULER_TOOL_NAMES: [&str; 3] =

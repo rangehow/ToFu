@@ -7,14 +7,14 @@
   language select (`#settingLanguage` in `static/settings_panels/general.html`)
   from it, so the panel holds no copy.
 - Author copy only in the source locales `locales/{zh,en}.json`; they share
-  one key and placeholder vocabulary. Derived locales are produced by the
-  retained translation owner in
-  `packages/tofu-ops-tools/src/scripts/translate_i18n_locales.rs` (two strong
-  models from different families, through the running application's LLM API).
-  It translates missing, stale (`translation-sources.json`) and invalid keys
-  from both sources with `translation-glossary.json` terminology, an
-  independent review and mechanical placeholder/markup checks. A small fix to
-  a derived string may be edited by hand.
+  one key and placeholder vocabulary. Derived locales are validated by
+  `scripts/gen_i18n_contract.mjs` and `scripts/check_i18n_usage.mjs` (previously
+  assisted by `translate_i18n_locales.rs` in the retired `tofu-ops-tools` crate,
+  using two strong models from different families through the running
+  application's LLM API, translating missing, stale (`translation-sources.json`)
+  and invalid keys from both sources with `translation-glossary.json`
+  terminology, an independent review and mechanical placeholder/markup checks).
+  A small fix to a derived string may be edited by hand.
 - Call `t(key, params)`. A derived string may use each placeholder at most as
   often as the sources (some screens replace only the first occurrence). `{s}`
   is the English plural suffix; other languages phrase counts so they are

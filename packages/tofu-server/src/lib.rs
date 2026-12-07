@@ -7,7 +7,7 @@
 //! - HTTP transport, auth gate, native routes and conversation SSE from
 //!   `tofu-front-host` (routes are reused, never reimplemented);
 //! - the loopback storage.v2 client from `tofu-storage-client` (one shared
-//!   session pool) and `tofu-front-push`'s wake hub;
+//!   session pool) and `tofu-front-host`'s push wake hub;
 //! - process lifecycle state ([`lifecycle`]), the launcher's instance lock
 //!   ([`instance_lock`]), and a manager boundary ([`manager`]) that names the
 //!   external `tofu-manager` supervisor as the restart owner instead of
@@ -34,6 +34,7 @@ pub mod composition;
 pub mod config;
 pub mod engine;
 pub mod execution;
+pub mod execution_host;
 pub mod instance_lock;
 mod integration_service;
 #[cfg(unix)]

@@ -2353,7 +2353,12 @@ fn handle_catalog_search(
             request_id,
         ));
     }
-    None
+    Some(crate::routes::v4_native_route_unavailable(
+        method,
+        "Skill catalog search is not implemented in the native host.",
+        path,
+        request_id,
+    ))
 }
 
 fn handle_catalog_install(
@@ -2441,5 +2446,10 @@ fn handle_catalog_install(
             ));
         }
     }
-    None
+    Some(crate::routes::v4_native_route_unavailable(
+        method,
+        "Skill catalog installation is not implemented in the native host.",
+        path,
+        request_id,
+    ))
 }

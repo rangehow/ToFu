@@ -116,9 +116,6 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Storage authority. `None` keeps health/static and fail-closed data routes.
     pub storage: Option<StorageConfig>,
-    /// Inert in this binary (no proxy), retained so a migrated environment does
-    /// not need to unset an existing front-door secret.
-    pub proxy_secret: Option<String>,
     /// Logging verbosity. Operational only; it never gates product behavior.
     pub log_level: LogLevel,
 }
@@ -130,8 +127,7 @@ impl ServerConfig {
     /// launchers): `TOFU_FRONT_LISTEN`, `PORT`, `BIND_HOST`,
     /// `TOFU_PROJECT_PATH`, `TOFU_FRONT_UPSTREAM`, `TOFU_FRONT_STATIC`,
     /// `TOFU_FRONT_INDEX`, `TOFU_STORAGE_CONNECTION_FILE`, `TOFUDB_OWNER_ID`,
-    /// `TOFU_PUSH_SECRET`, `TOFU_FRONT_PROXY_SECRET`, `TOFU_TLS`,
-    /// `TLS_CERTFILE`, `TLS_KEYFILE`.
+    /// `TOFU_PUSH_SECRET`, `TOFU_TLS`, `TLS_CERTFILE`, `TLS_KEYFILE`.
     pub fn from_env() -> Result<Self, ConfigError> {
         if let Ok(raw) = std::env::var("TOFU_FRONT_UPSTREAM") {
             validate_upstream(&raw)?;
@@ -145,16 +141,12 @@ impl ServerConfig {
             env_path("TOFU_FRONT_INDEX").unwrap_or_else(|| project_root.join("index.html"));
         let data_dir = tofu_front_host::data_dir();
         let storage = resolve_storage(&data_dir)?;
-        let proxy_secret = std::env::var("TOFU_FRONT_PROXY_SECRET")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
         Ok(Self {
             listen,
             static_root,
             index_file,
             data_dir,
             storage,
-            proxy_secret,
             log_level: LogLevel::Info,
         })
     }
@@ -170,15 +162,6 @@ impl ServerConfig {
     pub fn with_log_level(mut self, level: LogLevel) -> Self {
         self.log_level = level;
         self
-    }
-
-    /// The fixed placeholder upstream the front host requires. It is never
-    /// dialed because the host runs with `standalone` mode, where every
-    /// unclaimed path returns `404` before `proxy()`.
-    pub(crate) fn placeholder_upstream(&self) -> http::Uri {
-        "http://127.0.0.1:1"
-            .parse()
-            .expect("static placeholder URI is valid")
     }
 }
 

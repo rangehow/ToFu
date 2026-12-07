@@ -2,7 +2,7 @@
 
 Authority record for the Track D paper tooling: `packages/tofu-paper/`
 (source/PDF quality gate), `packages/tofu-paper/` (review dossier +
-scaffold builders), `packages/tofu-tools/` (schemas), and
+scaffold builders), `packages/tofu-core-rs/src/tools_catalog/` (schemas), and
 `packages/tofu-tasks/` (agent handler: `paper_check`,
 `paper_review`, `paper_scaffold`). The build-side authority stays in
 [`PAPER_BUILDS.md`](PAPER_BUILDS.md); this document owns everything that
@@ -50,7 +50,7 @@ that is rigorous instead of a vibe check.
   `Overfull \hbox`/`\vbox` record only past the document's own tolerance
   (`\hfuzz`/`\vfuzz`, 0.1pt in the LaTeX kernel), so every record is an
   overflow by the document's own contract and is reported with no further
-  threshold: `packages/tofu-paper-build/` parses the final log once;
+  threshold: `packages/tofu-paper/src/build_runner/` parses the final log once;
   `paper_build` diagnostics carry each box as an `overfull_hbox`/
   `overfull_vbox` warning, and the document pipeline's render gate refuses
   any. The venue registry (`packages/tofu-research/`) records no

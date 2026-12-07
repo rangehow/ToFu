@@ -275,9 +275,7 @@ fn persist_response_attachment_fixture(storage: &StorageV2Client) {
             .unwrap();
     assert_eq!(format, "file");
     info.insert("ownerUserId".into(), json!(1));
-    let envelope = tofu_core_utils::artifacts::dispatch(
-        &mut tofu_core_utils::rpc::RpcState,
-        "art_response_file_envelope",
+    let envelope = tofu_core_utils::artifacts::response_file_envelope(
         &json!({"data_b64":STANDARD.encode(RESPONSE_ATTACHMENT)}),
     )
     .unwrap();

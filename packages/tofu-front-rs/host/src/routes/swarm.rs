@@ -173,7 +173,7 @@ pub(crate) async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            if is_split_execution() || routes.has_execution_activity() {
+            if is_split_execution() {
                 return Some(swarm_runtime_unavailable(method, path, request_id));
             }
             Some(v4_not_found(method, "Swarm not found", path, request_id))
@@ -188,7 +188,7 @@ pub(crate) async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            if is_split_execution() || routes.has_execution_activity() {
+            if is_split_execution() {
                 return Some(swarm_runtime_unavailable(method, path, request_id));
             }
             Some(v4_problem_with_code(

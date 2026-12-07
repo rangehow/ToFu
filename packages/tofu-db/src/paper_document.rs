@@ -335,30 +335,6 @@ fn account_registration(
     db.entity_put(tx, key, raw)
 }
 
-/// Read-only view of the tenant-global document budget ledger, with the same
-/// bounds validation `reserve` applies. The migration adapter restores and
-/// verifies the exact ledger through this single decoding authority.
-pub(crate) fn budget_usage(
-    db: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-) -> io::Result<Option<(u64, u64)>> {
-    let key = EntityKey::new(
-        tx.tenant_id(),
-        TENANT_GLOBAL_OWNER_ID,
-        limits::DOCUMENT_BUDGET_NAMESPACE,
-        b"capacity",
-    )?;
-    let counts = match db.entity_get(tx, &key)? {
-        None => return Ok(None),
-        Some(raw) if raw.len() == 16 => [
-            u64::from_be_bytes(raw[..8].try_into().unwrap()),
-            u64::from_be_bytes(raw[8..].try_into().unwrap()),
-        ],
-        _ => return Err(corrupt()),
-    };
-    Ok(Some((counts[0], counts[1])))
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Status {

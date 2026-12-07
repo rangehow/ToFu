@@ -65,9 +65,6 @@ fn main() {
         );
         return;
     }
-    if args.get(1).map(String::as_str) == Some("probe-library") {
-        std::process::exit(tofu_manager::native_engine::run_library_probe(&args[2..]));
-    }
     if args.get(1).map(String::as_str) != Some("manager") {
         usage();
     }

@@ -24,7 +24,7 @@
 | DevTools Bridge | extension CDP broker, `packages/tofu-browser/`, `browser_devtools` |
 | Native site discovery/execution, pacing and declarative site packs | `packages/tofu-browser/`, `packages/tofu-browser/`, `packages/tofu-browser/`, `lib/site_packs/` ([`../SITE_PACKS.md`](../SITE_PACKS.md)) |
 | Site observations, verified knowledge and health | `packages/tofu-browser/`, lib/site_knowledge/, lib/site_doctor/ |
-| Model-facing browser tools | `packages/tofu-tools/`, `packages/tofu-browser/` |
+| Model-facing browser tools | `packages/tofu-core-rs/src/tools_catalog/`, `packages/tofu-browser/` |
 | Settings/status UI | browser settings (`frontend/src/features/settings/browser-access.ts`) and the browser extension dialog (`frontend/src/runtime/sections/browser-extension.js`) |
 | First-use install recommendation | welcome CTA (`index.html`, `frontend/src/runtime/sections/main/main_conv_lifecycle.js`), hidden from the shared devices projection by `frontend/src/features/devices-pill.ts` |
 | Extension installation/release | `browser_extension/`, extension release scripts |
@@ -1115,8 +1115,8 @@ Extension 5.7.0 turns the custom-control sweep (5.6.0, discovery) into *actionab
 ## Tool-Search discoverability
 The browser family is `discovery_policy='searchable'`: its schemas surface to the model through Tool Search, ranked by field-weighted BM25 over `name` (×3) + `description` (×2) + private `search_hints` (×3) + property names (×1). **Problem (conv-mubjnnu5k9jhfx-adjacent):** the family had no `search_hints`, so discoverability rode entirely on terse wire descriptions, and the ranker mis-served core intents — "click a button on the page" → `browser_get_cookies`, "read what is on the page" → `browser_list_tabs`, "go to a url" → `browser_list_tabs`, "upload a file to a form" → `browser_get_cookies`. **Decision:**
 
-- `packages/tofu-tools/` — added ranking-only `search_hints` to the browser `ToolSpec` (never serialized into the wire schema, so zero prompt cost; verified via the `_spec.py` projection). Each action verb is pinned to its tool; `browser_fill_form` deliberately yields click/button terms to `browser_click` so its long field-type description cannot outrank the primitive.
-- `packages/tofu-tools/` — added a `browser_action` capability concept (click/type/fill/navigate/etc.). Every browser tool name carries the `browser_` prefix, so the concept resolves to a name-weighted token (`@browser_action` ∈ `_NAME_WEIGHTED_CONCEPTS`) that lifts the whole family above generic list/read tools for interaction phrasing.
+- `packages/tofu-core-rs/src/tools_catalog/` — added ranking-only `search_hints` to the browser `ToolSpec` (never serialized into the wire schema, so zero prompt cost; verified via the `_spec.py` projection). Each action verb is pinned to its tool; `browser_fill_form` deliberately yields click/button terms to `browser_click` so its long field-type description cannot outrank the primitive.
+- `packages/tofu-core-rs/src/tools_catalog/` — added a `browser_action` capability concept (click/type/fill/navigate/etc.). Every browser tool name carries the `browser_` prefix, so the concept resolves to a name-weighted token (`@browser_action` ∈ `_NAME_WEIGHTED_CONCEPTS`) that lifts the whole family above generic list/read tools for interaction phrasing.
 
 **Alternatives considered:** renaming tools to bare verbs (`click`, `type`, `scroll` à la browser-use / Playwright MCP) — rejected: 18 renames break prompt-cache prefixes, dispatch, display, and the eval corpus for marginal gain, since the BM25 ranking layer (not the names) was the actual defect. Expanding wire descriptions — rejected: wire bytes cost prompt every request whereas `search_hints` cost nothing.
 
@@ -1124,7 +1124,7 @@ The browser family is `discovery_policy='searchable'`: its schemas surface to th
 
 **`browser_scroll` (added):** the scroll primitive every market toolset ships. The extension already had the `scroll_page` command (used internally by the scrape provider); this only exposes it as a model-facing tool. Down/up by an amount (default ~75% viewport), to top/bottom, or a CSS selector into view; the handler reports the new `scrollY`/`scrollPercent` plus the top/bottom boundary so the model knows when to stop. **Read-only** — only the viewport changes, never page state — so it joins `provides`/`search_hints`/`_WORKING_TAB_TOOLS` but NOT `write_tools` (no approval, stays parallel-safe), matching every market toolset where scroll is unrestricted.
 
-**Registry specs have one source.** `packages/tofu-tools/::build_builtin_specs` seeds the live registry; `_builtin_specs.py` only re-exports it, so no test-only mirror can drift. (A former mirror once carried browser `search_hints` the live registry lacked, which is why the discoverability test reads the live `all_specs()`.)
+**Registry specs have one source.** `packages/tofu-core-rs/src/tools_catalog/::build_builtin_specs` seeds the live registry; `_builtin_specs.py` only re-exports it, so no test-only mirror can drift. (A former mirror once carried browser `search_hints` the live registry lacked, which is why the discoverability test reads the live `all_specs()`.)
 
 ### Always on, deferred by default
 

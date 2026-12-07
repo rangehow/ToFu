@@ -8,23 +8,15 @@
 
 use sha2::{Digest, Sha256};
 
-pub mod attempt_identity;
 pub mod broker_state;
 pub mod command_policy;
-pub mod derived_rows;
 pub mod dispatch_contract;
 pub mod execution_identity;
-pub mod resume_plan;
-pub mod rpc;
 pub mod schema_validation;
 pub mod settings_policy;
-pub mod snapshot_admission;
-pub mod sync_protocol;
 pub mod tool_results;
 pub mod turn_image;
 pub mod usage_recovery;
-pub mod worker_control;
-pub mod worker_recovery;
 pub mod workspace;
 
 pub const MAX_CURSOR_CHARS: usize = 128;

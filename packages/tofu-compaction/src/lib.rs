@@ -1,14 +1,9 @@
-//! First-party context compaction engine: budgeting, anchoring,
-//! evidence/continuity, L1/L2 transforms, summaries and receipts.
+//! First-party context compaction engine: anchoring, evidence/continuity,
+//! L2 transforms, summaries and receipts.
 
 #![forbid(unsafe_code)]
 
 pub mod anchor;
-pub mod budget;
-pub mod budget_v2;
-pub mod builtin_steps;
-pub mod cache_economics;
-pub mod cache_evidence;
 pub mod common;
 pub mod continuity;
 pub mod evidence;
@@ -18,24 +13,15 @@ pub mod layer2_helpers;
 pub mod manual;
 pub mod methods;
 pub mod orchestration_helpers;
-pub mod persist;
 pub mod pipeline_resume;
 pub mod prompt;
-pub mod reactive;
 pub mod receipt;
-pub mod routing_policy;
-pub mod rpc;
-pub mod skills;
 pub mod summary_cost;
 pub mod summary_evidence;
 pub mod summary_failure;
 pub mod summary_policy;
 pub mod tokens;
-pub mod wave2_admission_resume;
-pub mod wave2_budget;
 pub mod wave2_compact;
-pub mod wave2_steps_misc;
-pub mod wave2_summary_routing;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,45 +39,6 @@ mod tests {
         assert_eq!(common::cheap_estimate_text(&repeated), 100 / 3 + 1);
         let dense = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         assert_eq!(common::cheap_estimate_text(dense), dense.len());
-    }
-
-    #[test]
-    fn cache_evidence_readback_transitions() {
-        let obs1 = cache_evidence::next_cache_observation(
-            None,
-            &json!("t1"),
-            &json!("claude-sonnet-4-6"),
-            &json!("anthropic"),
-            Some(&json!(0)),
-            Some(&json!(10_000)),
-        );
-        assert_eq!(obs1["readbackFailures"], 0);
-        let obs2 = cache_evidence::next_cache_observation(
-            Some(&obs1),
-            &json!("t1"),
-            &json!("claude-sonnet-4-6"),
-            &json!("anthropic"),
-            Some(&json!(1_000)),
-            Some(&json!(9_000)),
-        );
-        assert_eq!(obs2["readbackFailures"], 1);
-        let obs3 = cache_evidence::next_cache_observation(
-            Some(&obs2),
-            &json!("t1"),
-            &json!("claude-sonnet-4-6"),
-            &json!("anthropic"),
-            Some(&json!(500)),
-            Some(&json!(9_500)),
-        );
-        assert_eq!(obs3["readbackFailures"], 2);
-        let task = json!({
-            "id": "t1",
-            "model": "claude-sonnet-4-6",
-            "provider_id": "anthropic",
-            "_compactionCacheObservation": obs3,
-        });
-        assert!(cache_evidence::current_route_cache_cold(&task));
-        assert_eq!(cache_evidence::current_warm_prefix_tokens(&task), 500);
     }
 
     #[test]
@@ -187,54 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_dispatch_smoke() {
-        let mut state = rpc::RpcState::new();
-        let ver = rpc::dispatch_op(&mut state, "version", &json!({})).unwrap();
-        assert_eq!(ver["crate"], "tofu-compaction");
-        assert_eq!(ver["pure_rust"], true);
-
-        let clamp = rpc::dispatch_op(
-            &mut state,
-            "budget_clamp_text",
-            &json!({"tool_name": "read_files", "content": "hello world", "ceiling": 100}),
-        )
-        .unwrap();
-        assert_eq!(clamp["changed"], false);
-    }
-
-    #[test]
-    fn persist_splitters_and_helpers() {
-        assert_eq!(
-            persist::short_id("toolu_0123456789abcdef9999"),
-            "456789abcdef9999"
-        );
-        assert_eq!(
-            persist::sanitize_filename("hello/world:test!", 60),
-            "hello_world_test"
-        );
-        assert_eq!(
-            persist::first_meaningful_line("════════\n\nActual title\nBody"),
-            "Actual title"
-        );
-    }
-
-    #[test]
-    fn budget_and_manual_core_helpers() {
-        let mut demands = std::collections::HashMap::new();
-        demands.insert("a".to_owned(), 1000);
-        demands.insert("b".to_owned(), 1000);
-        let minimums = std::collections::HashMap::new();
-        let alloc = budget::allocate_round_allowances(&demands, &minimums, 1000);
-        assert_eq!(alloc.get("a"), Some(&500));
-        assert_eq!(alloc.get("b"), Some(&500));
-
-        let clamped = budget::clamp_tool_result_text("run_command", &"line\n".repeat(500), 300);
-        assert_eq!(clamped["changed"], true);
-        assert!(clamped["content"]
-            .as_str()
-            .unwrap()
-            .contains("chars elided"));
-
+    fn manual_core_helpers() {
         let msgs = vec![
             json!({"role": "system", "content": "sys"}),
             json!({"role": "user", "content": "hello"}),
@@ -245,35 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn reactive_and_builtin_steps_smoke() {
-        let msgs = vec![
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": "do it"}),
-            json!({"role": "assistant", "reasoning_content": "a".repeat(200), "content": "ok"}),
-            json!({"role": "assistant", "reasoning_content": "b".repeat(200), "content": "latest"}),
-        ];
-        let plan = builtin_steps::plan_strip_thinking(&msgs, 1, 0, true);
-        assert_eq!(plan["indices"], json!([2]));
-
-        let img_msgs = vec![
-            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}),
-            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}}]}),
-        ];
-        let img_plan = reactive::plan_strip_images_aggressive(&img_msgs, 1);
-        assert_eq!(img_plan["stripped"], 1);
-    }
-
-    #[test]
-    fn budget_v2_and_policy_and_routing_and_pipeline_smoke() {
-        let marker = budget_v2::select_recovery_marker(true, true, true, false);
-        assert!(marker.contains("already shows the start"));
-        assert_eq!(
-            budget_v2::resume_cursor("tool-result:abc", "hello", marker, "hello world"),
-            "5"
-        );
-        let ev_id = budget_v2::evidence_id_for_text("sample");
-        assert!(ev_id.starts_with("ev_") && ev_id.len() == 27);
-
+    fn summary_policy_and_pipeline_smoke() {
         assert!(summary_policy::proactive_economic_attempt(
             true, 10_000, 20_000
         ));
@@ -284,17 +156,6 @@ mod tests {
             summary_policy::summary_input_split_user_cut("hello world again", 12).expect("split");
         assert!(head.starts_with("hello world "));
         assert!(tail.ends_with("again"));
-
-        let init = routing_policy::init_summary_route(
-            &json!({"model": "gpt-4o"}),
-            &json!({}),
-            Some(&json!(1000)),
-            Some(&json!(500)),
-            Some(&json!(500)),
-            None,
-        );
-        assert_eq!(init["earlyReturn"], false);
-        assert_eq!(init["policy"], "aa-cheapest");
 
         let decomp = pipeline_resume::admission_decompose_measurement(
             10_000,
@@ -309,61 +170,5 @@ mod tests {
 
         let steps = pipeline_resume::layer1_default_steps(None, true, true);
         assert_eq!(steps.as_array().unwrap().len(), 5);
-    }
-
-    #[test]
-    fn step_and_method_plans_emit_structured_logs() {
-        let mut st = rpc::RpcState::new();
-        let msgs = vec![
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": "q1"}),
-            json!({"role": "assistant", "reasoning_content": "r".repeat(200), "content": "a".repeat(2500)}),
-            json!({"role": "tool", "name": "read_files", "content": "File: a.py\n".to_owned() + &"x".repeat(3000)}),
-            json!({"role": "tool", "name": "read_files", "content": "File: a.py\nlatest"}),
-            json!({"role": "user", "content": "q2"}),
-            json!({"role": "assistant", "reasoning_content": "r2", "content": "done"}),
-        ];
-
-        let st_plan = rpc::dispatch_op(
-            &mut st,
-            "step_plan_strip_thinking",
-            &json!({"messages": msgs, "thinking_hot_tail": 1, "ignore_cache_prefix": true, "conv_id": "conv-1"}),
-        )
-        .unwrap();
-        assert_eq!(st_plan["logLevel"], "info");
-        assert!(st_plan["logMessage"]
-            .as_str()
-            .unwrap()
-            .contains("[L1-think]"));
-
-        let dedup = rpc::dispatch_op(
-            &mut st,
-            "methods_plan_latest_state_dedup",
-            &json!({"messages": msgs, "micro_hot_tail": 1, "ignore_cache_prefix": true, "conv_id": "conv-1"}),
-        )
-        .unwrap();
-        assert_eq!(dedup["logLevel"], "info");
-        assert!(dedup["logMessage"].as_str().unwrap().contains("[M1-dedup]"));
-
-        let oc_prune = rpc::dispatch_op(
-            &mut st,
-            "methods_plan_prune_opencode",
-            &json!({"messages": msgs, "ignore_cache_prefix": true, "conv_id": "conv-1"}),
-        )
-        .unwrap();
-        assert_eq!(oc_prune["logLevel"], "debug");
-        assert!(oc_prune["logMessage"]
-            .as_str()
-            .unwrap()
-            .contains("[OCprune]"));
-
-        let drop_p = rpc::dispatch_op(
-            &mut st,
-            "methods_plan_drop_turns",
-            &json!({"messages": msgs, "turns": [[1, 5]], "ignore_cache_prefix": true, "conv_id": "conv-1"}),
-        )
-        .unwrap();
-        assert_eq!(drop_p["logLevel"], "info");
-        assert!(drop_p["logMessage"].as_str().unwrap().contains("[Editor]"));
     }
 }

@@ -33,7 +33,7 @@ their TypeScript modules under `frontend/src/` or in the Node test files under
 
 ## Verification ladder
 
-All 50 first-party crates (49 under `packages/` plus `plugins/tofu-trading`)
+All 39 first-party crates (38 under `packages/` plus `plugins/tofu-trading`)
 live in the unified root Cargo workspace (`Cargo.toml` + `Cargo.lock`):
 
 1. Smallest focused Rust test: `cargo test --locked --offline -p <crate> [<test>]`.

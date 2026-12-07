@@ -6,7 +6,6 @@
 
 pub mod common;
 pub mod motion;
-pub mod rpc;
 pub mod slides;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

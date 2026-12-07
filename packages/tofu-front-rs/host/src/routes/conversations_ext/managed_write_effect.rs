@@ -26,13 +26,13 @@ pub(in crate::routes) async fn inspect_managed_file_effect(
     if attempt.is_empty() || reference["changeId"] != operation {
         return ("unknown", "evidence_conflict");
     }
-    let fields = json!({
+    let fields = match json!({
         "attempt_id":attempt,"user_id":owner,"include_execution_config":true,
-    });
-    let Ok(owned) = routes
-        .query("turn.attempt.get", fields.as_object().unwrap().clone())
-        .await
-    else {
+    }) {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let Ok(owned) = routes.query("turn.attempt.get", fields).await else {
         return ("unknown", "evidence_unavailable");
     };
     if owned["attemptId"] != attempt

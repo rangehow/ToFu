@@ -277,7 +277,7 @@ Alternatives rejected:
 - Failing a Turn on an unregistered reason. A historical value would turn a
   resumable stop into a failure.
 
-The native engine's `visible_settlement` (`packages/tofu-db/src/turn.rs`) still
+The native engine's `visible_settlement` (`packages/tofu-db/src/turn/mutations.rs`) still
 has its own list of four fence reasons for legacy rows that it derives without
 this table.
 

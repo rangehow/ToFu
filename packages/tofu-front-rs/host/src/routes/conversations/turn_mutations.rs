@@ -366,7 +366,12 @@ pub(super) async fn handle_update_turn_v3(
         "projection": Value::Object(safe_proj),
     });
     if !normalize_public_turn(&mut probe_turn) {
-        return None;
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "Turn projection could not be normalized.",
+            &format!("/api/v4/conversations/{conv_id}/turns/{turn_id}"),
+            request_id,
+        ));
     }
     let normalized_proj = probe_turn
         .get("projection")
@@ -563,7 +568,12 @@ pub(super) async fn handle_append_settled_turn_v3(
         "projection": Value::Object(safe_proj),
     });
     if !normalize_public_turn(&mut probe_turn) {
-        return None;
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "Turn projection could not be normalized.",
+            &format!("/api/v4/conversations/{conv_id}/turns/settled"),
+            request_id,
+        ));
     }
     let normalized_proj = probe_turn
         .get("projection")

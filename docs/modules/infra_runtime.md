@@ -14,16 +14,16 @@ process composes the domain crates documented in
 
 | Concern | Owner |
 |---|---|
-| Lifecycle manager, supervisor HTTP, restart commit point | `packages/tofu-manager/src/manager.rs`, `restart_preparation.rs`, `resident.rs` |
+| Lifecycle manager, supervisor HTTP, restart commit point | `packages/tofu-manager/src/manager/`, `restart_preparation.rs`, `resident.rs` |
 | Operator CLI, `tofu ctl`, `doctor`, `healthcheck`, bootstrap | `packages/tofu-cli/src/` |
 | Server composition and boot report | `packages/tofu-server/src/composition.rs`, `server.rs`, `lifecycle.rs` |
 | HTTP, auth, static, SSE and native routes | `packages/tofu-front-rs/host/` |
-| Task execution host | `packages/tofu-execution-host/` |
+| Task execution host | `packages/tofu-server/src/execution_host/` |
 | Native storage daemon supervision | `packages/tofu-manager/src/native_engine.rs`, `resident.rs`; `packages/tofu-db/` |
 | SQL sidecar supervision | `packages/tofu-sql-authority/` |
 | Runtime data/log path resolution | `packages/tofu-manager/src/datapaths.rs`, `envpolicy.rs` |
 | Rootless VM, desktop and distribution operations | `packages/tofu-runtime-ops/` |
-| Packaging, release and pure-logic scripts | `packages/tofu-ops-tools/` |
+| Packaging, contract codegen and workspace checks | `packages/tofu-xtask/` |
 | Process identity proof | `packages/tofu-process-identity/` |
 
 The launch scripts are `supervisor.sh`, `scripts/release_server.sh`,

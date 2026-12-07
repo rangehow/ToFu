@@ -7,7 +7,7 @@ Codespaces) gets the same editor behaviour out of the box.
 | File | Purpose | Committed? |
 |---|---|---|
 | `settings.json` | Workspace settings — mainly `files.watcherExclude` / `search.exclude` to stop code-server's `fileWatcher` from OOMing the host by recursing into `data/pgdata/`, `logs/`, FUSE mounts, etc. | ✅ yes |
-| `extensions.json` | Recommended extensions prompt on first open (Python, Ruff, …). | ✅ yes |
+| `extensions.json` | Recommended extensions prompt on first open (rust-analyzer, Vitest). | ✅ yes |
 | `launch.json` / `tasks.json` / `*.code-workspace` | Personal debug / task configs. | ❌ gitignored |
 
 ## Why we need `files.watcherExclude`
@@ -24,7 +24,7 @@ subdirectory of the workspace, including `data/pgdata/` (Postgres page files),
 The `files.watcherExclude` block in `settings.json` prunes the watch tree so
 this can't happen again. Keep it in sync with:
 - `.gitignore` (new ignored dirs should usually also be excluded from watching)
-- `CLAUDE.md` §1 (directory map) and §9 (cross-DC notes)
+- `AGENTS.md` and `docs/MONOREPO.md` (workspace and directory map)
 
 ## If memory blows up anyway
 

@@ -17,6 +17,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         crate_root.join("src").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        crate_root.join("src/manager").display()
+    );
     let source =
         source_identity::fingerprint(root, &paths).expect("fingerprint manager source inputs");
     println!("cargo:rustc-env=TOFU_MANAGER_SOURCE_FINGERPRINT={source}");

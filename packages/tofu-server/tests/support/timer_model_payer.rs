@@ -13,7 +13,7 @@ use tofu_core_rs::engine::{
     },
     types::{Message as ProviderMessage, ProviderOutcome, Role},
 };
-use tofu_execution_host::direct_billing::{DirectRequestBilling, DirectRequestRecovery};
+use tofu_server::execution_host::direct_billing::{DirectRequestBilling, DirectRequestRecovery};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 #[test]

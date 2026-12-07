@@ -13,59 +13,48 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 
 | Crate | Path | Role | Binaries | Workspace | Owner guide | Verify |
 |---|---|---|---|---|---|---|
-| `tofu-agent-runtime` | [`packages/tofu-agent-runtime`](../packages/tofu-agent-runtime) | External agent runtime contracts and vendor CLI adapters | `tofu-agent-runtime` | root | [AGENTS.md](../packages/tofu-agent-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-agent-runtime` |
+| `tofu-agent-runtime` | [`packages/tofu-agent-runtime`](../packages/tofu-agent-runtime) | External agent runtime contracts and vendor CLI adapters | — | root | [AGENTS.md](../packages/tofu-agent-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-agent-runtime` |
 | `tofu-browser` | [`packages/tofu-browser`](../packages/tofu-browser) | First-party browser domain engine: access policy, protocol and capabilities, URL/credential redaction, content/network-evidence/data-island/media projection, file-transfer state machine, form-fill and site observation. | — | root | [AGENTS.md](../packages/tofu-browser/AGENTS.md) | `cargo test --locked --offline -p tofu-browser` |
 | `tofu-business-domains` | [`packages/tofu-business-domains`](../packages/tofu-business-domains) | First-party business domains: PDF parsing, billing, goal runs, embedded agent APIs, automations, conversation references and MyDay. | — | root | [AGENTS.md](../packages/tofu-business-domains/AGENTS.md) | `cargo test --locked --offline -p tofu-business-domains` |
-| `tofu-channel-stdio` | [`packages/tofu-channel-stdio`](../packages/tofu-channel-stdio) | Native stdio binding for the channel protocol (`tofu-channel-stdio-link`). | `tofu-channel-stdio-link` | root | [AGENTS.md](../packages/tofu-channel-stdio/AGENTS.md) | `cargo test --locked --offline -p tofu-channel-stdio` |
 | `tofu-channels-router` | [`packages/tofu-channels-router`](../packages/tofu-channels-router) | First-party channels and router engine: channel models, protocol codec, outbox state machine, quotes, delivery rendering, platform normalizers, router digest/portfolio/forwarding/delegation/watchdog/proactive/office facts. | — | root | [AGENTS.md](../packages/tofu-channels-router/AGENTS.md) | `cargo test --locked --offline -p tofu-channels-router` |
 | `tofu-cli` | [`packages/tofu-cli`](../packages/tofu-cli) | Unified single `tofu` CLI binary: in-process lifecycle manager, native `tofu ctl` / `tofu doctor`, and subcommand dispatcher for Tofu Rust binaries | `tofu` | root | [AGENTS.md](../packages/tofu-cli/AGENTS.md) | `cargo test --locked --offline -p tofu-cli` |
 | `tofu-compaction` | [`packages/tofu-compaction`](../packages/tofu-compaction) | First-party context compaction engine: budgeting, token estimation, anchoring, evidence/continuity, L1/L2 transforms, splitters and receipts. | — | root | [AGENTS.md](../packages/tofu-compaction/AGENTS.md) | `cargo test --locked --offline -p tofu-compaction` |
 | `tofu-contracts` | [`packages/tofu-contracts`](../packages/tofu-contracts) | Serde types generated from Tofu's machine-readable HTTP and event contracts | — | root | [AGENTS.md](../packages/tofu-contracts/AGENTS.md) | `cargo test --locked --offline -p tofu-contracts` |
 | `tofu-conversation-sync` | [`packages/tofu-conversation-sync`](../packages/tofu-conversation-sync) | First-party conversation-sync engine and CLI. | — | root | [AGENTS.md](../packages/tofu-conversation-sync/AGENTS.md) | `cargo test --locked --offline -p tofu-conversation-sync` |
-| `tofu-core-lib` | [`packages/tofu-core-lib`](../packages/tofu-core-lib) | First-party domain modules: turn projection/timeline, cost/telemetry/trajectory, network/proxy/auth, queue/approval/observability, Git integration, and vault/API utilities. | — | root | [AGENTS.md](../packages/tofu-core-lib/AGENTS.md) | `cargo test --locked --offline -p tofu-core-lib` |
 | `tofu-core-rs` | [`packages/tofu-core-rs`](../packages/tofu-core-rs) | Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-execution-host and composed by tofu-server. | — | root | [AGENTS.md](../packages/tofu-core-rs/AGENTS.md) | `cargo test --locked --offline -p tofu-core-rs` |
 | `tofu-core-utils` | [`packages/tofu-core-utils`](../packages/tofu-core-utils) | First-party shared utilities: artifacts, design-system data, cost experiments, durable workers, error envelopes, file history, key stats, model catalog, pricing and related helpers. | — | root | [AGENTS.md](../packages/tofu-core-utils/AGENTS.md) | `cargo test --locked --offline -p tofu-core-utils` |
 | `tofu-db` | [`packages/tofu-db`](../packages/tofu-db) | Native TofuDB storage authority: semantic operations, WAL, B+Tree entities, turn/search projections, online GC and backup, and crash recovery. | — | root | [AGENTS.md](../packages/tofu-db/AGENTS.md) | `cargo test --locked --offline -p tofu-db` |
-| `tofu-desktop` | [`packages/tofu-desktop`](../packages/tofu-desktop) | Pure-Rust desktop bridge state authority (agent liveness, command queue, streams, claims, device routing) with JSON-lines RPC daemon and CLI | — | root | [AGENTS.md](../packages/tofu-desktop/AGENTS.md) | `cargo test --locked --offline -p tofu-desktop` |
-| `tofu-environments` | [`packages/tofu-environments`](../packages/tofu-environments) | Native environment provider and batch execution SDK | — | root | [AGENTS.md](../packages/tofu-environments/AGENTS.md) | `cargo test --locked --offline -p tofu-environments` |
-| `tofu-execution-host` | [`packages/tofu-execution-host`](../packages/tofu-execution-host) | Resident Rust execution host: owner-scoped task start/steer/abort over the tofu-core-rs agent loop and the existing storage/task/event owners | — | root | [AGENTS.md](../packages/tofu-execution-host/AGENTS.md) | `cargo test --locked --offline -p tofu-execution-host` |
-| `tofu-front-host` | [`packages/tofu-front-rs/host`](../packages/tofu-front-rs/host) | Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server. | `tofu-front-host` | root | [AGENTS.md](../packages/tofu-front-rs/host/AGENTS.md) | `cargo test --locked --offline -p tofu-front-host` |
-| `tofu-front-push` | [`packages/tofu-front-rs/push`](../packages/tofu-front-rs/push) | Native WebSocket push hub (`/api/push`) with subscription routing, lanes, keepalive and the retained bridge protocol. | — | root | [AGENTS.md](../packages/tofu-front-rs/push/AGENTS.md) | `cargo test --locked --offline -p tofu-front-push` |
+| `tofu-front-host` | [`packages/tofu-front-rs/host`](../packages/tofu-front-rs/host) | Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server. | — | root | [AGENTS.md](../packages/tofu-front-rs/host/AGENTS.md) | `cargo test --locked --offline -p tofu-front-host` |
 | `tofu-harness-index` | [`packages/tofu-harness-index`](../packages/tofu-harness-index) | Transactional COW-KV-backed hybrid search index (Okapi BM25 + pure-Rust HNSW vector ANN + RRF) | — | root | [README.md](../packages/tofu-harness-index/README.md) | `cargo test --locked --offline -p tofu-harness-index` |
 | `tofu-knowledge-studio` | [`packages/tofu-knowledge-studio`](../packages/tofu-knowledge-studio) | First-party translation, skills, knowledge, daily-report and optimizer studio engine. | — | root | [AGENTS.md](../packages/tofu-knowledge-studio/AGENTS.md) | `cargo test --locked --offline -p tofu-knowledge-studio` |
-| `tofu-licensing` | [`packages/tofu-licensing`](../packages/tofu-licensing) | Offline-verifiable Ed25519 commercial licensing and tier entitlement authority for ToFu Studio | `tofu-license` | root | [AGENTS.md](../packages/tofu-licensing/AGENTS.md) | `cargo test --locked --offline -p tofu-licensing` |
 | `tofu-manager` | [`packages/tofu-manager`](../packages/tofu-manager) | Lifecycle supervisor: manager HTTP protocol, restart commit point, resident-service ownership and engine certification gate. | `tofu-manager` | root | [AGENTS.md](../packages/tofu-manager/AGENTS.md) | `cargo test --locked --offline -p tofu-manager` |
 | `tofu-mcp` | [`packages/tofu-mcp`](../packages/tofu-mcp) | Native MCP client and `tofu-mcp-host` over rmcp. | `tofu-mcp-host` | root | [AGENTS.md](../packages/tofu-mcp/AGENTS.md) | `cargo test --locked --offline -p tofu-mcp` |
 | `tofu-media-studio` | [`packages/tofu-media-studio`](../packages/tofu-media-studio) | First-party media studio engine for slides (PPTD/HTML/SVG/layout QA/patching/authoring/coverage) and motion video (SRT/storyboard/timeline/shot recipes/gates/subtitles/audio cues/FFmpeg graphs). | — | root | [AGENTS.md](../packages/tofu-media-studio/AGENTS.md) | `cargo test --locked --offline -p tofu-media-studio` |
 | `tofu-memory` | [`packages/tofu-memory`](../packages/tofu-memory) | Pure-Rust memory engine (tokenization, BM25, contracts, frontmatter, storage, prefetch, owner-memory, profile consolidation, working facts) for Tofu | — | root | [README.md](../packages/tofu-memory/README.md) | `cargo test --locked --offline -p tofu-memory` |
-| `tofu-model-routing` | [`packages/tofu-model-routing`](../packages/tofu-model-routing) | First-party model-routing engine: candidate compiler, migration and provider admission. | `tofu-model-routing-cli` | root | [AGENTS.md](../packages/tofu-model-routing/AGENTS.md) | `cargo test --locked --offline -p tofu-model-routing` |
+| `tofu-model-routing` | [`packages/tofu-model-routing`](../packages/tofu-model-routing) | First-party model-routing engine: candidate compiler, migration and provider admission. | — | root | [AGENTS.md](../packages/tofu-model-routing/AGENTS.md) | `cargo test --locked --offline -p tofu-model-routing` |
 | `tofu-node` | [`packages/tofu-node`](../packages/tofu-node) | Tofu node program (`tofu node`): the desktop_node_v1 / desktop_bridge_v3 client for joining a Home as an equal node. | `tofu-node` | root | [README.md](../packages/tofu-node/README.md) | `cargo test --locked --offline -p tofu-node` |
 | `tofu-oauth` | [`packages/tofu-oauth`](../packages/tofu-oauth) | First-party OAuth engine: PKCE, JWT, provider cloaking, subscriptions, accounts, usage and catalog. | — | root | [AGENTS.md](../packages/tofu-oauth/AGENTS.md) | `cargo test --locked --offline -p tofu-oauth` |
-| `tofu-ops-tools` | [`packages/tofu-ops-tools`](../packages/tofu-ops-tools) | First-party operational tools: standalone packaging, release and pure-logic scripts. | `tofu-ops-tools-cli` | root | [AGENTS.md](../packages/tofu-ops-tools/AGENTS.md) | `cargo test --locked --offline -p tofu-ops-tools` |
 | `tofu-orchestration` | [`packages/tofu-orchestration`](../packages/tofu-orchestration) | First-party orchestration engine and JSON-lines RPC daemon. | — | root | [AGENTS.md](../packages/tofu-orchestration/AGENTS.md) | `cargo test --locked --offline -p tofu-orchestration` |
 | `tofu-overleaf-mcp` | [`packages/tofu-overleaf-mcp-rs`](../packages/tofu-overleaf-mcp-rs) | Native Overleaf MCP lease server: forwards project tools to overleaf-mcp-plus and adds bounded paper-build artifact leases | `tofu-overleaf-mcp` | root | [AGENTS.md](../packages/tofu-overleaf-mcp-rs/AGENTS.md) | `cargo test --locked --offline -p tofu-overleaf-mcp` |
 | `tofu-paper` | [`packages/tofu-paper`](../packages/tofu-paper) | First-party academic paper engine: parsing, BibTeX/arXiv/citation verification, LaTeX/SyncTeX/build diagnostics, PDF fidelity, review/report/podcast/terminology/QA. | — | root | [AGENTS.md](../packages/tofu-paper/AGENTS.md) | `cargo test --locked --offline -p tofu-paper` |
-| `tofu-paper-build` | [`packages/tofu-paper-build`](../packages/tofu-paper-build) | Shared hardened LaTeX paper compiler, source snapshot, SyncTeX and bounded bundle for desktop and host builds | — | root | [AGENTS.md](../packages/tofu-paper-build/AGENTS.md) | `cargo test --locked --offline -p tofu-paper-build` |
 | `tofu-process-identity` | [`packages/tofu-process-identity`](../packages/tofu-process-identity) | Shared kernel process-identity proof for durable writer recovery | — | root | [AGENTS.md](../packages/tofu-process-identity/AGENTS.md) | `cargo test --locked --offline -p tofu-process-identity` |
 | `tofu-project` | [`packages/tofu-project`](../packages/tofu-project) | First-party project engine: shell structure/command analysis, delete and dangerous-command guards, Git scope/classification, glob/grep translation, network/download intent and insertion conflict resolution. | `tofu-project-cli` | root | [AGENTS.md](../packages/tofu-project/AGENTS.md) | `cargo test --locked --offline -p tofu-project` |
 | `tofu-research` | [`packages/tofu-research`](../packages/tofu-research) | First-party research engine: research program, observation audit, evidence reduction, discovery, evaluation, revision and longform/venue/conformance/provenance pipeline. | — | root | [AGENTS.md](../packages/tofu-research/AGENTS.md) | `cargo test --locked --offline -p tofu-research` |
 | `tofu-resource-fabric` | [`packages/tofu-resource-fabric`](../packages/tofu-resource-fabric) | Resource fabric: nodes, capabilities, workspace bindings and cross-node placement | `tofu-fabric` | root | [README.md](../packages/tofu-resource-fabric/README.md) | `cargo test --locked --offline -p tofu-resource-fabric` |
-| `tofu-runtime` | [`packages/tofu-runtime`](../packages/tofu-runtime) | Native runtime primitives shared by the server and engine: agent loop contracts, provider wire, SSE, tool assembly, token counting, checkpoints, pricing and process supervision. | `tofu-native` | root | [AGENTS.md](../packages/tofu-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-runtime` |
+| `tofu-runtime` | [`packages/tofu-runtime`](../packages/tofu-runtime) | Native checkpoint journal, lease control, goal handoff, and session/task terminal fence primitives shared by tofu-db and tofu-sql-authority. | — | root | [AGENTS.md](../packages/tofu-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-runtime` |
 | `tofu-runtime-ops` | [`packages/tofu-runtime-ops`](../packages/tofu-runtime-ops) | First-party runtime operations engine for rootless VMs, desktop/remote execution and runtime distribution. | `tofu-runtime-ops-cli` | root | [AGENTS.md](../packages/tofu-runtime-ops/AGENTS.md) | `cargo test --locked --offline -p tofu-runtime-ops` |
-| `tofu-scheduler` | [`packages/tofu-scheduler`](../packages/tofu-scheduler) | First-party scheduler engine and daemon. | `tofu-scheduler-cli` | root | [AGENTS.md](../packages/tofu-scheduler/AGENTS.md) | `cargo test --locked --offline -p tofu-scheduler` |
-| `tofu-search-native` | [`packages/tofu-search/rust`](../packages/tofu-search/rust) | Async Rust search, HTTP fetch, readability extraction, safety guard, and stdio MCP runtime for tofu-search | `tofu-search-cli`, `tofu-search-mcp`, `tofu-search-gateway` | root | [AGENTS.md](../packages/tofu-search/rust/AGENTS.md) | `cargo test --locked --offline -p tofu-search-native` |
+| `tofu-scheduler` | [`packages/tofu-scheduler`](../packages/tofu-scheduler) | First-party scheduler engine and daemon. | — | root | [AGENTS.md](../packages/tofu-scheduler/AGENTS.md) | `cargo test --locked --offline -p tofu-scheduler` |
+| `tofu-search-native` | [`packages/tofu-search/rust`](../packages/tofu-search/rust) | Async Rust search, HTTP fetch, readability extraction, safety guard, and stdio MCP runtime for tofu-search | — | root | [AGENTS.md](../packages/tofu-search/rust/AGENTS.md) | `cargo test --locked --offline -p tofu-search-native` |
 | `tofu-server` | [`packages/tofu-server`](../packages/tofu-server) | Rust-only server composition: one process that mounts the native HTTP front, storage-backed routes, SSE/push wake owners, and explicit execution/lifecycle ports without a Python backend | `tofu-server` | root | [AGENTS.md](../packages/tofu-server/AGENTS.md) | `cargo test --locked --offline -p tofu-server` |
 | `tofu-sql-authority` | [`packages/tofu-sql-authority`](../packages/tofu-sql-authority) | Native SQL storage authority (storage.v1) for SQLite and PostgreSQL deployments. | `tofu-sql-authority` | root | [AGENTS.md](../packages/tofu-sql-authority/AGENTS.md) | `cargo test --locked --offline -p tofu-sql-authority` |
 | `tofu-storage-client` | [`packages/tofu-storage-client`](../packages/tofu-storage-client) | Application-side storage.v2 client and request policy. | — | root | [AGENTS.md](../packages/tofu-storage-client/AGENTS.md) | `cargo test --locked --offline -p tofu-storage-client` |
 | `tofu-tasks` | [`packages/tofu-tasks`](../packages/tofu-tasks) | Pure task-domain helpers: background command formatting, turn compaction payloads, external runtime handoff, message projection, interaction-mode identity, segment assembly, snapshot replay and wire inspection. | — | root | [AGENTS.md](../packages/tofu-tasks/AGENTS.md) | `cargo test --locked --offline -p tofu-tasks` |
-| `tofu-tools` | [`packages/tofu-tools`](../packages/tofu-tools) | First-party tool engine: schema normalization, MFJS projection, contract validation, local Tool Search gateway, result envelopes, surfaces and metadata. | — | root | [AGENTS.md](../packages/tofu-tools/AGENTS.md) | `cargo test --locked --offline -p tofu-tools` |
-| `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | `tofu-turn-lifecycle-cli` | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
-| `tofu-workspace` | [`packages/tofu-workspace`](../packages/tofu-workspace) | Native workspace and immutable revision service, plus the `tofu-git` exchange and `tofu-land` Green Spine landing authority. | `tofu-git`, `tofu-land` | root | [AGENTS.md](../packages/tofu-workspace/AGENTS.md) | `cargo test --locked --offline -p tofu-workspace` |
+| `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | — | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-49 crates. `Role` is the manifest description; `Owner guide` prefers
+38 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-49 crates name an owner guide; 0 do not yet.
+38 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -74,51 +63,40 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | Crate | Modules |
 |---|---|
 | `tofu-agent-runtime` | `acp`, `approval`, `codex`, `context`, `contracts`, `process`, `routing`, `session` |
-| `tofu-browser` | `access`, `bridge`, `adapters_workflows`, `advanced`, `authenticated_read`, `availability`, `content`, `content_contract`, … |
-| `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `goal_runs`, `myday`, `pdf_parser`, `rpc`, … |
-| `tofu-channel-stdio` | `contract`, `link`, `peer`, `pyjson`, `serve` |
-| `tofu-channels-router` | `channels`, `router`, `rpc`, `util` |
+| `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
+| `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
+| `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
-| `tofu-compaction` | `anchor`, `budget`, `budget_v2`, `builtin_steps`, `cache_economics`, `cache_evidence`, `common`, `continuity`, … |
+| `tofu-compaction` | `anchor`, `common`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, `manual`, … |
 | `tofu-contracts` | `paper_build_viewer`, `acceptance_records`, `account_patch`, `account_read`, `password_session`, `automation_agent`, `automation_flow`, `continuation_policy`, … |
-| `tofu-conversation-sync` | `attempt_identity`, `broker_state`, `command_policy`, `derived_rows`, `dispatch_contract`, `execution_identity`, `resume_plan`, `rpc`, … |
-| `tofu-core-lib` | `cost_engine`, `error`, `git_benchmark`, `network_auth`, `ops_state`, `pycompat`, `rpc`, `telemetry_traj`, … |
-| `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `family`, `provider`, `pyjson`, `reasoning`, `round`, … |
-| `tofu-core-utils` | `artifacts`, `compat`, `cost_experiments`, `database_panel`, `design_sys`, `durable_worker`, `error`, `error_envelope`, … |
+| `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
+| `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `family`, `pyjson`, `reasoning`, `round`, `route`, … |
+| `tofu-core-utils` | `artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_benchmark`, `json_store`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
-| `tofu-desktop` | `config`, `error`, `rpc`, `state` |
-| `tofu-environments` | `docker`, `job_runner`, `job_source`, `jobs`, `mcp`, `repository`, `service`, `storage_repository` |
-| `tofu-execution-host` | `compaction_worker`, `dag_pulse`, `direct_billing`, `engine`, `error`, `host`, `ops`, `storage`, … |
-| `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `credential`, `llm_wire`, `project_dispatch_service`, `proxy_identity`, … |
-| `tofu-front-push` | `bridge`, `client`, `hub`, `python_json`, `rpc`, `socket` |
+| `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `credential`, `desktop_domain`, `licensing`, `llm_wire`, … |
 | `tofu-harness-index` | `bm25`, `cache`, `hybrid`, `kv`, `tokenizer`, `vector` |
-| `tofu-knowledge-studio` | `daily_report`, `error`, `knowledge`, `optimizer`, `rpc`, `skills`, `translate`, `util`, … |
-| `tofu-licensing` | `admin`, `crypto`, `devices`, `ledger`, `model`, `policy`, `store` |
-| `tofu-manager` | `bytecode_cache`, `certification`, `child`, `datapaths`, `envpolicy`, `execution_plan`, `fingerprint`, `front_door`, … |
-| `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `generated_pyunicode`, `health_probe`, … |
-| `tofu-media-studio` | `common`, `motion`, `rpc`, `slides` |
-| `tofu-memory` | `cache`, `consolidate`, `contracts`, `frontmatter`, `fs_util`, `owner_memory`, `prefetch`, `profile`, … |
-| `tofu-model-routing` | `authorization`, `bootstrap`, `candidate`, `catalog`, `codex_grants`, `controls`, `creator_identity`, `display_names`, … |
+| `tofu-knowledge-studio` | `daily_report`, `error`, `knowledge`, `optimizer`, `skills`, `util`, `zip_util` |
+| `tofu-manager` | `certification`, `child`, `datapaths`, `envpolicy`, `execution_plan`, `fingerprint`, `flock`, `front_door`, … |
+| `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
+| `tofu-media-studio` | `common`, `motion`, `slides` |
+| `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `redact`, `storage`, `working_facts` |
+| `tofu-model-routing` | `candidate`, `catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, `error`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
-| `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_catalog`, `codex_native`, `codex_usage`, `error`, … |
-| `tofu-ops-tools` | `android`, `desktop`, `environments`, `error`, `overleaf_mcp`, `rpc`, `scripts`, `tofu_db`, … |
-| `tofu-orchestration` | `adoption`, `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, … |
-| `tofu-overleaf-mcp` | — |
-| `tofu-paper` | `bib_citations`, `build_ops`, `error`, `harvest_pipeline`, `insight_recommend`, `overleaf_build`, `overleaf_ops`, `paper_build`, … |
-| `tofu-paper-build` | `audit`, `bundle`, `compiler`, `contract`, `process`, `pyjson`, `sources`, `synctex`, … |
+| `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
+| `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |
+| `tofu-overleaf-mcp` | `error`, `overleaf_mcp` |
+| `tofu-paper` | `bib_citations`, `build_ops`, `build_runner`, `error`, `overleaf_build`, `overleaf_ops`, `paper_build`, `paper_tools`, … |
 | `tofu-process-identity` | `checkpoint_writer`, `path_reference` |
 | `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `content_shadow_core`, `context_core`, `copy_exec`, … |
-| `tofu-research` | `decimal_util`, `error`, `json_util`, `longform`, `research`, `rpc`, `zip_util` |
+| `tofu-research` | `error`, `json_util`, `research`, `zip_util` |
 | `tofu-resource-fabric` | `access`, `adapters`, `capability`, `changes`, `colab`, `colab_execution`, `command_services`, `discovery`, … |
-| `tofu-runtime` | `anthropic`, `anthropic_request`, `executor`, `html_projection`, `html_projection_abi`, `model_content`, `reactor`, `responses`, … |
-| `tofu-runtime-ops` | `desktop`, `desktop_dist`, `error`, `rootless_vm`, `rpc`, `serverctl` |
-| `tofu-scheduler` | `authority`, `calendar`, `config`, `contract`, `cron`, `executor`, `manager`, `proactive`, … |
+| `tofu-runtime` | `agent_checkpoint`, `checkpoint_control`, `checkpoint_goal_claim`, `checkpoint_goal_codec`, `checkpoint_goal_consume`, `checkpoint_goal_context`, `checkpoint_goal_policy`, `checkpoint_journal`, … |
+| `tofu-runtime-ops` | `desktop`, `error`, `rootless_vm`, `serverctl` |
+| `tofu-scheduler` | `authority`, `calendar`, `contract`, `cron`, `manager`, `proactive` |
 | `tofu-search-native` | `authority`, `bm25`, `chars`, `citations`, `core`, `dedup`, `engine_ops`, `evidence`, … |
-| `tofu-server` | `dispatch_effects`, `composition`, `config`, `engine`, `execution`, `instance_lock`, `lifecycle`, `logging`, … |
+| `tofu-server` | `dispatch_effects`, `composition`, `config`, `engine`, `execution`, `execution_host`, `instance_lock`, `lifecycle`, … |
 | `tofu-sql-authority` | `attempt_event_metrics`, `backend`, `backup`, `codec`, `control`, `error`, `fastpath`, `faults`, … |
 | `tofu-storage-client` | `contract`, `policy`, `redaction`, `semantics`, `swarm_archive`, `trading_archive`, `trading_replay_job` |
 | `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `wire_inspector` |
-| `tofu-tools` | `background_guidance`, `code_api`, `contracts`, `deep_tools_part2`, `discovery`, `effect_interruption`, `error`, `gateway_schema`, … |
-| `tofu-turn-lifecycle` | `batch`, `commitments`, `continuation`, `conversations_ext`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, … |
-| `tofu-workspace` | `green_spine`, `landing_preview` |
+| `tofu-turn-lifecycle` | `commitments`, `continuation`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, `mailbox_progress_ops`, `progress`, … |
 | `tofu-xtask` | — |

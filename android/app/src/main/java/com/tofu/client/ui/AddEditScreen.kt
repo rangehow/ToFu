@@ -532,7 +532,7 @@ internal fun TofuField(
 
 /**
  * Paste-time reachability check — the one-price-upfront version of the desktop
- * agent's lesson (lib/desktop_agent/_probe.py): a bad URL must be caught HERE,
+ * node's reachability probe lesson: a bad URL must be caught HERE,
  * not after hours of silent retrying. The probe asks {url}/api/health WITH the
  * session cookie — behind a VS Code port-forwarding proxy the edge 401s every
  * cookie-less request, so an uncookied probe would measure the GATE, not the

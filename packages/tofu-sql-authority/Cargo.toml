@@ -19,6 +19,7 @@ path = "src/main.rs"
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-process-identity = { path = "../tofu-process-identity" }
+tofu-runtime = { path = "../tofu-runtime", features = ["checkpoint-storage-abi"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"

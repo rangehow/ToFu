@@ -136,10 +136,6 @@ impl Task {
             publisher,
         })
     }
-    pub(crate) fn execution_session(&self, owner: u64) -> Result<Arc<ExecutionSession>, TaskError> {
-        self.authorize(owner)?;
-        Ok(self.session.clone())
-    }
     fn authorize(&self, owner: u64) -> Result<(), TaskError> {
         if owner != self.identity.owner_user_id {
             Err(TaskError::Unauthorized)

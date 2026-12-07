@@ -6,7 +6,7 @@ public enum SupervisorResult: Equatable, Sendable {
     case failed(code: Int, message: String)
 }
 
-/// Client for the host-side supervisor daemon (see supervisor.py), which the
+/// Client for the host-side supervisor daemon (tofu-manager), which the
 /// app uses to START and STOP the Tofu server for a profile's projectPath.
 /// Port of SupervisorClient.kt.
 ///

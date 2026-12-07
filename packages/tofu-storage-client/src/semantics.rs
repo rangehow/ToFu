@@ -222,7 +222,7 @@ mod tests {
             "system.schema_version",
             "worker_job.active.list",
             "worker_job.defer",
-            tofu_db::coordinator_report::PUBLISH_OPERATION,
+            tofu_contracts::coordinator_report::PUBLISH_OPERATION,
         ] {
             assert!(
                 request_payload(operation, None, 7)

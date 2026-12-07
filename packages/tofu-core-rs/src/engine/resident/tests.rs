@@ -1,0 +1,1183 @@
+//! Unit tests for `crate::engine::resident`.
+
+#[test]
+fn command_control_method_inventories_match_the_contract() {
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/command_control_v1.json"
+    ))
+    .unwrap();
+    assert_eq!(contract["methods"], serde_json::json!(super::METHODS));
+    assert_eq!(contract["ownerMethods"], serde_json::json!(super::OWNER_METHODS));
+}
+
+#[test]
+fn paper_build_reply_waits_for_actual_completion() {
+    assert_eq!(reply_read_timeout("paper_build", u64::MAX), None);
+    let deadline = now_unix_ms() + 60_000;
+    assert!(
+        reply_read_timeout("paper_build", deadline).unwrap() > Duration::from_secs(50),
+        "an explicit build deadline must be honored without the acknowledgement clamp"
+    );
+    assert_eq!(
+        reply_read_timeout("interrupt", u64::MAX),
+        Some(Duration::from_millis(ACKNOWLEDGEMENT_MS))
+    );
+}
+
+use super::*;
+use std::sync::mpsc;
+
+#[test]
+fn native_swarm_stop_survives_local_member_registration() {
+    let registry = SwarmSessionRegistry::new();
+    let pending_cancel = CancelToken::new();
+    let member_cancel = CancelToken::new();
+    let sibling_cancel = CancelToken::new();
+    let snapshot = |run: &str, first: CancelToken, sibling: CancelToken| SwarmSessionState {
+        owner_user_id: 7,
+        swarm_id: "native-swarm".into(),
+        swarm_run_id: run.into(),
+        task_aliases: Vec::new(),
+        active: true,
+        terminated: false,
+        awaiting_continue: false,
+        cancel: CancelToken::new(),
+        agents: vec![
+            SwarmAgentState {
+                agent_id: "first".into(),
+                role: "researcher".into(),
+                status: "running".into(),
+                cancel: first,
+            },
+            SwarmAgentState {
+                agent_id: "sibling".into(),
+                role: "analyst".into(),
+                status: "running".into(),
+                cancel: sibling,
+            },
+        ],
+    };
+
+    // The authority has acknowledged both starts. The sibling publishes the
+    // first roster locally while the first Worker still holds its own token.
+    registry.register_native_member(
+        snapshot("run-1", pending_cancel.clone(), sibling_cancel.clone()),
+        "sibling",
+    );
+    assert!(registry.stop_agent_owned(8, "run-1", "first").is_none());
+    assert_eq!(
+        registry.stop_agent_owned(7, "run-1", "first").unwrap()["stopped"],
+        true,
+    );
+    assert!(pending_cancel.is_cancelled());
+
+    registry.register_native_member(
+        snapshot("run-1", member_cancel.clone(), CancelToken::new()),
+        "first",
+    );
+
+    assert_eq!(member_cancel.reason().as_deref(), Some("swarm_agent_stop"));
+    assert!(!sibling_cancel.is_cancelled());
+    let status = registry.status_owned(7, "native-swarm").unwrap();
+    assert_eq!(status["agents"][0]["status"], "stopped");
+    assert_eq!(status["agents"][0]["aborted"], true);
+    assert_eq!(status["agents"][1]["status"], "running");
+    assert_eq!(
+        registry.stop_agent_owned(7, "run-1", "first").unwrap()["reason"],
+        "not_running",
+    );
+
+    let next_cancel = CancelToken::new();
+    registry.register_native_member(
+        snapshot("run-2", next_cancel.clone(), CancelToken::new()),
+        "first",
+    );
+    assert!(registry.stop_agent_owned(7, "run-1", "first").is_none());
+    assert!(registry.stop_agent_owned(7, "native-swarm", "first").is_none());
+    assert!(!next_cancel.is_cancelled());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn swarm_abort_keeps_the_local_completion_owner_until_worker_settlement() {
+    let registry = SwarmSessionRegistry::new();
+    let member_cancel = CancelToken::new();
+    registry.register_native_member(SwarmSessionState {
+        owner_user_id: 7,
+        swarm_id: "swarm".into(),
+        swarm_run_id: "run".into(),
+        task_aliases: Vec::new(),
+        active: true,
+        terminated: false,
+        awaiting_continue: false,
+        cancel: CancelToken::new(),
+        agents: vec![SwarmAgentState {
+            agent_id: "member".into(),
+            role: "researcher".into(),
+            status: "running".into(),
+            cancel: member_cancel.clone(),
+        }],
+    }, "member");
+    assert!(registry.observes_native_members(7, "swarm", "run", &["member"]));
+
+    assert_eq!(registry.abort_owned(7, "swarm").unwrap()["aborted"], true);
+    assert_eq!(member_cancel.reason().as_deref(), Some("swarm_abort"));
+    assert!(registry.observes_native_members(7, "swarm", "run", &["member"]));
+
+    assert!(registry.unregister_run(7, "swarm", "run"));
+    assert!(!registry.observes_native_members(7, "swarm", "run", &["member"]));
+}
+
+fn register_turn(
+    registry: &Arc<ActiveTurnRegistry>,
+    owner: u64,
+    task_id: &str,
+    pid: Option<u32>,
+) -> (CancelToken, ActiveTurnGuard) {
+    let cancel = CancelToken::new();
+    let guard = registry
+        .register(ActiveTurnRegistration {
+            owner_user_id: owner,
+            task_id: task_id.into(),
+            conversation_id: "conv-resident".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            status: "running".into(),
+            cancel: cancel.clone(),
+            pid,
+        })
+        .unwrap();
+    (cancel, guard)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn handed_off_child_keeps_its_original_execution_deadline() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+    use tofu_process_identity::checkpoint_writer::capture_pid;
+
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60");
+    // SAFETY: only the async-signal-safe setsid syscall runs before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let identity = capture_pid(child.id()).unwrap();
+    let (_stop_sender, stop_receiver) = mpsc::channel();
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let (status, timed_out, interrupted) = wait_for_handoff_stop(
+        &mut child, identity, stop_receiver, || true, Some(deadline),
+    ).unwrap();
+    assert!(Instant::now() >= deadline);
+    assert!(matches!(status.signal(), Some(libc::SIGTERM | libc::SIGKILL)));
+    assert!(timed_out);
+    assert!(!interrupted);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn handed_off_stop_uses_the_original_owner_tenant_conversation_and_backend() {
+    use std::process::{Command, Stdio};
+
+    let registry = ActiveTurnRegistry::new();
+    let scope = BackgroundCommandScope { backend: StorageBackend::Sqlite, tenant: Some(3) };
+    let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+    let input = child.stdin.take().unwrap();
+    let handle = BackgroundCommandHandle::spawn_tracker(
+        7, "task".into(), "conv".into(), "handle".into(), "cat".into(), child.id(),
+        child, None, None, None, Some(scope),
+    );
+    registry.register_background_command(handle);
+    let target = |owner, conversation, scope| {
+        registry.owned_background_stop(owner, conversation, "handle", scope)
+    };
+    assert!(matches!(target(7, "conv", scope), Some(BackgroundStopTarget::Handoff(_))));
+    assert!(target(8, "conv", scope).is_none());
+    assert!(target(7, "other", scope).is_none());
+    assert!(target(7, "conv", BackgroundCommandScope { tenant: Some(4), ..scope }).is_none());
+    assert!(target(7, "conv", BackgroundCommandScope { tenant: None, ..scope }).is_none());
+    assert!(target(7, "conv", BackgroundCommandScope { backend: StorageBackend::TofuDb, ..scope }).is_none());
+    drop(input);
+    registry.shutdown_background_commands();
+}
+
+#[test]
+fn loopback_server_supports_health_registry_abort_interrupt_guidance_and_owner_isolation() {
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::with_source_fingerprint(
+        Arc::clone(&registry),
+        RetainedSourceFingerprint {
+            source_sha256: "a".repeat(64),
+            source_files: 42,
+        },
+    );
+    let server =
+        CommandControlServer::start("svc-test-1", handler.clone(), Some(Arc::clone(&registry)))
+            .unwrap();
+    assert_eq!(server.endpoint().host, "127.0.0.1");
+    assert!(server.endpoint().port > 0);
+    assert_eq!(server.endpoint().token.len(), 64);
+
+    let (cancel_a, _guard_a) = register_turn(&registry, 7, "task-owner-7", Some(4242));
+    let (cancel_b, _guard_b) = register_turn(&registry, 9, "task-owner-9", None);
+
+    let health = server.health();
+    assert_eq!(health.state, "ready");
+    assert_eq!(health.active_turns, 2);
+    assert_eq!(health.service_id, "svc-test-1");
+
+    // Owner 7 can inspect its own turn; owner 9 sees null.
+    let view = CommandControlClient::call(
+        server.endpoint(),
+        "task_view",
+        "task-owner-7",
+        7,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(view["task"]["id"], "task-owner-7");
+    assert_eq!(view["task"]["status"], "running");
+    assert_eq!(view["task"]["aborted"], false);
+    assert_eq!(view["workUnit"], Value::Null);
+
+    let foreign_view = CommandControlClient::call(
+        server.endpoint(),
+        "task_view",
+        "task-owner-7",
+        9,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(foreign_view, Value::Null);
+
+    // Foreign owner CANNOT abort owner 7's turn.
+    let foreign_abort = CommandControlClient::call(
+        server.endpoint(),
+        "task_abort",
+        "task-owner-7",
+        9,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(foreign_abort, Value::Null);
+    assert!(!cancel_a.is_cancelled());
+
+    // Steer enqueue enforces owner isolation and preserves FIFO order.
+    assert!(registry
+        .enqueue_steer(9, "task-owner-7", json!({"blockId": "foreign"}))
+        .is_err());
+    assert_eq!(
+        registry
+            .enqueue_steer(
+                7,
+                "task-owner-7",
+                json!({"blockId": "steer-1", "text": "first"})
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        registry
+            .enqueue_steer(
+                7,
+                "task-owner-7",
+                json!({"blockId": "steer-2", "text": "second"})
+            )
+            .unwrap(),
+        2
+    );
+    let drained = registry.drain_steers("task-owner-7");
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0]["blockId"], "steer-1");
+    assert_eq!(drained[1]["blockId"], "steer-2");
+
+    // Guidance answer resolves owned turn.
+    let resolved = CommandControlClient::call(
+        server.endpoint(),
+        "guidance_answer",
+        "task-owner-7",
+        7,
+        json!({"response": "proceed with option A"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolved, json!({"resolved": true}));
+    assert_eq!(
+        registry.drain_guidance_answers("task-owner-7"),
+        vec!["proceed with option A".to_owned()]
+    );
+
+    // A bare task PID is insufficient to interrupt a command occurrence.
+    assert_eq!(
+        registry.interrupt_owned(7, "task-owner-7", "interrupt"),
+        Some(json!({"interrupted": false, "reason": "no_active_command"})),
+    );
+    let command = CancelToken::new();
+    registry.register_foreground_command(
+        "task-owner-7",
+        "call-1",
+        4242,
+        command.clone(),
+        Arc::new(|_| None),
+    );
+    let interrupted = CommandControlClient::call(
+        server.endpoint(),
+        "interrupt",
+        "task-owner-7",
+        7,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(interrupted, json!({"interrupted": true, "pid": 4242}));
+    assert!(command.is_cancelled());
+    assert!(!cancel_a.is_cancelled());
+
+    let next = CancelToken::new();
+    registry.register_foreground_command(
+        "task-owner-7",
+        "call-2",
+        4243,
+        next.clone(),
+        Arc::new(|_| None),
+    );
+    registry.clear_foreground_command("task-owner-7", 4242);
+    assert_eq!(registry.interrupt_owned(9, "task-owner-7", "interrupt"), None);
+    assert!(!next.is_cancelled());
+    assert_eq!(
+        registry.interrupt_owned(7, "task-owner-7", "interrupt"),
+        Some(json!({"interrupted": true, "pid": 4243})),
+    );
+    assert!(next.is_cancelled());
+    assert!(!cancel_a.is_cancelled());
+    registry.clear_foreground_command("task-owner-7", 4243);
+    assert_eq!(
+        registry.interrupt_owned(7, "task-owner-7", "interrupt"),
+        Some(json!({"interrupted": false, "reason": "no_active_command"})),
+    );
+
+    // Interrupt without a live PID omits `pid` per contract.
+    let no_pid = CommandControlClient::call(
+        server.endpoint(),
+        "interrupt",
+        "task-owner-9",
+        9,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(no_pid["interrupted"], false);
+    assert!(no_pid.get("pid").is_none());
+    assert!(!cancel_b.is_cancelled());
+
+    // Owner methods work with empty taskId.
+    let activity = CommandControlClient::call(
+        server.endpoint(),
+        "background_activity",
+        "",
+        7,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(activity, json!({"swarms": [], "backgroundCommands": []}));
+
+    let fp = CommandControlClient::call(
+        server.endpoint(),
+        "retained_source_fingerprint",
+        "",
+        7,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        fp,
+        json!({"sourceSha256": "a".repeat(64), "sourceFiles": 42})
+    );
+
+    let policy = CommandControlClient::call(
+        server.endpoint(),
+        "device_policy_reconcile",
+        "",
+        7,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(policy, json!({"applied": true}));
+    assert_eq!(
+        handler.device_policy_invalidations.load(Ordering::SeqCst),
+        1
+    );
+
+    drop(_guard_a);
+    assert_eq!(server.health().active_turns, 1);
+    server.close();
+}
+
+#[test]
+fn server_fails_closed_on_bad_auth_malformed_requests_and_expired_deadlines() {
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let server = CommandControlServer::start_with_token(
+        "svc-auth",
+        "expected-secret-token",
+        handler,
+        Some(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let ep = server.endpoint().clone();
+
+    // Wrong token
+    let mut wrong_token = ep.clone();
+    wrong_token.token = "wrong-secret-token".into();
+    let err =
+        CommandControlClient::call(&wrong_token, "background_activity", "", 7, json!({}), None)
+            .unwrap_err();
+    assert_eq!(err.code, "control_refused");
+
+    // Wrong serviceId
+    let mut wrong_svc = ep.clone();
+    wrong_svc.service_id = "other-service".into();
+    let err =
+        CommandControlClient::call(&wrong_svc, "background_activity", "", 7, json!({}), None)
+            .unwrap_err();
+    assert_eq!(err.code, "control_refused");
+
+    // Owner method with non-empty taskId refused
+    let err = CommandControlClient::call(
+        &ep,
+        "background_activity",
+        "should-be-empty",
+        7,
+        json!({}),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "control_refused");
+
+    // Task method with empty taskId refused
+    let err =
+        CommandControlClient::call(&ep, "task_abort", "", 7, json!({}), None).unwrap_err();
+    assert_eq!(err.code, "control_refused");
+
+    // Uncontracted method refused
+    let err = CommandControlClient::call(&ep, "invented_method", "t1", 7, json!({}), None)
+        .unwrap_err();
+    assert_eq!(err.code, "control_refused");
+
+    // Extra unknown field refused
+    let bad_envelope = json!({
+        "format": FORMAT,
+        "serviceId": ep.service_id,
+        "token": ep.token,
+        "requestId": "req-extra",
+        "ownerId": 7,
+        "method": "background_activity",
+        "taskId": "",
+        "params": {},
+        "deadlineUnixMs": now_unix_ms() + 2000,
+        "extra": true,
+    });
+    let resp = CommandControlClient::send_raw_json(&ep, &bad_envelope).unwrap();
+    assert_eq!(resp["error"], "control_refused");
+
+    // Expired deadline returns control_unavailable
+    let err = CommandControlClient::call(&ep, "background_activity", "", 7, json!({}), Some(1))
+        .unwrap_err();
+    assert_eq!(err.code, "control_unavailable");
+
+    // Retained source fingerprint absent returns control_unavailable
+    let err =
+        CommandControlClient::call(&ep, "retained_source_fingerprint", "", 7, json!({}), None)
+            .unwrap_err();
+    assert_eq!(err.code, "control_unavailable");
+
+    server.close();
+}
+
+#[test]
+fn thread_per_connection_handles_concurrent_calls_and_close_joins_entered_callbacks() {
+    struct BarrierHandler {
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<mpsc::Receiver<()>>,
+        completed: AtomicBool,
+    }
+    impl ControlHandler for BarrierHandler {
+        fn handle(&self, req: &ControlRequest, _closing: bool) -> Result<Value, String> {
+            if req.method == "mcp_reconcile" {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self
+                    .release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                self.completed.store(true, Ordering::SeqCst);
+                return Ok(json!({"scheduled": true}));
+            }
+            Ok(json!({"applied": true}))
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handler = Arc::new(BarrierHandler {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(release_rx),
+        completed: AtomicBool::new(false),
+    });
+    let server = CommandControlServer::start("svc-join", handler.clone(), None).unwrap();
+    let ep = server.endpoint().clone();
+
+    // Start a blocking callback on connection 1.
+    let ep_slow = ep.clone();
+    let slow_client = thread::spawn(move || {
+        CommandControlClient::call(
+            &ep_slow,
+            "mcp_reconcile",
+            "",
+            7,
+            json!({"server": "srv-1", "action": "connect"}),
+            Some(now_unix_ms() + 5000),
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("slow callback entered");
+
+    // Connection 2 MUST complete concurrently while connection 1 is blocked.
+    let fast =
+        CommandControlClient::call(&ep, "device_policy_reconcile", "", 7, json!({}), None)
+            .unwrap();
+    assert_eq!(fast, json!({"applied": true}));
+
+    // Close must wait for entered connection 1 to finish before returning.
+    let handler_check = Arc::clone(&handler);
+    let closer = thread::spawn(move || {
+        server.close();
+        assert!(
+            handler_check.completed.load(Ordering::SeqCst),
+            "close() returned before entered callback joined"
+        );
+    });
+    thread::sleep(Duration::from_millis(50));
+    assert!(!handler.completed.load(Ordering::SeqCst));
+    release_tx.send(()).unwrap();
+    closer.join().unwrap();
+    assert_eq!(
+        slow_client.join().unwrap().unwrap(),
+        json!({"scheduled": true})
+    );
+}
+
+#[test]
+fn resident_rpc_extensions_support_health_active_turns_steer_and_abort_with_owner_isolation() {
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let server =
+        CommandControlServer::start("svc-ext-1", handler.clone(), Some(Arc::clone(&registry)))
+            .unwrap();
+    handler.bind_endpoint(server.endpoint().clone());
+    let ep = server.endpoint().clone();
+
+    // ControlEndpoint round-trip via protocol/format field.
+    let parsed = ControlEndpoint::from_json(&json!({
+        "protocol": FORMAT,
+        "serviceId": ep.service_id,
+        "token": ep.token,
+        "host": ep.host,
+        "port": ep.port,
+        "pid": std::process::id(),
+    }))
+    .unwrap();
+    assert_eq!(parsed, ep);
+
+    let (cancel_7, _guard_7) = register_turn(&registry, 7, "task-7", None);
+    let (cancel_9, _guard_9) = register_turn(&registry, 9, "task-9", None);
+
+    let health = CommandControlClient::call(&ep, "health", "", 7, json!({}), None).unwrap();
+    assert_eq!(health["state"], "ready");
+    assert_eq!(health["serviceId"], "svc-ext-1");
+    assert_eq!(health["port"], ep.port);
+    assert_eq!(health["activeTurns"], 2);
+
+    let turns_7 =
+        CommandControlClient::call(&ep, "active_turns", "", 7, json!({}), None).unwrap();
+    assert_eq!(turns_7["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(turns_7["turns"][0]["id"], "task-7");
+
+    // Owner 7 steers task-7; foreign owner 9 receives null.
+    let foreign_steer =
+        CommandControlClient::call(&ep, "steer", "task-7", 9, json!({"text": "hijack"}), None)
+            .unwrap();
+    assert_eq!(foreign_steer, Value::Null);
+
+    let steer_ack = CommandControlClient::call(
+        &ep,
+        "steer",
+        "task-7",
+        7,
+        json!({"text": "switch plan", "commandId": "cmd-steer-1"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(steer_ack["steered"], true);
+    assert_eq!(steer_ack["pending"], 1);
+    assert_eq!(steer_ack["blockId"], "injection:user-steer:cmd-steer-1");
+
+    let drained = registry.drain_steers("task-7");
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0]["blockId"], "injection:user-steer:cmd-steer-1");
+    assert_eq!(drained[0]["previews"][0]["text"], "switch plan");
+
+    // Empty steer text or extra params fail closed.
+    let bad_steer =
+        CommandControlClient::call(&ep, "steer", "task-7", 7, json!({"text": "  "}), None)
+            .unwrap_err();
+    assert_eq!(bad_steer.code, "control_refused");
+
+    // Owner 7 aborts task-7 via `abort` RPC; task-9 remains active.
+    let aborted = CommandControlClient::call(
+        &ep,
+        "abort",
+        "task-7",
+        7,
+        json!({"reason": "user_abort"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(aborted["aborting"], true);
+    assert!(cancel_7.is_cancelled());
+    assert!(!cancel_9.is_cancelled());
+
+    // cancel_all cancels remaining active turns cleanly.
+    assert_eq!(registry.cancel_all("server_shutdown"), 1);
+    assert!(cancel_9.is_cancelled());
+    assert_eq!(cancel_9.reason().as_deref(), Some("server_shutdown"));
+
+    server.close();
+}
+
+#[test]
+fn human_gate_rejects_duplicates_and_isolates_owners_with_the_same_id() {
+    let gates = PendingHumanGateRegistry::new();
+    let cancel = CancelToken::new();
+    let first = gates.open_gate(7, "shared-id", &cancel).unwrap();
+    assert!(gates.open_gate(7, "shared-id", &cancel).is_none());
+    let second = gates.open_gate(9, "shared-id", &cancel).unwrap();
+
+    assert!(gates.resolve_owned(8, "shared-id", "foreign").is_none());
+    assert!(gates.resolve_owned(7, "shared-id", "first").is_some());
+    assert!(gates.resolve_owned(7, "shared-id", "duplicate").is_none());
+    assert_eq!(first.wait_timeout(Duration::ZERO).as_deref(), Some("first"));
+    assert_eq!(second.wait_timeout(Duration::ZERO), None);
+    assert!(gates.resolve_owned(9, "shared-id", "second").is_some());
+    assert_eq!(
+        second.wait_timeout(Duration::ZERO).as_deref(),
+        Some("second")
+    );
+}
+
+#[test]
+fn scoped_human_gate_keeps_waiting_after_a_refused_commit() {
+    let gates = PendingHumanGateRegistry::new();
+    let commits = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::clone(&commits);
+    let cancel = CancelToken::new();
+    let waiter = gates.open_scoped_gate(7, "scoped".into(), &cancel, None, Box::new(move |_, _| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(super::super::ports::StoreError {
+                code: "database_unavailable".into(),
+                message: "test refusal".into(),
+                transient: true,
+                not_dispatched: true,
+            });
+        }
+        Ok(Value::Null)
+    })).unwrap();
+    assert!(gates.answer_owned(9, "scoped", "foreign").unwrap().is_none());
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+    assert!(gates.answer_owned(7, "scoped", "first").is_err());
+    assert_eq!(waiter.wait_timeout(Duration::ZERO), None);
+    assert!(gates.answer_owned(7, "scoped", "accepted").unwrap().is_some());
+    assert_eq!(waiter.wait_timeout(Duration::ZERO).as_deref(), Some("accepted"));
+    assert_eq!(commits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn cancelled_or_dropped_human_gate_cannot_accept_an_answer() {
+    let gates = PendingHumanGateRegistry::new();
+    let cancel = CancelToken::new();
+    let cancelled = gates.open_gate(7, "gate", &cancel).unwrap();
+    assert!(cancel.cancel("user_stop"));
+    assert!(gates.resolve_owned(7, "gate", "late").is_none());
+    assert_eq!(cancelled.wait_timeout(Duration::ZERO), None);
+
+    let next = CancelToken::new();
+    let replacement = gates.open_gate(7, "gate", &next).unwrap();
+    drop(cancelled);
+    assert!(gates.resolve_owned(7, "gate", "replacement").is_some());
+    assert_eq!(
+        replacement.wait_timeout(Duration::ZERO).as_deref(),
+        Some("replacement")
+    );
+
+    drop(gates.open_gate(7, "gate", &next).unwrap());
+    assert!(gates.resolve_owned(7, "gate", "no waiter").is_none());
+}
+
+#[test]
+fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolation() {
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::with_source_fingerprint(
+        Arc::clone(&registry),
+        RetainedSourceFingerprint {
+            source_sha256: "b".repeat(64),
+            source_files: 7,
+        },
+    );
+
+    let mcp_calls: Arc<Mutex<Vec<(u64, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (mcp_tx, mcp_rx) = mpsc::channel();
+    {
+        let mcp_calls = Arc::clone(&mcp_calls);
+        handler.set_mcp_reconcile_hook(Arc::new(move |owner, srv, act| {
+            mcp_calls
+                .lock()
+                .unwrap()
+                .push((owner, srv.clone(), act.clone()));
+            let _ = mcp_tx.send((owner, srv, act));
+        }));
+    }
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    {
+        let wc = Arc::clone(&wake_count);
+        handler.bind_wake_hook(Arc::new(move || {
+            wc.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+
+    let shutdown_reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let sr = Arc::clone(&shutdown_reasons);
+        handler.bind_shutdown_hook(Arc::new(move |reason| {
+            sr.lock().unwrap().push(reason.to_owned());
+        }));
+    }
+
+    handler.set_manual_detect_hook(Arc::new(|owner, task_id, conv, turn, att, sched| {
+        let oversized = format!(
+            "ok:{owner}:{task_id}:{conv}:{turn}:{att}:{sched}:{}",
+            "x".repeat(6000)
+        );
+        (Some(true), oversized)
+    }));
+
+    let channel_wakes = Arc::new(AtomicUsize::new(0));
+    {
+        let cw = Arc::clone(&channel_wakes);
+        handler.register_channel_executor(
+            7,
+            "telegram",
+            Arc::new(move || {
+                cw.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+    }
+    handler.cache_device_policy(7, json!({"tier": "strict"}));
+    handler.cache_device_policy(9, json!({"tier": "standard"}));
+
+    // Seed storage_rpc_metrics observer with two RPC observations.
+    handler.storage_metrics.rpc(
+        "query",
+        "worker_job.claim_horizon",
+        Duration::from_millis(3),
+        "success",
+        "",
+        None,
+        1,
+    );
+    handler.storage_metrics.rpc(
+        "command",
+        "turn.commit_event",
+        Duration::from_millis(20),
+        "error",
+        "",
+        None,
+        2,
+    );
+
+    let server =
+        CommandControlServer::start("svc-all-16", handler.clone(), Some(Arc::clone(&registry)))
+            .unwrap();
+    handler.bind_endpoint(server.endpoint().clone());
+    let ep = server.endpoint().clone();
+
+    // 1. `background`: live foreground command handoff + negative cases + owner isolation.
+    let (_cancel_7, _guard_7) = register_turn(&registry, 7, "task-bg-7", None);
+    let _round = registry.bind_command_round("task-bg-7", "call-cmd-1", 1).unwrap();
+    let handoff_called = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&handoff_called);
+        registry.register_foreground_command(
+            "task-bg-7",
+            "call-cmd-1",
+            9876,
+            CancelToken::new(),
+            Arc::new(move |_budget| {
+                flag.store(true, Ordering::SeqCst);
+                Some("bg-9876-call-cmd-1".to_owned())
+            }),
+        );
+    }
+    // Foreign owner sees null and never triggers handoff.
+    let foreign_bg = CommandControlClient::call(
+        &ep,
+        "background",
+        "task-bg-7",
+        9,
+        json!({"round_num": 1, "tool_call_id": "call-cmd-1"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(foreign_bg, Value::Null);
+    assert!(!handoff_called.load(Ordering::SeqCst));
+
+    // Wrong tool_call_id reports no_active_command.
+    let wrong_call_bg = CommandControlClient::call(
+        &ep,
+        "background",
+        "task-bg-7",
+        7,
+        json!({"round_num": 1, "tool_call_id": "other-call"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(wrong_call_bg["backgrounded"], false);
+    assert_eq!(wrong_call_bg["reason"], "no_active_command");
+
+    let wrong_round = CommandControlClient::call(
+        &ep,
+        "background",
+        "task-bg-7",
+        7,
+        json!({"round_num": 2, "tool_call_id": "call-cmd-1"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(wrong_round["reason"], "no_active_command");
+    assert!(!handoff_called.load(Ordering::SeqCst));
+
+    // Matching tool_call_id transfers cleanly.
+    let ok_bg = CommandControlClient::call(
+        &ep,
+        "background",
+        "task-bg-7",
+        7,
+        json!({"round_num": 1, "tool_call_id": "call-cmd-1"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ok_bg["backgrounded"], true);
+    assert_eq!(ok_bg["commandId"], "bg-9876-call-cmd-1");
+    assert!(handoff_called.load(Ordering::SeqCst));
+
+    // 2. `swarm_status`, `swarm_agent_stop`, `swarm_abort`, `background_activity`.
+    let swarm_cancel = CancelToken::new();
+    let agent_a_cancel = CancelToken::new();
+    let agent_b_cancel = CancelToken::new();
+    handler.swarms.register(SwarmSessionState {
+        owner_user_id: 7,
+        swarm_id: "swarm-1".into(),
+        swarm_run_id: "run-1".into(),
+        task_aliases: vec!["task-swarm-alias".into()],
+        active: true,
+        terminated: false,
+        awaiting_continue: false,
+        cancel: swarm_cancel.clone(),
+        agents: vec![
+            SwarmAgentState {
+                agent_id: "agent-a".into(),
+                role: "research".into(),
+                status: "running".into(),
+                cancel: agent_a_cancel.clone(),
+            },
+            SwarmAgentState {
+                agent_id: "agent-b".into(),
+                role: "coder".into(),
+                status: "queued".into(),
+                cancel: agent_b_cancel.clone(),
+            },
+        ],
+    });
+
+    // Owner 7 resolves swarm via alias; owner 9 sees null.
+    let sw_status =
+        CommandControlClient::call(&ep, "swarm_status", "task-swarm-alias", 7, json!({}), None)
+            .unwrap();
+    assert_eq!(sw_status["active"], true);
+    assert_eq!(sw_status["swarm_id"], "swarm-1");
+    assert_eq!(sw_status["agents"].as_array().unwrap().len(), 2);
+
+    let foreign_sw =
+        CommandControlClient::call(&ep, "swarm_status", "swarm-1", 9, json!({}), None).unwrap();
+    assert_eq!(foreign_sw, Value::Null);
+
+    let activity_7 =
+        CommandControlClient::call(&ep, "background_activity", "", 7, json!({}), None).unwrap();
+    assert_eq!(activity_7["swarms"].as_array().unwrap().len(), 1);
+    assert_eq!(activity_7["swarms"][0]["swarm_id"], "run-1");
+    assert_eq!(activity_7["swarms"][0]["swarm_key"], "swarm-1");
+    let activity_9 =
+        CommandControlClient::call(&ep, "background_activity", "", 9, json!({}), None).unwrap();
+    assert!(activity_9["swarms"].as_array().unwrap().is_empty());
+
+    for (key, owner) in [("task-swarm-alias", 7), ("swarm-1", 7), ("run-1", 9)] {
+        let result = CommandControlClient::call(
+            &ep, "swarm_agent_stop", key, owner, json!({"agent_id":"agent-a"}), None,
+        ).unwrap();
+        assert_eq!(result, Value::Null);
+        assert!(!agent_a_cancel.is_cancelled());
+    }
+
+    // Stop single agent `agent-a`.
+    let stop_a = CommandControlClient::call(
+        &ep,
+        "swarm_agent_stop",
+        "run-1",
+        7,
+        json!({"agent_id": "agent-a"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(stop_a["stopped"], true);
+    assert!(agent_a_cancel.is_cancelled());
+    assert!(!agent_b_cancel.is_cancelled());
+
+    let queued = CommandControlClient::call(
+        &ep, "swarm_agent_stop", "run-1", 7, json!({"agent_id":"agent-b"}), None,
+    ).unwrap();
+    assert_eq!(queued, json!({"stopped":false, "reason":"not_running", "status":"queued"}));
+    assert!(!agent_b_cancel.is_cancelled());
+
+    // Second stop on already-stopped agent reports not_running.
+    let stop_a_again = CommandControlClient::call(
+        &ep,
+        "swarm_agent_stop",
+        "run-1",
+        7,
+        json!({"agent_id": "agent-a"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(stop_a_again["stopped"], false);
+    assert_eq!(stop_a_again["reason"], "not_running");
+
+    // Abort entire swarm cancels swarm + remaining agent-b.
+    let aborted_sw =
+        CommandControlClient::call(&ep, "swarm_abort", "run-1", 7, json!({}), None).unwrap();
+    assert_eq!(aborted_sw["aborted"], true);
+    assert!(swarm_cancel.is_cancelled());
+    assert!(agent_b_cancel.is_cancelled());
+
+    // 3. `guidance_answer` waking a live blocking `PendingHumanGateRegistry` waiter.
+    let waiter = handler
+        .human_gates
+        .open_gate(7, "gate-42", &CancelToken::new())
+        .unwrap();
+    let waiter_thread = thread::spawn(move || waiter.wait_timeout(Duration::from_secs(3)));
+    // Foreign owner cannot resolve gate-42.
+    let foreign_gate = CommandControlClient::call(
+        &ep,
+        "guidance_answer",
+        "gate-42",
+        9,
+        json!({"response": "hijack"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(foreign_gate, Value::Null);
+    let resolved_gate = CommandControlClient::call(
+        &ep,
+        "guidance_answer",
+        "gate-42",
+        7,
+        json!({"response": "approved"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolved_gate, json!({"resolved": true}));
+    assert_eq!(waiter_thread.join().unwrap().as_deref(), Some("approved"));
+
+    // 4. `storage_rpc_metrics`.
+    let metrics =
+        CommandControlClient::call(&ep, "storage_rpc_metrics", "", 7, json!({}), None).unwrap();
+    let hists = metrics["histograms"].as_array().unwrap();
+    assert_eq!(hists.len(), 2);
+    assert_eq!(hists[0]["buckets"].as_array().unwrap().len(), 13);
+    assert_eq!(hists[0]["counts"].as_array().unwrap().len(), 13);
+
+    // 5. `mcp_reconcile` queues asynchronously.
+    let mcp_res = CommandControlClient::call(
+        &ep,
+        "mcp_reconcile",
+        "",
+        7,
+        json!({"server": "filesystem", "action": "connect"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(mcp_res, json!({"scheduled": true}));
+    let received = mcp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(received, (7, "filesystem".into(), "connect".into()));
+    assert_eq!(handler.recorded_mcp_reconciles().len(), 1);
+
+    // 6. `device_policy_reconcile` evicts only caller's cached policy.
+    let policy_res =
+        CommandControlClient::call(&ep, "device_policy_reconcile", "", 7, json!({}), None)
+            .unwrap();
+    assert_eq!(policy_res, json!({"applied": true}));
+    assert!(handler.cached_device_policy(7).is_none());
+    assert!(handler.cached_device_policy(9).is_some());
+
+    // 7. `channel_outbox_state` & `channel_outbox_wake` (owner-scoped).
+    let ch_state_7 =
+        CommandControlClient::call(&ep, "channel_outbox_state", "", 7, json!({}), None)
+            .unwrap();
+    assert_eq!(ch_state_7, json!({"channels": ["telegram"]}));
+    let ch_state_9 =
+        CommandControlClient::call(&ep, "channel_outbox_state", "", 9, json!({}), None)
+            .unwrap();
+    assert_eq!(ch_state_9, json!({"channels": []}));
+    let ch_wake_7 =
+        CommandControlClient::call(&ep, "channel_outbox_wake", "", 7, json!({}), None).unwrap();
+    assert_eq!(ch_wake_7, json!({"woken": true}));
+    assert_eq!(channel_wakes.load(Ordering::SeqCst), 1);
+    let ch_wake_9 =
+        CommandControlClient::call(&ep, "channel_outbox_wake", "", 9, json!({}), None).unwrap();
+    assert_eq!(ch_wake_9, json!({"woken": false}));
+
+    // 8. `manual_detect` bounds result to 5000 chars and enforces exact params.
+    let md_res = CommandControlClient::call(
+        &ep,
+        "manual_detect",
+        "task-md-1",
+        7,
+        json!({
+            "conversation_id": "conv-1",
+            "turn_id": "turn-1",
+            "attempt_id": "att-1",
+            "schedule_id": "sched-1",
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(md_res["success"], true);
+    assert_eq!(
+        md_res["result"].as_str().unwrap().chars().count(),
+        MANUAL_DETECT_RESULT_MAX
+    );
+
+    // 9. Resident extensions: `wake` and `shutdown`.
+    let wake_res = CommandControlClient::call(&ep, "wake", "", 7, json!({}), None).unwrap();
+    assert_eq!(wake_res["woken"], true);
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+    let shutdown_res = CommandControlClient::call(
+        &ep,
+        "shutdown",
+        "",
+        7,
+        json!({"reason": "planned_drain"}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(shutdown_res["draining"], true);
+    assert_eq!(
+        shutdown_reasons.lock().unwrap().as_slice(),
+        &["planned_drain".to_owned()]
+    );
+
+    // 10. `ControlEndpoint::from_service_state_file` validation (valid, non-ready, mismatch).
+    let state_dir =
+        std::env::temp_dir().join(format!("tofu-state-file-unit-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&state_dir);
+    let state_path = state_dir.join("service.json");
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&json!({
+            "format": "tofu.execution-service/v1",
+            "serviceId": ep.service_id,
+            "state": "ready",
+            "commandControl": ep.to_json(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ControlEndpoint::from_service_state_file(&state_path).unwrap(),
+        ep
+    );
+    // Non-ready state fails closed.
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&json!({
+            "format": "tofu.execution-service/v1",
+            "serviceId": ep.service_id,
+            "state": "stopped",
+            "commandControl": ep.to_json(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+    // Mismatched serviceId fails closed.
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&json!({
+            "format": "tofu.execution-service/v1",
+            "serviceId": "other-service",
+            "state": "ready",
+            "commandControl": ep.to_json(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+    #[cfg(target_os = "linux")]
+    {
+        let pid = std::process::id();
+        let started = super::super::serve::read_proc_start_ticks(pid).unwrap();
+        let mut current = json!({
+            "format":"tofu.execution-service/v1","serviceId":ep.service_id,
+            "state":"ready","commandControl":ep.to_json(),"pid":pid,
+            "processStartTime":started,
+        });
+        std::fs::write(&state_path, current.to_string()).unwrap();
+        assert_eq!(ControlEndpoint::probe_current_service_state(&state_path).unwrap(), Some(ep));
+        current["processStartTime"] = json!(started + 1);
+        std::fs::write(&state_path, current.to_string()).unwrap();
+        assert!(ControlEndpoint::probe_current_service_state(&state_path).unwrap().is_none());
+        assert!(ControlEndpoint::from_current_service_state(&state_path).is_err());
+        current["commandControl"]["serviceId"] = json!("wrong-service");
+        std::fs::write(&state_path, current.to_string()).unwrap();
+        assert!(ControlEndpoint::probe_current_service_state(&state_path).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    server.close();
+}

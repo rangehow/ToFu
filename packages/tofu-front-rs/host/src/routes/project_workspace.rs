@@ -98,17 +98,6 @@ struct WorkspaceSnapshot {
     gitignore_suggestions: HashMap<PathBuf, Vec<String>>,
 }
 
-fn project_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
-    v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "project_runtime_unavailable",
-        "This project action needs the resident project runtime",
-        path,
-        request_id,
-    )
-}
-
 fn workspace_state() -> &'static Mutex<WorkspaceSnapshot> {
     static STATE: OnceLock<Mutex<WorkspaceSnapshot>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WorkspaceSnapshot::default()))
@@ -1015,7 +1004,7 @@ async fn handle_project_write(
 }
 
 fn handle_write_approval(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1051,9 +1040,6 @@ fn handle_write_approval(
             path,
             request_id,
         ));
-    }
-    if routes.has_execution_activity() {
-        return Some(project_runtime_unavailable(method, path, request_id));
     }
     Some(v4_not_found(
         method,
@@ -1911,5 +1897,10 @@ async fn handle_coordination_dispatch_post(
             request_id,
         ).await);
     }
-    None
+    Some(crate::routes::v4_native_route_unavailable(
+        method,
+        "Project coordination dispatch route is not implemented in the native host.",
+        path,
+        request_id,
+    ))
 }

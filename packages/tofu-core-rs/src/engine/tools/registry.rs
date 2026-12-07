@@ -34,14 +34,13 @@ pub enum ToolRoute {
     Native,
     /// Built-in owner-scoped storage.v2 tool (`memory`, `schedule`, `swarm`, `artifact`).
     Storage,
-    /// Built-in web search/fetch (`tofu-search-cli` / HTTP).
+    /// Built-in web search/fetch (`tofu_search_native` / HTTP).
     Web,
     /// Out-of-process MCP host (`tofu-mcp-host`).
     Mcp,
     /// Interactive session tool (`todo_write`, `todo_list`, `ask_human`, `request_approval`).
     Interactive,
-    /// Compiled pure-Rust domain engine (in-process for linked crates,
-    /// `<bin> jsonl` fallback for unlinked external binaries).
+    /// In-process pure-Rust domain tool dispatcher.
     DomainCli {
         domain: DomainKind,
         op: &'static str,
@@ -351,7 +350,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "motion_render",
         }),
 
-        // ── Orchestration & swarm domain (`tofu-orchestration-cli` / `tofu-swarm-cli`) ──
+        // ── Orchestration domain (`tofu-orchestration`) ───────────────────────
         "orchestration_plan" | "orchestration_run" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Orchestration,
             op: "orchestration_run",
@@ -359,28 +358,6 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "orchestration_status" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Orchestration,
             op: "orchestration_status",
-        }),
-        "swarm_dispatch" | "swarm_start" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Swarm,
-            op: "swarm_dispatch",
-        }),
-        "swarm_status" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Swarm,
-            op: "swarm_status",
-        }),
-        "swarm_stop" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Swarm,
-            op: "swarm_stop",
-        }),
-
-        // ── Desktop / Node (`tofu-node`) ──────────────────────────────────────
-        "desktop_status" | "node_status" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Node,
-            op: "status",
-        }),
-        "desktop_action" | "node_exec" | "node_action" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Node,
-            op: "action",
         }),
 
         // ── Retired `tofu-pyhost` Python document & plugin tools ──────────────
@@ -430,14 +407,6 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }
         n if n.starts_with("orchestration__") => Some(ToolRoute::DomainCli {
             domain: DomainKind::Orchestration,
-            op: "dispatch",
-        }),
-        n if n.starts_with("swarm__") => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Swarm,
-            op: "dispatch",
-        }),
-        n if n.starts_with("node__") || n.starts_with("desktop__") => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Node,
             op: "dispatch",
         }),
         _ => None,
@@ -725,11 +694,13 @@ mod tests {
             })
         );
         assert_eq!(
-            route_for_tool("desktop_action"),
+            route_for_tool("admit_dag"),
             Some(ToolRoute::DomainCli {
-                domain: DomainKind::Node,
-                op: "action"
+                domain: DomainKind::Project,
+                op: "pd_dag_compile_and_pump"
             })
         );
+        assert_eq!(route_for_tool("desktop_action"), None);
+        assert_eq!(route_for_tool("swarm_dispatch"), None);
     }
 }

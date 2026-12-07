@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tofu_front_push::rpc::{RpcLane, SocketHandle};
+use crate::push::rpc::{RpcLane, SocketHandle};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -109,7 +109,7 @@ impl RpcLane for ControlRpc {
         if method == "$/cancelRequest" && frame.get("id").is_none() {
             let id = &frame["params"]["id"];
             if request_id(id) {
-                let mut state = self.state.lock().expect("control RPC state");
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cancel) = state
                     .requests
                     .get_mut(&id.to_string())
@@ -130,7 +130,7 @@ impl RpcLane for ControlRpc {
         }
 
         let key = id.to_string();
-        let mut state = self.state.lock().expect("control RPC state");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return true;
         }
@@ -179,7 +179,7 @@ impl RpcLane for ControlRpc {
             let (response, wait_for_worker) =
                 wait_for_browse(&id, &mut browse, cancelled, deadline).await;
             {
-                let mut state = state.lock().expect("control RPC state");
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
                 state.requests.remove(&key);
                 if !state.closed {
                     send(&socket, &id, response);
@@ -194,7 +194,7 @@ impl RpcLane for ControlRpc {
     }
 
     fn close(&self, _: &SocketHandle) {
-        let mut state = self.state.lock().expect("control RPC state");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         // Dropping the senders wakes the clients' waiters; they join any work.
         state.requests.clear();

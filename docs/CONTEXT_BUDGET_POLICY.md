@@ -149,7 +149,7 @@ The previous corrections were tuned knobs that ignored the serving model: a
 round (cold for every task, so for every restart and resumed attempt), and a
 1.5x slack on a down-only provider anchor.
 
-**Decision.** `packages/tofu-runtime/src/token_rank_counter.rs` measures every request in
+**Decision.** `packages/tofu-compaction/src/` estimates and budgets every request in
 the serving model's units, and every window comparison uses that measurement:
 
 - `provider_count`: the provider-reported prompt tokens of the owner's previous

@@ -25,7 +25,7 @@ import java.math.BigInteger
  * - SSH kernels forward on 127.0.0.2 (docs/ANDROID_KERNELS.md, security rule 4).
  */
 object LocalKernelCookie {
-    /** The server's session cookie (`routes/api_v1/auth.py`). */
+    /** The server's session cookie (`packages/tofu-front-rs/host/src/credential.rs`). */
     const val NAME = "tofu_session"
 
     /** The only host the credential is ever written for: the kernel's loopback bind. */

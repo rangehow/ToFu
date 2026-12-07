@@ -18,7 +18,7 @@ use std::str::FromStr;
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_licensing::{
+use crate::licensing::{
     AdminError, AdminMintRequest, CommercialFeature, CommercialTier, DeliverableKind, DeviceError,
     LicenseStatus, OwnerLicenseSnapshot, StoreError,
 };
@@ -914,7 +914,7 @@ mod tests {
     use http::{HeaderMap, HeaderValue, Method, StatusCode};
     use http_body_util::BodyExt;
     use serde_json::{json, Map, Value};
-    use tofu_licensing::{
+    use crate::licensing::{
         CommercialTier, LicensePayload, LicenseStore, LicenseSubject, SigningKeypair,
         LICENSE_PAYLOAD_SCHEMA,
     };

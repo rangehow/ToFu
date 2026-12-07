@@ -109,7 +109,6 @@ SQLite code without Keychain or WebKit substitutes:
 
 ```bash
 swift test --package-path ios
-python3 -m pytest tests/mobile/test_ios_client_structure.py
 ```
 
 `SecurityRegressionsTests` and `ConnectionIntentTests` cover saved/transient URL
@@ -147,5 +146,5 @@ imported from that browser into the app.
 
 Planned: a signed ipa via a secrets-bearing workflow (TestFlight), then the
 settings-page iOS card points at it through `TOFU_IOS_CLIENT_URL`
-(`routes/common.py`). Until then the app is sideloaded by building from
+(`packages/tofu-front-rs/host/src/routes/non_v4.rs`). Until then the app is sideloaded by building from
 source on a Mac.

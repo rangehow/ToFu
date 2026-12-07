@@ -99,12 +99,8 @@ async fn adapter_status_uses_only_the_current_authorized_egress_binding() {
     ));
     let config = Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: scratch.path().to_path_buf(),
         index_file: scratch.path().join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(config)
         .unwrap()

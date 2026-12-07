@@ -19,11 +19,9 @@ crate-type = ["rlib"]
 default = []
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 regex = "1"
-unicode-normalization = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
 crc32fast = "1"

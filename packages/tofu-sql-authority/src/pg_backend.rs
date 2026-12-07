@@ -18,6 +18,7 @@ use crate::pg_wire::{PgConfig, PgConnection, PgPool};
 use crate::receipt;
 use crate::schema;
 use crate::session::{Row, Session, SqlValue};
+use crate::sync_util::lock_unpoisoned;
 use crate::turn_projection_cache::TurnProjectionCache;
 
 const MAX_DSN_FILE_BYTES: u64 = 16 * 1024;
@@ -655,11 +656,11 @@ impl PgBackend {
                         && Instant::now() + Duration::from_millis(20) < deadline;
                     if can_retry {
                         attempt += 1;
-                        self.metrics.lock().expect("pg metrics").retries += 1;
+                        lock_unpoisoned(&self.metrics).retries += 1;
                         std::thread::sleep(Duration::from_millis(10 * (1u64 << attempt)));
                         continue;
                     }
-                    self.metrics.lock().expect("pg metrics").failures += 1;
+                    lock_unpoisoned(&self.metrics).failures += 1;
                     return Err(mapped);
                 }
             }
@@ -682,7 +683,7 @@ impl PgBackend {
             None,
             true,
         )?;
-        self.metrics.lock().expect("pg metrics").queries += 1;
+        lock_unpoisoned(&self.metrics).queries += 1;
         Ok(result)
     }
 
@@ -705,7 +706,7 @@ impl PgBackend {
         } else {
             None
         };
-        if *self.closed.lock().expect("pg closed") {
+        if *lock_unpoisoned(&self.closed) {
             return Err(StorageError::retryable("database_unavailable", "PostgreSQL write pool is not ready", 100));
         }
 
@@ -759,13 +760,13 @@ impl PgBackend {
             transaction_timeout_s,
             receipt_required,
         )?;
-        self.metrics.lock().expect("pg metrics").commands += 1;
+        lock_unpoisoned(&self.metrics).commands += 1;
         Ok(result)
     }
 
     pub fn health(&self, deadline: Instant) -> Value {
         let deadline = deadline.min(Instant::now() + Duration::from_secs_f64(self.config.transaction_timeout_s));
-        let closed = *self.closed.lock().expect("pg closed");
+        let closed = *lock_unpoisoned(&self.closed);
         let ready = if closed {
             false
         } else if let Ok(mut lease) = self.read_pool.acquire(deadline) {
@@ -805,7 +806,7 @@ impl PgBackend {
     }
 
     pub fn metrics(&self) -> Value {
-        let m = self.metrics.lock().expect("pg metrics");
+        let m = lock_unpoisoned(&self.metrics);
         let rp = self.read_pool.metrics();
         let wp = self.write_pool.metrics();
         let rp_rot = rp["connections_num"].as_i64().unwrap_or(0) - rp["pool_size"].as_i64().unwrap_or(0);
@@ -882,7 +883,7 @@ impl PgBackend {
     }
 
     pub fn close(&self) {
-        *self.closed.lock().expect("pg closed") = true;
+        *lock_unpoisoned(&self.closed) = true;
         self.read_pool.begin_close();
         self.write_pool.begin_close();
         self.read_pool.close();

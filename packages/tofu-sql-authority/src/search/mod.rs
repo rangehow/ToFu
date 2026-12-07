@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use crate::backend::BackendCore;
 use crate::error::{OpResult, StorageError};
 use crate::payload::Payload;
+use crate::sync_util::lock_unpoisoned;
 
 pub use runtime::{Runtime, PROJECTION_NAME};
 
@@ -46,16 +47,16 @@ impl Slot {
         let config = &backend.config;
         let target = target::LocalTarget::new(config.turn_search_projection_dir.clone(), config.read_pool_size);
         match Runtime::start(Arc::clone(backend), target, config.turn_search_backfill_delay_s) {
-            Ok(runtime) => *self.runtime.lock().expect("search slot") = Some(runtime),
+            Ok(runtime) => *lock_unpoisoned(&self.runtime) = Some(runtime),
             Err(name) => {
                 eprintln!("[turn-search] local projection failed to start; conversation search is degraded");
-                *self.error.lock().expect("search slot") = name;
+                *lock_unpoisoned(&self.error) = name;
             }
         }
     }
 
     fn current(&self) -> Option<Arc<Runtime>> {
-        self.runtime.lock().expect("search slot").clone()
+        lock_unpoisoned(&self.runtime).clone()
     }
 
     /// `projection.wake()` after each committed command.
@@ -70,7 +71,7 @@ impl Slot {
         if let Some(runtime) = self.current() {
             return Some(runtime.status());
         }
-        let error = self.error.lock().expect("search slot").clone();
+        let error = lock_unpoisoned(&self.error).clone();
         if error.is_empty() {
             return None;
         }
@@ -81,12 +82,12 @@ impl Slot {
     pub fn metrics(&self) -> Value {
         match self.current() {
             Some(runtime) => runtime.status(),
-            None => json!({"state": "unavailable", "error_type": self.error.lock().expect("search slot").clone()}),
+            None => json!({"state": "unavailable", "error_type": lock_unpoisoned(&self.error).clone()}),
         }
     }
 
     pub fn close(&self) {
-        let runtime = self.runtime.lock().expect("search slot").take();
+        let runtime = lock_unpoisoned(&self.runtime).take();
         if let Some(runtime) = runtime {
             runtime.close();
         }

@@ -23,8 +23,8 @@ use crate::routes::providers_ext::{
 use crate::routes::{
     is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, random_hex,
     require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem,
-    v4_unauthorized, NativeRoutes,
+    v4_forbidden, v4_json_response, v4_native_route_unavailable, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -620,7 +620,12 @@ pub(crate) async fn handle(
                     &[],
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "OAuth reset-offer consumption is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         OAuthExtRoute::AntigravityPrompt => {
             if !auth_ctx.has_scope("admin") {
@@ -944,7 +949,7 @@ pub(crate) async fn handle(
                 ));
             }
             let mut candidate = current_document.clone();
-            let mut account_mutation = false;
+            let account_mutation = true;
             let mut cleanup: Vec<String> = Vec::new();
             match action {
                 "rename" | "default" | "remove" => {
@@ -1060,7 +1065,6 @@ pub(crate) async fn handle(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    account_mutation = true;
                 }
                 "add" => {
                     let method_str = parsed
@@ -1159,7 +1163,6 @@ pub(crate) async fn handle(
                             object.insert("subscription_accounts".to_owned(), rows.clone());
                         }
                     }
-                    account_mutation = true;
                 }
                 _ => {
                     return Some(v4_bad_request(

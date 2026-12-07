@@ -82,12 +82,12 @@ pub(super) async fn owned_references(
         .collect::<Result<_, _>>()?;
     let mut owned = Vec::with_capacity(ids.len());
     for id in ids {
-        let payload = json!({"conv_id":id,"user_id":owner,"derive_messages":false});
+        let payload = match json!({"conv_id":id,"user_id":owner,"derive_messages":false}) {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
         let doc = routes
-            .query(
-                "conversation.get",
-                payload.as_object().expect("reference lookup").clone(),
-            )
+            .query("conversation.get", payload)
             .await
             .map_err(|error| match error.code.as_str() {
                 "database_forbidden" | "database_not_found" => ReferenceError::Missing,

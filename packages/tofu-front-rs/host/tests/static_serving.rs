@@ -39,42 +39,14 @@ fn temp_static_dir(label: &str) -> PathBuf {
     dir
 }
 
-async fn dummy_upstream() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream",
-                    )
-                    .await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (address, handle)
-}
-
 async fn start_host(
-    upstream: std::net::SocketAddr,
     static_root: PathBuf,
     index_file: PathBuf,
 ) -> std::net::SocketAddr {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: format!("http://{upstream}").parse().unwrap(),
         static_root,
         index_file,
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(config).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -141,7 +113,6 @@ async fn send_with_headers(
 
 #[tokio::test]
 async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("full");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::create_dir_all(root.join("vendor/katex")).unwrap();
@@ -176,7 +147,7 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
     std::fs::write(root.join("page.html"), page_html_bytes).unwrap();
     std::fs::write(root.join("fonts/inter.woff2"), font_bytes).unwrap();
 
-    let address = start_host(upstream, root.clone(), index_file).await;
+    let address = start_host(root.clone(), index_file).await;
 
     let cases: &[(&str, &[u8], &str, &str)] = &[
         ("/", index_bytes, "text/html; charset=utf-8", "no-store"),
@@ -387,17 +358,15 @@ async fn get_and_head_enforce_exact_cache_control_and_mime_across_static_routes(
     );
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
 async fn static_404_and_traversal_never_receive_immutable_cache_or_asset_mime() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("errors");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::write(root.join("vite/assets/exists.js"), b"ok").unwrap();
 
-    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let address = start_host(root.clone(), root.join("index.html")).await;
 
     let not_found_paths = [
         "/static/vite/assets/missing-deadbeef.js",
@@ -447,12 +416,10 @@ async fn static_404_and_traversal_never_receive_immutable_cache_or_asset_mime() 
     }
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
 async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("conditional");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::create_dir_all(root.join("fonts")).unwrap();
@@ -462,7 +429,7 @@ async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
     std::fs::write(root.join("vite/assets/main-deadbeef.js"), asset_bytes).unwrap();
     std::fs::write(root.join("fonts/inter.woff2"), font_bytes).unwrap();
 
-    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let address = start_host(root.clone(), root.join("index.html")).await;
 
     let path = "/static/vite/assets/main-deadbeef.js";
     let get = send_with_headers(address, "GET", path, &[("X-Request-ID", "static-cond-1")]).await;
@@ -580,12 +547,10 @@ async fn conditional_etag_last_modified_and_304_preserve_cache_and_font_cors() {
     );
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
 async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
-    let (upstream, server) = dummy_upstream().await;
     let root = temp_static_dir("ranges");
     std::fs::create_dir_all(root.join("vite/assets")).unwrap();
     std::fs::create_dir_all(root.join("fonts")).unwrap();
@@ -595,7 +560,7 @@ async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
     std::fs::write(root.join("vite/assets/empty.js"), b"").unwrap();
     std::fs::write(root.join("fonts/glyphs.woff2"), payload).unwrap();
 
-    let address = start_host(upstream, root.clone(), root.join("index.html")).await;
+    let address = start_host(root.clone(), root.join("index.html")).await;
     let path = "/static/vite/assets/chunk-1234.js";
 
     let full = send(address, "GET", path).await;
@@ -792,12 +757,10 @@ async fn byte_ranges_if_range_and_416_enforce_rfc9110_and_no_store_on_error() {
     }
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }
 
 #[tokio::test]
-async fn unrendered_index_template_proxies_to_upstream() {
-    let (upstream, server) = dummy_upstream().await;
+async fn unrendered_index_template_returns_not_found_without_native_routes() {
     let root = temp_static_dir("index-template");
     let index_file = root.join("index.html");
     std::fs::write(
@@ -806,11 +769,9 @@ async fn unrendered_index_template_proxies_to_upstream() {
     )
     .unwrap();
 
-    let address = start_host(upstream, root.clone(), index_file).await;
+    let address = start_host(root.clone(), index_file).await;
     let reply = send(address, "GET", "/").await;
-    assert_eq!(reply.status, 201);
-    assert_eq!(reply.body.as_slice(), b"upstream");
+    assert_eq!(reply.status, 404);
 
     let _ = std::fs::remove_dir_all(root);
-    server.abort();
 }

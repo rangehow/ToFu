@@ -23,7 +23,7 @@ use crate::json_util::{
 use crate::model_defaults::{apply_model_defaults, ModelDefaultsTable};
 use crate::offering::apply_inherited_model_fields_val;
 use crate::registration::validate_registration_metadata;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 use crate::subscriptions::{normalize_accounts, normalize_subscription_tiers};
 
 pub const CONTRACT_VERSION: &str = "tofu.model-routing/v2";

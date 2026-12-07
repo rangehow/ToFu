@@ -104,12 +104,8 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     };
     let host = FrontHost::new(Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: directory.0.clone(),
         index_file: directory.0.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(Arc::new(AuthGate::with_policy(

@@ -45,7 +45,6 @@ COPY --from=rust-builder --chown=tofu:tofu \
     /build/target/release/tofu-server \
     /build/target/release/tofu-engine \
     /build/target/release/tofu-db \
-    /build/target/release/libtofu_db.so \
     /build/target/release/tofu-sql-authority \
     /build/target/release/tofu-mcp-host \
     /build/target/release/tofu-project-cli \

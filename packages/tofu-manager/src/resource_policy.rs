@@ -39,7 +39,7 @@ const RESOURCE_POLICY_CONTRACT_JSON: &str =
 
 /// `server_manager.SERVER_ENV_KEYS` base keys (unioned with
 /// `RESOURCE_BUDGET_ENV_KEYS` to match `server_manager.SERVER_ENV_KEYS`).
-pub const SERVER_ENV_BASE_KEYS: [&str; 24] = [
+pub const SERVER_ENV_BASE_KEYS: [&str; 21] = [
     "PORT",
     "BIND_HOST",
     "TOFU_TLS",
@@ -50,9 +50,6 @@ pub const SERVER_ENV_BASE_KEYS: [&str; 24] = [
     "TOFU_DATA_LAYOUT",
     "XDG_DATA_HOME",
     "LOCALAPPDATA",
-    "TOFU_SERVER_PYTHON_CACHE",
-    "TOFU_SERVER_PYTHON_CACHE_DIR",
-    "TOFU_RUNTIME_REPLICA",
     "TOFU_LOCAL_DIR",
     "TOFU_AGENT_QUEUE_CAPACITY",
     "TOFU_AGENT_STUCK_REPLACEMENTS",

@@ -1,0 +1,1357 @@
+//! Flat memory list, get, create, update, delete, toggle, merge, preview-clear, and clear handlers.
+
+use super::*;
+
+pub(super) async fn handle_list_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, "/api/v4/memory", request_id));
+    }
+    let scope = query_param(query, "scope").unwrap_or_else(|| "all".to_owned());
+    let summary = query_param(query, "summary")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    let memories = tokio::task::spawn_blocking(move || {
+        scan_flat_memories(&data_dir, &project_path, &scope, summary, false)
+    })
+    .await
+    .ok()??;
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({"memories": memories}),
+        request_id,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_get_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if !validate_memory_id(memory_id) {
+        return Some(v4_not_found(method, "Memory not found", path, request_id));
+    }
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    let id_owned = memory_id.to_owned();
+
+    enum ProbeOutcome {
+        Found(Value),
+        NotFound,
+        Fallback,
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_storage_migrations(&data_dir, &project_path);
+        // Check server global skills package shadow first.
+        let global_pkg = data_dir.join("skills").join("global").join(&id_owned);
+        if global_pkg.is_dir() && global_pkg.join("SKILL.md").is_file() {
+            return ProbeOutcome::Fallback;
+        }
+        let candidates = [
+            (
+                data_dir
+                    .join("memories")
+                    .join("global")
+                    .join(format!("{id_owned}.md")),
+                "global",
+            ),
+            (
+                project_path
+                    .join(".tofu")
+                    .join("memories")
+                    .join(format!("{id_owned}.md")),
+                "project",
+            ),
+        ];
+        for (filepath, scope) in candidates {
+            if filepath.exists() {
+                return match read_flat_memory_file(&filepath, scope, true, false) {
+                    FlatFileOutcome::Ok { record, .. } => ProbeOutcome::Found(record),
+                    FlatFileOutcome::Skip => ProbeOutcome::NotFound,
+                };
+            }
+        }
+        // Project skill package could match by id in `.tofu/skills/<id>/SKILL.md`.
+        let proj_pkg = project_path.join(".tofu").join("skills").join(&id_owned);
+        if proj_pkg.is_dir() && proj_pkg.join("SKILL.md").is_file() {
+            return ProbeOutcome::Fallback;
+        }
+        ProbeOutcome::NotFound
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        ProbeOutcome::Found(mem) => Some(v4_conditional_read_response(
+            method, headers, &mem, request_id,
+        )),
+        ProbeOutcome::NotFound | ProbeOutcome::Fallback => {
+            Some(v4_not_found(method, "Memory not found", path, request_id))
+        }
+    }
+}
+
+pub(super) async fn handle_preview_clear_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if routes.auth_mode_state().mode == crate::auth_mode::AuthMode::MultiUser {
+        return Some(v4_forbidden(
+            method,
+            "Bulk memory clearing is disabled in multi-user mode",
+            path,
+            request_id,
+        ));
+    }
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    let memories = tokio::task::spawn_blocking(move || {
+        scan_flat_memories(&data_dir, &project_path, "all", true, false)
+    })
+    .await
+    .ok()??;
+
+    let total = memories.len();
+    let global = memories
+        .iter()
+        .filter(|m| m.get("scope").and_then(Value::as_str) == Some("global"))
+        .count();
+    let project = memories
+        .iter()
+        .filter(|m| m.get("scope").and_then(Value::as_str) == Some("project"))
+        .count();
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "total": total,
+            "global": global,
+            "project": project,
+            "deleted_ids": [],
+            "failed_ids": [],
+        }),
+        request_id,
+    ))
+}
+
+fn bounded_text(
+    value: &Value,
+    field: &str,
+    max_chars: usize,
+    allow_blank: bool,
+    single_line: bool,
+) -> Result<String, String> {
+    let Some(s) = value.as_str() else {
+        return Err(format!("{field} must be a string"));
+    };
+    if !allow_blank && s.trim().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if s.chars().count() > max_chars {
+        return Err(format!(
+            "{field} exceeds the {}-character limit",
+            format_commas(max_chars)
+        ));
+    }
+    if single_line && (s.contains('\n') || s.contains('\r')) {
+        return Err(format!("{field} must be a single line"));
+    }
+    Ok(s.to_owned())
+}
+
+fn validate_memory_id_strict(value: &Value, field: &str) -> Result<String, String> {
+    let s = bounded_text(value, field, MEMORY_ID_MAX_CHARS, false, false)?;
+    if s.len() > MEMORY_ID_MAX_BYTES {
+        return Err(format!(
+            "{field} exceeds the {MEMORY_ID_MAX_BYTES}-byte UTF-8 limit"
+        ));
+    }
+    if s.contains('\0') || s.contains('/') || s.contains('\\') || s == "." || s == ".." {
+        return Err(format!("{field} must be a filesystem basename"));
+    }
+    Ok(s)
+}
+
+fn normalize_memory_tags(
+    tags: &Value,
+    allow_none: bool,
+    field: &str,
+) -> Result<Option<Vec<String>>, String> {
+    if tags.is_null() {
+        return Ok(if allow_none { None } else { Some(Vec::new()) });
+    }
+    let Some(arr) = tags.as_array() else {
+        return Err(format!("{field} must be an array of strings"));
+    };
+    if arr.len() > MEMORY_TAG_MAX_ITEMS {
+        return Err(format!(
+            "{field} exceeds the {MEMORY_TAG_MAX_ITEMS}-item limit"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for (idx, tag) in arr.iter().enumerate() {
+        let item_field = format!("{field}[{idx}]");
+        let val = bounded_text(tag, &item_field, MEMORY_TAG_MAX_CHARS, false, true)?;
+        if val.contains(',') {
+            return Err(format!("{item_field} must not contain a comma"));
+        }
+        if !seen.insert(val.clone()) {
+            return Err(format!(
+                "{field} contains duplicate value {}",
+                py_repr_str(&val)
+            ));
+        }
+        normalized.push(val);
+    }
+    Ok(Some(normalized))
+}
+
+fn normalize_memory_trigger(trigger: &Value) -> Result<String, String> {
+    let text = bounded_text(trigger, "trigger", MEMORY_TRIGGER_MAX_CHARS, true, true)?;
+    Ok(text.trim().to_owned())
+}
+
+fn normalize_superseded_by(value: &Value, field: &str) -> Result<Map<String, Value>, String> {
+    let Some(obj) = value.as_object() else {
+        return Err(format!("{field} must be an object"));
+    };
+    if obj.is_empty() {
+        return Err(format!("{field} must be an object"));
+    }
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let shape: &[&str] = if keys == ["item_id"] {
+        &["item_id"]
+    } else if keys == ["at", "conversation_id", "turn_id"] {
+        &["conversation_id", "turn_id", "at"]
+    } else if keys == ["evidence"] {
+        &["evidence"]
+    } else {
+        return Err(format!(
+            "{field} must be exactly one of {{item_id}}, \
+             {{conversation_id, turn_id, at}} or {{evidence}}"
+        ));
+    };
+    let mut out = Map::new();
+    for &key in shape {
+        let val = bounded_text(
+            &obj[key],
+            &format!("{field}.{key}"),
+            MEMORY_POINTER_MAX_CHARS,
+            false,
+            false,
+        )?;
+        out.insert(key.to_owned(), Value::String(val));
+    }
+    Ok(out)
+}
+
+fn normalize_memory_lifecycle(updates: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let status = updates.get("status").and_then(Value::as_str).unwrap_or("");
+    if !MEMORY_STATUSES.contains(&status) {
+        return Err(format!(
+            "status must be one of {}",
+            MEMORY_STATUSES.join(", ")
+        ));
+    }
+    if status == "active" {
+        if json_is_truthy(updates.get("status_reason"))
+            || json_is_truthy(updates.get("superseded_by"))
+        {
+            return Err("An active lesson has no status_reason or superseded_by".to_owned());
+        }
+        let mut out = Map::new();
+        out.insert("status".to_owned(), Value::String("active".to_owned()));
+        out.insert("status_reason".to_owned(), Value::Null);
+        out.insert("superseded_by".to_owned(), Value::Null);
+        return Ok(out);
+    }
+    let reason = updates
+        .get("status_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !MEMORY_STATUS_REASONS.contains(&reason) {
+        return Err(format!(
+            "status_reason must be one of {}",
+            MEMORY_STATUS_REASONS.join(", ")
+        ));
+    }
+    let Some(superseded) = updates.get("superseded_by").filter(|v| !v.is_null()) else {
+        return Err(format!(
+            "A {status} lesson needs superseded_by: the item, owner Turn or \
+             evidence that replaced it"
+        ));
+    };
+    let pointer = normalize_superseded_by(superseded, "superseded_by")?;
+    let mut out = Map::new();
+    out.insert("status".to_owned(), Value::String(status.to_owned()));
+    out.insert("status_reason".to_owned(), Value::String(reason.to_owned()));
+    out.insert("superseded_by".to_owned(), Value::Object(pointer));
+    Ok(out)
+}
+
+fn normalize_memory_updates(parsed: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut normalized = parsed.clone();
+    for (field, limit, allow_blank, single_line) in [
+        ("name", MEMORY_NAME_MAX_CHARS, false, true),
+        ("description", MEMORY_DESCRIPTION_MAX_CHARS, true, true),
+        ("body", MEMORY_BODY_MAX_CHARS, true, false),
+    ] {
+        if let Some(val) = normalized.get(field) {
+            let cleaned = bounded_text(val, field, limit, allow_blank, single_line)?;
+            normalized.insert(field.to_owned(), Value::String(cleaned));
+        }
+    }
+    if let Some(tags) = normalized.get("tags") {
+        let cleaned = normalize_memory_tags(tags, false, "tags")?.unwrap_or_default();
+        normalized.insert(
+            "tags".to_owned(),
+            Value::Array(cleaned.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(trigger) = normalized.get("trigger") {
+        let cleaned = normalize_memory_trigger(trigger)?;
+        normalized.insert("trigger".to_owned(), Value::String(cleaned));
+    }
+    for field in ["requires_bins", "requires_env"] {
+        if let Some(val) = normalized.get(field) {
+            let cleaned = normalize_memory_tags(val, false, field)?.unwrap_or_default();
+            normalized.insert(
+                field.to_owned(),
+                Value::Array(cleaned.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    if let Some(enabled) = normalized.get("enabled") {
+        if !enabled.is_boolean() {
+            return Err("enabled must be a boolean".to_owned());
+        }
+    }
+    if let Some(sensitive) = normalized.get("sensitive") {
+        if !sensitive.is_boolean() {
+            return Err("sensitive must be a boolean".to_owned());
+        }
+    }
+    if normalized.contains_key("status")
+        || normalized.contains_key("status_reason")
+        || normalized.contains_key("superseded_by")
+    {
+        let lifecycle = normalize_memory_lifecycle(&normalized)?;
+        for (k, v) in lifecycle {
+            normalized.insert(k, v);
+        }
+    }
+    normalized.remove("provenance");
+    Ok(normalized)
+}
+
+fn normalize_merge_memory_ids(value: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = value.as_array() else {
+        return Err("memory_ids must be an array of memory IDs".to_owned());
+    };
+    if arr.len() < 2 {
+        return Err("merge_memories requires at least 2 memory IDs".to_owned());
+    }
+    if arr.len() > MEMORY_MERGE_MAX_ITEMS {
+        return Err(format!(
+            "merge_memories accepts at most {MEMORY_MERGE_MAX_ITEMS} memory IDs"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let id = validate_memory_id_strict(item, &format!("memory_ids[{idx}]"))?;
+        seen.insert(id.clone());
+        normalized.push(id);
+    }
+    if seen.len() != normalized.len() {
+        return Err("memory_ids must be unique".to_owned());
+    }
+    Ok(normalized)
+}
+
+pub(super) fn make_memory_id(name: &str) -> String {
+    let lowered = name.to_lowercase();
+    let mut filtered = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch.is_whitespace() {
+            filtered.push(ch);
+        }
+    }
+    let mut underscored = String::with_capacity(filtered.len());
+    let mut in_ws = false;
+    for ch in filtered.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                underscored.push('_');
+                in_ws = true;
+            }
+        } else {
+            underscored.push(ch);
+            in_ws = false;
+        }
+    }
+    let trimmed = underscored.trim_matches('_');
+    let bounded = truncate_utf8(trimmed, MEMORY_GENERATED_ID_MAX_BYTES);
+    let safe = bounded.trim_end_matches(['_', '-']);
+    if safe.is_empty() {
+        random_hex(4).unwrap_or_else(|_| format!("{:08x}", now_millis() as u32))
+    } else {
+        safe.to_owned()
+    }
+}
+
+fn collision_memory_id(base: &str, counter: usize) -> String {
+    let suffix = format!("_{counter}");
+    let prefix_budget = MEMORY_GENERATED_ID_MAX_BYTES.saturating_sub(suffix.len());
+    let prefix = truncate_utf8(base, prefix_budget).trim_end_matches(['_', '-']);
+    format!("{prefix}{suffix}")
+}
+
+pub(super) fn allocate_memory_id(
+    dirpath: &Path,
+    base_id: &str,
+    mut counter: usize,
+) -> (String, PathBuf, usize) {
+    loop {
+        let candidate = if counter == 0 {
+            base_id.to_owned()
+        } else {
+            collision_memory_id(base_id, counter)
+        };
+        let path = dirpath.join(format!("{candidate}.md"));
+        if std::fs::symlink_metadata(&path).is_err()
+            && std::fs::symlink_metadata(dirpath.join(&candidate)).is_err()
+        {
+            return (candidate, path, counter);
+        }
+        counter += 1;
+    }
+}
+
+fn publish_new_memory_file(
+    dirpath: &Path,
+    base_id: &str,
+    content: &str,
+) -> std::io::Result<(String, PathBuf)> {
+    let candidate = allocate_memory_id(dirpath, base_id, 0);
+    let staged = stage_memory_write(dirpath, content, false)?;
+    persist_new_memory_file(dirpath, base_id, staged, candidate)
+}
+
+pub(super) fn persist_new_memory_file(
+    dirpath: &Path,
+    base_id: &str,
+    mut staged: tempfile::NamedTempFile,
+    mut candidate: (String, PathBuf, usize),
+) -> std::io::Result<(String, PathBuf)> {
+    loop {
+        match staged.persist_noclobber(&candidate.1) {
+            Ok(_) => return Ok((candidate.0, candidate.1)),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.file;
+                candidate = allocate_memory_id(dirpath, base_id, candidate.2 + 1);
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_create_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ctx = principal?;
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["name", "description", "body", "tags", "scope"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let name_val = parsed
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| Value::String("Untitled".to_owned()));
+    let desc_val = parsed
+        .get("description")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let body_val = parsed
+        .get("body")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let tags_val = parsed.get("tags").cloned().unwrap_or(Value::Null);
+    let scope_val = parsed
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| Value::String("global".to_owned()));
+
+    let name = match bounded_text(&name_val, "name", MEMORY_NAME_MAX_CHARS, false, true) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let description = match bounded_text(
+        &desc_val,
+        "description",
+        MEMORY_DESCRIPTION_MAX_CHARS,
+        true,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let body_text = match bounded_text(&body_val, "body", MEMORY_BODY_MAX_CHARS, true, false) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let tags = match normalize_memory_tags(&tags_val, false, "tags") {
+        Ok(v) => v.unwrap_or_default(),
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let scope = match scope_val.as_str() {
+        Some(s @ ("global" | "project")) => s.to_owned(),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "scope must be 'global' or 'project'",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
+    let mut record =
+        match prepare_new_memory_record(name, description, body_text, tags, scope.clone(), prov) {
+            Ok(rec) => rec,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    enum WriteOutcome {
+        Created(Value),
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_storage_migrations(&data_dir, &project_path);
+        let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(err) = std::fs::create_dir_all(&dirpath) {
+            return WriteOutcome::IoError(err.to_string());
+        }
+        let base_id = record
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("memory")
+            .to_owned();
+        let (md, stamp) = serialize_memory_markdown(&record, None);
+        let (final_id, _) = match publish_new_memory_file(&dirpath, &base_id, &md) {
+            Ok(result) => result,
+            Err(err) => return WriteOutcome::IoError(err.to_string()),
+        };
+        record.insert("id".to_owned(), Value::String(final_id));
+        record.insert("updated".to_owned(), Value::String(stamp));
+        invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
+        WriteOutcome::Created(Value::Object(record))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        WriteOutcome::Created(val) => Some(v4_json_response(
+            method,
+            StatusCode::CREATED,
+            &val,
+            request_id,
+        )),
+        WriteOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_update_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ctx = principal?;
+    let parsed = match parse_json_body(body, headers, true, true, None) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let id_clean =
+        match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
+            Ok(id) => id,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+    let updates = match normalize_memory_updates(&parsed) {
+        Ok(u) => u,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let mut content_scan = Map::new();
+    for key in CONTENT_KEYS {
+        if let Some(val) = updates.get(key) {
+            content_scan.insert(key.to_owned(), val.clone());
+        }
+    }
+    let findings = secret_findings(&content_scan);
+    if !findings.is_empty() {
+        return Some(v4_bad_request(
+            method,
+            &secret_refusal_message(&findings),
+            path,
+            request_id,
+        ));
+    }
+
+    let edit_prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
+    let data_dir = routes.data_dir();
+    let project_path = parsed
+        .get("project_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_project_path(routes, query));
+
+    enum UpdateOutcome {
+        Updated(Value),
+        NotFound,
+        BadRequest(String),
+        Fallback,
+        RevisionConflict,
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let (filepath, scope, mut target, retained_frontmatter, revision) =
+            match locate_flat_memory(&data_dir, &project_path, &id_clean) {
+                LocatedMemory::Flat {
+                    filepath,
+                    scope,
+                    record,
+                    retained_frontmatter,
+                    revision,
+                } => (filepath, scope, record, retained_frontmatter, revision),
+                LocatedMemory::Package { .. } => {
+                    return UpdateOutcome::BadRequest(package_guard_message(&id_clean, "update"));
+                }
+                LocatedMemory::NotFound => return UpdateOutcome::NotFound,
+                LocatedMemory::Fallback => return UpdateOutcome::Fallback,
+                LocatedMemory::RevisionConflict => return UpdateOutcome::RevisionConflict,
+            };
+        let mut touched = false;
+        for key in UPDATABLE_KEYS {
+            if let Some(val) = updates.get(key) {
+                target.insert(key.to_owned(), val.clone());
+                touched = true;
+            }
+        }
+        if !edit_prov.is_empty() && touched {
+            let next_prov = edited_provenance(&target, &edit_prov);
+            target.insert("provenance".to_owned(), Value::Object(next_prov));
+        }
+        let (md, stamp) = serialize_memory_markdown(&target, Some(&retained_frontmatter));
+        target.insert("updated".to_owned(), Value::String(stamp));
+        match replace_flat_memory_if_current(&filepath, &revision, &md) {
+            Ok(true) => {}
+            Ok(false) => return UpdateOutcome::RevisionConflict,
+            Err(err) => return UpdateOutcome::IoError(err.to_string()),
+        }
+        if let Some(parent) = filepath.parent() {
+            invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+        }
+        UpdateOutcome::Updated(Value::Object(target))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        UpdateOutcome::Updated(val) => {
+            Some(v4_json_response(method, StatusCode::OK, &val, request_id))
+        }
+        UpdateOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        UpdateOutcome::BadRequest(detail) => {
+            Some(v4_bad_request(method, &detail, path, request_id))
+        }
+        UpdateOutcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_storage_unavailable",
+            "The memory store could not be updated",
+            path,
+            request_id,
+        )),
+        UpdateOutcome::RevisionConflict => Some(memory_revision_conflict(method, path, request_id)),
+        UpdateOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+pub(super) async fn handle_delete_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    let id_clean =
+        match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
+            Ok(id) => id,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+
+    enum DeleteOutcome {
+        Deleted,
+        NotFound,
+        BadRequest(String),
+        Fallback,
+        RevisionConflict,
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        match locate_flat_memory(&data_dir, &project_path, &id_clean) {
+            LocatedMemory::Flat {
+                filepath, scope, revision, ..
+            } => {
+                if !flat_memory_revision_is_current(&filepath, &revision) {
+                    return DeleteOutcome::RevisionConflict;
+                }
+                if std::fs::remove_file(&filepath).is_err() {
+                    return DeleteOutcome::NotFound;
+                }
+                if let Some(parent) = filepath.parent() {
+                    invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+                }
+                DeleteOutcome::Deleted
+            }
+            LocatedMemory::Package { .. } => {
+                DeleteOutcome::BadRequest(package_guard_message(&id_clean, "delete"))
+            }
+            LocatedMemory::NotFound => DeleteOutcome::NotFound,
+            LocatedMemory::Fallback => DeleteOutcome::Fallback,
+            LocatedMemory::RevisionConflict => DeleteOutcome::RevisionConflict,
+        }
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        DeleteOutcome::Deleted => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"deleted": true}),
+            request_id,
+        )),
+        DeleteOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        DeleteOutcome::RevisionConflict => Some(memory_revision_conflict(method, path, request_id)),
+        DeleteOutcome::BadRequest(detail) => {
+            Some(v4_bad_request(method, &detail, path, request_id))
+        }
+        DeleteOutcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_storage_unavailable",
+            "The memory store could not be deleted",
+            path,
+            request_id,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_toggle_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_user_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["enabled"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let id_clean =
+        match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
+            Ok(id) => id,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+    let explicit_enabled: Option<bool> = match parsed.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "enabled must be a boolean or null",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    enum ToggleOutcome {
+        Ok(Value),
+        NotFound,
+        PackageUnavailable,
+        Fallback,
+        RevisionConflict,
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let owner_package = skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
+        let located = if owner_package.join("SKILL.md").is_file() {
+            LocatedMemory::Package {
+                directory: owner_package,
+                scope: "global",
+            }
+        } else {
+            locate_flat_memory(&data_dir, &project_path, &id_clean)
+        };
+        let (filepath, scope, mut target, retained_frontmatter, revision) = match located {
+            LocatedMemory::Flat {
+                filepath,
+                scope,
+                record,
+                retained_frontmatter,
+                revision,
+            } => (filepath, scope, record, retained_frontmatter, revision),
+            LocatedMemory::Package { directory, scope } => {
+                return match skills::toggle_memory_skill_package(
+                    &data_dir,
+                    &project_path,
+                    &directory,
+                    scope,
+                    &id_clean,
+                    owner_user_id,
+                    explicit_enabled,
+                ) {
+                    Ok(updated) => {
+                        if let Some(parent) = directory.parent() {
+                            invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+                        }
+                        ToggleOutcome::Ok(updated)
+                    }
+                    Err(SkillToggleError::NotFound) => ToggleOutcome::NotFound,
+                    Err(SkillToggleError::Unavailable) => ToggleOutcome::PackageUnavailable,
+                    Err(SkillToggleError::Io(error)) => ToggleOutcome::IoError(error.to_string()),
+                };
+            }
+            LocatedMemory::Fallback => return ToggleOutcome::Fallback,
+            LocatedMemory::NotFound => return ToggleOutcome::NotFound,
+            LocatedMemory::RevisionConflict => return ToggleOutcome::RevisionConflict,
+        };
+        let cur_enabled = target
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let next_enabled = explicit_enabled.unwrap_or(!cur_enabled);
+        target.insert("enabled".to_owned(), Value::Bool(next_enabled));
+        let (md, stamp) = serialize_memory_markdown(&target, Some(&retained_frontmatter));
+        target.insert("updated".to_owned(), Value::String(stamp));
+        match replace_flat_memory_if_current(&filepath, &revision, &md) {
+            Ok(true) => {}
+            Ok(false) => return ToggleOutcome::RevisionConflict,
+            Err(err) => return ToggleOutcome::IoError(err.to_string()),
+        }
+        if let Some(parent) = filepath.parent() {
+            invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+        }
+        ToggleOutcome::Ok(Value::Object(target))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        ToggleOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
+        ToggleOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        ToggleOutcome::PackageUnavailable => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_package_toggle_unavailable",
+            "Installed skill package configuration cannot be toggled",
+            path,
+            request_id,
+        )),
+        ToggleOutcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_package_toggle_unavailable",
+            "Installed package memories cannot be toggled from this surface",
+            path,
+            request_id,
+        )),
+        ToggleOutcome::RevisionConflict => Some(memory_revision_conflict(method, path, request_id)),
+        ToggleOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_merge_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    peer_ip: Option<IpAddr>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ctx = principal?;
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["memory_ids", "name", "description", "body", "tags", "scope"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+
+    let raw_ids = parsed
+        .get("memory_ids")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let memory_ids = match normalize_merge_memory_ids(&raw_ids) {
+        Ok(ids) => ids,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let name_val = parsed
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| Value::String("Merged Memory".to_owned()));
+    let desc_val = parsed
+        .get("description")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let body_val = parsed
+        .get("body")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let tags_val = parsed.get("tags").cloned().unwrap_or(Value::Null);
+    let scope_val = parsed
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| Value::String("project".to_owned()));
+
+    let name = match bounded_text(&name_val, "name", MEMORY_NAME_MAX_CHARS, false, true) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let description = match bounded_text(
+        &desc_val,
+        "description",
+        MEMORY_DESCRIPTION_MAX_CHARS,
+        true,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let body_text = match bounded_text(&body_val, "body", MEMORY_BODY_MAX_CHARS, true, false) {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let explicit_tags = match normalize_memory_tags(&tags_val, true, "tags") {
+        Ok(v) => v,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let scope = match scope_val.as_str() {
+        Some(s @ ("global" | "project")) => s.to_owned(),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "scope must be 'global' or 'project'",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let prov = build_write_provenance(headers, query, peer_ip, ctx, owner_id);
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+
+    enum MergeOutcome {
+        Merged(Value),
+        BadRequest(String),
+        SourceUnavailable(String),
+        PolicyConflict(String),
+        IoError(String),
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        if has_pending_legacy_migration(&data_dir, &project_path) {
+            return MergeOutcome::SourceUnavailable(
+                "Memory sources require legacy storage migration".to_owned(),
+            );
+        }
+        let mut sources = Vec::with_capacity(memory_ids.len());
+        let mut missing = Vec::new();
+        let mut unavailable = Vec::new();
+        let mut package = None;
+        let mut merged_frontmatter = BTreeMap::new();
+        let mut policy_conflicts = BTreeSet::new();
+        let mut sensitive = false;
+        for sid in &memory_ids {
+            match locate_flat_memory_on_disk(
+                &data_dir,
+                &project_path,
+                sid,
+                FlatMemoryLookup::MergeSource,
+            ) {
+                LocatedMemory::Flat {
+                    filepath,
+                    scope,
+                    record,
+                    mut retained_frontmatter,
+                    revision,
+                } => {
+                    sensitive |= record.get("sensitive").and_then(Value::as_bool) == Some(true);
+                    for key in ["requires_bins", "requires_env"] {
+                        if let Some(value) = record.get(key).filter(|v| json_is_truthy(Some(v))) {
+                            retained_frontmatter.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                    if merged_frontmatter.is_empty() {
+                        merged_frontmatter = retained_frontmatter;
+                    } else if !retained_frontmatter.is_empty() {
+                        policy_conflicts.extend(
+                            merged_frontmatter
+                                .keys()
+                                .chain(retained_frontmatter.keys())
+                                .filter(|key| {
+                                    merged_frontmatter.get(*key) != retained_frontmatter.get(*key)
+                                })
+                                .cloned(),
+                        );
+                    }
+                    sources.push(FlatMemoryMergeSource {
+                        id: sid.clone(),
+                        path: filepath,
+                        scope,
+                        record,
+                        revision,
+                    });
+                }
+                LocatedMemory::Package { .. } => {
+                    package.get_or_insert(sid.as_str());
+                }
+                LocatedMemory::NotFound => missing.push(sid.as_str()),
+                LocatedMemory::Fallback | LocatedMemory::RevisionConflict => {
+                    unavailable.push(sid.as_str());
+                }
+            }
+        }
+        if !unavailable.is_empty() {
+            return MergeOutcome::SourceUnavailable(format!(
+                "Cannot read merge sources: {}",
+                unavailable.join(", ")
+            ));
+        }
+        if !missing.is_empty() {
+            return MergeOutcome::BadRequest(format!("Memories not found: {}", missing.join(", ")));
+        }
+        if let Some(id) = package {
+            return MergeOutcome::BadRequest(package_guard_message(id, "merge"));
+        }
+        if !policy_conflicts.is_empty() {
+            return MergeOutcome::PolicyConflict(format!(
+                "Merge sources disagree on: {}",
+                policy_conflicts.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let merged_tags = match explicit_tags {
+            Some(t) => t,
+            None => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut unioned: Vec<String> = Vec::new();
+                for source in &sources {
+                    for tag in coerce_str_list(source.record.get("tags")) {
+                        let cleaned = tag.trim();
+                        if cleaned.is_empty()
+                            || cleaned.contains(',')
+                            || cleaned.contains('\n')
+                            || cleaned.contains('\r')
+                            || cleaned.chars().count() > MEMORY_TAG_MAX_CHARS
+                        {
+                            continue;
+                        }
+                        if seen.insert(cleaned.to_owned()) {
+                            unioned.push(cleaned.to_owned());
+                            if unioned.len() >= MEMORY_TAG_MAX_ITEMS {
+                                break;
+                            }
+                        }
+                    }
+                    if unioned.len() >= MEMORY_TAG_MAX_ITEMS {
+                        break;
+                    }
+                }
+                unioned
+            }
+        };
+        let mut merged = match prepare_new_memory_record(
+            name,
+            description,
+            body_text,
+            merged_tags,
+            scope.clone(),
+            prov,
+        ) {
+            Ok(rec) => rec,
+            Err(detail) => return MergeOutcome::BadRequest(detail),
+        };
+        let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
+        if let Err(err) = std::fs::create_dir_all(&dirpath) {
+            return MergeOutcome::IoError(err.to_string());
+        }
+        let base_id = merged
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("merged_memory")
+            .to_owned();
+        merged.insert("sensitive".to_owned(), Value::Bool(sensitive));
+        let has_merge_policy = !merged_frontmatter.is_empty();
+        for key in ["requires_bins", "requires_env"] {
+            if let Some(value) = merged_frontmatter.remove(key) {
+                merged.insert(key.to_owned(), value);
+            }
+        }
+        let (md, stamp) = serialize_memory_markdown(&merged, Some(&merged_frontmatter));
+        let (final_id, merged_path) = match publish_new_memory_file(&dirpath, &base_id, &md) {
+            Ok(result) => result,
+            Err(err) => return MergeOutcome::IoError(err.to_string()),
+        };
+        merged.insert("id".to_owned(), Value::String(final_id));
+        merged.insert("updated".to_owned(), Value::String(stamp));
+        if has_merge_policy {
+            if let FlatFileOutcome::Ok { record: Value::Object(projected), .. } =
+                project_flat_memory_file(&md, &merged_path, &scope, false, false)
+            {
+                for key in [
+                    "allow_implicit_invocation", "requires_tools", "requires_any_bins", "requires_os",
+                    "homepage", "primary_env", "install_specs", "always", "eligible",
+                    "ineligible_reasons",
+                ] {
+                    if let Some(value) = projected.get(key) {
+                        merged.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+        }
+        invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
+
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut failed_ids: Vec<String> = Vec::new();
+        for source in sources {
+            let removed = source.remove_if_current();
+            if let Some(parent) = source.path.parent() {
+                invalidate_memory_listing_snapshot(&data_dir, parent, source.scope);
+            }
+            if removed {
+                deleted_ids.push(source.id);
+            } else {
+                failed_ids.push(source.id);
+            }
+        }
+        MergeOutcome::Merged(json!({
+            "merged_memory": Value::Object(merged),
+            "deleted_ids": deleted_ids,
+            "failed_ids": failed_ids,
+        }))
+    })
+    .await
+    .ok()?;
+
+    match outcome {
+        MergeOutcome::Merged(val) => Some(v4_json_response(
+            method,
+            StatusCode::CREATED,
+            &val,
+            request_id,
+        )),
+        MergeOutcome::BadRequest(detail) => Some(v4_bad_request(method, &detail, path, request_id)),
+        MergeOutcome::SourceUnavailable(detail) => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_merge_source_unavailable",
+            &detail,
+            path,
+            request_id,
+        )),
+        MergeOutcome::PolicyConflict(detail) => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_merge_policy_conflict",
+            &detail,
+            path,
+            request_id,
+        )),
+        MergeOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_clear_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, path, request_id));
+    }
+    if routes.auth_mode_state().mode == crate::auth_mode::AuthMode::MultiUser {
+        return Some(v4_forbidden(
+            method,
+            "Bulk memory clearing is disabled in multi-user mode",
+            path,
+            request_id,
+        ));
+    }
+    let parsed = match parse_json_body(body, headers, false, true, Some(&["confirm"])) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    if parsed.get("confirm") != Some(&Value::Bool(true)) {
+        return Some(v4_bad_request(
+            method,
+            "confirm=true is required",
+            path,
+            request_id,
+        ));
+    }
+    let data_dir = routes.data_dir();
+    let project_path = resolve_project_path(routes, query);
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let memories = scan_flat_memories(&data_dir, &project_path, "all", true, false)?;
+        let total = memories.len();
+        let global = memories
+            .iter()
+            .filter(|m| m.get("scope").and_then(Value::as_str) == Some("global"))
+            .count();
+        let project = memories
+            .iter()
+            .filter(|m| m.get("scope").and_then(Value::as_str) == Some("project"))
+            .count();
+        let mut deleted_ids: Vec<String> = Vec::new();
+        let mut failed_ids: Vec<String> = Vec::new();
+        for mem in memories {
+            let mid = mem
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let scope = mem.get("scope").and_then(Value::as_str).unwrap_or("global");
+            let filepath =
+                target_memory_dir(&data_dir, &project_path, scope).join(format!("{mid}.md"));
+            if std::fs::remove_file(&filepath).is_ok() {
+                if let Some(parent) = filepath.parent() {
+                    invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+                }
+                deleted_ids.push(mid);
+            } else {
+                failed_ids.push(mid);
+            }
+        }
+        Some(json!({
+            "total": total,
+            "global": global,
+            "project": project,
+            "deleted_ids": deleted_ids,
+            "failed_ids": failed_ids,
+        }))
+    })
+    .await
+    .ok()??;
+
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &result,
+        request_id,
+    ))
+}

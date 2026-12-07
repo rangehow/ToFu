@@ -15,7 +15,7 @@ use tofu_core_rs::engine::{
     tools::command::execute_native_program,
     types::{Message, ProviderOutcome, Role},
 };
-use tofu_execution_host::NativeEnginePortsFactory;
+use crate::execution_host::NativeEnginePortsFactory;
 use tofu_front_host::routes::{
     execution::TaskExecutionFailure,
     motion::{
@@ -24,7 +24,7 @@ use tofu_front_host::routes::{
         SubtitleTaskReplay, FILM_TASK_PREFIX, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
     },
 };
-use tofu_front_push::hub::PushHub;
+use tofu_front_host::push::hub::PushHub;
 use tofu_media_studio::motion::initial_production::{
     accept_initial_video_from_artifact, accept_initial_video_with_subtitles, render_initial_video,
     InitialVideoArtifact, InitialVideoRender, InitialVideoSpec,

@@ -157,7 +157,7 @@ MCP tools are search-only (owner decision 2026-11-13, [tools_execution.md](modul
 ### 1b. Prefix-stable mid-conversation tool addition & deletion
 
 **Problem:** Disabling a tool, toggling Plan Mode, or adding a new tool on Turn 2+ previously mutated the top-level wire `tools` array, invalidating the entire upstream KV prompt-cache prefix because tool schemas precede the conversation messages.
-**Decision:** The Rust lifecycle reconciler (`packages/tofu-tools/src/tool_lifecycle.rs`) freezes a per-`(ownerUserId, conversationId, compactionBoundary)` private `_toolWireBaseline` after Turn 1. On Turn 2+, deletions and Plan Mode toggles keep wire `tools` byte-identical (soft revocation on wire, hard revocation in `executable_tool_catalog`, dispatch, and `execute`, plus native `tool_choice.allowed_tools` masking on verified official OpenAI Responses routes via `packages/tofu-core-rs/src/tool_wire.rs`); newly added non-required tools stay behind `search_tools`/`execute` (`searchable`); and `context_composer` appends a compact tail `<tool_catalog_delta>` block only when the active set changes. Layer-2 compaction resets `_toolWireBaseline`, physically garbage-collecting soft-revoked schemas on the next fresh prefix.
+**Decision:** The Rust tool catalog reconciler (`packages/tofu-core-rs/src/tools_catalog/`) freezes a per-`(ownerUserId, conversationId, compactionBoundary)` private `_toolWireBaseline` after Turn 1. On Turn 2+, deletions and Plan Mode toggles keep wire `tools` byte-identical (soft revocation on wire, hard revocation in `executable_tool_catalog`, dispatch, and `execute`, plus native `tool_choice.allowed_tools` masking on verified official OpenAI Responses routes via `packages/tofu-core-rs/src/tool_wire.rs`); newly added non-required tools stay behind `search_tools`/`execute` (`searchable`); and `context_composer` appends a compact tail `<tool_catalog_delta>` block only when the active set changes. Layer-2 compaction resets `_toolWireBaseline`, physically garbage-collecting soft-revoked schemas on the next fresh prefix.
 **Alternatives rejected:** Rewriting top-level `tools` mid-conversation destroys warm KV cache prefixes; waiting for compaction before enforcing revocation leaves disabled tools callable. Spec: the owning crate's test suite and [TOOL_SEARCH_EXECUTION_GATEWAY.md](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#会话级工具动态增删与前缀保持2026-12-02).
 
 ### 2. Compaction timing
@@ -688,7 +688,7 @@ matching fixed fields, so a schema-only change causes a full request instead
 of a proven input delta on the same socket.
 
 **Decision:** live executable catalogs and direct model callers use
-`packages/tofu-tools/::search_tool_for_request`. It reads the installed library's
+`packages/tofu-core-rs/src/tools_catalog/::search_tool_for_request`. It reads the installed library's
 current vertical metadata, applying the existing dependency import policy,
 before building the request. It neither installs the search bridge nor calls a
 provider. Search capability and visibility still come from the request's tool

@@ -24,7 +24,7 @@ use crate::model_defaults::{
     index_spelling_identities, unique_spelling_row, ModelDefaultsTable, OFFICIAL_MODEL_FACTS,
 };
 use crate::offering::{inherited_model_fields_val, MODEL_METADATA_FIELDS};
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 

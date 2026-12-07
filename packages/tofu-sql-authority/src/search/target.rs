@@ -19,6 +19,7 @@ use crate::error::{Failure, OpResult, StorageError};
 use crate::ops::conversations::support::{py_str, str_or};
 use crate::params;
 use crate::session::{Row, Session, SqlValue};
+use crate::sync_util::{lock_unpoisoned, wait_unpoisoned};
 
 pub const LOCAL_FORMAT_VERSION: i64 = 2;
 pub const LOCAL_DATABASE_NAME: &str = "turn-search-v1.sqlite3";
@@ -349,7 +350,7 @@ struct ReaderPool {
 impl ReaderPool {
     fn acquire(&self, path: &Path, deadline: Instant) -> Result<Connection, StorageError> {
         let idle = {
-            let mut state = self.state.lock().expect("reader pool");
+            let mut state = lock_unpoisoned(&self.state);
             if state.closed {
                 return Err(StorageError::new("database_unavailable", "Storage connection is not available"));
             }
@@ -364,7 +365,7 @@ impl ReaderPool {
             Some(connection) => Ok(connection),
             None => match connect(path, true) {
                 Ok(connection) => {
-                    self.state.lock().expect("reader pool").connections_created += 1;
+                    lock_unpoisoned(&self.state).connections_created += 1;
                     Ok(connection)
                 }
                 Err(_) => Err(query_error(deadline)),
@@ -378,7 +379,7 @@ impl ReaderPool {
             }
         });
         if connection.is_err() {
-            let mut state = self.state.lock().expect("reader pool");
+            let mut state = lock_unpoisoned(&self.state);
             state.active -= 1;
             self.released.notify_all();
         }
@@ -386,7 +387,7 @@ impl ReaderPool {
     }
 
     fn release(&self, connection: Connection, retire: bool) {
-        let mut state = self.state.lock().expect("reader pool");
+        let mut state = lock_unpoisoned(&self.state);
         if retire || state.closed {
             if retire {
                 state.rotations += 1;
@@ -400,16 +401,16 @@ impl ReaderPool {
     }
 
     fn close(&self) {
-        let mut state = self.state.lock().expect("reader pool");
+        let mut state = lock_unpoisoned(&self.state);
         state.closed = true;
         while state.active > 0 {
-            state = self.released.wait(state).expect("reader pool");
+            state = wait_unpoisoned(&self.released, state);
         }
         state.idle.clear();
     }
 
     fn snapshot(&self) -> Value {
-        let state = self.state.lock().expect("reader pool");
+        let state = lock_unpoisoned(&self.state);
         json!({
             "idle": state.idle.len(), "active": state.active, "peak": state.peak,
             "idle_reuse_hint": self.idle_reuse_hint, "capacity": 0,
@@ -466,11 +467,11 @@ impl LocalTarget {
     }
 
     fn state(&self) -> &'static str {
-        *self.state.lock().expect("projection state")
+        *lock_unpoisoned(&self.state)
     }
 
     fn set_state(&self, state: &'static str) {
-        *self.state.lock().expect("projection state") = state;
+        *lock_unpoisoned(&self.state) = state;
     }
 
     fn prepare_directory(&self) -> Result<(), StartError> {
@@ -496,7 +497,7 @@ impl LocalTarget {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
         }
-        *self.last_error.lock().expect("projection error") = "corrupt_projection_rebuilt".into();
+        *lock_unpoisoned(&self.last_error) = "corrupt_projection_rebuilt".into();
         eprintln!("[turn-search] discarded corrupt disposable projection at {}", self.path.display());
     }
 
@@ -578,7 +579,7 @@ impl LocalTarget {
         match outcome {
             Ok(skipped) => {
                 self.source_skipped.store(skipped, Ordering::SeqCst);
-                *self.writer.lock().expect("projection writer") = Some(writer);
+                *lock_unpoisoned(&self.writer) = Some(writer);
                 self.writer_open.store(true, Ordering::SeqCst);
                 self.set_state("warming");
                 Ok(())
@@ -599,7 +600,7 @@ impl LocalTarget {
     }
 
     fn write(&self, callback: impl FnOnce(&Session<'_>) -> OpResult<()>) -> OpResult<()> {
-        let guard = self.writer.lock().expect("projection writer");
+        let guard = lock_unpoisoned(&self.writer);
         let Some(writer) = guard.as_ref().filter(|_| self.state() != "closed") else {
             return Err(unavailable());
         };
@@ -681,7 +682,7 @@ impl LocalTarget {
     }
 
     pub fn backfill_state(&self) -> OpResult<(String, bool)> {
-        let guard = self.writer.lock().expect("projection writer");
+        let guard = lock_unpoisoned(&self.writer);
         let Some(writer) = guard.as_ref() else { return Ok((String::new(), false)) };
         let session = Session::new(writer, "", None, true);
         let cursor = session
@@ -736,7 +737,7 @@ impl LocalTarget {
             "backfill_cursor": cursor,
             "writes": self.writes.load(Ordering::SeqCst),
             "source_skipped": self.source_skipped.load(Ordering::SeqCst),
-            "last_error": self.last_error.lock().expect("projection error").clone(),
+            "last_error": lock_unpoisoned(&self.last_error).clone(),
             "read_connections": self.readers.snapshot(),
         });
         Ok(status.as_object().cloned().unwrap_or_default())
@@ -746,6 +747,6 @@ impl LocalTarget {
         self.set_state("closed");
         self.readers.close();
         self.writer_open.store(false, Ordering::SeqCst);
-        self.writer.lock().expect("projection writer").take();
+        lock_unpoisoned(&self.writer).take();
     }
 }

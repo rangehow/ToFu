@@ -232,46 +232,6 @@ esac
 }
 
 #[test]
-fn retired_cutover_only_reads_existing_status() {
-    let temp = TempDir::new("retired cutover");
-    let project = temp.path();
-    let script = project.join("cutover_tofudb.sh");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cutover_tofudb.sh");
-    fs::copy(source, &script).unwrap();
-    let data = project.join("data");
-    let logs = project.join("logs");
-    let run = |flag: &str| {
-        Command::new("bash")
-            .arg(&script)
-            .arg(flag)
-            .current_dir(project)
-            .output()
-            .unwrap()
-    };
-
-    assert!(run("--help").status.success());
-    assert!(!data.exists());
-    assert!(!logs.exists());
-    let missing = run("--status");
-    assert!(missing.status.success());
-    assert_eq!(missing.stdout, b"no cutover status yet\n");
-    assert!(!data.exists());
-
-    fs::create_dir(&data).unwrap();
-    let receipt = data.join(".cutover_tofudb_status");
-    let session = b"phase=verify\nstate=completed\n";
-    fs::write(&receipt, session).unwrap();
-    for flag in ["--launch", "--run"] {
-        let result = run(flag);
-        assert_eq!(result.status.code(), Some(1), "{result:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("native importer"));
-    }
-    assert_eq!(run("--status").stdout, session);
-    assert_eq!(fs::read(receipt).unwrap(), session);
-    assert!(!logs.exists());
-}
-
-#[test]
 fn source_install_preserves_an_initialized_empty_native_authority() {
     let temp = TempDir::new("source-install");
     let project = temp.path();
@@ -1070,14 +1030,13 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     for expected in [
         "tofu",
         "tofu-manager",
-        "tofu-front-host",
+        "tofu-server",
         "tofu-sql-authority",
         "tofu-engine",
         "tofu-mcp-host",
-        "tofu-channel-stdio-link",
+        "tofu-project-cli",
         "tofu-node",
         "tofu-db",
-        "tofu-agent-runtime",
         "tofu-fabric",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");
@@ -1239,9 +1198,7 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
         "exec-ok:alpha --beta\n"
     );
 
-    let project_dir = scratch.path().join("packages/tofu-project/target/release");
-    fs::create_dir_all(&project_dir).unwrap();
-    copy_executable_fixture(&fake_bin, &project_dir.join("tofu-project-cli"));
+    copy_executable_fixture(&fake_bin, &release_dir.join("tofu-project-cli"));
     let prepared = Command::new(&isolated_tofu)
         .args(["project", "prepare-folder", "folder with spaces"])
         .current_dir(scratch.path())
@@ -2341,40 +2298,26 @@ exit 47
 }
 
 #[test]
-fn install_exec_tx_and_validate_pkgs_end_to_end() {
+fn install_exec_and_retired_python_install_subcommands() {
     let dir = TempDir::new("install-e2e");
-    fs::write(
-        dir.path().join("requirements.txt"),
-        "requests>=2.31\nlxml>=5.3\n",
-    )
-    .unwrap();
 
-    // validate-pkgs accepts declared and rejects blocklisted/undeclared
-    let ok = Command::new(tofu_bin())
-        .args([
-            "install",
-            "validate-pkgs",
-            "--project",
-            &dir.path().to_string_lossy(),
-            "requests>=2.31",
-            "charset-normalizer",
-        ])
-        .output()
-        .unwrap();
-    assert!(ok.status.success());
-
-    let bad = Command::new(tofu_bin())
-        .args([
-            "install",
-            "validate-pkgs",
-            "--project",
-            &dir.path().to_string_lossy(),
-            "requests",
-            "conda:postgresql",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(bad.status.code(), Some(1));
+    // Retired Python subcommands fail closed with exit code 2
+    for args in [
+        vec!["install", "validate-pkgs", "--project"],
+        vec!["install", "tx", "commit", "--root"],
+    ] {
+        let out = Command::new(tofu_bin())
+            .args(&args)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Python runtime was retired"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     // install exec redacts secrets and enforces wall-clock timeout
     let redacted = Command::new(tofu_bin())
@@ -2397,61 +2340,6 @@ fn install_exec_tx_and_validate_pkgs_end_to_end() {
     assert!(!out.contains("tok123"));
     assert!(!out.contains("super-secret-xyz"));
     assert!(out.contains("[redacted]"));
-
-    // install tx commit + discard
-    let prefix = dir.path().join(".tofu-envs/cand1");
-    fs::create_dir_all(&prefix).unwrap();
-    let py = prefix.join("python");
-    fs::write(&py, "#!/bin/sh\n").unwrap();
-    fs::write(dir.path().join(".env"), "OLD=1\n").unwrap();
-    fs::write(dir.path().join(".tofu-env.pending"), "NEW=2\n").unwrap();
-    fs::write(
-        dir.path().join(".tofu_env.pending.json"),
-        json!({"env_prefix": prefix.to_string_lossy(), "python": py.to_string_lossy()}).to_string(),
-    )
-    .unwrap();
-
-    let commit = Command::new(tofu_bin())
-        .args([
-            "install",
-            "tx",
-            "commit",
-            "--root",
-            &dir.path().to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        commit.status.success(),
-        "{}",
-        String::from_utf8_lossy(&commit.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join(".env")).unwrap(),
-        "NEW=2\n"
-    );
-
-    let stale = dir.path().join(".tofu-envs/cand2");
-    fs::create_dir_all(&stale).unwrap();
-    let discard = Command::new(tofu_bin())
-        .args([
-            "install",
-            "tx",
-            "discard",
-            "--root",
-            &dir.path().to_string_lossy(),
-            &stale.to_string_lossy(),
-            &prefix.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        discard.status.success(),
-        "{}",
-        String::from_utf8_lossy(&discard.stderr)
-    );
-    assert!(!stale.exists());
-    assert!(prefix.is_dir());
 }
 
 #[test]
@@ -2605,7 +2493,7 @@ fn storage_preflight_requires_contract_evidence_and_deploys_a_verified_record() 
     let dir = TempDir::new("storage-preflight");
     let crate_dir = dir.path().join("packages/tofu-db");
     fs::create_dir_all(crate_dir.join("src")).unwrap();
-    fs::create_dir_all(crate_dir.join("target/release")).unwrap();
+    fs::create_dir_all(dir.path().join("target/release")).unwrap();
     fs::create_dir_all(dir.path().join("contracts")).unwrap();
     fs::write(
         crate_dir.join("Cargo.toml"),
@@ -2621,7 +2509,7 @@ fn storage_preflight_requires_contract_evidence_and_deploys_a_verified_record() 
         fs::write(dir.path().join("contracts").join(filename), "{}\n").unwrap();
     }
 
-    let binary = crate_dir.join("target/release/tofu-db");
+    let binary = dir.path().join("target/release/tofu-db");
     fs::write(
         &binary,
         format!(

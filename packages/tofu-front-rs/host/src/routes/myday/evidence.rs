@@ -23,6 +23,13 @@ fn integrity() -> RouteStorageError {
     )
 }
 
+fn json_map(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
 async fn get(
     store: &RouteStore,
     owner: i64,
@@ -32,9 +39,7 @@ async fn get(
 ) -> Result<Value, RouteStorageError> {
     let payload =
         json!({ "user_id":owner, "project_path":project, "collection":collection, "id":id });
-    store
-        .query("project.dispatch.get", payload.as_object().unwrap().clone())
-        .await
+    store.query("project.dispatch.get", json_map(payload)).await
 }
 
 fn matches_source(row: &Value, source: &str) -> bool {
@@ -56,10 +61,7 @@ async fn segmented(
         let payload = json!({ "user_id":owner, "project_path":project, "collection":"indexes",
             "prefix":prefix, "after_key":after, "limit":DISPATCH_STORAGE_PAGE_ROWS });
         let page = store
-            .query(
-                "project.dispatch.list",
-                payload.as_object().unwrap().clone(),
-            )
+            .query("project.dispatch.list", json_map(payload))
             .await?;
         let entries = page.as_array().ok_or_else(integrity)?;
         for entry in entries {
@@ -125,7 +127,7 @@ pub(super) async fn cohort(
     }
     let payload = json!({"namespace":DISPATCH_LEGACY_NAMESPACE, "key":format!("{owner}:{}",seg_key(project)),"user_id":owner});
     let stored = store
-        .query("record.get", payload.as_object().unwrap().clone())
+        .query("record.get", json_map(payload))
         .await?;
     if stored.is_null() {
         return Ok(Cohort {
@@ -158,10 +160,7 @@ pub(super) async fn cohort(
 pub(super) async fn busy(store: &RouteStore, owner: i64) -> Result<Vec<Value>, RouteStorageError> {
     let payload = json!({ "user_id":owner, "task_kinds":["conversation-attempt"] });
     let active = store
-        .query(
-            "worker_job.active.list",
-            payload.as_object().unwrap().clone(),
-        )
+        .query("worker_job.active.list", json_map(payload))
         .await?;
     Ok(active
         .as_array()

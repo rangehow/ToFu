@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +15,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::deep_retire_part3::radar_locate_rel;
-use crate::deep_retire_part4::{gs_candidate_binaries, lv_native_engine_candidates};
+use crate::deep_retire_part4::lv_native_engine_candidates;
 use crate::delivery_verify_core::{
     lv_bridge_deps, lv_invalidate_bytecode, radar_find_checkout, ts_has_unfinished_op,
     ts_list_spares, ts_spare_head,
@@ -172,13 +171,6 @@ fn run_git_with_private_index(
         None => Vec::new(),
     };
     run_git_clean(cwd, args, caller_env, &extra, literal_pathspecs, true)
-}
-
-fn is_executable_file(p: &Path) -> bool {
-    let Ok(meta) = fs::metadata(p) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -690,104 +682,6 @@ pub fn mq_repair_command_id(top: &str, branch: &str, fingerprint: &str) -> Strin
     let mut h = Sha256::new();
     h.update(body.as_bytes());
     format!("merge-queue-repair:{:x}", h.finalize())
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-// 3. green_spine.py pure-Rust `tofu-land` locator + exec
-// ═════════════════════════════════════════════════════════════════════════════
-
-pub fn gs_locate_binary_rust(
-    override_bin: &str,
-    code_root: &str,
-    repo_path: Option<&str>,
-    which_bin: Option<&str>,
-    build_if_missing: bool,
-) -> ProjectResult<String> {
-    let candidates = gs_candidate_binaries(override_bin, code_root, repo_path, which_bin);
-    for c in candidates {
-        if is_executable_file(Path::new(&c)) {
-            return Ok(c);
-        }
-    }
-    if !build_if_missing {
-        return Err(ProjectError::runtime(
-            "tofu-land binary not found; build packages/tofu-workspace first",
-        ));
-    }
-    let manifest = Path::new(code_root)
-        .join("packages")
-        .join("tofu-workspace")
-        .join("Cargo.toml");
-    if !manifest.is_file() {
-        return Err(ProjectError::runtime(format!(
-            "tofu-workspace manifest missing at {}",
-            manifest.display()
-        )));
-    }
-    let manifest_dir = manifest.parent().unwrap_or_else(|| Path::new(code_root));
-    let mut last_err = String::new();
-    for extra in [&["--offline"][..], &[][..]] {
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(manifest_dir);
-        cmd.args(["build", "--release", "--locked"]);
-        cmd.args(extra);
-        cmd.args(["--bin", "tofu-land", "--manifest-path"]);
-        cmd.arg(&manifest);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        if let Ok(out) = cmd.output() {
-            if out.status.code() == Some(0) {
-                let built = manifest_dir
-                    .join("target")
-                    .join("release")
-                    .join("tofu-land");
-                if is_executable_file(&built) {
-                    return Ok(built.to_string_lossy().into_owned());
-                }
-            } else {
-                last_err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            }
-        }
-    }
-    Err(ProjectError::runtime(format!(
-        "building tofu-land failed: {}",
-        truncate_chars(&last_err, 600)
-    )))
-}
-
-pub fn gs_exec_rust(binary: &str, repo_path: &str, args: &[String]) -> ProjectResult<Value> {
-    let mut cmd = Command::new(binary);
-    cmd.arg("--repo").arg(repo_path).args(args);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    let out = cmd
-        .output()
-        .map_err(|e| ProjectError::runtime(format!("tofu-land spawn failed: {e}")))?;
-    if out.status.code() != Some(0) {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let raw = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
-        let head_args = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
-        return Err(ProjectError::runtime(format!(
-            "tofu-land {head_args} failed: {}",
-            truncate_chars(raw, 800)
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let data: Value = serde_json::from_str(&stdout)
-        .map_err(|e| ProjectError::runtime(format!("tofu-land emitted invalid JSON: {e}")))?;
-    if !data.is_object() {
-        return Err(ProjectError::runtime(
-            "tofu-land returned non-object JSON payload",
-        ));
-    }
-    Ok(data)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

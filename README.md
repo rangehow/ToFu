@@ -1,7 +1,9 @@
 > **Rust-only runtime (2026-12-04).** The Python application, Python test
-> oracle and Python build tooling have been removed. The serving entrypoint is
-> `tofu-server`; the operator CLI is `tofu`; the lifecycle manager is
-> `tofu-manager`. See `docs/ARCHITECTURE.md`.
+> oracle, Python reverse-proxy, and Python build tooling have been removed. The
+> unified workspace comprises **39 Rust crates** (`Cargo.toml`) with zero
+> `libtofu_db.so` FFI bridge and zero transitive `tofu-db` client dependencies.
+> The serving entrypoint is `tofu-server`; the operator CLI is `tofu`; the
+> lifecycle manager is `tofu-manager`. See `docs/ARCHITECTURE.md`.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
@@ -33,7 +35,7 @@ Most AI tools stop at a chat box that invents citations, hallucinates numbers, a
 | **Verified Deliverable Recipes** | Column-preserving bilingual PDF translation, editable Morph PPTX, Paper Podcasts, and narrated Motion explainer videos | Drop one PDF or brief and ship publication-ready deliverables across every format |
 | **Multi-Subscription Overflow Routing** | Unifies ChatGPT Codex, Claude, Gemini/Antigravity, Kimi, and Coding Plans with companion API credits ("API 增金") | Deterministic tier routing (`primary → companion API credits → BYO`) squeezes full value out of subscriptions you already own |
 | **Logged-in Browser Bridge & Multi-Device Fabric** | Chrome/Edge extension operates inside your real logged-in tabs; Resource Fabric pairs laptops, workstations, and lab GPU servers | Reach intranet/paywalled pages and route heavy runs across machines with zero-trust `tofu://` workspaces |
-| **TofuDB & Pure-Rust Hybrid Index** | Personal default Rust storage authority (`packages/tofu-db`) paired with transactional COW-KV hybrid search (`packages/tofu-harness-index`) | Crash-safe WAL, B+Tree entities, certified O(delta) context continuations, and Unicode/CJK BM25 + pure-Rust HNSW vector ANN with zero C-SQLite in the default path |
+| **TofuDB & Pure-Rust Hybrid Index** | Personal default Rust storage authority (`packages/tofu-db`) with native gram-posting search projection, plus standalone zero-unsafe BM25+HNSW library crate (`packages/tofu-harness-index`) | Crash-safe WAL, B+Tree entities, certified O(delta) context continuations, native gram-posting full-text search, and a standalone Unicode/CJK BM25 + pure-Rust HNSW vector ANN library with zero C-SQLite in the default path |
 
 ## Editions (Open Core + Commercial)
 
@@ -43,7 +45,7 @@ Most AI tools stop at a chat box that invents citations, hallucinates numbers, a
 | **Studio Pro** | Researchers, PhDs, indie builders & solo founders | Watermark-free LaTeX/PDF/PPTX/HD video exports, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK — no token markup; offline Ed25519 license) |
 | **Research Lab & Team** | University labs & R&D teams (10–50 seats) | Air-gapped / intranet deployment on lab GPU clusters, multi-user PostgreSQL authority, unlimited nodes, shared venue templates & private overlays |
 
-See [Commercialization & Licensing](docs/COMMERCIALIZATION.md) and the bilingual product landing page at [`site/index.html`](site/index.html). Offline license minting & verification live in the Rust crate [`packages/tofu-licensing/`](packages/tofu-licensing/).
+See [Commercialization & Licensing](docs/COMMERCIALIZATION.md) and the bilingual product landing page at [`site/index.html`](site/index.html). Offline license minting & verification live in [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/).
 
 ---
 
@@ -77,13 +79,13 @@ defines credentials, model selection, and streaming. Use
 
 ## Native Storage & Hybrid Search Index
 
-Tofu ships a pure-Rust storage and retrieval stack inside the unified workspace:
+Tofu ships a pure-Rust storage and retrieval stack inside the unified 39-crate workspace (with zero Python reverse-proxy, zero `libtofu_db.so` shared library, and zero transitive `tofu-db` dependency in client crates):
 
 | Crate | Package | Responsibility |
 |---|---|---|
-| Native storage authority | [`packages/tofu-db`](packages/tofu-db/AGENTS.md) | Personal default storage.v2 engine: checksummed `CONTROL` slots, buffered WAL barrier, COW B+Tree entities, 9-domain Transaction IR, certified context continuations, online GC/backup, and crash recovery |
+| Native storage authority | [`packages/tofu-db`](packages/tofu-db/AGENTS.md) | Personal default storage.v2 engine: checksummed `CONTROL` slots, buffered WAL barrier, COW B+Tree entities, 9-domain Transaction IR, native gram-posting search projection, certified context continuations, online GC/backup, and crash recovery |
 | SQL storage authority | [`packages/tofu-sql-authority`](packages/tofu-sql-authority/AGENTS.md) | Storage.v1 SQL sidecar for explicit SQLite override and multi-user PostgreSQL deployments behind the same semantic contract |
-| Hybrid memory index | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | Transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + reciprocal rank fusion |
+| Hybrid memory index | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | Standalone zero-unsafe (`#![forbid(unsafe_code)]`) library crate providing transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + reciprocal rank fusion |
 
 See [`docs/STORAGE_TOFUDB.md`](docs/STORAGE_TOFUDB.md) and [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md) for architecture and design invariants.
 
@@ -162,7 +164,7 @@ install dialog instead; a remote browser cannot read the server's filesystem.
 
 ## Develop and release
 
-Requirements are **Rust 1.85+** (unified root Cargo workspace in [`Cargo.toml`](Cargo.toml) + single [`Cargo.lock`](Cargo.lock)) and **Node.js 22** (pinned in [`.node-version`](.node-version) and [`package.json`](package.json)).
+Requirements are **Rust 1.85+** (unified 39-crate root Cargo workspace in [`Cargo.toml`](Cargo.toml) + single [`Cargo.lock`](Cargo.lock)) and **Node.js 22** (pinned in [`.node-version`](.node-version) and [`package.json`](package.json)).
 
 ```bash
 # Build all production Rust binaries into target/release/
@@ -196,7 +198,7 @@ development rules live in
 |---|---|
 | Native process lifecycle and installation | [tofu-manager](packages/tofu-manager/) and [tofu-cli](packages/tofu-cli/) |
 | Server composition and HTTP/SSE/WebSocket routes | [tofu-server](packages/tofu-server/) and [tofu-front-rs/host](packages/tofu-front-rs/host/) |
-| Resident task execution and Turn engine | [tofu-execution-host](packages/tofu-execution-host/) and [tofu-core-rs](packages/tofu-core-rs/) |
+| Resident task execution and Turn engine | [tofu-server execution host](packages/tofu-server/src/execution_host/) and [tofu-core-rs](packages/tofu-core-rs/) |
 | Durable state and hybrid search | [TofuDB](packages/tofu-db/), [SQL authority](packages/tofu-sql-authority/), and [tofu-harness-index](packages/tofu-harness-index/) |
 | Browser and API client | [frontend](frontend/src/) and [TypeScript SDK](clients/typescript/) |
 | Wire contracts and runnable verification | [contracts](contracts/), [tofu-xtask](packages/tofu-xtask/), and [Rust build guide](docs/RUST_BUILDS.md) |

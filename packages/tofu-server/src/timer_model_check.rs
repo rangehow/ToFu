@@ -9,8 +9,8 @@ use std::{
 
 use http::StatusCode;
 use serde_json::{json, Value};
-use tofu_core_lib::cost_engine::{billable_usage_evidence, validate_reported_usage_counters};
-use tofu_core_lib::network_auth::route_specs::{NetworkRoutePolicy, ProxyEnvironment};
+use tofu_core_utils::cost_engine::{billable_usage_evidence, validate_reported_usage_counters};
+use tofu_core_utils::network_auth::route_specs::{NetworkRoutePolicy, ProxyEnvironment};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,

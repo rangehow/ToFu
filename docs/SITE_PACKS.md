@@ -20,7 +20,7 @@ copy.
 
 Site- and company-specific logic historically lived in four unrelated shapes:
 
-- `packages/tofu-tools/` hardcoded per-site hints in the `browser_site` tool
+- `packages/tofu-core-rs/src/tools_catalog/` hardcoded per-site hints in the `browser_site` tool
   description, leaking them into every user's every agent prompt.
 - lib/auth_sources.py hardcoded `DEFAULT_SOURCES` in Python.
 - `packages/tofu-browser/` hardcoded built-in adapters (URLs, login flows,

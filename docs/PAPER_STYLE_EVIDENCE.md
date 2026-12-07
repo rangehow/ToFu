@@ -3,7 +3,7 @@
 Authority record for the evidence behind the paper-writing pipeline's style
 rules: evaluations/paper_style_corpus/ (retired to git history) (corpus, extraction, annotation,
 analysis, distillation, validation), the generated
-`packages/tofu-research/src/longform/` (loaded by
+`packages/tofu-research/src/research/` (loaded by
 `packages/tofu-research/::rules_for`) and the shared measurements in
 `packages/tofu-research/`. The pipeline itself is owned by
 [DOCUMENT_PIPELINE.md](DOCUMENT_PIPELINE.md); this document only justifies the

@@ -188,7 +188,7 @@ pub(crate) async fn handle(
                 "The resident MCP owner could not confirm disconnection.", path, request_id,
             );
             let (Some(principal), Some(port)) = (principal, routes.task_execution()) else {
-                if target.is_none() && !is_split_execution() && !routes.has_execution_activity()
+                if target.is_none() && !is_split_execution()
                     && crate::routes::mcp::load_config(routes, owner).is_some_and(|config| config.is_empty())
                     && load_owner_mcp_config(routes, owner).is_empty()
                 {

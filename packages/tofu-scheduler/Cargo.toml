@@ -11,11 +11,6 @@ publish = false
 name = "tofu_scheduler"
 crate-type = ["rlib"]
 
-# Standalone pure-Rust CLI / persistent JSON-lines daemon (zero libpython link).
-[[bin]]
-name = "tofu-scheduler-cli"
-path = "src/bin/tofu_scheduler_cli.rs"
-
 [features]
 default = []
 

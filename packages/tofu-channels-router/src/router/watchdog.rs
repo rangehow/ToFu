@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::channels::model::{bot_channels, channel_trait_str};
 use crate::router::relay_forwarding::json_dumps_ascii_compact;
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{
     canonical_json_sorted, compact_json, cst_ymdhm, py_int_or_zero, py_str, py_str_or_empty,
     sha256_hex, truncate_chars, utc_ymdhms,

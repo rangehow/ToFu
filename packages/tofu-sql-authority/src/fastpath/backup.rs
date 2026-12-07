@@ -2,6 +2,7 @@
 use super::{storage, Fastpath};
 use crate::backup::{self, policy};
 use crate::error::{Failure, OpResult, StorageError};
+use crate::sync_util::lock_unpoisoned;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -35,7 +36,7 @@ impl Fastpath {
                 .collect();
             capacity.as_object_mut().expect("capacity object").remove("retire_verified_artifacts");
             backup::job(&temporary, &self.local_db, "copying", estimate, None)?;
-            let mut state = self.state.lock().expect("fastpath state");
+            let mut state = lock_unpoisoned(&self.state);
             self.snapshot_locked(&mut state, writer, at)?;
             storage::deadline(at)?;
             let strategy = pin(&state.snapshot, &temporary, require_hardlink, at)?;

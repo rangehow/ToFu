@@ -773,7 +773,7 @@ Owners: benchmarks/ (retired to git history) (stub, `round_profile.py`),
 `packages/tofu-core-rs/src/engine/tools/` (round partitions, effect-free
 batches), `packages/tofu-tasks/`,
 `packages/tofu-tasks/`,
-`packages/tofu-tools/`. Contracts:
+`packages/tofu-core-rs/src/tools_catalog/`. Contracts:
 `docs/TASK_EVENT_DELIVERY.md` (effect-free batches), `docs/ROUTER.md` R16
 (PATH search reuse).
 
@@ -953,7 +953,7 @@ component:
 
 ## Round floor (2026-11-18)
 
-Owners: `packages/tofu-tools/` (wire preflight), `packages/tofu-conversation-sync/`
+Owners: `packages/tofu-core-rs/src/tools_catalog/` (wire preflight), `packages/tofu-conversation-sync/`
 (`rows_memo`), `packages/tofu-tasks/`, `packages/tofu-storage-client/`
 (`PrefetchedReads`), `packages/tofu-tasks/`, `packages/tofu-core-rs/`
 (carrier pools); the chaos instance (the owning crate's test suite). Contracts:
@@ -1468,7 +1468,7 @@ Owners: `packages/tofu-conversation-sync/` (`settled_prefix`,
 validated_messages=)`, `reasoning_omitted`, `message_losses`),
 `packages/tofu-core-rs/` (`wire_tool_call_ids(accepted_prefix=)`,
 `rejects_an_id`), `packages/tofu-core-rs/` (`recount_anthropic_input`),
-`packages/tofu-runtime/src/token_rank_counter.rs` (`_count_request_with_view`,
+`packages/tofu-compaction/src/` (`_count_request_with_view`,
 `_hold_count_prefix`). Contract: `docs/CONTEXT_INJECTIONS.md`, "Prefix
 resumption". Artifacts: `output/harness_perf/round-floor-v-20261118/`.
 
@@ -1807,7 +1807,7 @@ Considered and not taken in this pass:
 - **A byte bound instead of the encoder for small requests.** Byte-level BPE
   never yields more tokens than bytes, but admission counts feed serving-unit
   conversion, telemetry and the memoized-count parity contract of
-  `packages/tofu-runtime/src/token_rank_counter.rs`; the encoder load is about 80 ms of the first Turn.
+  `packages/tofu-compaction/src/`; the encoder load is about 80 ms of the first Turn.
 
 ### Third pass (2026-11-17): dispatch recovery, per-Turn preparation
 

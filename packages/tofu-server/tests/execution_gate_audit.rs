@@ -83,7 +83,6 @@ fn standalone_gate() -> std::sync::Arc<tofu_server::execution::ExecutionGate> {
         index_file: PathBuf::from("index.html"),
         data_dir: PathBuf::from("data"),
         storage: None,
-        proxy_secret: None,
         log_level: LogLevel::Info,
     })
     .expect("standalone production composition");

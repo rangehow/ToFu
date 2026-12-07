@@ -84,7 +84,7 @@ changes only which native schemas are presented on the wire:
 2. `ToolSpec.discovery_policy=eager` tools are pinned/direct. `searchable`
    tools remain executable from the enabled catalog even when their schema is
    deferred. MCP tools are always searchable and never direct
-   (`packages/tofu-tools/`).
+   (`packages/tofu-core-rs/src/tools_catalog/`).
 3. In local mode, the stable `search_tools` and `execute_tools` pair is direct.
    Discovered schemas are returned in the trailing search result without
    changing the tools array; the model executes the exact returned name through

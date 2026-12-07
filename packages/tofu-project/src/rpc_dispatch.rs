@@ -694,7 +694,12 @@ pub fn dispatch_op_dispatch(
         "pd_dag_cancel_directive" => Some(crate::dag_rpc::cancel_directive(payload)),
         "pd_dag_watchdog_sweep" => Some(crate::dag_rpc::watchdog_sweep(payload)),
         "pd_dag_board_snapshot" => Some(crate::dag_rpc::board_snapshot(payload)),
+        "pd_cont_witness_phase" => Some(Ok(crate::deep_retire_part4::pd_cont_witness_phase(
+            &vec_values(payload, "states"),
+            &vec_strings(payload, "withdrawn_reasons"),
+            payload.get("has_withdrawn_prereq").and_then(Value::as_bool),
+        ))),
 
-        _ => crate::rpc_dispatch_repo::try_handle(op, payload),
+        _ => None,
     }
 }

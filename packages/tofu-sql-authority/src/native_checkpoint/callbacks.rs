@@ -524,10 +524,10 @@ fn execute_handoff(
             return Err(proto());
         }
     }
-    let conversation = resume["conversation_id"].as_str().unwrap();
-    let turn = resume["turn_id"].as_str().unwrap();
-    let source_attempt_id = resume["source_attempt_id"].as_str().unwrap();
-    let target_attempt_id = resume["target_attempt_id"].as_str().unwrap();
+    let conversation = resume["conversation_id"].as_str().ok_or_else(proto)?;
+    let turn = resume["turn_id"].as_str().ok_or_else(proto)?;
+    let source_attempt_id = resume["source_attempt_id"].as_str().ok_or_else(proto)?;
+    let target_attempt_id = resume["target_attempt_id"].as_str().ok_or_else(proto)?;
 
     let owner = core.config.owner_user_id;
     let owner_sql = owner_i64(owner).map_err(|f| crate::error::map_failure(f, false))?;
@@ -616,9 +616,15 @@ fn execute_handoff(
         ] {
             turn_doc.insert(wire.into(), turn_row.require(column)?.to_json()?);
         }
+        let Some(accepted_attempt) = attempts.get(target_attempt_id).and_then(Option::as_ref) else {
+            return Ok(json!({"ok": false, "error": "ineligible"}));
+        };
+        let Some(source_attempt) = attempts.get(source_attempt_id).and_then(Option::as_ref) else {
+            return Ok(json!({"ok": false, "error": "ineligible"}));
+        };
         let observations = json!({
-            "accepted": attempts[target_attempt_id].as_ref().unwrap(),
-            "source_attempt": attempts[source_attempt_id].as_ref().unwrap(),
+            "accepted": accepted_attempt,
+            "source_attempt": source_attempt,
             "turn": Value::Object(turn_doc),
             "source_header": current["value"],
             "source_version": current["version"],

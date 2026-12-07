@@ -2,7 +2,7 @@
 //!
 //! Responsibility: bind the listener, answer health and static requests,
 //! enforce the auth gate, serve the native `/api/v4` routes and conversation
-//! SSE, and own the optional `/api/push` upgrade through `tofu-front-push`.
+//! SSE, and own the optional `/api/push` upgrade through [`crate::push`].
 //! `packages/tofu-server` composes this host as the production entrypoint;
 //! without a storage connection the storage routes fail closed rather than
 //! inventing an upstream. Entry points: [`Config`], [`FrontHost`], [`serve`],
@@ -19,9 +19,11 @@ pub mod authz;
 pub mod conversation_sse;
 mod control_rpc;
 pub mod credential;
+pub mod desktop_domain;
+pub mod licensing;
 pub mod llm_wire;
 pub mod project_dispatch_service;
-pub mod proxy_identity;
+pub mod push;
 pub mod routes;
 #[cfg(target_os = "linux")]
 pub mod resource_egress;
@@ -42,8 +44,6 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::error::Error;
@@ -51,13 +51,12 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tofu_front_push::PushFrontDoor;
+use crate::push::PushFrontDoor;
 use tokio::net::TcpListener;
 
 const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
 /// Bounded JSON request body cap for claimed native mutation endpoints
-/// (mirrors Quart's default bounded JSON boundary for small control payloads;
-/// uploads and large streaming bodies stay proxied untouched).
+/// (uploads and large streaming bodies use dedicated streaming paths).
 pub(crate) const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -83,9 +82,7 @@ pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 /// Composition-level refusal evaluated after authentication and before the
 /// native domain router. A host that composes a capability owner (for example
 /// the Rust-only `tofu-server` execution port) uses it to fail closed with a
-/// typed error instead of letting a route fall through to the proxy or return
-/// an ambiguous `404`. No gate is installed by default, so the host keeps its
-/// Phase 1 proxy behavior.
+/// typed error instead of returning an ambiguous `404`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestRefusal {
     /// HTTP status the refusal is rendered with.
@@ -115,7 +112,7 @@ impl RequestRefusal {
 }
 
 /// One composition gate. Returning `Some` refuses the request before any
-/// native route, SSE stream or proxy target runs.
+/// native route or SSE stream runs.
 pub trait RequestGate: Send + Sync {
     fn refuse(&self, method: &Method, path: &str) -> Option<RequestRefusal>;
 }
@@ -126,128 +123,66 @@ pub trait RequestGate: Send + Sync {
 pub struct Config {
     /// Address the front host binds.
     pub listen: SocketAddr,
-    /// Origin of the retained Python application.
-    pub upstream: Uri,
     /// Checkout `static/` directory served for `/static/*`.
     pub static_root: PathBuf,
     /// SPA entry document served for `/` and `/index.html`.
     pub index_file: PathBuf,
-    /// Secret shared with the Python `/api/push` bridge. When set, the host
-    /// owns `/api/push` sockets through `tofu-front-push`.
-    pub push_secret: Option<String>,
-    /// Python origin that carries `/api/push/front-door-bridge`; defaults to
-    /// `upstream` when the secret is configured.
-    pub push_bridge: Option<String>,
-    /// Shared secret for the signed client-peer claim; when set, the host
-    /// signs the real peer for every proxied request.
-    pub proxy_secret: Option<String>,
 }
 
 impl Config {
+    /// Construct a front-host configuration bound to `listen` with default
+    /// `static` and `index.html` asset paths.
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            static_root: PathBuf::from("static"),
+            index_file: PathBuf::from("index.html"),
+        }
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let listen = std::env::var("TOFU_FRONT_LISTEN")
             .unwrap_or_else(|_| "127.0.0.1:15010".to_string())
             .parse()
             .map_err(|error| format!("TOFU_FRONT_LISTEN is not a socket address: {error}"))?;
-        let raw_upstream = std::env::var("TOFU_FRONT_UPSTREAM")
-            .unwrap_or_else(|_| "http://127.0.0.1:15000".to_string());
-        let trimmed_upstream = raw_upstream.trim();
-        let upstream = if trimmed_upstream.is_empty()
-            || trimmed_upstream.eq_ignore_ascii_case("none")
-            || trimmed_upstream.eq_ignore_ascii_case("standalone")
-        {
-            "http://127.0.0.1:1"
-                .parse()
-                .expect("static placeholder URI is valid")
-        } else {
-            trimmed_upstream
-                .parse()
-                .map_err(|error| format!("TOFU_FRONT_UPSTREAM is not an absolute URI: {error}"))?
-        };
         let static_root = std::env::var("TOFU_FRONT_STATIC")
             .unwrap_or_else(|_| "static".to_string())
             .into();
         let index_file = std::env::var("TOFU_FRONT_INDEX")
             .unwrap_or_else(|_| "index.html".to_string())
             .into();
-        let push_secret = std::env::var("TOFU_PUSH_SECRET")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let push_bridge = std::env::var("TOFU_PUSH_BRIDGE")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let proxy_secret = std::env::var("TOFU_FRONT_PROXY_SECRET")
-            .ok()
-            .filter(|value| !value.is_empty());
         Ok(Self {
             listen,
-            upstream,
             static_root,
             index_file,
-            push_secret,
-            push_bridge,
-            proxy_secret,
         })
     }
 }
 
 pub struct FrontHost {
-    upstream: Uri,
     static_root: PathBuf,
     index_file: PathBuf,
-    client: Client<HttpConnector, BoxBody>,
     push: Option<Arc<PushFrontDoor>>,
-    proxy_secret: Option<String>,
     auth: Option<Arc<AuthGate>>,
     conversation_sse: Option<Arc<ConversationSse>>,
     native_routes: Option<Arc<NativeRoutes>>,
     request_gate: Option<Arc<dyn RequestGate>>,
-    standalone: bool,
 }
 
 impl FrontHost {
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
-        if config.upstream.scheme_str() != Some("http") {
-            return Err(
-                "TOFU_FRONT_UPSTREAM must use http:// for the loopback application".to_string(),
-            );
-        }
-        if config.upstream.authority().is_none() {
-            return Err("TOFU_FRONT_UPSTREAM must name an authority".to_string());
-        }
-        let push = config.push_secret.as_deref().map(|secret| {
-            let bridge = config
-                .push_bridge
-                .clone()
-                .unwrap_or_else(|| config.upstream.to_string());
-            Arc::new(PushFrontDoor::new(&bridge, secret))
-        });
         Ok(Arc::new(Self {
-            upstream: config.upstream,
             static_root: config.static_root,
             index_file: config.index_file,
-            client: Client::builder(TokioExecutor::new()).build_http(),
-            push,
-            proxy_secret: config.proxy_secret,
+            push: None,
             auth: None,
             conversation_sse: None,
             native_routes: None,
             request_gate: None,
-            standalone: false,
         }))
     }
 
-    /// Enable standalone zero-upstream mode: unknown paths return structured
-    /// `404 Not Found` (RFC 7807 on `/api/v4/*`) instead of proxying or `502`.
-    pub fn with_standalone(mut self: Arc<Self>, standalone: bool) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("standalone mode attaches before the host is shared")
-            .standalone = standalone;
-        self
-    }
-
-    /// Attach the storage-backed auth gate. Without it the host keeps the
-    /// legacy proxy-only behavior; the Phase 1 cutover requires the gate.
+    /// Attach the storage-backed auth gate.
     pub fn with_auth(mut self: Arc<Self>, gate: Arc<AuthGate>) -> Arc<Self> {
         Arc::get_mut(&mut self)
             .expect("auth attaches before the host is shared")
@@ -257,7 +192,6 @@ impl FrontHost {
 
     /// Attach the native storage-backed conversation SSE owner
     /// (`/api/v4/conversation-events` and `/api/v4/conversations/{id}/events`).
-    /// Without it those paths remain proxied to the Python application.
     pub fn with_conversation_sse(mut self: Arc<Self>, sse: Arc<ConversationSse>) -> Arc<Self> {
         let host = Arc::get_mut(&mut self)
             .expect("conversation SSE attaches before the host is shared");
@@ -268,10 +202,9 @@ impl FrontHost {
         self
     }
 
-    /// Attach the native Rust HTTP domain router (Phase 5 strangler highway).
-    /// Mounted AFTER `AuthGate` and BEFORE `self.proxy()` whenever the shared
-    /// storage client is attached; non-matching routes continue proxying to
-    /// the upstream application.
+    /// Attach the native Rust HTTP domain router. Mounted after `AuthGate`
+    /// whenever the shared storage client is attached; unmatched paths return
+    /// a structured `404 Not Found`.
     pub fn with_native_routes(mut self: Arc<Self>, routes: Arc<NativeRoutes>) -> Arc<Self> {
         let host = Arc::get_mut(&mut self)
             .expect("native routes attach before the host is shared");
@@ -296,7 +229,7 @@ impl FrontHost {
     /// Install an authenticated standalone socket on the shared wake hub.
     pub fn with_native_push(
         mut self: Arc<Self>,
-        hub: Arc<tofu_front_push::hub::PushHub>,
+        hub: Arc<crate::push::hub::PushHub>,
     ) -> Arc<Self> {
         Arc::get_mut(&mut self)
             .expect("push attaches before the host is shared")
@@ -310,12 +243,6 @@ impl FrontHost {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<BoxBody> {
-        if !push.is_native() {
-            return push
-                .handle(request, peer)
-                .await
-                .map(|body| body.map_err(BoxError::from).boxed());
-        }
         let Some(auth) = &self.auth else {
             return text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -336,7 +263,7 @@ impl FrontHost {
                         .as_ref()
                         .and_then(|routes| routes.task_execution())
                         .cloned()
-                        .map(|execution| -> tofu_front_push::socket::AbortTask {
+                        .map(|execution| -> crate::push::socket::AbortTask {
                             Box::new(move |task_id| {
                                 let _ = execution.abort_task(owner_id, task_id);
                             })
@@ -362,7 +289,7 @@ impl FrontHost {
     }
 
     /// Access the shared hub for a configured `/api/push` socket.
-    pub fn push_hub(&self) -> Option<Arc<tofu_front_push::hub::PushHub>> {
+    pub fn push_hub(&self) -> Option<Arc<crate::push::hub::PushHub>> {
         self.push.as_ref().map(|door| Arc::clone(door.hub()))
     }
 
@@ -395,14 +322,12 @@ impl FrontHost {
             }
         }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
-        if self.native_routes.is_some() || self.standalone {
-            if let Some(resp) = routes::pages::retired_api_major_response(
-                request.method(),
-                request.uri().path(),
-                &request_id,
-            ) {
-                return Ok(with_request_id(resp, &request_id));
-            }
+        if let Some(resp) = routes::pages::retired_api_major_response(
+            request.method(),
+            request.uri().path(),
+            &request_id,
+        ) {
+            return Ok(with_request_id(resp, &request_id));
         }
         let mut principal: Option<AuthContext> = None;
         if let Some(auth) = &self.auth {
@@ -637,7 +562,7 @@ impl FrontHost {
                         &path,
                         query.as_deref(),
                         &parts.headers,
-                        body_bytes.clone(),
+                        body_bytes,
                         Some(peer.ip()),
                         principal.as_ref(),
                         &request_id,
@@ -647,22 +572,10 @@ impl FrontHost {
                 {
                     return Ok(with_request_id(response, &request_id));
                 }
-                if self.standalone {
-                    return Ok(with_request_id(
-                        standalone_not_found_response(&parts.method, &path, &request_id),
-                        &request_id,
-                    ));
-                }
-                // Dynamic mutation fallthrough (e.g. live running task, project
-                // router provisioning, or external witness verification): forward
-                // the collected request body untouched to the retained Python host.
-                let fallthrough_method = parts.method.clone();
-                Self::record_proxied_liveness(routes, &fallthrough_method, &path);
-                let response = self
-                    .proxy_parts(parts, full_body(body_bytes), peer, principal.as_ref(), None)
-                    .await;
-                Self::record_proxied_liveness(routes, &fallthrough_method, &path);
-                return Ok(response);
+                return Ok(with_request_id(
+                    not_found_response(&parts.method, &path, &request_id),
+                    &request_id,
+                ));
             }
         }
         if matches!(request.method(), &Method::GET | &Method::HEAD) {
@@ -773,122 +686,10 @@ impl FrontHost {
         }
         let req_method = request.method().clone();
         let req_path = request.uri().path().to_owned();
-        if self.standalone {
-            return Ok(with_request_id(
-                standalone_not_found_response(&req_method, &req_path, &request_id),
-                &request_id,
-            ));
-        }
-        if let Some(routes) = &self.native_routes {
-            Self::record_proxied_liveness(routes, &req_method, &req_path);
-        }
-        let response = self.proxy(request, peer, principal.as_ref()).await;
-        if let Some(routes) = &self.native_routes {
-            Self::record_proxied_liveness(routes, &req_method, &req_path);
-        }
-        Ok(response)
-    }
-
-    fn record_proxied_liveness(routes: &NativeRoutes, method: &Method, req_path: &str) {
-        if req_path.starts_with("/api/") || req_path.starts_with("/v1/") {
-            routes.note_proxied_api_traffic();
-        }
-        if matches!(req_path, "/api/desktop/poll" | "/api/v4/desktop/poll") {
-            routes.note_desktop_poll();
-        } else if matches!(
-            req_path,
-            "/api/v4/mcp/connect"
-                | "/api/v4/mcp/disconnect"
-                | "/api/v4/mcp/catalog/install"
-                | "/api/v4/mcp/catalog/uninstall"
-                | "/api/v4/mcp/updates/apply"
-        ) {
-            routes.note_mcp_bridge_activity();
-        } else if req_path == "/api/v4/daily-report/generate"
-            || req_path == "/api/v4/daily-report"
-            || req_path.starts_with("/api/v4/daily-report/backfill/")
-        {
-            routes.note_daily_report_generate();
-        } else if req_path.starts_with("/api/v4/providers/")
-            && req_path.ends_with("/probe-cells/start")
-        {
-            routes.note_probe_cells_start();
-        } else if req_path == "/api/pdf/vlm-parse" && *method == Method::POST {
-            routes.note_vlm_parse_start();
-        } else if req_path == "/api/v4/oauth/accounts/commands" && *method == Method::POST {
-            routes.note_oauth_accounts_command();
-        } else if matches!(
-            req_path,
-            "/api/v4/database/backend" | "/api/v4/database/migration/cancel"
-        ) && *method == Method::POST
-        {
-            routes.note_database_migration_mutation();
-        } else if matches!(
-            req_path,
-            "/api/v4/paper/translate/start" | "/api/v4/agents/paper/translate"
-        ) && *method == Method::POST
-        {
-            routes.note_paper_translate_start();
-        } else if matches!(
-            req_path,
-            "/api/v4/paper/report/start" | "/api/v4/agents/paper/report"
-        ) && *method == Method::POST
-        {
-            routes.note_paper_report_start();
-        } else if req_path == "/api/v4/paper/podcast/start" && *method == Method::POST {
-            routes.note_paper_podcast_start();
-        } else if req_path == "/api/v4/paper/qa/start" && *method == Method::POST {
-            routes.note_paper_qa_start();
-        } else if matches!(
-            req_path,
-            "/api/v4/paper/recommend/start" | "/api/v4/paper/recommend"
-        ) && *method == Method::POST
-        {
-            routes.note_paper_recommend_start();
-        } else if req_path == "/api/v4/paper/deepen/start" && *method == Method::POST {
-            routes.note_paper_deepen_start();
-        } else if (req_path == "/api/v4/motion/videos"
-            || req_path == "/api/v4/paper/video/start"
-            || (req_path.starts_with("/api/v4/motion/videos/")
-                && (req_path.ends_with("/regen")
-                    || req_path.ends_with("/edit")
-                    || req_path.ends_with("/revert")
-                    || req_path.ends_with("/subtitle-style"))))
-            && *method == Method::POST
-        {
-            routes.note_motion_start();
-        } else if matches!(
-            req_path,
-            "/api/v4/orchestrations/run" | "/api/v4/orchestrations/tasks"
-        ) && *method == Method::POST
-        {
-            routes.note_orch_run_start();
-        }
-
-        // Broad execution-activity latch: any proxied request that can spawn
-        // an in-process task, chat turn, agent, swarm, background shell
-        // command, or scheduled/timer execution activates fallthrough for
-        // live task/activity/swarm/human-io routes.
-        if *method == Method::POST
-            && (req_path.starts_with("/api/v4/chat/")
-                || req_path.starts_with("/api/v4/tasks/")
-                || req_path == "/api/v4/agent/run"
-                || req_path.starts_with("/api/v4/agents/")
-                || req_path.starts_with("/api/v4/orchestrations/")
-                || req_path.starts_with("/api/v4/scheduler/")
-                || req_path.starts_with("/api/v4/timer/")
-                || req_path.starts_with("/api/v4/research/")
-                || req_path.starts_with("/api/v4/motion/")
-                || req_path.starts_with("/api/v4/paper/")
-                || req_path.starts_with("/api/v4/translate")
-                || req_path.starts_with("/api/v4/project/coordination/")
-                || req_path.starts_with("/api/v4/project/brain/checkers/run")
-                || req_path.starts_with("/api/v4/conversations/")
-                || req_path.starts_with("/api/v4/channels/outbox/")
-                || req_path.starts_with("/v1/"))
-        {
-            routes.note_execution_activity();
-        }
+        Ok(with_request_id(
+            not_found_response(&req_method, &req_path, &request_id),
+            &request_id,
+        ))
     }
 
     fn refusal_response(
@@ -1090,133 +891,6 @@ impl FrontHost {
             },
         )
         .await
-    }
-
-    async fn proxy(
-        &self,
-        mut request: Request<Incoming>,
-        peer: SocketAddr,
-        principal: Option<&AuthContext>,
-    ) -> Response<BoxBody> {
-        let is_upgrade = request
-            .headers()
-            .get(http::header::UPGRADE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-        let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
-
-        let (parts, body) = request.into_parts();
-        let boxed = body.map_err(BoxError::from).boxed();
-        self.proxy_parts(parts, boxed, peer, principal, client_upgrade)
-            .await
-    }
-
-    async fn proxy_parts(
-        &self,
-        parts: http::request::Parts,
-        body: BoxBody,
-        peer: SocketAddr,
-        principal: Option<&AuthContext>,
-        client_upgrade: Option<hyper::upgrade::OnUpgrade>,
-    ) -> Response<BoxBody> {
-        let is_upgrade = client_upgrade.is_some();
-        let path_and_query = parts
-            .uri
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("/");
-        let mut target = Uri::builder()
-            .scheme(self.upstream.scheme_str().unwrap_or("http"))
-            .authority(
-                self.upstream
-                    .authority()
-                    .expect("validated authority")
-                    .clone(),
-            )
-            .path_and_query(path_and_query)
-            .build()
-            .expect("path and query from a parsed request are valid");
-        // A client can send an absolute-form target; keep only origin-form.
-        if target.path().is_empty() {
-            target = self.upstream.clone();
-        }
-        let mut upstream = Request::builder().method(parts.method).uri(target);
-        for (name, value) in parts.headers.iter() {
-            let preserve_upgrade = is_upgrade && matches!(name.as_str(), "connection" | "upgrade");
-            if (preserve_upgrade || !hop_by_hop(name)) && !proxy_identity::is_claim_header(name) {
-                upstream = upstream.header(name, value);
-            }
-        }
-        if let Some(secret) = &self.proxy_secret {
-            let now = proxy_identity::now_seconds();
-            for (name, value) in proxy_identity::signed_headers(secret, &peer.ip().to_string(), now)
-            {
-                upstream = upstream.header(name, value);
-            }
-            // Only forward signed principal claims for real, storage-validated
-            // credentials. Synthetic open-mode grants continue to be governed
-            // by the signed peer claim and Python's loopback/CSRF boundary.
-            if let Some(context) = principal.filter(|context| !context.via_open_mode) {
-                for (name, value) in proxy_identity::signed_principal_headers(secret, context, now)
-                {
-                    upstream = upstream.header(name, value);
-                }
-            }
-        }
-        let upstream = match upstream.body(body) {
-            Ok(request) => request,
-            Err(error) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("cannot build upstream request: {error}"),
-                )
-            }
-        };
-        match self.client.request(upstream).await {
-            Ok(mut upstream_response) => {
-                if upstream_response.status() == StatusCode::SWITCHING_PROTOCOLS {
-                    if let Some(client_upgrade) = client_upgrade {
-                        let upstream_upgrade = hyper::upgrade::on(&mut upstream_response);
-                        let mut response = Response::new(full_body(Bytes::new()));
-                        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                        *response.version_mut() = upstream_response.version();
-                        for (name, value) in upstream_response.headers().iter() {
-                            let preserve_upgrade =
-                                matches!(name.as_str(), "connection" | "upgrade");
-                            if preserve_upgrade || !hop_by_hop(name) {
-                                response.headers_mut().append(name, value.clone());
-                            }
-                        }
-                        tokio::spawn(async move {
-                            if let (Ok(client_io), Ok(upstream_io)) =
-                                tokio::join!(client_upgrade, upstream_upgrade)
-                            {
-                                let mut client_io = TokioIo::new(client_io);
-                                let mut upstream_io = TokioIo::new(upstream_io);
-                                let _ =
-                                    tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io)
-                                        .await;
-                            }
-                        });
-                        return response;
-                    }
-                }
-                let (parts, body) = upstream_response.into_parts();
-                let mut response = Response::new(body.map_err(BoxError::from).boxed());
-                *response.status_mut() = parts.status;
-                *response.version_mut() = parts.version;
-                for (name, value) in parts.headers.iter() {
-                    if !hop_by_hop(name) {
-                        response.headers_mut().append(name, value.clone());
-                    }
-                }
-                response
-            }
-            Err(error) => text_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream unavailable: {error}"),
-            ),
-        }
     }
 }
 
@@ -1521,21 +1195,6 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
     Some(relative)
 }
 
-fn hop_by_hop(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-    )
-}
-
 enum BodyReadError {
     TooLarge,
     Transport,
@@ -1610,7 +1269,7 @@ fn content_type(path: &Path) -> Option<HeaderValue> {
     HeaderValue::from_static(value).into()
 }
 
-fn standalone_not_found_response(
+fn not_found_response(
     method: &Method,
     path: &str,
     request_id: &str,
@@ -1761,16 +1420,6 @@ mod tests {
         let cookie = resp.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
         assert!(cookie.starts_with("tofu_session=tofu_admin_abc;"));
         assert!(cookie.contains("HttpOnly"));
-    }
-
-    #[test]
-    fn hop_by_hop_headers_are_not_forwarded() {
-        for name in ["connection", "transfer-encoding", "upgrade", "host"] {
-            assert!(hop_by_hop(&HeaderName::from_static(name)), "{name}");
-        }
-        for name in ["authorization", "cookie", "accept", "content-type"] {
-            assert!(!hop_by_hop(&HeaderName::from_static(name)), "{name}");
-        }
     }
 }
 

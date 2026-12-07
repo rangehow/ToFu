@@ -1,7 +1,7 @@
 //! Integration dashboard projection from Git and the selected storage authority.
 
 use super::*;
-use tofu_core_lib::git_benchmark::{
+use tofu_core_utils::git_benchmark::{
     ic_parse_numstat, ic_parse_porcelain_z, ic_parse_worktree_inventory,
 };
 use tofu_project::git_lanes_engine::{

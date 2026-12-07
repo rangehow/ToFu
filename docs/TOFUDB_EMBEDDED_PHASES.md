@@ -1,8 +1,6 @@
 # Embedded command phases
 
-Owner: `packages/tofu-db/src/embed_command_phases.rs`,
-`embed_continuation.rs`, `embed_phase_executor.rs`, and
-`server_command_continuation.rs`. Admission and publication remain in
+> **Historical design record (Wave 9):** The `libtofu_db.so` embedded C-ABI transport (`embed_command_phases.rs`, `embed_continuation.rs`, `embed_phase_executor.rs`) was retired in Wave 9; active daemon command continuation lives in `packages/tofu-db/src/`. Admission and publication remain in
 `authority_admission.rs` and `server.rs`; this is scheduling, not authority.
 
 ## Problem and decision

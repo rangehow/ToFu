@@ -32,7 +32,7 @@ authority.
   location, file storage location, and service runtime location are decoupled.
 - **One authority per concept**: all new backend authority lives in Rust
   (`packages/tofu-resource-fabric/` and `packages/tofu-node/`). Python files
-  under `packages/tofu-runtime-ops/`, `packages/tofu-model-routing/`, `packages/tofu-tasks/`, `packages/tofu-core-lib/src/network_auth.rs`,
+  under `packages/tofu-runtime-ops/`, `packages/tofu-model-routing/`, `packages/tofu-tasks/`, `packages/tofu-core-utils/src/network_auth.rs`,
   and `packages/tofu-front-rs/host/src/routes/` stay thin boundary glue only.
 - **Observation is never authorization**: a node reporting hardware, runtimes,
   services, or reachable endpoints in its manifest never grants Home or any
@@ -49,11 +49,11 @@ authority.
 | Concern | Authority |
 |---|---|
 | Node identity, pairing, confirmation, credentials | `packages/tofu-front-rs/host/src/routes/devices.rs`, `contracts/desktop_node_registry_v1.schema.json` |
-| Node communication, command journal, at-most-once side effects, protocol negotiation | `packages/tofu-desktop/`, `packages/tofu-node/`, `contracts/desktop_bridge_v3.schema.json`, `contracts/desktop_node_v1.schema.json` |
+| Node communication, command journal, at-most-once side effects, protocol negotiation | `packages/tofu-front-rs/host/src/desktop_domain/`, `packages/tofu-node/`, `contracts/desktop_bridge_v3.schema.json`, `contracts/desktop_node_v1.schema.json` |
 | Native Rust node auto-discovery (7-dimension manifest & delta) | `packages/tofu-node/src/inventory/{mod,hardware,runtime,network,resources}.rs` |
 | Model registration, credentials, candidate routing, connection `location` | `packages/tofu-model-routing/`, `contracts/model_routing_v2.schema.json` |
 | Outbound HTTP transport, proxies, route health observations | [Outbound network authority](../NETWORK.md) |
-| Turn execution, resource discovery in chat, approvals | `packages/tofu-execution-host/`, `packages/tofu-core-rs/src/engine/tools/resource_tools.rs`, `packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs` |
+| Turn execution, resource discovery in chat, approvals | `packages/tofu-server/src/execution_host/`, `packages/tofu-core-rs/src/engine/tools/resource_tools.rs`, `packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs` |
 | Resource Fabric 2.0 Rust authority (inventory, 7-dim manifest/delta, Network Fabric, Resource Graph, 5D joint placement, `tofu://` resolution, SSH execution & discovery, service topology, version & receipt decisions) | `packages/tofu-resource-fabric/` (`tofu-fabric`) and the 8 schemas in `contracts/{resource_fabric_v1,distributed_workspace_v1,service_resource_v1,node_manifest_v1,network_observation_v1,network_service_export_v1,resource_capability_v1,resource_graph_v1}.schema.json` |
 | Native Fabric HTTP boundary and owner-scoped configuration CAS | `packages/tofu-front-rs/host/src/routes/devices/fabric.rs` |
 | Resource Center 2.0 UI & chat execution-location pill | `frontend/src/features/devices/fabric_panel.ts`, `frontend/src/features/devices/drawer.ts`, `frontend/src/runtime/sections/ui/tool_rounds.js` |

@@ -5,7 +5,6 @@
 //! verify the authenticated owner. Covering ready/integrating indexes and one
 //! exact project claim replace table scans and anti-joins on the hot path.
 
-pub(crate) mod migration;
 mod assignment;
 mod file_completion;
 

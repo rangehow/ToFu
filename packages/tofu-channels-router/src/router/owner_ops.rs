@@ -30,7 +30,7 @@ pub fn report_quiet_end_ms(now_ms: u64) -> Result<Option<u64>, RpcError> {
 }
 
 const REPORT_QUIET_END_HOUR: u32 = 8;
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{compact_json, py_int_or_zero, py_str, sha256_hex};
 
 // ── owner_settings ──────────────────────────────────────────────────────────

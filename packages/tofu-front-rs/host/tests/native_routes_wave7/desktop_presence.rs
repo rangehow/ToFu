@@ -119,12 +119,8 @@ async fn desktop_presence_is_shared_without_crossing_tenant_owner_or_rotated_cre
     ));
     let cfg = Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: scratch.path().to_path_buf(),
         index_file: scratch.path().join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(cfg)
         .unwrap()

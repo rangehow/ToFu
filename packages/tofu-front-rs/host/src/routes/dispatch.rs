@@ -325,11 +325,7 @@ pub(crate) async fn handle(
                         let mut payload = root.clone();
                         payload.insert("day".to_owned(), Value::String(today.clone()));
                         if let Ok(Value::Object(projected)) =
-                            tofu_core_utils::key_stats::dispatch(
-                                &mut tofu_core_utils::rpc::RpcState::new(),
-                                "ks_project_all_stats",
-                                &Value::Object(payload),
-                            )
+                            tofu_core_utils::key_stats::project_all_stats(&Value::Object(payload))
                         {
                             if let Some(keys) =
                                 projected.get("keys").and_then(Value::as_object)

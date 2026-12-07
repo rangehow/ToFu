@@ -4,11 +4,10 @@
 
 `packages/tofu-paper/` owns paper-domain logic: BibTeX/arXiv citation
 verification, paper parsing, LaTeX/SyncTeX/build diagnostics, PDF fidelity,
-review/report, podcast, terminology/translation, research pipeline and Overleaf
-operations. The actual hardened LaTeX compiler is
-`packages/tofu-paper-build/`.
+review/report, podcast, terminology/translation, research pipeline, Overleaf
+operations, and the shared hardened LaTeX compiler (`src/build_runner/`).
 
-Entry points: `src/bib_citations.rs`, `harvest_pipeline.rs`, `paper_build.rs`,
+Entry points: `src/bib_citations.rs`, `src/build_runner/`, `harvest_pipeline.rs`, `paper_build.rs`,
 `overleaf_*`, `pdf_fidelity.rs`, `review.rs`, `podcast.rs`, `prompts_and_report.rs`,
 `research_pipeline.rs`, `terminology.rs`, `tex_diagnostics.rs`, `rpc.rs`.
 
@@ -23,14 +22,13 @@ Entry points: `src/bib_citations.rs`, `harvest_pipeline.rs`, `paper_build.rs`,
 - No invented numbers, references or venue rules. Evidence and the machine
   gates are in `docs/PAPER_QUALITY.md`, `docs/PAPER_CITATIONS.md` and
   `docs/DOCUMENT_PIPELINE.md`.
-- The Rust compiler owner is `tofu-paper-build`; do not add a second TeX runner
-  here.
+- The Rust compiler owner is `tofu_paper::build_runner`; do not add a second
+  TeX runner.
 
 ## Verification
 
 ```sh
 cargo test --locked --offline -p tofu-paper
-cargo test --locked --offline -p tofu-paper-build
 make test-contracts
 ```
 

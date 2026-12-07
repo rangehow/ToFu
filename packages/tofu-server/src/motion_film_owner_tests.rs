@@ -1,5 +1,5 @@
 use super::*;
-use tofu_execution_host::NativeEngineConfig;
+use crate::execution_host::NativeEngineConfig;
 
 #[test]
 fn exact_inline_resubmissions_reuse_only_a_live_attempt_in_the_same_scope() {

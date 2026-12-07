@@ -114,9 +114,8 @@ with the same staging script; desktop artifacts are built by this script.
 
 ## Windows
 
-The Python-era PyInstaller payload is retired with the Python tree. Windows
-desktop packaging is not part of the current release workflow; the retained
-`installer.nsi.tmpl`/`windows.manifest` are reference authoring only and are not
-wired to a build. A native Windows payload + installer remains a separate
-follow-up. The server runtime archive is platform-independent and can be built
-from source on Windows with the same native binaries.
+The Python-era PyInstaller payload and legacy NSIS/manifest templates were
+retired with the Python tree. Windows desktop packaging is not part of the
+current release workflow; a native Windows payload + installer remains a
+separate follow-up. The server runtime archive is platform-independent and can
+be built from source on Windows with the same native binaries.

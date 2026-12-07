@@ -278,33 +278,6 @@ fn vd_put(
     .map(|_| ())
 }
 
-#[allow(dead_code)]
-fn vd_put_dead(
-    database: &AuthorityDatabase,
-    transaction: &mut AuthorityTransaction,
-    key: EntityKey,
-    namespace: &str,
-    logical_key: String,
-    value_json: Vec<u8>,
-    updated_at_ms: u64,
-) -> io::Result<()> {
-    crate::versioned_document::put_with_blob_owner_bounded(
-        database,
-        transaction,
-        crate::versioned_document::PutRequest {
-            key,
-            namespace: namespace.to_owned(),
-            logical_key,
-            value_json,
-            expected_version: None,
-            updated_at_ms,
-        },
-        transaction.owner_user_id(),
-        MAX_TRANSCRIPT_ARCHIVE_PAGE_BYTES,
-    )?;
-    Ok(())
-}
-
 fn vd_read(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

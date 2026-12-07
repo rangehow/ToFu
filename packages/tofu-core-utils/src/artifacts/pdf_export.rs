@@ -95,7 +95,7 @@ pub(crate) fn wrap_html(body: &str, title: &str) -> String {
     )
 }
 
-pub(crate) fn strip_scripts(html: &str) -> String {
+pub fn strip_scripts(html: &str) -> String {
     if html.is_empty() {
         return String::new();
     }

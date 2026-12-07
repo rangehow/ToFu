@@ -20,8 +20,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, json_bytes_response, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_forbidden, v4_json_response, v4_not_found, v4_storage_problem,
-    v4_unauthorized, NativeRoutes,
+    v4_bad_request, v4_forbidden, v4_json_response, v4_native_route_unavailable, v4_not_found,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -263,13 +263,18 @@ pub(crate) async fn handle(
                     method,
                     StatusCode::PAYLOAD_TOO_LARGE,
                     &json!({
-                        "error": format!("Text too long for sync ({char_len} > {SYNC_TRANSLATE_MAX_CHARS}). Use /api/v1/translate/start."),
+                        "error": format!("Text too long for sync ({char_len} > {SYNC_TRANSLATE_MAX_CHARS}). Use /api/v4/translate/start."),
                         "useAsync": true,
                     }),
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Synchronous translation is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::TranslateStart => {
             let owner = match require_scope_opt(method, path, principal, None, request_id) {
@@ -322,7 +327,14 @@ pub(crate) async fn handle(
                     Ok(Value::Null) => {
                         return Some(v4_not_found(method, "Turn not found", path, request_id));
                     }
-                    Ok(_) => return None,
+                    Ok(_) => {
+                        return Some(v4_native_route_unavailable(
+                            method,
+                            "Async translation start is not implemented in the native host.",
+                            path,
+                            request_id,
+                        ));
+                    }
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
                     }
@@ -336,7 +348,12 @@ pub(crate) async fn handle(
             if text.is_empty() {
                 return Some(v4_bad_request(method, "No text", path, request_id));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Async translation start is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::TranslateMtTest => {
             if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
@@ -373,7 +390,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Machine translation test is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::AgentsTranslateStart => {
             if let Err(r) = require_scope_opt(
@@ -411,7 +433,12 @@ pub(crate) async fn handle(
             if text.is_empty() {
                 return Some(v4_bad_request(method, "text is required", path, request_id));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Agent translation start is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::AgentsBrowserFetch => {
             if let Err(r) =
@@ -431,7 +458,12 @@ pub(crate) async fn handle(
             if url.is_empty() || url.chars().count() > 2000 {
                 return Some(v4_bad_request(method, "url is required", path, request_id));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Agent browser fetch is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::AgentsImageGen => {
             if let Err(r) =
@@ -469,7 +501,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Agent image generation is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::AgentsSearch | TranslateAgentsRoute::AgentsSearchAsync => {
             if let Err(r) =
@@ -530,7 +567,12 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Agent search is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         TranslateAgentsRoute::AgentsPaperReport | TranslateAgentsRoute::AgentsPaperTranslate => {
             if let Err(r) =
@@ -550,7 +592,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Agent paper workflow start is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
     }
 }

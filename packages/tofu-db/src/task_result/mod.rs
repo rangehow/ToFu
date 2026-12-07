@@ -22,7 +22,6 @@ use crate::generated_tofudb_ir::{
     TASK_RESULT_REPLAY_NAMESPACE, TASK_RESULT_SUMMARY_NAMESPACE, TASK_RESULT_SUMMARY_PAGE_ROWS,
 };
 use crate::versioned_document::{self, PutRequest};
-pub(crate) mod migration;
 
 const FULL_LOGICAL_NAMESPACE: &str = "task_results";
 const REPLAY_LOGICAL_NAMESPACE: &str = "task_result_replay";
@@ -1254,6 +1253,7 @@ fn checkpoint_inner(
 /// authenticated owner lives in the validated header.
 /// A prepared cross-domain operation rechecks the compact semantic CAS authority
 /// without materializing the unchanged cumulative child transcript again.
+#[cfg(feature = "native-runtime-checkpoints")]
 pub(crate) fn owned_record_version(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

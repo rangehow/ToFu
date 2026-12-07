@@ -28,8 +28,8 @@ use crate::routes::memory::{
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, sha256_hex, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response, v4_not_found,
-    v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
+    v4_native_runtime_unavailable, v4_not_found, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1051,7 +1051,7 @@ async fn handle_get_context(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let status = tokio::task::spawn_blocking(move || {
+    let Some(status) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1070,7 +1070,15 @@ async fn handle_get_context(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "User context storage is unavailable for this operation.",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &status, request_id,
@@ -1114,7 +1122,12 @@ async fn handle_put_context(
         Err(SaveContextErr::Validation(msg)) => {
             Some(v4_bad_request(method, &msg, path, request_id))
         }
-        Err(SaveContextErr::Fallback) => None,
+        Err(SaveContextErr::Fallback) => Some(v4_native_runtime_unavailable(
+            method,
+            "User context storage is unavailable for this operation.",
+            path,
+            request_id,
+        )),
         Err(SaveContextErr::Io(msg)) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1192,7 +1205,12 @@ async fn handle_create_context_item(
         Err(SaveContextErr::Validation(msg)) => {
             Some(v4_bad_request(method, &msg, path, request_id))
         }
-        Err(SaveContextErr::Fallback) => None,
+        Err(SaveContextErr::Fallback) => Some(v4_native_runtime_unavailable(
+            method,
+            "User context storage is unavailable for this operation.",
+            path,
+            request_id,
+        )),
         Err(SaveContextErr::Io(msg)) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1309,7 +1327,12 @@ async fn handle_update_context_item(
             request_id,
         )),
         UpdateCtxOutcome::Validation(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
-        UpdateCtxOutcome::Fallback => None,
+        UpdateCtxOutcome::Fallback => Some(v4_native_runtime_unavailable(
+            method,
+            "User context storage is unavailable for this operation.",
+            path,
+            request_id,
+        )),
         UpdateCtxOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1406,7 +1429,12 @@ async fn handle_delete_context_item(
             path,
             request_id,
         )),
-        DelCtxOutcome::Fallback => None,
+        DelCtxOutcome::Fallback => Some(v4_native_runtime_unavailable(
+            method,
+            "User context storage is unavailable for this operation.",
+            path,
+            request_id,
+        )),
         DelCtxOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1544,7 +1572,12 @@ async fn handle_undo_context_change(
             request_id,
         )),
         UndoOutcome::Conflict(msg) => Some(v4_conflict(method, &msg, path, request_id)),
-        UndoOutcome::Fallback => None,
+        UndoOutcome::Fallback => Some(v4_native_runtime_unavailable(
+            method,
+            "User context storage is unavailable for this operation.",
+            path,
+            request_id,
+        )),
         UndoOutcome::Io(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -1585,7 +1618,7 @@ async fn handle_get_profile(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let payload = tokio::task::spawn_blocking(move || {
+    let Some(payload) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1607,7 +1640,15 @@ async fn handle_get_profile(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "User profile storage is unavailable for this operation.",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
@@ -1674,7 +1715,7 @@ async fn handle_put_profile(
         }
     };
     let data_dir = routes.data_dir();
-    let res = tokio::task::spawn_blocking(move || {
+    let Some(res) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1690,7 +1731,15 @@ async fn handle_put_profile(
         Some(Value::Object(save_res))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "User profile storage is unavailable for this operation.",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_json_response(method, StatusCode::OK, &res, request_id))
 }
@@ -1957,7 +2006,12 @@ async fn handle_resolve_profile_pending(
             path,
             request_id,
         )),
-        PendingOutcome::Fallback => None,
+        PendingOutcome::Fallback => Some(v4_native_runtime_unavailable(
+            method,
+            "Pending profile proposal storage is unavailable for this operation.",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -2434,7 +2488,16 @@ async fn handle_owner_memory_search(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten();
+    let Some(payload) = payload else {
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Owner memory storage is unavailable for this operation.",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
@@ -2675,7 +2738,12 @@ async fn handle_owner_memory_explain(
             path,
             request_id,
         )),
-        ExplainOutcome::Fallback => None,
+        ExplainOutcome::Fallback => Some(v4_native_runtime_unavailable(
+            method,
+            "Owner memory provenance is unavailable for this query.",
+            path,
+            request_id,
+        )),
     }
 }
 

@@ -12,7 +12,8 @@ use crate::auth::AuthContext;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_segment, random_hex, require_owner_id,
     tenant_id_str, v4_bad_request, v4_conflict, v4_internal_error, v4_json_response,
-    v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
+    v4_json_response_with_headers, v4_native_route_unavailable, v4_not_found, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderValue, ETAG, IF_MATCH};
@@ -324,7 +325,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Orchestration composition is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         OrchExtRoute::CreateDef => {
             let parsed = match parse_json_body(body, headers, false, false, None) {
@@ -562,7 +568,12 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Orchestration planning is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
     }
 }

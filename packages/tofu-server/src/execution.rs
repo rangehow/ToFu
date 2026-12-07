@@ -25,16 +25,13 @@ use tofu_front_host::{RequestGate, RequestRefusal};
 /// Who owns live task execution for this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutionOwner {
-    /// The retained resident Python execution host.
-    ResidentPythonHost,
-    /// A future native executor (`tofu-core-rs` or its successor).
+    /// Native Rust executor (`tofu-core-rs` / `tofu-execution-host`).
     NativeCore,
 }
 
 impl ExecutionOwner {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ResidentPythonHost => "resident-python-execution-host",
             Self::NativeCore => "native-core",
         }
     }
@@ -167,18 +164,17 @@ pub trait ExecutionPort: Send + Sync {
     fn shutdown(&self) {}
 }
 
-/// The honest default: execution remains with the resident Python host.
+/// The honest default when no native execution host is attached.
 pub struct UnavailableExecution;
 
 pub const RESIDENT_HOST_REASON: &str =
-    "this composition did not compose the native resident execution host; the retained Python \
-     execution host is not spawned as a fallback in this process";
+    "this composition did not compose the native resident execution host";
 
 impl ExecutionPort for UnavailableExecution {
     fn capability(&self) -> ExecutionCapability {
         ExecutionCapability {
             available: false,
-            owner: ExecutionOwner::ResidentPythonHost,
+            owner: ExecutionOwner::NativeCore,
             reason: RESIDENT_HOST_REASON,
         }
     }
@@ -186,7 +182,7 @@ impl ExecutionPort for UnavailableExecution {
     fn preflight(&self, request: &ExecutionRequest) -> Result<(), ExecutionError> {
         Err(ExecutionError::HostNotComposed {
             endpoint: format!("{} {}", request.method, request.path),
-            owner: ExecutionOwner::ResidentPythonHost,
+            owner: ExecutionOwner::NativeCore,
             reason: RESIDENT_HOST_REASON,
         })
     }
@@ -195,7 +191,7 @@ impl ExecutionPort for UnavailableExecution {
         self.preflight(&request).and_then(|()| {
             Err(ExecutionError::HostNotComposed {
                 endpoint: format!("{} {}", request.method, request.path),
-                owner: ExecutionOwner::ResidentPythonHost,
+                owner: ExecutionOwner::NativeCore,
                 reason: RESIDENT_HOST_REASON,
             })
         })

@@ -2,7 +2,7 @@
 
 use crate::bootstrap_providers;
 use crate::bootstrap_status::{self, EventBus, StatusServer, StatusServerOptions};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -96,43 +96,6 @@ pub enum StartOutcome {
     Crashed { stderr_tail: String, rc: i32 },
 }
 
-fn export_marker_env_paths(project: &Path, env: &mut Env) {
-    let marker = project.join(".tofu_env.json");
-    let Ok(text) = fs::read_to_string(&marker) else {
-        return;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return;
-    };
-    let env_prefix = doc.get("env_prefix").and_then(Value::as_str).unwrap_or("");
-    let backend = doc.get("backend").and_then(Value::as_str).unwrap_or("");
-    let env_name = doc.get("env_name").and_then(Value::as_str).unwrap_or("");
-    if env_prefix.is_empty() || !Path::new(env_prefix).is_dir() {
-        return;
-    }
-    let env_bin = Path::new(env_prefix).join("bin");
-    if env_bin.is_dir() {
-        let bin_str = env_bin.to_string_lossy().into_owned();
-        let cur = env.get("PATH").cloned().unwrap_or_default();
-        if !cur.split(':').any(|p| p == bin_str) {
-            let next = if cur.is_empty() {
-                bin_str
-            } else {
-                format!("{bin_str}:{cur}")
-            };
-            env.insert("PATH".into(), next);
-        }
-    }
-    if backend != "uv" {
-        env.entry("CONDA_PREFIX".into())
-            .or_insert_with(|| env_prefix.to_owned());
-        if !env_name.is_empty() {
-            env.entry("CONDA_DEFAULT_ENV".into())
-                .or_insert_with(|| env_name.to_owned());
-        }
-    }
-}
-
 /// Launch the Rust `tofu-server` composition as a supervised foreground child,
 /// forwarding stdout and capturing a 64 KiB rolling tail of stderr.
 pub fn try_start_server(
@@ -146,7 +109,6 @@ pub fn try_start_server(
         "TOFU_PROJECT_PATH".into(),
         project.to_string_lossy().into_owned(),
     );
-    export_marker_env_paths(project, &mut env);
     resource_policy::install_process_resource_defaults(project, &mut env, None);
     env.insert("_TOFU_VIA_BOOTSTRAP".into(), "1".into());
     env.insert("TOFU_SERVER_WORKER".into(), "1".into());

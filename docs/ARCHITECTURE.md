@@ -19,11 +19,12 @@ jump straight to a crate owner.
 3. **One owner per concept.** A domain has one command path, one durable
    authority, one event vocabulary, and one RFC 7807 / typed error taxonomy.
    No hidden fallback state machines or secondary stores.
-4. **Backend-agnostic semantic storage.** Native TofuDB (`tofu-db`), SQLite, and
-   PostgreSQL (`tofu-sql-authority`) implement the same semantic storage
-   operations over `tofu-storage-client`. Application code never branches on
-   SQL dialect or physical file paths. A selected unavailable authority fails
-   closed.
+4. **Backend-agnostic semantic storage & zero `tofu-db` client coupling.** Native
+   TofuDB (`tofu-db`), SQLite, and PostgreSQL (`tofu-sql-authority`) implement
+   the same semantic storage operations over `tofu-storage-client` and
+   `tofu-contracts` — with zero `libtofu_db.so` FFI bridge and zero transitive
+   `tofu-db` dependency in client crates. Application code never branches on SQL
+   dialect or physical file paths. A selected unavailable authority fails closed.
 5. **Machine-readable contracts are truth.** Wire schemas live under
    `contracts/`. `tofu-xtask` generates all 153 Rust, TypeScript, Kotlin, Swift,
    C, and JSON artifacts (`make contracts-check`). Generated outputs are never
@@ -38,22 +39,20 @@ jump straight to a crate owner.
 ```mermaid
 flowchart LR
   CLI["tofu CLI (tofu-cli)"] --> Mgr["tofu-manager (supervisor)"]
-  Browser["Browser / TS SDK / Mobile / Ext"] --> Front["tofu-front-host (O(1) dispatch, AuthGate, SSE)"]
-  Mgr --> Server["tofu-server (production process)"]
+  Browser["Browser / TS SDK / Mobile / Ext"] --> Front["tofu-front-host (O(1) dispatch, AuthGate, SSE, PushHub)"]
+  Mgr --> Server["tofu-server (production process + execution_host)"]
   Server --> Front
-  Server --> Push["tofu-front-push (PushHub /api/push)"]
-  Server --> Exec["tofu-execution-host (task owner)"]
-  Exec --> Core["tofu-core-rs (agent rounds + in-process domain tools)"]
-  Core --> Tasks["tofu-tasks + tofu-runtime (BPE, SSE, wire)"]
+  Server --> Core["tofu-core-rs (agent rounds + in-process domain tools)"]
+  Core --> Tasks["tofu-tasks + tofu-runtime (checkpoints, fences)"]
   Core --> Providers["LLM Providers (reqwest + rustls) / MCP"]
   Front --> Outbound["routes/http_client.rs (reqwest + rustls)"]
   Front --> SC["tofu-storage-client (storage.v2)"]
-  Exec --> SC
+  Server --> SC
   Core --> SC
-  SC --> TofuDB["tofu-db (personal default, 9-domain IR)"]
+  SC --> TofuDB["tofu-db (personal default, 9-domain IR + native gram-posting search)"]
   SC --> SQL["tofu-sql-authority (SQLite / PostgreSQL)"]
-  TofuDB --> Index["tofu-harness-index (COW-KV BM25 + HNSW)"]
-  Push --> Browser
+  Index["tofu-harness-index (standalone zero-unsafe BM25 + HNSW library crate)"]
+  Front --> Browser
 ```
 
 ### Process boundaries & server composition (`tofu-server`)
@@ -66,10 +65,10 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   `TOFU_FRONT_LISTEN`), writes `data/.server.lock` (`<pid>@<host>`), and refuses
   a second live holder unless `TOFU_SKIP_LOCK=1` is explicit. `tofu-server check`
   validates composition without binding and prints the boot report JSON.
-- **No hidden proxy or silent TLS downgrade**: `TOFU_FRONT_UPSTREAM` is a typed
-  configuration error; unclaimed paths return local `404` (RFC 7807 on
-  `/api/v4/*`). Direct TLS flags are refused (TLS termination belongs to the
-  reverse proxy).
+- **Zero Python reverse-proxy & no silent TLS downgrade**: the legacy Python
+  reverse-proxy layer is completely removed; unclaimed paths return local `404`
+  (RFC 7807 on `/api/v4/*`). Direct TLS flags are refused (TLS termination
+  belongs to the reverse proxy).
 - **Lifecycle**: monotonic `starting → ready → draining → stopped`. Restart,
   rollback, source-fingerprint verification, child storage startup, and resident
   replacement belong exclusively to `tofu-manager`; `tofu-server` reports
@@ -79,15 +78,15 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   `StorageAuth`, `ConversationSse`, `NativeRoutes`, and `NativeExecutionHost`.
   Without a connection document, health/static serve and every storage route
   fails closed with `503 database_unavailable`.
-- **Two-process execution**: `tofu-server` embeds `tofu-execution-host` for
-  direct task start/abort/steer and also communicates with an independent
+- **Two-process execution**: `tofu-server` owns `packages/tofu-server/src/execution_host/`
+  for direct task start/abort/steer and also communicates with an independent
   `tofu-engine serve` resident execution host (when started by `tofu-manager`)
   via private execution control (`packages/tofu-core-rs/src/engine/serve.rs`
   reached through `packages/tofu-server/src/execution.rs`). Process-local state
   (steers, foreground/background commands, swarm handles) never silently leaks
   across processes.
 
-### HTTP front door (`tofu-front-host` & `tofu-front-push`)
+### HTTP front door (`tofu-front-host`)
 
 - **O(1) prefix dispatcher (`packages/tofu-front-rs/host/src/routes/dispatcher.rs`)**:
   Replaces linear route scans with an O(1) match on the first path segment
@@ -105,26 +104,26 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   All outbound `http://`/`https://` buffered and SSE calls use native async
   `reqwest::Client` over `rustls` + system CA roots (`rustls-platform-verifier`),
   with SSRF guards, zero subprocess spawns, and zero credential exposure in argv.
-- **WebSocket push & control RPC (`tofu-front-push`, `control_rpc.rs`)**:
+- **WebSocket push, licensing & desktop domain (`packages/tofu-front-rs/host/src/{push,licensing,desktop_domain}/`, `control_rpc.rs`)**:
   `/api/push` upgrades authenticated principals onto the in-process `PushHub`,
   routes owner-scoped invalidation hints, and serves allowlisted control-RPC
   methods (`contracts/control_rpc_v1.yaml`) with bounded cancellation and joined
   worker teardown.
 
-### Resident execution & in-process domain tools (`tofu-execution-host`, `tofu-core-rs`, `tofu-tasks`, `tofu-runtime`)
+### Resident execution & in-process domain tools (`tofu-server`, `tofu-core-rs`, `tofu-tasks`, `tofu-runtime`)
 
 - **Execution session & rounds (`packages/tofu-core-rs/src/engine/session.rs`)**:
   Runs each accepted task on an OS thread through provider streaming
   (`ResilientStreamingProvider` over `rustls`), tool admission and parallel/ordered
   scheduling, tool-effect intents, checkpoints, compaction admission, and durable
   settlement over `StorageV2DurableStore` + `LiveProjection`.
-- **In-process domain tools (`packages/tofu-core-rs/src/engine/tools/domain_cli.rs`)**:
-  15 pure-Rust domain crates (`project`, `browser`, `channels-router`,
+- **In-process domain tools (`packages/tofu-core-rs/src/engine/tools/domain_cli.rs` & `packages/tofu-core-rs/src/tools_catalog/`)**:
+  Pure-Rust domain crates (`project`, `browser`, `channels-router`,
   `knowledge-studio`, `media-studio`, `paper`, `research`, `orchestration`,
   `memory`, `scheduler`, `runtime-ops`, `compaction`, `oauth`, `model-routing`,
-  `tools`) execute **directly in-process** against Mutex-guarded RPC state —
-  zero subprocess spawn and zero stdio pipe roundtrip. Only explicitly external
-  adapters or test overrides use JSON-lines stdio workers.
+  plus in-crate `tools_catalog`) execute **directly in-process** against
+  Mutex-guarded RPC state — zero subprocess spawn and zero stdio pipe roundtrip.
+  Only explicitly external adapters or test overrides use JSON-lines stdio workers.
 - **Task control & stop fences**: Both storage authorities enforce an atomic
   conversation startup Stop fence before Turn creation and worker entry. Live
   `POST /api/v4/tasks/{id}/abort`, `POST /api/v4/chat/interrupt-command/{task_id}`,
@@ -133,19 +132,22 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   shutdown supervision.
 - **Shared primitives**: `packages/tofu-tasks/` holds stateless task helpers
   (segments, compaction payloads, snapshot replay, wire inspector, mode identity).
-  `packages/tofu-runtime/` provides provider wire codecs, SSE framing, checkpoint
-  journals/leases, process supervision, and count-only BPE tokenization backed by
-  binary-packed rank tables (`packages/tofu-runtime/src/token_ranks/*.bin`,
-  keeping crate source size ~58k LOC instead of generated text tables).
+  `packages/tofu-runtime/` provides native checkpoint journals, lease control,
+  goal handoff, and session/task terminal fence primitives shared by `tofu-db`
+  and `tofu-sql-authority`.
 
-### Storage authorities (`tofu-db`, `tofu-sql-authority`, `tofu-storage-client`, `tofu-harness-index`)
+### Storage authorities & search (`tofu-db`, `tofu-sql-authority`, `tofu-storage-client`, `tofu-harness-index`)
 
 - **Personal default (`packages/tofu-db/`)**: Pure-Rust `storage.v2` authority
   with alternating checksummed `CONTROL` slots, buffered WAL barrier worker,
   deferred write overlay + background drain driver, prefix-coded COW B+Tree
-  entity pages, certified O(delta) context continuations, online GC and backup,
-  logical outbox relay, and crash recovery. Every semantic mutation compiles into
-  a bounded, owner-scoped **Transaction IR** split across 9 domain modules under
+  entity pages, **native gram-posting search projection**
+  (`packages/tofu-db/src/turn_search_projection.rs`,
+  `packages/tofu-db/src/turn_search_posting_codec.rs`), certified O(delta)
+  context continuations, online GC and backup, logical outbox relay, and crash
+  recovery. Zero `libtofu_db.so` C-ABI bridge and zero transitive `tofu-db`
+  dependency in client crates. Every semantic mutation compiles into a bounded,
+  owner-scoped **Transaction IR** split across 9 domain modules under
   `packages/tofu-db/src/transaction_ir/{prepare,validate}/` (`billing_accounts`,
   `conversations`, `entities_streams`, `knowledge_paper`, `orchestration_workers`,
   `platform_runtime`, `turn_runtime`, `turns`, `workspace_project`).
@@ -153,20 +155,22 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   contract (`storage.v1`) for explicit SQLite override
   (`TOFU_PERSONAL_STORAGE_BACKEND=sqlite`) and distributed multi-user PostgreSQL
   deployments. Application layers never open database files directly.
-- **Hybrid search (`packages/tofu-harness-index/`)**: Transactional COW-KV
-  Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + RRF for memory and turn
-  retrieval.
+- **Standalone hybrid search library (`packages/tofu-harness-index/`)**:
+  Standalone zero-unsafe (`#![forbid(unsafe_code)]`) library crate in the
+  workspace providing transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust
+  HNSW vector ANN + RRF (independent of TofuDB's native gram-posting search
+  projection).
 
-### Unified Cargo workspace & 153-file contract codegen
+### Unified Cargo workspace & contract codegen
 
-- **One root Cargo workspace**: `Cargo.toml` + single `Cargo.lock` cover all 50
-  first-party crates (49 under `packages/` + `plugins/tofu-trading`), excluding
-  only `packages/vendor/reqwest`, `data`, and `.tofu`. See
-  [`docs/MONOREPO.md`](MONOREPO.md) and [`docs/CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md).
+- **One root Cargo workspace**: `Cargo.toml` + single `Cargo.lock` cover all
+  **39 first-party crates** (38 under `packages/` + `plugins/tofu-trading`),
+  excluding only `data` and `.tofu`. See [`docs/MONOREPO.md`](MONOREPO.md) and
+  [`docs/CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md).
 - **Contract generation (`packages/tofu-xtask/`)**: Machine-readable contracts
   under `contracts/` (`api_v1.yaml`, `api_v4.yaml`, `events_v1.json`,
   `storage_v2.json`, `storage_operations_v1.json`, `conversation_sync_v3.yaml`,
-  and domain schemas) generate **153 checked-in files** across `tofu-contracts`,
+  and domain schemas) generate checked-in artifacts across `tofu-contracts`,
   crate-local `generated_*.rs` modules, TypeScript (`frontend/`, `clients/typescript/`),
   Kotlin (`android/`), Swift (`ios/`), C headers, and JSON fixtures. `make contracts-check`
   verifies zero drift.
@@ -176,11 +180,11 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
 | Layer | Owners | May depend on |
 |---|---|---|
 | Delivery | `frontend/src/`, `clients/typescript/`, `android/`, `ios/`, `browser_extension/` | Generated contracts, HTTP/SSE/WS API |
-| Front door & access | `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/push/` | `tofu-contracts`, domain crates, storage & execution ports |
-| Server composition | `packages/tofu-server/` | Front door, execution host, storage client, lifecycle ports |
-| Execution & domain | `packages/tofu-execution-host/`, `packages/tofu-core-rs/`, `packages/tofu-tasks/`, `packages/tofu-runtime/`, domain crates under `packages/` | Domain contracts, semantic storage client, provider/tool ports |
-| Persistence | `packages/tofu-storage-client/`, `packages/tofu-db/`, `packages/tofu-sql-authority/`, `packages/tofu-harness-index/` | Storage contracts, WAL/B+Tree/SQL backends only |
-| Operations & tooling | `packages/tofu-cli/`, `packages/tofu-manager/`, `packages/tofu-xtask/`, `packages/tofu-ops-tools/`, `packages/tofu-runtime-ops/` | Public service, build, and storage ports |
+| Front door & access | `packages/tofu-front-rs/host/` (including `src/push/`, `src/licensing/`, `src/desktop_domain/`) | `tofu-contracts`, domain crates, storage & execution ports |
+| Server composition | `packages/tofu-server/` (including `src/execution_host/`) | Front door, storage client, core engine, lifecycle ports |
+| Execution & domain | `packages/tofu-core-rs/` (including `src/tools_catalog/`), `packages/tofu-tasks/`, `packages/tofu-runtime/`, domain crates under `packages/` | Domain contracts, semantic storage client, provider/tool ports |
+| Persistence & search | `packages/tofu-storage-client/`, `packages/tofu-db/`, `packages/tofu-sql-authority/`, `packages/tofu-harness-index/` | Storage contracts (`tofu-contracts`), WAL/B+Tree/SQL backends only |
+| Operations & tooling | `packages/tofu-cli/`, `packages/tofu-manager/`, `packages/tofu-xtask/`, `packages/tofu-runtime-ops/` | Public service, build, and storage ports |
 
 Dependencies point downward. Lower layers never import routes or browser owners.
 Core crates never import optional plugins (`plugins/tofu-trading/` is composed

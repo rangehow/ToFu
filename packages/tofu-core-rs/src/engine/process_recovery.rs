@@ -256,7 +256,7 @@ impl StorageProjection for LiveProjection {
             let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
             let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
             let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
-            if delta_bytes <= tofu_db::generated_tofudb_ir::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+            if delta_bytes <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
                 if !content_chunk.is_empty() {
                     guard.content.push_str(content_chunk);
                 }

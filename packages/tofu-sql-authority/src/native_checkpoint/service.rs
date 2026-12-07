@@ -15,6 +15,7 @@ use super::{
 use crate::backend::Backend;
 use crate::error::StorageError;
 use crate::server::MAX_FRAME_BYTES;
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned};
 
 struct ServiceState {
     closed: bool,
@@ -69,8 +70,8 @@ impl NativeCheckpointService {
     }
 
     fn get_controller(&self, deadline: Instant) -> Result<Option<Arc<NativeSqlCheckpoint>>, StorageError> {
-        {
-            let mut state = self.state.lock().expect("native checkpoint service state");
+        let config = {
+            let mut state = lock_unpoisoned(&self.state);
             if state.closed {
                 return Err(StorageError::new("database_unavailable", "native checkpoint service closed"));
             }
@@ -82,8 +83,7 @@ impl NativeCheckpointService {
                         "native checkpoint initialization deadline elapsed",
                     ));
                 }
-                let (next, _) =
-                    self.condvar.wait_timeout(state, deadline - now).expect("native checkpoint service wait");
+                let (next, _) = wait_timeout_unpoisoned(&self.condvar, state, deadline - now);
                 state = next;
                 if state.closed {
                     return Err(StorageError::new("database_unavailable", "native checkpoint service closed"));
@@ -98,13 +98,13 @@ impl NativeCheckpointService {
             if state.failure.is_some() {
                 return Err(StorageError::new("database_unavailable", "native checkpoint image admission failed"));
             }
-            if self.configuration.is_none() || self.read_only {
+            let Some(config) = self.configuration.clone().filter(|_| !self.read_only) else {
                 return Ok(None);
-            }
+            };
             state.loading = true;
-        }
+            config
+        };
 
-        let config = self.configuration.clone().expect("configuration checked");
         let opened = NativeSqlCheckpoint::open(Arc::clone(&self.backend), config, self.read_only);
         let (controller, failure) = match opened {
             Ok(controller) => (Some(controller), None),
@@ -112,7 +112,7 @@ impl NativeCheckpointService {
         };
 
         {
-            let mut state = self.state.lock().expect("native checkpoint service state");
+            let mut state = lock_unpoisoned(&self.state);
             state.controller = controller.clone();
             state.failure = failure.clone();
             state.loading = false;
@@ -139,7 +139,9 @@ impl NativeCheckpointService {
         deadline: Instant,
     ) -> Result<Value, StorageError> {
         self.verify_owner(payload)?;
-        let map = payload.as_object().expect("verify_owner proved object");
+        let Some(map) = payload.as_object() else {
+            return Err(StorageError::protocol("invalid checkpoint capability admission"));
+        };
         let maximum = MAX_FRAME_BYTES - ENVELOPE_BYTES;
 
         if operation == CAPABILITIES_OPERATION {
@@ -171,14 +173,18 @@ impl NativeCheckpointService {
         let response_bytes = response_bytes.filter(|v| *v > 0 && (*v as usize) <= maximum);
         let control_op = map.get("operation").and_then(Value::as_str);
 
+        let Some(control_op) = control_op.filter(|op| OPERATIONS.contains(op)) else {
+            return Err(StorageError::protocol("invalid or stale checkpoint control admission"));
+        };
+        let Some(response_bytes) = response_bytes else {
+            return Err(StorageError::protocol("invalid or stale checkpoint control admission"));
+        };
         if operation != CONTROL_OPERATION
             || kind != "command"
             || keys != expected
             || map["format"].as_str() != Some(TRANSPORT_FORMAT)
             || map["runtime_id"].as_str() != Some(self.runtime_id.as_str())
-            || !control_op.is_some_and(|op| OPERATIONS.contains(&op))
             || !map["payload"].is_object()
-            || response_bytes.is_none()
         {
             return Err(StorageError::protocol("invalid or stale checkpoint control admission"));
         }
@@ -191,12 +197,7 @@ impl NativeCheckpointService {
             ));
         };
 
-        match controller.control(
-            control_op.expect("validated"),
-            &map["payload"],
-            deadline,
-            response_bytes.expect("validated") as usize,
-        ) {
+        match controller.control(control_op, &map["payload"], deadline, response_bytes as usize) {
             Ok(value) => Ok(value),
             Err(NativeControlError::Storage(error)) => Err(error),
             Err(NativeControlError::Native(_)) => Err(StorageError::protocol("native checkpoint invocation refused")),
@@ -205,11 +206,11 @@ impl NativeCheckpointService {
 
     pub fn close(&self) {
         let controller = {
-            let mut state = self.state.lock().expect("native checkpoint service state");
+            let mut state = lock_unpoisoned(&self.state);
             state.closed = true;
             self.condvar.notify_all();
             while state.loading {
-                state = self.condvar.wait(state).expect("native checkpoint close wait");
+                state = wait_unpoisoned(&self.condvar, state);
             }
             state.controller.clone()
         };

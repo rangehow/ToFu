@@ -7,8 +7,8 @@
 //!   and `contracts/api_endpoint_index_v1.json`
 //! - `contracts/events_v1.json` -> `packages/tofu-contracts/src/generated_events_v1.rs`
 //!   and `frontend/src/api/event-contract.generated.ts`
-//! - `contracts/storage_operations_v1.json` -> `packages/tofu-db/src/generated_storage_operations.rs`
-//! - `contracts/storage_v2.json` -> `packages/tofu-db/src/generated_storage_v2.rs`
+//! - `contracts/storage_operations_v1.json` -> `packages/tofu-contracts/src/generated_storage_operations.rs`
+//! - `contracts/storage_v2.json` -> `packages/tofu-contracts/src/generated_storage_v2.rs`
 //! - `contracts/api_v4.yaml` -> `clients/typescript/src/api-v4.generated.ts`,
 //!   `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`,
 //!   `ios/Sources/TofuClientCore/ApiV4Generated.swift`
@@ -20,7 +20,6 @@
 //!   `packages/tofu-db/src/generated_paper_build.rs`, `packages/tofu-db/src/generated_tofudb_ir.rs`,
 //!   `packages/tofu-db/src/generated_conversation_search.rs`,
 //!   `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h`
-//! - `contracts/tofusql_catalog_v1.json` -> `packages/tofu-db/src/generated_tofusql_catalog.rs`
 //! - `contracts/automation_v1.schema.json` (+ actions, management) -> `frontend/src/api/automation.generated.ts`
 //! - `contracts/oauth_{accounts,usage}_v1.schema.json` -> `frontend/src/api/oauth-{accounts,usage}.generated.ts`
 //! - `contracts/project_*` + `contracts/router_v1.schema.json` ->
@@ -32,9 +31,9 @@
 //! - `contracts/{model_context,task_event_delivery,worker_control,conversation_control,request_inspector_projection,native_checkpoint_control}*` ->
 //!   `packages/tofu-db/src/generated_{model_context_projection,task_event_delivery,worker_control,request_inspector_projection,checkpoint_transport}.rs`,
 //!   `contracts/native_commit_watch_abi_v1.h`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
-//! - `contracts/{tool_result_surfaces,native_token_count_abi,native_flow_abi,native_checkpoint_storage_abi,native_html_projection_abi,native_agent_stdio}*` ->
+//! - `contracts/{tool_result_surfaces_v1,native_checkpoint_storage_abi_v1}.json` ->
 //!   `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`,
-//!   `packages/tofu-runtime/src/generated_{token_count_abi,flow_abi,checkpoint_storage_abi,html_projection_abi,usage_aggregate}.rs`,
+//!   `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`,
 //!   `contracts/native_checkpoint_storage_abi_v1.h`
 //! - `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` -> golden wire fixtures.
 //!
@@ -48,7 +47,9 @@
 //! paths in tracked Markdown and validates `docs/catalog.json`.
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
+//! `tofu-xtask android-check-proot <ANDROID_NATIVE_DIR> [BUILD_DIR]` checks Android proot ELF packages.
 
+mod android_proot;
 mod api_v1;
 mod api_v1_model_routing;
 mod api_v4;
@@ -65,15 +66,14 @@ mod output;
 mod package_map;
 mod policy_and_abi;
 mod project_contracts;
-mod python;
 mod retired_tests;
 mod schema_ts;
 mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
 mod tofudb_ir;
-mod tofusql_catalog;
 mod wire_fixtures;
+mod yaml_json;
 
 use std::collections::HashSet;
 use std::fs;
@@ -119,10 +119,6 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         &read(root, conversation_sync::API_RELEASE_CONTRACT)?,
     )?;
     let ir_loaded = tofudb_ir::load_from_dir(root)?;
-    let tofusql_doc = tofusql_catalog::load(
-        &read(root, tofusql_catalog::CONTRACT)?,
-        &read(root, tofusql_catalog::IR_CONTRACT)?,
-    )?;
     let dispatch_storage = project_contracts::load_dispatch_storage(&read(
         root,
         project_contracts::DISPATCH_STORAGE_CONTRACT,
@@ -210,11 +206,6 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         Output::borrowed(
             conversation_sync::TYPESCRIPT_OUTPUT,
             conversation_sync::render_typescript(&conv_sync)?,
-        ),
-        // TofuSQL catalog
-        Output::borrowed(
-            tofusql_catalog::RUST_OUTPUT,
-            tofusql_catalog::render_rust(&tofusql_doc)?,
         ),
         // Automation TS
         Output::borrowed(
@@ -342,48 +333,12 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             )?)?,
         ),
         Output::borrowed(
-            policy_and_abi::TOKEN_COUNT_ABI_RS_OUTPUT,
-            policy_and_abi::render_native_token_count_abi(&read(
-                root,
-                policy_and_abi::TOKEN_COUNT_ABI_CONTRACT,
-            )?)?,
-        ),
-        Output::borrowed(
-            policy_and_abi::FLOW_ABI_RS_OUTPUT,
-            output::rustfmt(
-                root,
-                policy_and_abi::FLOW_ABI_RS_OUTPUT,
-                policy_and_abi::render_native_flow_abi(&read(
-                    root,
-                    policy_and_abi::FLOW_ABI_CONTRACT,
-                )?)?,
-            )?,
-        ),
-        Output::borrowed(
             policy_and_abi::CHECKPOINT_STORAGE_ABI_H_OUTPUT,
             checkpoint_storage_abi.header,
         ),
         Output::borrowed(
             policy_and_abi::CHECKPOINT_STORAGE_ABI_RS_OUTPUT,
             checkpoint_storage_abi.rust,
-        ),
-        Output::borrowed(
-            policy_and_abi::HTML_PROJECTION_ABI_RS_OUTPUT,
-            policy_and_abi::render_native_html_projection_abi(&read(
-                root,
-                policy_and_abi::HTML_PROJECTION_ABI_CONTRACT,
-            )?)?,
-        ),
-        Output::borrowed(
-            policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
-            output::rustfmt(
-                root,
-                policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
-                policy_and_abi::render_native_usage_aggregate(&read(
-                    root,
-                    policy_and_abi::USAGE_AGGREGATE_CONTRACT,
-                )?)?,
-            )?,
         ),
     ];
     outputs.extend(tofudb_ir::render_all(&ir_loaded, root)?);
@@ -475,7 +430,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             check,
             write_baseline,
         }),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|native-proof|server-test-authority>".into()),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|native-proof|server-test-authority|android-check-proot>".into()),
     }
 }
 
@@ -488,6 +443,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "native-proof") {
         return native_proof::run(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "android-check-proot") {
+        return android_proot::run(&args[1..]);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

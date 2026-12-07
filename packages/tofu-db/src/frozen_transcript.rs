@@ -7,10 +7,13 @@ use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::*;
 use crate::versioned_document::{self, PutRequest};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io;
 
+#[cfg(test)]
 pub(crate) mod upload;
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -83,11 +86,13 @@ struct Manifest {
     decoded_bytes: usize,
     pages: Vec<Page>,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
     conversation_id: String,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Restore {
@@ -96,6 +101,7 @@ struct Restore {
     start: usize,
     page_json: String,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Finish {
@@ -104,11 +110,13 @@ struct Finish {
     message_count: usize,
     decoded_bytes: usize,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scan {
     cursor: Option<String>,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Chunk {
@@ -243,6 +251,7 @@ fn parse_page(raw: &[u8]) -> io::Result<Vec<Value>> {
     }
     Ok(messages)
 }
+#[cfg(test)]
 fn restore_page(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -437,6 +446,7 @@ pub(crate) fn clone_history(
     Ok(m.messages)
 }
 
+#[cfg(test)]
 fn verify_physical_pages(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -471,22 +481,7 @@ fn verify_physical_pages(
     Ok(())
 }
 
-/// Independent verification also works through an immutable trash range pin.
-pub(crate) fn verified_snapshot(
-    database: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    id: &str,
-) -> io::Result<Value> {
-    let Some((m, _)) = load(database, tx, id)? else {
-        return Ok(Value::Null);
-    };
-    if !m.complete {
-        return Err(corrupt("frozen transcript is incomplete"));
-    }
-    verify_physical_pages(database, tx, &m)?;
-    Ok(serde_json::to_value(m)?)
-}
-
+#[cfg(test)]
 pub(crate) fn execute(
     database: &mut AuthorityDatabase,
     tenant: u64,

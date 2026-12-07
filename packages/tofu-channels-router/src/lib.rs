@@ -1,31 +1,42 @@
 //! Pure-Rust channels and router domain engine for ToFu.
 //!
 //! Zero `libpython`, zero `unsafe`, zero CPU/RAM-sized worker caps.
-//! Embeddable directly via the `tofu_channels_router` rlib or invoked over
-//! `tofu-channels-router-cli` single-shot commands and the persistent `jsonl`
-//! RPC daemon.
+//! Embeddable directly via the `tofu_channels_router` rlib.
 #![forbid(unsafe_code)]
 
 pub mod channels;
+pub mod error;
 pub mod router;
-pub mod rpc;
 pub mod util;
 
-pub use rpc::{RpcEngine, RpcError};
+pub use error::RpcError;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    struct TestDispatch;
+
+    impl TestDispatch {
+        fn new() -> Self {
+            Self
+        }
+
+        fn dispatch(&mut self, op: &str, payload: &Value) -> Result<Value, RpcError> {
+            if op.starts_with("channels.") {
+                return crate::channels::dispatch(op, payload);
+            }
+            if let Some(rest) = op.strip_prefix("router.") {
+                return crate::router::dispatch(rest, payload);
+            }
+            Err(RpcError::unknown_op(op))
+        }
+    }
 
     #[test]
-    fn ping_and_unknown_op() {
-        let mut eng = RpcEngine::new();
-        let res = eng.dispatch("ping", &json!({})).expect("ping succeeds");
-        assert_eq!(res["ok"], json!(true));
-        assert_eq!(res["engine"], json!("tofu-channels-router"));
-        assert!(res["pid"].as_u64().unwrap_or(0) > 0);
-
+    fn unknown_op_fails_closed() {
+        let mut eng = TestDispatch::new();
         let err = eng
             .dispatch("router.nonexistent.op", &json!({}))
             .expect_err("unknown op fails closed");
@@ -35,7 +46,7 @@ mod tests {
 
     #[test]
     fn channels_model_and_bot_ids_roundtrip() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         let tk = eng
             .dispatch(
@@ -96,7 +107,7 @@ mod tests {
 
     #[test]
     fn channels_outbox_chunking_and_markers() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         // Multi-byte UTF-8 boundary chunking
         let text = "你好世界\n第二行测试内容很长很长";
@@ -142,7 +153,7 @@ mod tests {
 
     #[test]
     fn channels_github_and_host_and_bots_ops() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         let item_id = "ob0123456789abcdef0123456789abcdef";
         let suffix = eng
@@ -222,7 +233,7 @@ mod tests {
 
     #[test]
     fn router_digest_languages_and_render() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
         for lang in ["zh", "en", "ja", "ko", "fr", "de", "ru"] {
             let res = eng
                 .dispatch(
@@ -262,7 +273,7 @@ mod tests {
 
     #[test]
     fn router_portfolio_and_forwarding_and_owner_ops() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         let ranked = eng
             .dispatch(
@@ -338,7 +349,7 @@ mod tests {
 
     #[test]
     fn router_watchdog_and_office_facts_ops() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         let sid = eng
             .dispatch(
@@ -395,7 +406,7 @@ mod tests {
 
     #[test]
     fn channels_policy_and_codec_and_platforms() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         let mode = eng
             .dispatch(
@@ -442,7 +453,7 @@ mod tests {
 
     #[test]
     fn router_owner_settings_and_relay_and_watchdog_due_time() {
-        let mut eng = RpcEngine::new();
+        let mut eng = TestDispatch::new();
 
         let rendered = eng
             .dispatch(

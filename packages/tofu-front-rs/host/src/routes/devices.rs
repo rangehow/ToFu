@@ -3825,7 +3825,12 @@ async fn handle_defaults_put(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
-    None
+    Some(crate::routes::v4_conflict(
+        method,
+        "Device policy changed concurrently; retry.",
+        path,
+        request_id,
+    ))
 }
 #[allow(clippy::too_many_arguments)]
 async fn handle_ceiling_put(
@@ -4011,5 +4016,10 @@ async fn handle_ceiling_put(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
-    None
+    Some(crate::routes::v4_conflict(
+        method,
+        "Device policy changed concurrently; retry.",
+        path,
+        request_id,
+    ))
 }

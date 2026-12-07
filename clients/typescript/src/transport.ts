@@ -57,8 +57,9 @@ export class FetchTransport {
     this._fetch = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
-  /** @internal — the SDK speaks API v4: product calls are rewritten onto
-   * `/api/v4`; the envelope is unwrapped in `responseBody`. */
+  /** @internal — the SDK speaks API v4; legacy `/api/v1/*` paths are
+   * rewritten onto `/api/v4/*` for caller compatibility, and the envelope is
+   * unwrapped in `responseBody`. */
   _url(path: string): string {
     if (/^https?:\/\//.test(path)) return path;
     const resolved = path.startsWith('/api/v1/')

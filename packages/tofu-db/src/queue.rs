@@ -2019,18 +2019,31 @@ mod completion_outcome_tests {
                 "priority":10,"message":{"text":"fault signal"},"config":{},"created_at_ms":1}),
             Some("enqueue-signal"),
         );
-        let restored = crate::queue_migration::execute(
-            &mut database,
-            7,
-            11,
-            "migration.queue.item.restore",
-            json!({"id":"review","conv_id":"pair-conv","payload":{"text":"scheduled review"},
-                "config":{},"position":2,"kind":"real","priority":100,"created_at_ms":2,
-                "leased_until_ms":Value::Null,"lease_task_id":"","input_turn_id":"turn-198",
-                "output_turn_id":"turn-199","attempt_id":"attempt-199"}),
-        )
-        .unwrap();
-        assert_eq!(restored["inserted"], true);
+        {
+            let mut tx = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+            let mut message = Map::new();
+            message.insert("text".into(), json!("scheduled review"));
+            enqueue_item(
+                &database,
+                &mut tx,
+                &EnqueueItemRequest {
+                    conversation_id: "pair-conv".into(),
+                    queue_id: "review".into(),
+                    kind: "real".into(),
+                    priority: 100,
+                    message,
+                    config: Map::new(),
+                    created_at_ms: 2,
+                    input_turn_id: "turn-198".into(),
+                    output_turn_id: "turn-199".into(),
+                    attempt_id: "attempt-199".into(),
+                    dedupe_by_kind: false,
+                    include_documents: false,
+                },
+            )
+            .unwrap();
+            database.commit(tx).unwrap();
+        }
         let lease = json!({"conv_id":"pair-conv","user_id":11,"now_ms":2000,"lease_ms":10000});
         let first = execute(
             &mut database,
@@ -2499,52 +2512,6 @@ mod completion_outcome_tests {
             .is_none());
         drop(tx);
         drop(foreign);
-        let snapshot = json!({"id":"restored-large","conv_id":"large-core", "payload":message,"config":config,
-            "position":2,"kind":"real","priority":100,"created_at_ms":2,"leased_until_ms":Value::Null,
-            "lease_task_id":"","input_turn_id":"","output_turn_id":"","attempt_id":""});
-        let restored = crate::queue_migration::execute(
-            &mut reopened,
-            7,
-            11,
-            "migration.queue.item.restore",
-            snapshot.clone(),
-        )
-        .unwrap();
-        assert_eq!(restored["inserted"], true);
-        let mut tx = reopened.begin_with_identity_claim_scopes(7, 11).unwrap();
-        assert!(append_metadata::eligible(&reopened, &mut tx, "large-core")
-            .unwrap()
-            .is_none());
-        drop(tx);
-        ORDER_ROWS_READ.with(|count| count.set(0));
-        let appended = execute(
-            &mut reopened,
-            "queue.enqueue",
-            json!({"conv_id":"large-core","user_id":11,
-            "queue_id":"after-import","kind":"real","priority":100,"message":{"text":"after"},"config":{},"created_at_ms":3}),
-            Some("after-import"),
-        );
-        assert_eq!(appended["position"], 3);
-        ORDER_ROWS_READ.with(|count| assert_eq!(count.get(), 2));
-        let got = crate::queue_migration::execute(
-            &mut reopened,
-            7,
-            11,
-            "migration.queue.item.get",
-            json!({"id":"restored-large"}),
-        )
-        .unwrap();
-        assert_eq!(got["payload"], message);
-        assert_eq!(got["config"], config);
-        let replay = crate::queue_migration::execute(
-            &mut reopened,
-            7,
-            11,
-            "migration.queue.item.restore",
-            snapshot,
-        )
-        .unwrap();
-        assert_eq!(replay["inserted"], false);
         eprintln!("large_queue_core measured_request_bytes={} retained_core_bytes={} reopened=true elapsed_ms={}", measured, row.len(), started.elapsed().as_millis());
     }
 

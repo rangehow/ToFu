@@ -19,7 +19,6 @@
 
 Run `tests/browser_observation.test.cjs` and the Node worker probes in
 `tests/support/browser_worker_loader.cjs`,
-`tests/support/browser_worker_owners_probe.cjs`,
 `tests/support/browser_main_document_probe.cjs`, and
 `tests/support/browser_popup_server_lifecycle.cjs`, plus
 `cargo test --locked --offline -p tofu-browser`.

@@ -13,9 +13,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-#[path = "indexed_stream/migration.rs"]
-pub(crate) mod migration;
-
 #[cfg(test)]
 #[path = "indexed_stream/read_guard_tests.rs"]
 mod read_guard_tests;

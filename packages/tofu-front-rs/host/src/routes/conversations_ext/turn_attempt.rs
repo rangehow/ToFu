@@ -47,9 +47,9 @@ pub(super) async fn submit(
         Ok(value) => value,
         Err((_, message)) => return bad_request(&message),
     };
-    let operation = normalized["operation"]
-        .as_str()
-        .expect("validated operation");
+    let Some(operation) = normalized["operation"].as_str() else {
+        return bad_request("Invalid operation");
+    };
     let regenerate = operation == "regenerate";
     let late_guidance = operation == "answer_guidance";
     if !regenerate && !late_guidance && !parsed.get("resumeAnchor").is_some_and(Value::is_object) {
@@ -272,7 +272,9 @@ pub(super) async fn submit(
         };
         match coordinator_turn_scope(routes, owner, project, conversation_id).await {
             Ok(Some(scope)) => {
-                let canonical = scope["projectPath"].as_str().expect("binding project path");
+                let Some(canonical) = scope["projectPath"].as_str() else {
+                    return unsupported();
+                };
                 if !coordinator_workspace_matches(config, canonical, false)
                     || settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, true))
                     || !coordinator_workspace_matches(metadata, canonical, true)
@@ -329,15 +331,12 @@ pub(super) async fn submit(
         "conversation-{operation}:{}",
         sha256_hex(format!("{conversation_id}\n{turn_id}\n{command}").as_bytes())
     );
+    let payload = match payload {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     match routes
-        .command(
-            "turn.attempt.create",
-            payload
-                .as_object()
-                .expect("attended attempt payload")
-                .clone(),
-            Some(receipt_id),
-        )
+        .command("turn.attempt.create", payload, Some(receipt_id))
         .await
     {
         Ok(Value::Object(mut result)) => {

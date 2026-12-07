@@ -1,0 +1,1175 @@
+//! Public lifecycle operations (`start`, `stop`, `restart`, `status`) and worker termination.
+
+use super::{
+    env_from_value, env_value, merge, obj, value_text, Inner, LifecycleManager, Prepared,
+    DEFAULT_WORKER_SHUTDOWN_HARD_SECS, RESTART_IN_PROGRESS, WORKER_TERMINATE_TIMEOUT_MARGIN,
+};
+use crate::certification;
+use crate::envpolicy::{self, Env};
+use crate::front_door::FrontDoorSpec;
+use crate::json::{Object, ObjectExt};
+use crate::lockstatus::port_accepts;
+use crate::mlog;
+use crate::preparation::{self, Parts};
+use crate::procfs::{self, hostname};
+use crate::server_binary;
+use crate::timing::{now, sleep, Deadline};
+use serde_json::{json, Value};
+use std::time::Instant;
+
+impl LifecycleManager {
+    // ── public lifecycle operations ────────────────────────────────────
+
+    /// `_validated_server_environment`: project values, forwarded values, error.
+    pub(super) fn validated_server_environment(
+        &self,
+        s: &Inner,
+        server_env: Option<&Object>,
+    ) -> (Option<Env>, Env, String) {
+        let current_project = self.project_server_env();
+        let project_error =
+            envpolicy::production_environment_error(&self.project, &current_project);
+        if !project_error.is_empty() {
+            return (Some(current_project), Env::new(), project_error);
+        }
+        let (project_environment, candidate) = match server_env {
+            None => (None, Self::server_env(s)),
+            Some(forwarded) => {
+                let unsafe_keys: Vec<&String> = forwarded
+                    .keys()
+                    .filter(|key| !self.server_env_keys.contains(*key))
+                    .collect();
+                if !unsafe_keys.is_empty() {
+                    let mut names: Vec<String> = unsafe_keys.into_iter().cloned().collect();
+                    names.sort();
+                    return (
+                        None,
+                        Env::new(),
+                        format!("unsupported serverEnv key(s): {}", names.join(", ")),
+                    );
+                }
+                let mut candidate = current_project.clone();
+                for (key, value) in forwarded {
+                    if !value.is_null() && !value_text(value).is_empty() {
+                        candidate.insert(key.clone(), value_text(value));
+                    }
+                }
+                (Some(current_project), candidate)
+            }
+        };
+        let error =
+            envpolicy::production_environment_error(&self.project, &self.effective_env(&candidate));
+        (project_environment, candidate, error)
+    }
+
+    pub fn start(
+        &self,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        explicit: bool,
+    ) -> Object {
+        let mut s = self.lock();
+        self.start_locked(&mut s, server_args, server_env, source, explicit, None)
+    }
+
+    pub(super) fn start_locked(
+        &self,
+        s: &mut Inner,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        explicit: bool,
+        prepared: Option<Prepared>,
+    ) -> Object {
+        if server_args.is_some_and(|args| !args.is_array()) {
+            return obj(json!({"ok": false, "message": "serverArgs must be a JSON array"}));
+        }
+        if server_env.is_some_and(|env| !env.is_object()) {
+            return obj(json!({"ok": false, "message": "serverEnv must be a JSON object"}));
+        }
+        let (project_environment, forwarded, environment_error) =
+            self.validated_server_environment(s, server_env.and_then(Value::as_object));
+        if !environment_error.is_empty() {
+            return obj(json!({"ok": false, "message": environment_error}));
+        }
+        let status = self.lock_status(s);
+        if status.truthy("running") {
+            let identity_error = self.identity_error(s, &status);
+            if identity_error.is_none() {
+                self.reconcile_live_worker_port(s, &status);
+            }
+            let (conflict, foreign) = self.port_conflict(s, &status);
+            if identity_error.is_some() || conflict {
+                let error = identity_error.unwrap_or_else(|| {
+                    format!("port {} also owned by pid(s) {:?}", self.port(s), foreign)
+                });
+                Self::set_observed(s, "conflict", &error);
+                self.save_logged(s);
+                return merge(
+                    obj(
+                        json!({"ok": false, "alreadyRunning": false, "launcherPid": null, "message": error}),
+                    ),
+                    self.status_locked(s, false),
+                );
+            }
+            s.state.insert("desired".into(), json!("running"));
+            if explicit {
+                Self::clear_failure_budget(s);
+            }
+            let launch_source = if s.state.str_of("launchSource").is_empty() {
+                "adopted".to_owned()
+            } else {
+                s.state.str_of("launchSource").to_owned()
+            };
+            Self::remember_worker(s, &status, &launch_source);
+            let observed = if port_accepts(self.port(s)) {
+                "running"
+            } else {
+                "starting"
+            };
+            Self::set_observed(s, observed, "");
+            self.disable_legacy_guard();
+            self.save_logged(s);
+            let supplied = server_args
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || server_env
+                    .and_then(Value::as_object)
+                    .is_some_and(|e| !e.is_empty());
+            let message = if supplied {
+                "already running; supplied server options were ignored"
+            } else {
+                "already running"
+            };
+            return merge(
+                obj(
+                    json!({"ok": true, "alreadyRunning": true, "launcherPid": status.get("pid"), "message": message}),
+                ),
+                self.status_locked(s, false),
+            );
+        }
+        if let Some(args) = server_args.and_then(Value::as_array) {
+            let cleaned: Vec<String> = args.iter().map(value_text).collect();
+            if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
+                return obj(json!({"ok": false, "message": "serverArgs exceeds safety limit"}));
+            }
+            s.state.insert("serverArgs".into(), json!(cleaned));
+        }
+        if server_env.is_some() {
+            s.project_env = project_environment.unwrap_or_default();
+            s.state.insert("serverEnv".into(), env_value(&forwarded));
+            let overrides = envpolicy::operator_overrides(&forwarded, &s.project_env);
+            s.state
+                .insert("serverEnvOverrides".into(), env_value(&overrides));
+            s.state.insert("environmentQuarantine".into(), json!({}));
+        }
+        if server_args.is_some() || server_env.is_some() {
+            self.refresh_port(s);
+        }
+        let status = self.lock_status(s);
+        let (conflict, foreign) = self.port_conflict(s, &status);
+        if conflict {
+            s.state.insert("desired".into(), json!("running"));
+            let owner = if foreign.is_empty() {
+                "an unknown process".to_owned()
+            } else {
+                format!("pid(s) {foreign:?}")
+            };
+            let message = format!("port {} owned by {owner}", self.port(s));
+            Self::set_observed(s, "conflict", &message);
+            self.save_logged(s);
+            return merge(
+                obj(
+                    json!({"ok": false, "alreadyRunning": false, "launcherPid": null, "message": message}),
+                ),
+                self.status_locked(s, false),
+            );
+        }
+        s.state.insert("desired".into(), json!("running"));
+        self.settle_departed_worker(s);
+        if explicit {
+            Self::clear_failure_budget(s);
+        }
+        if Self::launcher_is_alive(s) {
+            Self::set_observed(s, "starting", "");
+            self.save_logged(s);
+            let pid = Self::worker(s).get("pid").cloned().unwrap_or(Value::Null);
+            return merge(
+                obj(
+                    json!({"ok": true, "alreadyRunning": true, "launcherPid": pid, "message": "startup already in progress"}),
+                ),
+                self.status_locked(s, false),
+            );
+        }
+        let lease = self.wait_for_stopped_sidecar_release(s);
+        if self.storage_lease_blocks_worker(&lease) {
+            let maintenance = self.defer_for_storage_lease(s, &lease, "");
+            return merge(
+                obj(
+                    json!({"ok": maintenance, "alreadyRunning": false, "launcherPid": null,
+                           "waitingForMaintenance": maintenance, "blockedByStorageLease": true,
+                           "message": Self::storage_blocker_message(&lease)}),
+                ),
+                self.status_locked(s, false),
+            );
+        }
+        match prepared {
+            Some(prepared) => self.spawn(s, source, Some(prepared), explicit, false),
+            None => self.spawn(s, source, None, explicit, explicit),
+        }
+    }
+
+    pub(super) fn refresh_port(&self, s: &mut Inner) {
+        let args: Vec<String> = s
+            .state
+            .get("serverArgs")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(value_text).collect())
+            .unwrap_or_default();
+        let env = self.effective_env(&Self::server_env(s));
+        s.state
+            .insert("port".into(), json!(envpolicy::server_port(&args, &env)));
+    }
+
+    pub(super) fn worker_shutdown_hard_seconds(&self, s: &Inner) -> f64 {
+        let server_env = Self::server_env(s);
+        let raw = [
+            server_env
+                .get("TOFU_SHUTDOWN_HARD_SECS")
+                .cloned()
+                .unwrap_or_default(),
+            std::env::var("TOFU_SHUTDOWN_HARD_SECS").unwrap_or_default(),
+            s.project_env
+                .get("TOFU_SHUTDOWN_HARD_SECS")
+                .cloned()
+                .unwrap_or_default(),
+        ]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+        let value = if raw.is_empty() {
+            DEFAULT_WORKER_SHUTDOWN_HARD_SECS
+        } else {
+            raw.trim()
+                .parse()
+                .unwrap_or(DEFAULT_WORKER_SHUTDOWN_HARD_SECS)
+        };
+        value.clamp(5.0, 300.0)
+    }
+
+    pub(super) fn log_terminated_worker_exit(status: &Object, elapsed: f64) -> String {
+        let pid = status.i64_of("pid").unwrap_or(0);
+        let observation =
+            procfs::exit_observation(pid, status.i64_of("processStartTime").unwrap_or(0));
+        if observation.get("exitCode") == Some(&json!(0)) {
+            mlog!(
+                Info,
+                "worker pid={pid} exited cleanly {elapsed:.1}s after SIGTERM"
+            );
+            return "stopped cleanly".into();
+        }
+        if observation.is_empty() {
+            mlog!(Info, "worker pid={pid} exited {elapsed:.1}s after SIGTERM; exit status unavailable (not an unreaped child of this Supervisor)");
+            return "stopped; exit status unavailable".into();
+        }
+        let outcome = match observation.get("exitCode") {
+            Some(code) if !code.is_null() => format!("exit code {code}"),
+            _ => format!(
+                "signal {}",
+                if observation.str_of("signalName").is_empty() {
+                    value_text(&observation["signal"])
+                } else {
+                    observation.str_of("signalName").to_owned()
+                }
+            ),
+        };
+        mlog!(Warning, "worker pid={pid} exited {elapsed:.1}s after SIGTERM with {outcome}; its graceful shutdown did not complete cleanly");
+        format!("stopped with {outcome}")
+    }
+
+    pub(super) fn terminate(&self, s: &Inner, status: &Object) -> (bool, bool, String) {
+        let timeout = self.worker_shutdown_hard_seconds(s) + WORKER_TERMINATE_TIMEOUT_MARGIN;
+        let Some(pid) = status.i64_of("pid").filter(|_| status.truthy("running")) else {
+            return (true, false, "nothing running".into());
+        };
+        if let Some(error) = self.identity_error(s, status) {
+            return (false, false, error);
+        }
+        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return (true, false, "already stopped".into());
+            }
+            return (false, false, format!("SIGTERM failed: {error}"));
+        }
+        let started = Instant::now();
+        mlog!(
+            Info,
+            "worker pid={pid} SIGTERM sent; waiting up to {timeout:.1}s for graceful shutdown"
+        );
+        let deadline = Deadline::after(timeout);
+        while !deadline.expired() {
+            if !procfs::pid_is_alive(pid) {
+                return (
+                    true,
+                    false,
+                    Self::log_terminated_worker_exit(status, started.elapsed().as_secs_f64()),
+                );
+            }
+            sleep(0.2);
+        }
+        mlog!(
+            Warning,
+            "worker pid={pid} still alive {:.1}s after SIGTERM; escalating to SIGKILL (worker shutdown sequence was pre-empted)",
+            started.elapsed().as_secs_f64()
+        );
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return (true, false, "stopped cleanly".into());
+            }
+            return (false, false, format!("SIGKILL failed: {error}"));
+        }
+        let deadline = Deadline::after(2.0);
+        while !deadline.expired() {
+            if !procfs::pid_is_alive(pid) {
+                mlog!(
+                    Info,
+                    "worker pid={pid} exited after SIGKILL ({:.1}s after SIGTERM)",
+                    started.elapsed().as_secs_f64()
+                );
+                return (true, true, "stopped with SIGKILL".into());
+            }
+            sleep(0.1);
+        }
+        (false, true, format!("pid {pid} survived SIGKILL"))
+    }
+
+    pub fn stop(&self, source: &str) -> Object {
+        let mut s = self.lock();
+        self.stop_locked(&mut s, source, false)
+    }
+
+    pub(super) fn stop_locked(&self, s: &mut Inner, source: &str, keep_desired_running: bool) -> Object {
+        let mut status = self.lock_status(s);
+        let foreign_owner = if status.truthy("running") {
+            String::new()
+        } else {
+            Self::foreign_owner(s, &status)
+        };
+        if !foreign_owner.is_empty() {
+            Self::set_observed(s, "conflict", &foreign_owner);
+            return merge(
+                obj(
+                    json!({"ok": false, "wasRunning": false, "exitCode": 1, "message": foreign_owner}),
+                ),
+                self.status_locked(s, false),
+            );
+        }
+        if !status.truthy("running") {
+            if let Some(remembered) = self.remembered_worker_status(s) {
+                status = remembered;
+            }
+        }
+        let was_running = status.truthy("running");
+        let planned_reason = if was_running {
+            Self::remember_worker(s, &status, "");
+            if keep_desired_running {
+                "restart"
+            } else {
+                "manual"
+            }
+        } else {
+            self.settle_departed_worker(s);
+            ""
+        };
+        s.state.insert(
+            "desired".into(),
+            json!(if keep_desired_running {
+                "running"
+            } else {
+                "stopped"
+            }),
+        );
+        s.state.insert("launchSource".into(), json!(source));
+        let recovery = if keep_desired_running {
+            "manager-restart"
+        } else {
+            ""
+        };
+        s.state.insert(
+            "pendingWorkerExitIntent".into(),
+            if was_running {
+                json!({"pid": status.get("pid"), "host": hostname(), "reason": planned_reason, "requestedAt": now(), "recoverySource": recovery})
+            } else {
+                json!({})
+            },
+        );
+        if !keep_desired_running {
+            s.state.insert("storageBlocker".into(), json!({}));
+            s.state.insert("replacementRetry".into(), json!({}));
+            s.replacement_inputs = None;
+        }
+        Self::set_observed(s, if was_running { "stopping" } else { "stopped" }, "");
+        self.disable_legacy_guard();
+        // desired=stopped must win before the signal is sent.
+        if let Err(error) = self.save(s) {
+            mlog!(
+                Error,
+                "could not persist the stop intent to {}: {error}",
+                self.state_path.display()
+            );
+        }
+        let (mut ok, killed, mut message) = self.terminate(s, &status);
+        if ok {
+            self.stop_front_door(s);
+        }
+        if ok && !keep_desired_running {
+            if let Err(error) = self.stop_resident_services(s) {
+                ok = false;
+                message = format!("resident service shutdown incomplete: {error}");
+            }
+        }
+        if ok {
+            if was_running {
+                let pid = status.i64_of("pid");
+                let key = format!(
+                    "manager:{}:{:.6}:{planned_reason}",
+                    pid.map(|p| p.to_string()).unwrap_or_default(),
+                    now()
+                );
+                self.record_planned_exit(s, planned_reason, pid, &key, recovery, None);
+            }
+            s.state.insert("storageBlocker".into(), json!({}));
+            Self::set_observed(s, "stopped", "");
+            s.state.insert("lastError".into(), json!(""));
+        } else {
+            s.state.insert("pendingWorkerExitIntent".into(), json!({}));
+            Self::set_observed(s, "conflict", &message);
+        }
+        self.save_logged(s);
+        let exit_code = if killed && ok {
+            2
+        } else if ok {
+            0
+        } else {
+            1
+        };
+        merge(
+            obj(
+                json!({"ok": ok, "wasRunning": was_running, "exitCode": exit_code, "message": message}),
+            ),
+            self.status_locked(s, false),
+        )
+    }
+
+    /// Replace the application; storage follows only a prepared engine.
+    ///
+    /// Every refusal is decided before the old worker stops (the commit
+    /// point); afterwards the manager always drives a replacement to serving.
+    pub fn restart(
+        &self,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        requested_at: Option<f64>,
+        engine_override: Option<&Value>,
+    ) -> Object {
+        let _preparation = self
+            .restart_preparation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let started = Instant::now();
+        let (launch_env, preparation_args, configuration) = {
+            let mut s = self.lock();
+            s.trace_requested_at = requested_at;
+            s.state.insert(
+                "lastRestart".into(),
+                json!({"source": source, "outcome": "started", "startedAt": now(),
+                       "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": []}),
+            );
+            if server_args.is_some_and(|args| !args.is_array()) {
+                return self.refuse_restart(
+                    &mut s,
+                    "validation",
+                    "serverArgs must be a JSON array",
+                    Object::new(),
+                );
+            }
+            if server_env.is_some_and(|env| !env.is_object()) {
+                return self.refuse_restart(
+                    &mut s,
+                    "validation",
+                    "serverEnv must be a JSON object",
+                    Object::new(),
+                );
+            }
+            if server_args.is_none() && server_env.is_none() {
+                let live = self.lock_status(&s);
+                if live.truthy("running") && self.identity_error(&s, &live).is_none() {
+                    self.reconcile_live_worker_port(&mut s, &live);
+                }
+            }
+            let forwarded_value: Value = match server_env {
+                Some(env) => env.clone(),
+                None => {
+                    let mut env = self.project_server_env();
+                    env.extend(env_from_value(s.state.get("serverEnvOverrides")));
+                    env_value(&env)
+                }
+            };
+            let launch_args: Vec<String> = match server_args {
+                Some(args) => args
+                    .as_array()
+                    .map(|items| items.iter().map(value_text).collect())
+                    .unwrap_or_default(),
+                None => s
+                    .state
+                    .get("serverArgs")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().map(value_text).collect())
+                    .unwrap_or_default(),
+            };
+            if launch_args.len() > 32 || launch_args.iter().any(|arg| arg.len() > 4096) {
+                return self.refuse_restart(
+                    &mut s,
+                    "validation",
+                    "serverArgs exceeds safety limit",
+                    Object::new(),
+                );
+            }
+            let (project_environment, forwarded, environment_error) =
+                self.validated_server_environment(&s, forwarded_value.as_object());
+            if !environment_error.is_empty() {
+                return self.refuse_restart(
+                    &mut s,
+                    "validation",
+                    &environment_error,
+                    Object::new(),
+                );
+            }
+            let launch_port = if server_args.is_some() || server_env.is_some() {
+                envpolicy::server_port(&launch_args, &self.effective_env(&forwarded))
+            } else {
+                self.port(&s)
+            };
+            (
+                (forwarded, project_environment, launch_port),
+                launch_args,
+                self.restart_configuration(&s),
+            )
+        };
+        let (forwarded, project_environment, launch_port) = launch_env;
+        let validated_override = match engine_override {
+            None => None,
+            Some(payload) => match certification::parse_engine_override(payload) {
+                Ok(payload) => Some(payload),
+                Err(error) => {
+                    let mut s = self.lock();
+                    return self.refuse_restart(
+                        &mut s,
+                        "validation",
+                        &format!("the uncertified engine override is malformed: {error}"),
+                        Object::new(),
+                    );
+                }
+            },
+        };
+        let composition = match self.composition(&forwarded, launch_port) {
+            Ok(composition) => composition,
+            Err(error) => {
+                let mut s = self.lock();
+                return self.refuse_restart(
+                    &mut s,
+                    "validation",
+                    &format!("launch environment could not be composed: {error}"),
+                    Object::new(),
+                );
+            }
+        };
+        if let Some(Err(error)) = FrontDoorSpec::from_env(
+            &self.project,
+            &self.source_root,
+            launch_port,
+            &composition.environment,
+        ) {
+            let mut s = self.lock();
+            return self.refuse_restart(
+                &mut s,
+                "validation",
+                &format!("front door configuration invalid: {error}"),
+                Object::new(),
+            );
+        }
+        let mut preparation_environment = composition.environment.clone();
+        let operation = format!("manager {source} before shutdown");
+        let preparation_started = Instant::now();
+        let server = match server_binary::prepare_restart(
+            &self.project,
+            &self.source_root,
+            &preparation_environment,
+        ) {
+            Ok(server) => server,
+            Err(error) => {
+                return self.refuse_restart(
+                    &mut self.lock(),
+                    "server preparation",
+                    &error,
+                    Object::new(),
+                );
+            }
+        };
+        let server_prepared = Instant::now();
+        let mut retention_reason = String::new();
+        let engine = preparation::run_frontend_preflight(
+            &self.project,
+            &self.source_root,
+            &mut preparation_environment,
+            &operation,
+            Parts::StorageEngine,
+            validated_override.as_ref(),
+        );
+        let engine_decision = engine.engine_decision.clone();
+        if !engine.ready {
+            let mut s = self.lock();
+            if engine_decision.str_of("decision") == "refused" || validated_override.is_some() {
+                let message = if engine_decision.str_of("message").is_empty() {
+                    engine.error.clone()
+                } else {
+                    engine_decision.str_of("message").to_owned()
+                };
+                return self.refuse_restart(
+                    &mut s,
+                    "storage engine",
+                    &message,
+                    obj(json!({"engineDecision": engine_decision})),
+                );
+            }
+            let Some(retained) = self.storage.retained_plan() else {
+                return self.refuse_restart(
+                    &mut s,
+                    "storage engine preparation",
+                    &engine.error,
+                    Object::new(),
+                );
+            };
+            let incompatible = self.retained_engine_refusal(&retained);
+            if !incompatible.is_empty() {
+                return self.refuse_restart(
+                    &mut s,
+                    "storage engine preparation",
+                    &format!("{}\n{incompatible}", engine.error),
+                    Object::new(),
+                );
+            }
+            retention_reason = format!("storage engine preparation failed: {}", engine.error)
+                .chars()
+                .take(1000)
+                .collect();
+            mlog!(
+                Warning,
+                "storage engine preparation failed; retaining the serving storage host and replacing only the application: {}",
+                engine.error
+            );
+        }
+        let engine_prepared = Instant::now();
+        let frontend = preparation::run_frontend_preflight(
+            &self.project,
+            &self.source_root,
+            &mut preparation_environment,
+            &operation,
+            Parts::Frontend,
+            None,
+        );
+        let frontend_prepared = Instant::now();
+        if !frontend.ready {
+            let mut s = self.lock();
+            return self.refuse_restart(
+                &mut s,
+                "frontend preparation",
+                &frontend.error,
+                Object::new(),
+            );
+        }
+        let mut prepared = match self.prepare_resident_services(
+            &preparation_environment,
+            composition.execution_enabled,
+            !retention_reason.is_empty(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut s = self.lock();
+                return self.refuse_restart(
+                    &mut s,
+                    "resident preparation",
+                    &format!("resident service preparation failed before shutdown: {error}"),
+                    Object::new(),
+                );
+            }
+        };
+        let resident_prepared = Instant::now();
+        prepared.server = Some(server.clone());
+        if retention_reason.is_empty() {
+            if let Err(error) = self
+                .storage
+                .probe_generation(prepared.storage_plan.as_ref(), &prepared.environment)
+            {
+                let mut s = self.lock();
+                return self.refuse_restart(
+                    &mut s,
+                    "storage probe",
+                    &format!("the new storage engine did not start and answer on a disposable authority before shutdown: {error}"),
+                    Object::new(),
+                );
+            }
+        }
+        let probe_prepared = Instant::now();
+        let mut s = self.lock();
+        if configuration != self.restart_configuration(&s) {
+            return self.refuse_restart(
+                &mut s,
+                "preparation",
+                "Worker lifecycle changed during restart preparation; retry against current state.",
+                Object::new(),
+            );
+        }
+        let mut refusal =
+            envpolicy::production_environment_error(&self.project, &prepared.environment);
+        if refusal.is_empty() {
+            refusal = self.resident_replacement_refusal(&prepared);
+        }
+        if !refusal.is_empty() {
+            return self.refuse_restart(&mut s, "admission", &refusal, Object::new());
+        }
+        if let Err(error) = server.verify() {
+            return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
+        }
+        let verified = Instant::now();
+        // Stop and replacement must persist this state file; a volume refusing
+        // its write (EDQUOT/ENOSPC) refuses here, while the old worker serves.
+        if let Err(error) = self.save(&mut s) {
+            return self.refuse_restart(
+                &mut s,
+                "state persistence",
+                &format!(
+                    "the server manager cannot write its state file {}: {error}; free space on that volume and retry",
+                    self.state_path.display()
+                ),
+                Object::new(),
+            );
+        }
+        let persisted = Instant::now();
+        mlog!(
+            Info,
+            "restart preparation: server {:.1}s, storage-engine {:.1}s, frontend {:.1}s, resident {:.1}s, storage-probe {:.1}s, verify {:.1}s, persist {:.1}s",
+            server_prepared.duration_since(preparation_started).as_secs_f64(),
+            engine_prepared.duration_since(server_prepared).as_secs_f64(),
+            frontend_prepared.duration_since(engine_prepared).as_secs_f64(),
+            resident_prepared.duration_since(frontend_prepared).as_secs_f64(),
+            probe_prepared.duration_since(resident_prepared).as_secs_f64(),
+            verified.duration_since(probe_prepared).as_secs_f64(),
+            persisted.duration_since(verified).as_secs_f64(),
+        );
+        if server_args.is_some() {
+            s.state.insert("serverArgs".into(), json!(preparation_args));
+        }
+        let retention = if retention_reason.is_empty() {
+            json!({})
+        } else {
+            json!({"reason": retention_reason, "since": now(),
+                   "engineSha256": prepared.storage_plan.as_ref().and_then(|p| p.get("binarySha256")).and_then(Value::as_str).unwrap_or("")})
+        };
+        s.state.insert("storageRetention".into(), retention);
+        if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+            record.insert("serverBinarySha256".into(), json!(server.sha256));
+            record.insert("serverSourceRevision".into(), json!(server.source_revision));
+            if !retention_reason.is_empty() {
+                record.insert("storageRetained".into(), json!(retention_reason));
+            }
+            if !engine_decision.is_empty() {
+                record.insert(
+                    "engineDecision".into(),
+                    json!({"decision": engine_decision.get("decision"), "message": engine_decision.get("message")}),
+                );
+            }
+        }
+        s.project_env = project_environment.unwrap_or_default();
+        s.state.insert("serverEnv".into(), env_value(&forwarded));
+        let overrides = envpolicy::operator_overrides(&forwarded, &s.project_env);
+        s.state
+            .insert("serverEnvOverrides".into(), env_value(&overrides));
+        s.state.insert("environmentQuarantine".into(), json!({}));
+        self.refresh_port(&mut s);
+        // The commit point.
+        let stop_started = Instant::now();
+        let stopped = self.stop_locked(&mut s, source, true);
+        let stop_finished = Instant::now();
+        if !stopped.truthy("ok") {
+            let message = if stopped.str_of("message").is_empty() {
+                "stop refused".to_owned()
+            } else {
+                stopped.str_of("message").to_owned()
+            };
+            mlog!(
+                Error,
+                "worker restart failed at stop stage after {:.1}s{}: {message}",
+                started.elapsed().as_secs_f64(),
+                Self::trace_total_suffix(&s)
+            );
+            self.settle_restart(&mut s, "refused", &message, obj(json!({"stage": "stop"})));
+            self.save_logged(&mut s);
+            return stopped;
+        }
+        mlog!(
+            Info,
+            "restart drain: {:.1}s (worker shutdown)",
+            stop_finished.duration_since(stop_started).as_secs_f64()
+        );
+        self.wait_for_stopped_sidecar_release(&s);
+        Self::clear_failure_budget(&mut s);
+        let args = s.state.get("serverArgs").cloned().unwrap_or(json!([]));
+        let env = s.state.get("serverEnv").cloned().unwrap_or(json!({}));
+        let mut result = self.start_locked(
+            &mut s,
+            Some(&args),
+            Some(&env),
+            source,
+            true,
+            Some(prepared),
+        );
+        let mut outcome = s.state.obj_of("lastRestart").str_of("outcome").to_owned();
+        if outcome == "started" {
+            outcome = if result.truthy("alreadyRunning") {
+                "spawned"
+            } else if s.state.str_of("desired") == "running" {
+                "deferred"
+            } else {
+                "refused"
+            }
+            .to_owned();
+            let message = result.str_of("message").to_owned();
+            self.settle_restart(&mut s, &outcome, &message, obj(json!({"stage": "start"})));
+            self.save_logged(&mut s);
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        if outcome == "spawned" {
+            let closes: String = s
+                .state
+                .obj_of("lastRestart")
+                .get("uncleanCloses")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|close| {
+                            format!(
+                                "; recovered {} after an unclean close",
+                                close.get("service").and_then(Value::as_str).unwrap_or("")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            mlog!(
+                Info,
+                "worker restart replacement spawned in {elapsed:.1}s{}{closes}",
+                Self::trace_total_suffix(&s)
+            );
+        } else if RESTART_IN_PROGRESS.contains(&outcome.as_str()) {
+            mlog!(
+                Error,
+                "worker restart replacement pending after {elapsed:.1}s{}; the manager completes it automatically: {}",
+                Self::trace_total_suffix(&s),
+                result.str_of("message")
+            );
+        } else {
+            mlog!(
+                Error,
+                "worker restart failed at start stage after {elapsed:.1}s{}: {}",
+                Self::trace_total_suffix(&s),
+                result.str_of("message")
+            );
+        }
+        if s.state.truthy("storageRetention") {
+            result.insert(
+                "storageRetention".into(),
+                s.state
+                    .get("storageRetention")
+                    .cloned()
+                    .unwrap_or(json!({})),
+            );
+        }
+        if !engine_decision.is_empty() {
+            result.insert("engineDecision".into(), Value::Object(engine_decision));
+        }
+        result
+    }
+
+    pub fn status(&self, probe_health: bool) -> Object {
+        let mut s = self.lock();
+        self.status_locked(&mut s, probe_health)
+    }
+
+    pub(super) fn status_locked(&self, s: &mut Inner, probe_health: bool) -> Object {
+        let low = self.lock_status(s);
+        let (conflict, foreign) = self.port_conflict(s, &low);
+        let worker = Self::worker(s);
+        let recent = self.recent_failure_times(s, now()).len() as i64;
+        let desired = s.state.str_of("desired").to_owned();
+        let launcher_alive = Self::launcher_is_alive(s);
+        let mut observed = if s.state.str_of("observed").is_empty() {
+            "stopped".to_owned()
+        } else {
+            s.state.str_of("observed").to_owned()
+        };
+        let mut storage_lease = Object::new();
+        if desired == "running" && !low.truthy("running") && !launcher_alive {
+            let candidate = self.active_storage_lease(s);
+            if self.storage_lease_blocks_worker(&candidate) {
+                storage_lease = candidate;
+            }
+        }
+        let identity_error = if low.truthy("running") {
+            self.identity_error(s, &low)
+        } else {
+            None
+        };
+        let foreign_owner = if desired == "running" && !low.truthy("running") && !launcher_alive {
+            Self::foreign_owner(s, &low)
+        } else {
+            String::new()
+        };
+        if conflict || identity_error.is_some() || !foreign_owner.is_empty() {
+            observed = "conflict".into();
+        } else if low.truthy("running") {
+            observed = if desired == "stopped" {
+                "stopping".into()
+            } else if port_accepts(self.port(s)) {
+                "running".into()
+            } else {
+                "starting".into()
+            };
+        } else if desired == "stopped" {
+            observed = "stopped".into();
+        } else if launcher_alive {
+            observed = if Self::worker_within_boot_grace(s) {
+                "starting".into()
+            } else {
+                "degraded".into()
+            };
+        } else if !storage_lease.is_empty() {
+            observed = if storage_lease.str_of("kind") == "offline_maintenance" {
+                "maintenance".into()
+            } else {
+                "conflict".into()
+            };
+        } else if recent >= self.max_failures {
+            observed = "crashloop".into();
+        }
+        let mut probe = Object::new();
+        let (mut liveness, mut ready) = (Value::Null, Value::Null);
+        if probe_health && low.truthy("running") && !conflict {
+            probe = self.http_probe(s, low.i64_of("pid").unwrap_or(0));
+            let live = probe.get("liveness") == Some(&json!(true));
+            let is_ready = probe.get("ready") == Some(&json!(true));
+            liveness = json!(live);
+            ready = json!(is_ready);
+            if live && is_ready && observed == "starting" {
+                observed = "running".into();
+            }
+            if !(live && is_ready) && observed == "running" {
+                observed = "degraded".into();
+            }
+        }
+        let mut last_error = if foreign_owner.is_empty() {
+            s.state.str_of("lastError").to_owned()
+        } else {
+            foreign_owner.clone()
+        };
+        if liveness == json!(true) && ready == json!(true) {
+            last_error.clear();
+        } else if !probe.is_empty() {
+            last_error = if liveness == json!(true) {
+                value_text(probe.get("readinessError").unwrap_or(&Value::Null))
+            } else if probe.truthy("livenessError") {
+                probe.str_of("livenessError").to_owned()
+            } else {
+                last_error
+            };
+            if liveness == json!(true) {
+                let verdict = self.native_storage_verdict();
+                if !verdict.is_empty() {
+                    last_error = format!("{last_error}; {verdict}");
+                }
+            }
+        }
+        let execution_record = self.execution.record();
+        let execution_error = if desired == "running" {
+            self.execution
+                .readiness_error(&execution_record, &s.state.obj_of("executionRecovery"))
+        } else {
+            String::new()
+        };
+        if !execution_error.is_empty() {
+            ready = json!(false);
+            last_error = execution_error.clone();
+            if !matches!(observed.as_str(), "conflict" | "stopping" | "crashloop") {
+                observed = "degraded".into();
+            }
+        }
+        let mut front_door_status: Option<Value> = None;
+        let mut front_door_error = String::new();
+        if s.front_door.is_some() || self.front_door_configured(s) {
+            let (fd_running, fd_pid, fd_listen, fd_upstream, fd_ready, fd_err) =
+                if let Some(child) = s.front_door.as_mut() {
+                    let alive = child.is_alive();
+                    let listen = child.spec.listen.to_string();
+                    let upstream = child.spec.upstream.clone();
+                    let pid = child.pid;
+                    if !alive {
+                        (
+                            false,
+                            Some(pid),
+                            listen,
+                            upstream,
+                            json!(false),
+                            format!("front door pid={pid} is not running"),
+                        )
+                    } else if probe_health {
+                        match child.probe() {
+                            Ok(_) => (
+                                true,
+                                Some(pid),
+                                listen,
+                                upstream,
+                                json!(true),
+                                String::new(),
+                            ),
+                            Err(err) => (
+                                true,
+                                Some(pid),
+                                listen,
+                                upstream,
+                                json!(false),
+                                format!("front door health probe failed: {err}"),
+                            ),
+                        }
+                    } else {
+                        (
+                            true,
+                            Some(pid),
+                            listen,
+                            upstream,
+                            Value::Null,
+                            String::new(),
+                        )
+                    }
+                } else {
+                    let env = self.current_front_door_env(s);
+                    let listen = env.get("TOFU_FRONT_LISTEN").cloned().unwrap_or_default();
+                    let upstream = env
+                        .get("TOFU_FRONT_UPSTREAM")
+                        .cloned()
+                        .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port(s)));
+                    let err = if desired == "running" {
+                        "front door is not running".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    (
+                        false,
+                        None,
+                        listen,
+                        upstream,
+                        if probe_health {
+                            json!(false)
+                        } else {
+                            Value::Null
+                        },
+                        err,
+                    )
+                };
+            if probe_health && desired == "running" && !fd_err.is_empty() {
+                front_door_error = fd_err.clone();
+                ready = json!(false);
+                if last_error.is_empty() {
+                    last_error = fd_err.clone();
+                }
+                if !matches!(observed.as_str(), "conflict" | "stopping" | "crashloop") {
+                    observed = "degraded".into();
+                }
+            }
+            front_door_status = Some(json!({
+                "enabled": true,
+                "running": fd_running,
+                "pid": fd_pid,
+                "listen": fd_listen,
+                "upstream": fd_upstream,
+                "ready": fd_ready,
+                "error": fd_err,
+                "log": self.front_door_log.to_string_lossy(),
+            }));
+        }
+        let pick = |record: &Object, keys: &[&str]| -> Value {
+            let picked: Object = record
+                .iter()
+                .filter(|(key, _)| keys.contains(&key.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if picked.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(picked)
+            }
+        };
+        let storage_record = self.storage.record();
+        let budget = self.worker_resource_budget_snapshot(low.i64_of("pid"));
+        let fields = json!({
+            "desired": s.state.get("desired"), "observed": observed, "port": self.port(s),
+            "health": liveness, "liveness": liveness, "ready": ready,
+            "probeScheme": probe.get("scheme"), "livenessError": probe.str_of("livenessError"),
+            "readinessError": if execution_error.is_empty() { probe.str_of("readinessError").to_owned() } else { execution_error.clone() },
+            "readinessState": probe.get("readinessState"), "storageState": probe.get("storageState"),
+            "storageLease": if storage_lease.is_empty() { Value::Null } else { Value::Object(storage_lease) },
+            "nativeStorageService": pick(&storage_record, &["state", "pid", "nativePid", "serviceId", "error"]),
+            "executionService": pick(&execution_record, &["state", "pid", "serviceId", "implementation", "error"]),
+            "owner": "tofu-manager", "managerPid": std::process::id(),
+            "managerImplementation": "rust",
+            "resourceBudgetPolicyVersion": self.resource_budget_policy_version,
+            "workerResourceBudget": budget, "worker": worker,
+            "restartCount": s.state.i64_of("restartCount").unwrap_or(0),
+            "workerFailureCount": s.state.i64_of("workerFailureCount").unwrap_or(0),
+            "plannedExitCount": s.state.i64_of("plannedExitCount").unwrap_or(0),
+            "exitAccountingSince": s.state.f64_of("exitAccountingSince"),
+            "lastWorkerExitAt": s.state.f64_of("lastWorkerExitAt"),
+            "lastWorkerExitKind": s.state.str_of("lastWorkerExitKind"),
+            "lastWorkerExitReason": s.state.str_of("lastWorkerExitReason"),
+            "consecutiveFailures": s.state.i64_of("consecutiveFailures").unwrap_or(0),
+            "recentFailureCount": recent, "failureWindowSeconds": self.failure_window, "maxFailures": self.max_failures,
+            "lastFailureAt": s.state.f64_of("lastFailureAt"), "lastFailureReason": s.state.str_of("lastFailureReason"),
+            "lastExitCause": s.state.str_of("lastExitCause"),
+            "lastWorkerProcessExit": s.state.obj_of("lastWorkerProcessExit"),
+            "lastCgroupOomDelta": s.state.i64_of("lastCgroupOomDelta").unwrap_or(0),
+            "cgroupOomKillCount": s.state.get("lastCgroupOomKillCount"),
+            "workerBytecodeCache": s.state.obj_of("workerBytecodeCache"), "workerRuntime": s.state.obj_of("workerRuntime"),
+            "runtimeSuspect": s.state.obj_of("runtimeSuspect"), "lastRecoveredAt": s.state.f64_of("lastRecoveredAt"),
+            "lastRecoverySeconds": s.state.get("lastRecoverySeconds"), "nextRetryAt": s.state.f64_of("nextRetryAt"),
+            "lastRestart": s.state.obj_of("lastRestart"), "storageRetention": s.state.obj_of("storageRetention"),
+            "lastError": last_error, "environmentQuarantine": s.state.obj_of("environmentQuarantine"),
+            "launchSource": s.state.str_of("launchSource"), "serverArgs": s.state.get("serverArgs").cloned().unwrap_or(json!([])),
+            "serverEnv": s.state.obj_of("serverEnv"), "foreignListenerPids": foreign,
+            "workerLog": self.worker_log.to_string_lossy(),
+            "managerLog": self.logs_dir.join("server-manager.log").to_string_lossy(),
+            "stateFile": self.state_path.to_string_lossy(),
+        });
+        let mut out = merge(low, obj(fields));
+        if let Some(fd) = front_door_status {
+            out.insert("frontDoor".into(), fd);
+        }
+        if !front_door_error.is_empty() && out.str_of("readinessError").is_empty() {
+            out.insert("readinessError".into(), json!(front_door_error));
+        }
+        out
+    }
+}

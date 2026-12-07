@@ -58,7 +58,7 @@ final class SupervisorUrlTests: XCTestCase {
     /// is listening on the supervisor port. The message must name the fix.
     func test_explainFailure_5xx_names_the_daemon_fix() {
         let msg = SupervisorUrl.explainFailure(code: 502, rawMessage: "Bad Gateway")
-        XCTAssertTrue(msg.contains("supervisor.py"))
+        XCTAssertTrue(msg.contains("tofu-manager"))
         XCTAssertTrue(msg.contains("./supervisor.sh install"))
         XCTAssertTrue(msg.contains("15001"))
     }

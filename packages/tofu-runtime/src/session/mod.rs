@@ -87,40 +87,6 @@ pub struct Registry {
     members: Arc<Mutex<BTreeMap<String, Weak<ExecutionSession>>>>,
     clock: Clock,
 }
-/// Observation owns wake channels/clock only, never the parent's resource scope.
-#[derive(Clone)]
-pub(crate) struct StopObserver {
-    cancellation: tokio::sync::watch::Receiver<bool>,
-    closing: tokio::sync::watch::Receiver<bool>,
-    clock: Clock,
-    deadline: Option<Duration>,
-}
-pub(crate) struct StopFacts {
-    pub cancellation_requested: bool,
-    pub closing: bool,
-    pub deadline_remaining_nanos: Option<i128>,
-}
-impl StopObserver {
-    pub fn facts(&self) -> StopFacts {
-        StopFacts {
-            cancellation_requested: *self.cancellation.borrow(),
-            closing: *self.closing.borrow() || self.closing.has_changed().is_err(),
-            deadline_remaining_nanos: self
-                .deadline
-                .map(|deadline| deadline.as_nanos() as i128 - (self.clock)().as_nanos() as i128),
-        }
-    }
-    pub async fn stopped(&self) {
-        let mut cancellation = self.cancellation.clone();
-        let mut closing = self.closing.clone();
-        loop {
-            if *cancellation.borrow_and_update() || *closing.borrow_and_update() {
-                return;
-            }
-            tokio::select! {changed=cancellation.changed()=>{if changed.is_err(){return;}},changed=closing.changed()=>{if changed.is_err(){return;}}}
-        }
-    }
-}
 pub struct ExecutionSession {
     execution_id: String,
     kind: String,
@@ -132,8 +98,6 @@ pub struct ExecutionSession {
     registry: Weak<Mutex<BTreeMap<String, Weak<ExecutionSession>>>>,
     state: Mutex<State>,
     finished: Condvar,
-    cancellation: tokio::sync::watch::Sender<bool>,
-    settlement_started: tokio::sync::watch::Sender<bool>,
 }
 fn clip(value: &str, length: usize) -> String {
     value.chars().take(length).collect()
@@ -243,8 +207,6 @@ impl Registry {
                 receipt: None,
             }),
             finished: Condvar::new(),
-            cancellation: tokio::sync::watch::channel(false).0,
-            settlement_started: tokio::sync::watch::channel(false).0,
         });
         members.insert(id.into(), Arc::downgrade(&session));
         drop(members);
@@ -302,14 +264,6 @@ impl Default for Registry {
     }
 }
 impl ExecutionSession {
-    pub(crate) fn stop_observer(&self) -> StopObserver {
-        StopObserver {
-            cancellation: self.cancellation.subscribe(),
-            closing: self.settlement_started.subscribe(),
-            clock: Arc::clone(&self.clock),
-            deadline: self.deadline,
-        }
-    }
     pub fn belongs_to(&self, owner: u64, execution_id: &str) -> bool {
         owner == self.owner_user_id && execution_id == self.execution_id
     }
@@ -353,35 +307,10 @@ impl ExecutionSession {
         }
         let first = !state.cancel_requested;
         state.cancel_requested = true;
-        self.cancellation.send_replace(true);
         if first {
             state.cancel_reason = clip(if cause.is_empty() { "cancelled" } else { cause }, 96);
         }
         Ok(first)
-    }
-    /// Await the monotonic cancellation signal without a polling worker.
-    pub async fn cancelled(&self) {
-        let mut receiver = self.cancellation.subscribe();
-        loop {
-            if *receiver.borrow_and_update() {
-                return;
-            }
-            if receiver.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-    /// Await terminalization intent, before resource callbacks may join children.
-    pub async fn settlement_started(&self) {
-        let mut receiver = self.settlement_started.subscribe();
-        loop {
-            if *receiver.borrow_and_update() {
-                return;
-            }
-            if receiver.changed().await.is_err() {
-                return;
-            }
-        }
     }
     pub fn hold(
         &self,
@@ -474,7 +403,6 @@ impl ExecutionSession {
             (std::mem::take(&mut state.resources), context)
         };
         resources.sort_by(|a, b| b.order.cmp(&a.order).then(a.name.cmp(&b.name)));
-        self.settlement_started.send_replace(true);
         let mut dispositions = Vec::with_capacity(resources.len());
         for resource in resources {
             let result = catch_unwind(AssertUnwindSafe(|| (resource.release)(&context)));

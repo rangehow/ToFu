@@ -570,23 +570,20 @@ pub fn prepare_native_engine_artifact(
 }
 
 fn build_native_engine_candidate(project: &Path, environment: &Env) -> Result<PathBuf, String> {
-    let workspace = project.to_path_buf();
     let staging = project.join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET);
-    let mut argv = vec![
+    let argv: Vec<String> = vec![
         "cargo".into(),
         "build".into(),
         "--locked".into(),
         "--offline".into(),
         "--release".into(),
+        "-p".into(),
+        "tofu-db".into(),
         "--bin".into(),
         "tofu-db".into(),
-        "--lib".into(),
         "--target-dir".into(),
         staging.to_string_lossy().into_owned(),
     ];
-    if cfg!(target_os = "linux") {
-        argv.extend(["--features".into(), "embedded-mimalloc".into()]);
-    }
     let mut build_environment = envpolicy::process_environment();
     for key in [
         "CARGO_HOME",
@@ -601,7 +598,7 @@ fn build_native_engine_candidate(project: &Path, environment: &Env) -> Result<Pa
     }
     let output = run_bounded(
         &argv,
-        &workspace,
+        project,
         &build_environment,
         NATIVE_CHILD_SECONDS,
         30.0,

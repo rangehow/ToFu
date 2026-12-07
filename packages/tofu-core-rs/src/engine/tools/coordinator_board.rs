@@ -121,7 +121,7 @@ fn digest(input: &str) -> String {
 }
 
 fn validate(value: &Value, schema: &Value) -> Result<(), ToolRun> {
-    tofu_tools::contracts::validate_schema_value(
+    crate::tools_catalog::contracts::validate_schema_value(
         value,
         schema.as_object().expect("board object schema"),
         "$",
@@ -187,7 +187,7 @@ fn run(
     validate(args, &specification()["function"]["parameters"])?;
     validate_progress_texts(args)?;
     let has = |field| args.get(field).is_some();
-    tofu_tools::contracts::check_argument_alternatives(NAME, args)
+    crate::tools_catalog::contracts::check_argument_alternatives(NAME, args)
         .map_err(|error| reject(error.message.clone()))?;
     let blocker_payloads = blocker_payloads();
     board_ops::validate_board_call_rules(&json!({
@@ -452,7 +452,7 @@ fn receipt(changed: bool, board: &Value) -> Value {
     plan["boardRef"] = json!({"tool":NAME});
     json!({
         "changed":changed, "task_count":board["tasks"].as_array().map_or(0, Vec::len),
-        "plan":tofu_tools::todo::render_todo_snapshot(&plan, "Progress"),
+        "plan":crate::tools_catalog::todo::render_todo_snapshot(&plan, "Progress"),
         "next_step":"Shown to the human above this chat and kept as your checklist.",
     })
 }

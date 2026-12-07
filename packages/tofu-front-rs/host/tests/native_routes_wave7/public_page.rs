@@ -153,7 +153,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     let read = |owner, page| {
         let path = directory.0.clone();
         tokio::task::spawn_blocking(move || {
-            let liveness = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+            let liveness = Duration::from_secs_f64(tofu_front_host::desktop_domain::config::connected_window_s());
             let socket = relay_socket::connect(&path, liveness + Duration::from_secs(10))?;
             relay_socket::request(socket, owner, &page)
         })
@@ -320,12 +320,8 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         let address = listener.local_addr().unwrap();
         let host = FrontHost::new(Config {
             listen: address,
-            upstream: "http://127.0.0.1:1".parse().unwrap(),
             static_root: directory.0.clone(),
             index_file: directory.0.join("index.html"),
-            push_secret: None,
-            push_bridge: None,
-            proxy_secret: None,
         })
         .unwrap()
         .with_auth(Arc::new(AuthGate::with_policy(
@@ -515,7 +511,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
 
         // The preferred provider stops polling without claiming either request.
-        let wait = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+        let wait = Duration::from_secs_f64(tofu_front_host::desktop_domain::config::connected_window_s());
         let handed_off = tokio::time::timeout(wait + Duration::from_secs(5), async {
             let mut commands = std::collections::BTreeMap::new();
             while commands.len() < 2 {
@@ -756,10 +752,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }).unwrap();
     let host = FrontHost::new(Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: directory.0.clone(),
         index_file: directory.0.join("index.html"),
-        push_secret: None, push_bridge: None, proxy_secret: None,
     }).unwrap().with_auth(Arc::new(AuthGate::with_policy(
         Arc::new(TestValidator { tokens: HashMap::from([
             ("owner-token".into(), principal("owner", &["admin"])),

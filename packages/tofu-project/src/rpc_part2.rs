@@ -1691,6 +1691,6 @@ pub fn dispatch_op_part2(
             Ok(workspace_meta::sr_match_superseded(&revisions, stdout, oid).unwrap_or(Value::Null))
         })()),
 
-        _ => crate::rpc_part2_ext::dispatch_op_part2_ext(op, payload),
+        _ => None,
     }
 }

@@ -134,9 +134,9 @@ pub(in crate::routes) async fn apply(
         }
         let mut eligible = turn.clone();
         eligible["projection"]["fileChanges"]["undoAvailable"] = json!(true);
-        let plan =
-            plan_file_changes_transition(operation, command, eligible.as_object().unwrap(), true)
-                .map_err(|_| UndoError::Changed)?;
+        let eligible_obj = eligible.as_object().ok_or(UndoError::Changed)?;
+        let plan = plan_file_changes_transition(operation, command, eligible_obj, true)
+            .map_err(|_| UndoError::Changed)?;
         if plan["needsPendingWrite"] != true || applied.is_some() {
             return Err(UndoError::Changed);
         }
@@ -186,8 +186,9 @@ pub(in crate::routes) async fn apply(
     } else {
         with_scope(root, relative, root_identity, |fs| restore(fs, &journal))?
     };
+    let fresh_obj = fresh.as_object().ok_or(UndoError::Stale)?;
     let mut projection = merge_file_changes_settlement(
-        fresh.as_object().unwrap(),
+        fresh_obj,
         command,
         target_state,
         Some(&effect),
@@ -592,5 +593,8 @@ async fn reply(
 }
 
 fn fields(value: Value) -> Map<String, Value> {
-    value.as_object().unwrap().clone()
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }

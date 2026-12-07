@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use tofu_sql_authority::control::WorkerLeaseClock;
-use tofu_sql_authority::maintenance_sqlite_cutover;
 use tofu_sql_authority::pg_backend::{
     migrate_external_postgres, pg_quiescence, translate_sql_for_postgres, PgBackend, PgBackendConfig,
 };
@@ -1586,65 +1585,4 @@ fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
     }
     assert!(status.success());
     assert!(!handoff.exists(), "the stopped authority's handoff must be withdrawn");
-}
-
-#[test]
-fn sqlite_cutover_validate_activate_marker_and_pg_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let candidate = data.join("tofu.db.pg-migration-test");
-    {
-        let conn = rusqlite::Connection::open(&candidate).unwrap();
-        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)", []).unwrap();
-        conn.execute("INSERT INTO items VALUES (1, 'kept')", []).unwrap();
-    }
-    let meta = std::fs::metadata(&candidate).unwrap();
-    use std::os::unix::fs::MetadataExt;
-    let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
-    let sig = json!({
-        "rows": 1,
-        "xor_sha256": "a".repeat(64),
-        "sum_sha256": "a".repeat(64),
-        "canonical_bytes": 4,
-    });
-    let report = data.join("migration.report.json");
-    std::fs::write(
-        &report,
-        serde_json::to_string(&json!({
-            "version": 1,
-            "status": "verified",
-            "cutover_ready": true,
-            "selected_tables": "all",
-            "target": std::fs::canonicalize(&candidate).unwrap().to_string_lossy(),
-            "target_size_bytes": meta.len(),
-            "target_mtime_ns": mtime_ns as i64,
-            "source_snapshot": "1:1:",
-            "integrity_check": "ok",
-            "foreign_key_check": "ok",
-            "cross_reopen_check": "ok",
-            "tables": {"items": {"status": "verified", "source": sig, "target": sig}},
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let canonical = data.join("tofu.db");
-    std::fs::write(&canonical, b"old stale fallback").unwrap();
-
-    let ev = maintenance_sqlite_cutover::validate_candidate(&candidate, &report, data).unwrap();
-    assert_eq!(ev["ok"], true);
-    assert_eq!(ev["rows"], 1);
-
-    let marker =
-        maintenance_sqlite_cutover::activate_candidate(&candidate, &report, &canonical, data, true, true).unwrap();
-    assert_eq!(marker["status"], "active");
-    assert!(!candidate.exists());
-    let verified = maintenance_sqlite_cutover::validate_authority_marker(&canonical, data).unwrap();
-    assert_eq!(verified["status"], "active");
-
-    let pgdata = data.join("pgdata");
-    std::fs::create_dir(&pgdata).unwrap();
-    assert!(!maintenance_sqlite_cutover::pg_history_exists(&pgdata, data));
-    std::fs::write(pgdata.join("PG_VERSION"), b"18").unwrap();
-    assert!(maintenance_sqlite_cutover::pg_history_exists(&pgdata, data));
 }

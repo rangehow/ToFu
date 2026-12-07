@@ -172,7 +172,6 @@ pub(super) async fn handle(
     // An enabled but uninspected MCP server may advertise a resource provider.
     // The HTTP host has no live resource-catalog binding for it yet.
     if list
-        && !routes.has_recent_mcp_activity()
         && mcp::load_config(routes, owner)
             .is_some_and(|config| !mcp::has_any_enabled_server(&config))
     {

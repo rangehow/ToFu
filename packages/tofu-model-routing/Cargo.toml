@@ -11,11 +11,6 @@ publish = false
 name = "tofu_model_routing"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-model-routing-cli"
-path = "src/bin/tofu_model_routing_cli.rs"
-
-
 [dependencies]
 hex = "0.4"
 ipnet = "2"

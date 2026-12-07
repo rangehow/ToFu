@@ -29,21 +29,21 @@ export class Tofu extends FetchTransport {
   // ── Capabilities ──────────────────────────────────────────────
 
   capabilities(): Promise<Record<string, unknown>> {
-    return this._json('GET', '/api/v1/capabilities');
+    return this._json('GET', '/api/v4/capabilities');
   }
 
   // ── Chat ──────────────────────────────────────────────────────
 
   chat(req: ChatRequest): Promise<ChatCompletion> {
     return this._json<ChatCompletion>(
-      'POST', '/api/v1/chat/completions', {
+      'POST', '/api/v4/chat/completions', {
         json: nativeRequest(req, { modelRequired: true }),
       });
   }
 
   /** Stream chat completion as parsed SSE events. */
   async *stream(req: ChatRequest): AsyncIterable<Record<string, unknown>> {
-    const resp = await this._request('POST', '/api/v1/chat/completions', {
+    const resp = await this._request('POST', '/api/v4/chat/completions', {
       json: {
         ...nativeRequest(req, { modelRequired: true }),
         stream: true,

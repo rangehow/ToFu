@@ -429,47 +429,6 @@ pub(crate) fn materialize_stored_document_value_and_bytes_bounded(
     Ok((key, decoded, bytes))
 }
 
-/// Materialize a stored document already located by a physically scoped scan.
-/// The TofuSQL catalog decodes a row's logical key parts from the physical
-/// entity key, so the physical namespace is authoritative; the document
-/// envelope's `namespace` field is a writer-chosen domain label that varies
-/// per logical record namespace and is not a stable per-table constant. This
-/// validates only the recorded logical key against the scan's trailing key
-/// part and the value against the byte budget.
-pub(crate) fn materialize_stored_document_for_catalog(
-    database: &AuthorityDatabase,
-    tenant_id: u64,
-    owner_user_id: u64,
-    stored: &[u8],
-    logical_key: &str,
-    maximum_bytes: usize,
-) -> io::Result<Vec<u8>> {
-    let document = Document::decode(stored)?;
-    if document.key != logical_key {
-        return Err(invalid_data("versioned document identity mismatch"));
-    }
-    let value = materialize_value(
-        database,
-        tenant_id,
-        owner_user_id,
-        &document.value,
-        maximum_bytes,
-    )?;
-    serde_json::from_slice::<Value>(&value)
-        .map_err(|_| invalid_data("versioned document value is not JSON"))?;
-    Ok(value)
-}
-
-/// The TofuSQL catalog validates an envelope reached through an index
-/// namespace against the writer's recorded logical key, which is not
-/// recoverable from the physical index key alone (lane index rows record the
-/// document table's `{conversation}\u{1f}{turn}` key). This surfaces the
-/// recorded key without the per-namespace label check the hot identity path
-/// enforces.
-pub(crate) fn stored_document_logical_key_for_catalog(stored: &[u8]) -> io::Result<String> {
-    Ok(Document::decode(stored)?.key.into_owned())
-}
-
 /// Validated physical identity for owners admitting multiple explicit codecs.
 /// This does not fetch or decode the document's JSON/blob value.
 pub(crate) fn stored_document_namespace(stored: &[u8]) -> io::Result<String> {

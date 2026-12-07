@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use serde_json::{json, Map, Value};
 
 use tofu_orchestration::{
-    adoption, chat_projection, contracts, engine_runtime, events, graph, io_plane, journal,
-    lifecycle, recovery_runtime, rpc, runtime_state, specs, usage_accounting, validation,
+    chat_projection, contracts, engine_runtime, events, graph, io_plane, journal, lifecycle,
+    recovery_runtime, runtime_state, specs, usage_accounting, validation,
 };
 
 #[test]
@@ -480,45 +480,6 @@ fn lifecycle_outcomes_mutations_and_transitions() {
 }
 
 #[test]
-fn adoption_evidence_distinguishes_projection_from_actual_adoption() {
-    let mut task = json!({
-        "_toolOrchestrationDecisions": [{
-            "policyVersion": adoption::ORCHESTRATION_POLICY_V2,
-            "shape": "ptc_bounded_reduction",
-            "round": 1,
-            "programmaticReason": "large output",
-            "multiAgentReason": "single lane",
-            "expectedSavings": {"basis": "reduction"},
-        }],
-    });
-    adoption::record_orchestration_projection(
-        &mut task["_toolOrchestrationDecisions"][0],
-        "programmatic",
-        "local_toolscript",
-    );
-    let projected = adoption::public_orchestration_decisions(&task);
-    assert_eq!(projected[0]["adoptionStatus"], json!("not_adopted"));
-    adoption::validate_public_orchestration_decision(&projected[0]).unwrap();
-
-    adoption::record_orchestration_execution(
-        &mut task["_toolOrchestrationDecisions"],
-        "programmatic",
-        "program_run",
-        "local_toolscript",
-        "call-1",
-        "completed",
-        None,
-        Some(&json!(2)),
-        Some(0),
-        None,
-    )
-    .unwrap();
-    let adopted = adoption::public_orchestration_decisions(&task);
-    assert_eq!(adopted[0]["adoptionStatus"], json!("adopted"));
-    adoption::validate_public_orchestration_decision(&adopted[0]).unwrap();
-}
-
-#[test]
 fn chat_projection_and_usage_accounting() {
     let rounds = chat_projection::project_flow_tool_rounds(&json!([
         {"tool": "read_file", "args_brief": "a.py", "status": "done", "preview": "hello\nworld"},
@@ -586,11 +547,6 @@ fn runtime_state_branch_disambiguation_and_journal_fingerprint() {
     let h2 = journal::fingerprint(&json!({"a": 1, "b": 2}));
     assert_eq!(h1, h2);
     assert_eq!(h1.len(), 64);
-
-    let mut engine = rpc::RpcEngine::new();
-    let ping = engine.dispatch("ping", &json!({})).unwrap();
-    assert_eq!(ping["ok"], json!(true));
-    assert_eq!(ping["engine"], json!("tofu-orchestration"));
 }
 
 #[test]

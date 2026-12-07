@@ -13,7 +13,7 @@ pub mod watchdog;
 
 use serde_json::Value;
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 /// Route `router.*` RPC operations.
 pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {

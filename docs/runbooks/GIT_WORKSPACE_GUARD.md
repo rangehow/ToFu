@@ -141,7 +141,7 @@ the foreground. Pytest drops the inherited value before importing the project
 ([`TESTING_STRATEGY.md`](../TESTING_STRATEGY.md), "Inherited Git selection
 environment"); the server's own environment never carries it, so its admission
 is unchanged. Maintenance is the explicit, supervised
-the supervised Git hygiene pass in `packages/tofu-ops-tools/` (the caller passes `--repo`, `--expire-days` and `--apply`),
+the supervised Git hygiene pass in `packages/tofu-project/` (the caller passes `--repo`, `--expire-days` and `--apply`),
 whose pass the delivery receiver also starts in the background after a
 delivery commit when Git's own thresholds say it is due and the last pass's
 residue does not explain them (`packages/tofu-project/`;

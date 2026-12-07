@@ -11,7 +11,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
@@ -838,45 +837,9 @@ fn auth_ctx(owner_user_id: i64, scopes: &[&str]) -> AuthContext {
     .unwrap()
 }
 
-async fn start_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let counter = Arc::clone(&counter);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let first_line = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                counter.fetch_add(1, Ordering::SeqCst);
-                let body = json!({"proxied": true, "requestLine": first_line}).to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (addr, hits, handle)
-}
-
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     _shutdown: tokio::sync::oneshot::Sender<()>,
-    _upstream: tokio::task::JoinHandle<()>,
 }
 
 async fn spawn_host(
@@ -894,15 +857,10 @@ async fn spawn_host_with_dirs(
     data_dir: Option<PathBuf>,
     project_root: Option<PathBuf>,
 ) -> TestServer {
-    let (upstream_addr, upstream_hits, upstream_handle) = start_upstream().await;
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let validator = Arc::new(TokenMapValidator { tokens });
     let gate = Arc::new(AuthGate::with_policy(validator, mode, false));
@@ -940,9 +898,7 @@ async fn spawn_host_with_dirs(
     });
     TestServer {
         addr,
-        upstream_hits,
         _shutdown: shutdown_tx,
-        _upstream: upstream_handle,
     }
 }
 
@@ -1152,7 +1108,6 @@ async fn meta_and_auth_mode_serve_natively_with_exact_contract_and_conditional_3
     assert_eq!(err_resp.json()["code"], "storage_unavailable");
 
     // Zero hits reached upstream Python!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1419,7 +1374,6 @@ async fn conversations_list_and_get_enforce_owner_isolation_pagination_etag_and_
     );
 
     // All of the above served natively with ZERO upstream hits!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1662,7 +1616,6 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
         legacy_body["turn"]["projection"]["segments"][0]["blockId"],
         "text:terminal"
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Verify every storage query carried an explicit owner_user_id.
     let queries = store.recorded_queries();
@@ -1966,7 +1919,6 @@ async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
     assert_eq!(patch_ok.json()["data"]["role"], "admin");
     assert_eq!(patch_ok.json()["data"]["status"], "suspended");
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 5. Login/signup/logout/create-user are now native in Wave 6 (`users.rs` 12/12);
     // verify `POST /api/v4/users/login` validates natively without touching upstream.
@@ -1979,7 +1931,6 @@ async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
     )
     .await;
     assert_eq!(login_native.status, 400);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2190,7 +2141,6 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
     )
     .await;
     assert_eq!(del2.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 6. Local Fernet credential vault writes (`POST /api/v4/credentials`) are now
     // native in Wave 6 and validate required fields without hitting upstream.
@@ -2206,7 +2156,6 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
     )
     .await;
     assert_eq!(vault_native.status, 400);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2226,7 +2175,6 @@ async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
     ).await;
     let headers = [("Authorization", "Bearer tofu_admin_owner1")];
     let listed = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(listed.status, 200);
     assert_eq!(listed.json()["data"]["credentials"], json!([]));
     let vault = data_dir.join("config").join("credentials_vault.json");
@@ -2254,7 +2202,6 @@ async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
     ).await;
     assert_eq!(revealed.status, 200);
     assert_eq!(revealed.json()["data"]["value"], explicit);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2373,7 +2320,6 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
     let items2 = res2.json()["data"]["items"].as_array().unwrap().clone();
     assert_eq!(items2.len(), 1);
     assert_eq!(items2[0]["id"], "f_owner2");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Folder mutations with a non-empty projectPath are native; the router is
     // provisioned separately by the project lifecycle.
@@ -2407,7 +2353,6 @@ async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
         );
         assert_eq!(resp.headers.get("x-proxied-by"), None);
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
@@ -2580,7 +2525,6 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
     assert_eq!(wf2["status"], "needs_review");
     assert_eq!(wf2["sourceStates"], json!(["owner_asserted"]));
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 4. Turn-provenance owner-memory lookup is served from the stored item.
     let post_mem = send(
@@ -2848,7 +2792,6 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     )
     .await;
     assert_eq!(tstat_other.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     let history = send(
         server.addr, "GET", "/api/v4/scheduler/tasks/task_agent/history",
@@ -2897,7 +2840,6 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     .await;
     assert_eq!(cancelled.status, 200);
     assert_eq!(cancelled.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
     std::fs::remove_dir_all(data_dir).unwrap();
 }
 
@@ -3064,7 +3006,6 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
     assert_eq!(diag_503.status, 503);
     assert_eq!(diag_503.json()["code"], "diagnostic_upgrade_required");
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 4. Populated `/api/v4/model-routing` is projected natively;
     // `/providers/templates` is native too. No route reaches the upstream.
@@ -3106,5 +3047,4 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
             .get("subscription_accounts"),
         None
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

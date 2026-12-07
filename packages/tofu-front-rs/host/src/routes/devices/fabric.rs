@@ -124,6 +124,13 @@ fn owner(principal: Option<&AuthContext>) -> Option<i64> {
     require_owner_id(principal.filter(|principal| principal.has_scope("admin")))
 }
 
+fn json_map(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
 async fn load_config(
     routes: &NativeRoutes,
     owner: i64,
@@ -131,10 +138,7 @@ async fn load_config(
     let record = routes
         .query(
             "record.get",
-            json!({"namespace": CONFIG_NAMESPACE, "key": owner.to_string(), "user_id": owner})
-                .as_object()
-                .unwrap()
-                .clone(),
+            json_map(json!({"namespace": CONFIG_NAMESPACE, "key": owner.to_string(), "user_id": owner})),
         )
         .await?;
     let (saved, rev) = if record.is_null() {
@@ -175,15 +179,12 @@ async fn write_config_command(
     let receipt = routes
         .command(
             "record.put",
-            json!({
+            json_map(json!({
                 "namespace": CONFIG_NAMESPACE,
                 "key": owner.to_string(), "user_id": owner,
                 "value": config,
                 "expected_version": expected_version,
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
+            })),
             Some(command_id),
         )
         .await?;
@@ -207,8 +208,7 @@ async fn read_observation(
 ) -> Result<Option<(ManifestObservation, i64)>, RouteStorageError> {
     let record = routes.query(
         "record.get",
-        json!({"namespace": MANIFEST_NAMESPACE, "key": manifest_key(owner, node), "user_id": owner})
-            .as_object().unwrap().clone(),
+        json_map(json!({"namespace": MANIFEST_NAMESPACE, "key": manifest_key(owner, node), "user_id": owner})),
     ).await?;
     if record.is_null() {
         return Ok(None);
@@ -318,13 +318,10 @@ pub(in crate::routes) async fn observe_manifest(
     routes
         .command(
             "record.put",
-            json!({
+            json_map(json!({
                 "namespace": MANIFEST_NAMESPACE, "key": manifest_key(owner, id), "user_id": owner,
                 "expected_version": version, "value": observation,
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
+            })),
             Some(format!("resource-manifest:{command_id}")),
         )
         .await?;
@@ -457,12 +454,14 @@ async fn capture_inventory(
         tofu_resource_fabric::network::public_page::PublicWebShare::from_target(&grant.target)
             .map(|share| (grant, share))
     }).collect();
-    let home = NodeId::parse("home").expect("stable Home identity");
+    let home = NodeId::parse("home").map_err(|_| integrity_err("Invalid Home identity"))?;
     let mut delegated_exports = Vec::new();
     let mut native_nodes = Vec::new();
     let mut native_manifests = Vec::new();
     for node in records.iter().filter(|node| node["state"] == "active") {
-        let id = node["nodeId"].as_str().unwrap();
+        let Some(id) = node["nodeId"].as_str() else {
+            continue;
+        };
         let Ok(node_id) = NodeId::parse(id) else {
             continue;
         };
@@ -604,7 +603,9 @@ pub(super) async fn get(
             let can_manage = principal.is_some_and(|principal| principal.has_scope("admin"));
             value["can_manage"] = Value::Bool(can_manage);
             if path == "/api/v4/resources" || !can_manage {
-                value.as_object_mut().unwrap().remove("config");
+                if let Some(obj) = value.as_object_mut() {
+                    obj.remove("config");
+                }
             }
             v4_conditional_read_response(method, headers, &value, request_id)
         }
@@ -1002,7 +1003,7 @@ pub(super) async fn discover_ssh(
     };
     let key = SshObservation::key(owner, &observation.manifest.node.id);
     let query = json!({"namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner});
-    let record = match routes.query("record.get", query.as_object().unwrap().clone()).await {
+    let record = match routes.query("record.get", json_map(query)).await {
         Ok(record) => record,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -1013,7 +1014,7 @@ pub(super) async fn discover_ssh(
         "namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner,
         "value": observation, "expected_version": expected_version,
     });
-    match routes.command("record.put", payload.as_object().unwrap().clone(), None).await {
+    match routes.command("record.put", json_map(payload), None).await {
         Ok(_) => {
             routes.notify_devices_changed(owner);
             v4_json_response(

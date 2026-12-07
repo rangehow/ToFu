@@ -13,7 +13,7 @@ export class AgentsAPI {
   ): Promise<AgentRunResult> {
     const key = opts.idempotencyKey || newIdempotencyKey();
     return this.c._jsonWithRetry<AgentRunResult>(
-      'POST', '/api/v1/agent/run', {
+      'POST', '/api/v4/agent/run', {
         json: {
           ...nativeRequest(request, { modelRequired: false }),
           stream: false,
@@ -29,7 +29,7 @@ export class AgentsAPI {
   ): Promise<AgentTaskAccepted> {
     const key = opts.idempotencyKey || newIdempotencyKey();
     return this.c._jsonWithRetry(
-      'POST', '/api/v1/agent/run', {
+      'POST', '/api/v4/agent/run', {
         json: {
           ...nativeRequest(request, { modelRequired: false }),
           async: true,
@@ -76,34 +76,34 @@ export class AgentsAPI {
   }
 
   paperReport(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/agents/paper/report', { json: params });
+    return this.c._json('POST', '/api/v4/agents/paper/report', { json: params });
   }
   paperTranslate(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/agents/paper/translate', { json: params });
+    return this.c._json('POST', '/api/v4/agents/paper/translate', { json: params });
   }
   translate(params: { text: string; target_lang?: string; source_lang?: string; model?: string }): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/agents/translate', {
+    return this.c._json('POST', '/api/v4/agents/translate', {
       json: { target_lang: 'zh', ...params },
     });
   }
   imageGen(params: { prompt: string; model?: string; aspect_ratio?: string; resolution?: string }): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/agents/image-gen', { json: params });
+    return this.c._json('POST', '/api/v4/agents/image-gen', { json: params });
   }
   memorySearch(params: { query: string; top_k?: number }): Promise<{ results: unknown[]; count: number }> {
-    return this.c._json('POST', '/api/v1/agents/memory/search', {
+    return this.c._json('POST', '/api/v4/agents/memory/search', {
       json: { top_k: 30, ...params },
     });
   }
   fetch(params: { url: string }): Promise<{ url: string; text: string; length: number }> {
-    return this.c._json('POST', '/api/v1/agents/browser/fetch', { json: params });
+    return this.c._json('POST', '/api/v4/agents/browser/fetch', { json: params });
   }
   /** Server-side log noise detection (mirrors the UI's banner heuristic). */
   cleanLog(params: { text: string }): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/logs/clean', { json: params });
+    return this.c._json('POST', '/api/v4/logs/clean', { json: params });
   }
   /** Extract file-change summary from a tool-rounds blob (matches UI). */
   extractFileChanges(params: { toolRounds: Record<string, unknown>[] }): Promise<{ files: Record<string, unknown>[] }> {
-    return this.c._json('POST', '/api/v1/messages/extract-file-changes',
+    return this.c._json('POST', '/api/v4/messages/extract-file-changes',
       { json: params });
   }
 
@@ -113,34 +113,34 @@ export class AgentsAPI {
   // {events, next_cursor, status, …} for paper).
   pollTranslate(taskId: string): Promise<Record<string, unknown>> {
     return this.c._json('GET',
-      `/api/v1/agents/translate/poll/${encodeURIComponent(taskId)}`);
+      `/api/v4/agents/translate/poll/${encodeURIComponent(taskId)}`);
   }
 
   pollTranslateBatch(taskIds: string[]): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/agents/translate/poll/batch',
+    return this.c._json('POST', '/api/v4/agents/translate/poll/batch',
       { json: { taskIds } });
   }
 
   pollPaperReport(taskId: string, cursor = 0): Promise<Record<string, unknown>> {
     return this.c._json('GET',
-      `/api/v1/agents/paper/report/poll?task_id=${encodeURIComponent(taskId)}&cursor=${cursor}`);
+      `/api/v4/agents/paper/report/poll?task_id=${encodeURIComponent(taskId)}&cursor=${cursor}`);
   }
 
   pollPaperTranslate(taskId: string, cursor = 0): Promise<Record<string, unknown>> {
     return this.c._json('GET',
-      `/api/v1/agents/paper/translate/poll?task_id=${encodeURIComponent(taskId)}&cursor=${cursor}`);
+      `/api/v4/agents/paper/translate/poll?task_id=${encodeURIComponent(taskId)}&cursor=${cursor}`);
   }
 
   // ── Web search ─────────────────────────────────────────────────
 
   search(params: { query: string; max_results?: number; freshness?: string; include_summary?: boolean }): Promise<Record<string, unknown>> {
-    return this.c._json('POST', '/api/v1/agents/search', {
+    return this.c._json('POST', '/api/v4/agents/search', {
       json: { max_results: 10, ...params },
     });
   }
 
   searchAsync(params: { query: string; max_results?: number; freshness?: string; include_summary?: boolean }): Promise<{ task_id: string; status: string }> {
-    return this.c._json('POST', '/api/v1/agents/search/async', {
+    return this.c._json('POST', '/api/v4/agents/search/async', {
       json: { max_results: 10, ...params },
     });
   }

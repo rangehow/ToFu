@@ -45,7 +45,7 @@ use zeroize::Zeroize;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> ! {
-    eprintln!("usage: tofu-db <init|inspect> --data-dir <persistent-path>\n       tofu-db serve --data-dir <existing-authority> --owner-id <positive-id> [--tenant-id <positive-id>] [--search-projection-dir <persistent-path>] [--durability strict|normal] [--wal-flush-interval-ms <1..1000>] [--backup-dir <persistent-path>] [--fastpath-dir <existing-local-base> [--fastpath-admission required|auto]] [--fastpath-sync-interval-ms <1000..3600000>]\n       tofu-db fastpath-export --data-dir <durable-seed> --backup-dir <NEW-authority-target>\n       tofu-db <certify-filesystem|{FILESYSTEM_CERTIFICATION_MATRIX_COMMAND}> --data-dir <persistent-empty-path>\n       tofu-db certify-resource-gate --data-dir <persistent-empty-path>\n       tofu-db collect-garbage --data-dir <existing-authority> [--execute [--max-rounds <1..{MAX_AUTHORITY_GC_SESSION_CALLS}>] [--budget-ms <1..{MAX_AUTHORITY_GC_OPERATOR_MILLISECONDS}>]]\n       tofu-db sql --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> < query.sql\n       tofu-db backfill-activity-index --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..256>] --execute\n       tofu-db backfill-integration-checkout-claims --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..128>] --execute\n       tofu-db migration-session --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> --execute\n       tofu-db backup --data-dir <source> --backup-dir <persistent-path>\n       tofu-db verify --data-dir <existing-authority>\n       tofu-db gc-census --data-dir <closed-authority-or-copy>\n       tofu-db rewrite-history-routing --data-dir <existing-authority> [--execute]\n       tofu-db salvage --data-dir <existing-authority> --backup-dir <persistent-empty-target>\n       tofu-db restore --backup-dir <source> --data-dir <restore-target> [--manifest-sha256 <64-hex> --source-control-generation <positive-id>]\n       tofu-db certify-release --manifest <SHA256SUMS> --signature <SHA256SUMS.sig> --binary <packaged-tofu-db> [--pubkey <public-key.json>]\n       tofu-db certify-release-keygen --key-out <secret-key.json> --pubkey-out <public-key.json>");
+    eprintln!("usage: tofu-db <init|inspect> --data-dir <persistent-path>\n       tofu-db serve --data-dir <existing-authority> --owner-id <positive-id> [--tenant-id <positive-id>] [--search-projection-dir <persistent-path>] [--durability strict|normal] [--wal-flush-interval-ms <1..1000>] [--backup-dir <persistent-path>] [--fastpath-dir <existing-local-base> [--fastpath-admission required|auto]] [--fastpath-sync-interval-ms <1000..3600000>]\n       tofu-db fastpath-export --data-dir <durable-seed> --backup-dir <NEW-authority-target>\n       tofu-db <certify-filesystem|{FILESYSTEM_CERTIFICATION_MATRIX_COMMAND}> --data-dir <persistent-empty-path>\n       tofu-db certify-resource-gate --data-dir <persistent-empty-path>\n       tofu-db collect-garbage --data-dir <existing-authority> [--execute [--max-rounds <1..{MAX_AUTHORITY_GC_SESSION_CALLS}>] [--budget-ms <1..{MAX_AUTHORITY_GC_OPERATOR_MILLISECONDS}>]]\n       tofu-db backfill-activity-index --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..256>] --execute\n       tofu-db backfill-integration-checkout-claims --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..128>] --execute\n       tofu-db backup --data-dir <source> --backup-dir <persistent-path>\n       tofu-db verify --data-dir <existing-authority>\n       tofu-db gc-census --data-dir <closed-authority-or-copy>\n       tofu-db rewrite-history-routing --data-dir <existing-authority> [--execute]\n       tofu-db salvage --data-dir <existing-authority> --backup-dir <persistent-empty-target>\n       tofu-db restore --backup-dir <source> --data-dir <restore-target> [--manifest-sha256 <64-hex> --source-control-generation <positive-id>]\n       tofu-db certify-release --manifest <SHA256SUMS> --signature <SHA256SUMS.sig> --binary <packaged-tofu-db> [--pubkey <public-key.json>]\n       tofu-db certify-release-keygen --key-out <secret-key.json> --pubkey-out <public-key.json>");
     std::process::exit(2)
 }
 
@@ -353,22 +353,6 @@ fn arguments() -> Arguments {
                 && maximum_rows
                     .is_none_or(|rows| (1..=MAX_LEGACY_CHECKOUT_BACKFILL).contains(&rows))
                 && execute => {}
-        "sql"
-            if backup_dir.is_none()
-                && retain_generations.is_none()
-                && owner_id.is_some()
-                && tenant_id.is_some()
-                && search_projection_dir.is_none()
-                && maximum_rows.is_none()
-                && !execute => {}
-        "migration-session"
-            if backup_dir.is_none()
-                && retain_generations.is_none()
-                && owner_id.is_some()
-                && tenant_id.is_some()
-                && search_projection_dir.is_none()
-                && maximum_rows.is_none()
-                && execute => {}
         "serve"
             if retain_generations.is_none()
                 && owner_id.is_some()
@@ -522,15 +506,6 @@ fn run() -> io::Result<()> {
             )?;
             println!("{}", verification.format_line());
             return Ok(());
-        }
-        "migration-session" => {
-            return tofu_db::migration_session::run(
-                &arguments.data_dir,
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
-                io::BufReader::new(io::stdin().lock()),
-                io::stdout().lock(),
-            );
         }
         "fastpath-export" => {
             let key = tofu_db::at_rest::key_from_launch_environment()?;
@@ -919,21 +894,6 @@ fn run() -> io::Result<()> {
                 census.mostly_dead_segments,
                 census.mostly_dead_segment_file_bytes,
             );
-            return Ok(());
-        }
-        "sql" => {
-            let mut query = String::new();
-            io::Read::read_to_string(&mut io::stdin().lock(), &mut query)?;
-            let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
-            let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
-            let response = tofu_db::tofusql::run_operator_query(
-                &mut database,
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
-                query.trim(),
-            )
-            .map_err(io::Error::other)?;
-            io::Write::write_all(&mut io::stdout().lock(), &response)?;
             return Ok(());
         }
         "backfill-integration-checkout-claims" => {

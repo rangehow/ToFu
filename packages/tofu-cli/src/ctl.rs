@@ -10,6 +10,7 @@
 //! (`health`, `doctor`).
 
 use crate::approval::{self, ApprovalAction, ApprovalDecision};
+use crate::dispatch;
 use crate::doctor::{
     self, run_doctor, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS, STARTUP_STUCK_SECONDS,
 };
@@ -20,8 +21,10 @@ use crate::prepare;
 use crate::support_bundle;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -30,6 +33,7 @@ use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::fingerprint;
 use tofu_manager::json::{python_pretty, ObjectExt};
 use tofu_manager::lockstatus;
+use tofu_manager::log_retention;
 use tofu_manager::resource_policy;
 use tofu_manager::timing;
 
@@ -618,53 +622,122 @@ fn ensure_manager_ready(
         )));
     }
 
-    let script = project.join("supervisor.sh");
-    if !script.is_file() {
-        return Err(EnsureError::Unavailable(format!(
-            "manager is not running on http://{}:{} and {} does not exist",
-            config.supervisor_host,
-            config.supervisor_port,
-            script.display()
-        )));
-    }
+    let manager_bin = resolve_manager_launcher(&project)?;
+    let log_dir = project.join("logs");
+    let _ = log_retention::ensure_private_log_directory(&log_dir);
+    let log_path = log_dir.join("server-manager.log");
+    let (stdout_cfg, stderr_cfg) = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(log_retention::LOG_FILE_MODE)
+        .open(&log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
 
-    let mut cmd = Command::new("bash");
-    cmd.arg(&script)
-        .arg("daemon")
+    let mut cmd = Command::new(&manager_bin);
+    cmd.arg("manager")
+        .arg("--source-root")
+        .arg(&project)
         .current_dir(&project)
         .env("TOFU_SUPERVISOR_PROJECTS", &project_text)
         .env("TOFU_SUPERVISOR_HOST", &config.supervisor_host)
-        .env("TOFU_SUPERVISOR_PORT", config.supervisor_port.to_string());
-    let output = cmd
-        .output()
-        .map_err(|err| EnsureError::Unavailable(format!("cannot launch manager: {err}")))?;
+        .env("TOFU_SUPERVISOR_PORT", config.supervisor_port.to_string())
+        .stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
+    if std::env::var_os("TOFU_SERVER_BINARY")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        let published_server = project.join("data/releases/current/tofu-server");
+        if dispatch::is_executable_file(&published_server) {
+            cmd.env("TOFU_SERVER_BINARY", &published_server);
+        }
+    }
+    // SAFETY: setsid is async-signal-safe and detaches the manager daemon into
+    // its own session so terminal SIGHUP cannot terminate it.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        EnsureError::Unavailable(format!(
+            "cannot launch manager ({}): {err}",
+            manager_bin.display()
+        ))
+    })?;
 
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
+    let mut early_exit: Option<std::process::ExitStatus> = None;
     while Instant::now() < deadline {
         if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
             if health_matches_generation(&health, &expected_fp) {
                 return Ok(health);
             }
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
+                if health_matches_generation(&health, &expected_fp) {
+                    return Ok(health);
+                }
+            }
+            early_exit = Some(status);
+            break;
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let detail = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let trimmed = detail.trim();
+    let detail = match early_exit {
+        Some(status) => format!("manager exited early ({status})"),
+        None => "timed out waiting for manager /health".into(),
+    };
     Err(EnsureError::Unavailable(format!(
-        "manager did not become ready on http://{}:{}; {}; log: {}",
+        "manager did not become ready on http://{}:{}; {detail}; log: {}",
         config.supervisor_host,
         config.supervisor_port,
-        if trimmed.is_empty() {
-            "no launcher output"
-        } else {
-            trimmed
-        },
-        project.join("logs/server-manager.log").display()
+        log_path.display()
     )))
+}
+
+fn resolve_manager_launcher(project: &Path) -> Result<PathBuf, EnsureError> {
+    if let Some(raw) = std::env::var_os("TOFU_MANAGER_BINARY").filter(|v| !v.is_empty()) {
+        let explicit = PathBuf::from(&raw);
+        if dispatch::is_executable_file(&explicit) {
+            return Ok(explicit);
+        }
+        return Err(EnsureError::Unavailable(format!(
+            "TOFU_MANAGER_BINARY='{}' is not an executable file",
+            explicit.display()
+        )));
+    }
+    let published = project.join("data/releases/manager-current/tofu-manager");
+    if dispatch::is_executable_file(&published) {
+        return Ok(published);
+    }
+    if let Some(spec) = dispatch::BINARY_CATALOG
+        .iter()
+        .find(|spec| spec.binary == "tofu-manager")
+    {
+        if let Ok(resolved) = dispatch::resolve_binary(spec, Some(project)) {
+            return Ok(resolved.path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if dispatch::is_executable_file(&exe) {
+            return Ok(exe);
+        }
+    }
+    Err(EnsureError::Unavailable(
+        "could not locate tofu-manager or current tofu executable; build with: cargo build --release -p tofu-manager".into(),
+    ))
 }
 
 fn emit_ensure_error(config: &CtlConfig, err: EnsureError) -> i32 {

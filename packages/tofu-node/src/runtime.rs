@@ -244,8 +244,13 @@ impl RuntimeState {
             return false;
         }
         if deadline_enforced && inner.expired(expires_at) {
-            let _ = inner.results.append(json!({"id": cmd_id, "result": null,
-                                                "error": "Command expired before desktop execution"}));
+            if let Err(err) = inner.results.append(json!({"id": cmd_id, "result": null,
+                                                "error": "Command expired before desktop execution"}))
+            {
+                crate::log::warn(&format!(
+                    "Could not queue expiry result for command {cmd_id}: {err}"
+                ));
+            }
             return false;
         }
         inner.seen.insert(cmd_id.to_string());

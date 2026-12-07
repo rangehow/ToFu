@@ -835,7 +835,7 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
                 policy.begin(identity, 0).unwrap();
                 if mode != "abort" {
                     let state = snapshot();
-                    let ledger = tofu_runtime::progress::Ledger::default();
+                    let ledger = tofu_runtime::agent_checkpoint::Ledger::default();
                     policy
                         .complete(View {
                             identity,
@@ -844,13 +844,13 @@ fn committed_suspend_keeps_frontier_but_ordinary_abort_and_cleanup_failure_seal(
                             messages: state["messages"].as_array().unwrap(),
                             usage: state["usage"].as_array().unwrap(),
                             progress: &ledger,
-                            budget: tofu_runtime::agent::Budget {
+                            budget: tofu_runtime::agent_checkpoint::Budget {
                                 rounds: Some(3),
                                 tool_calls: Some(3),
                                 retained_bytes: 1048576,
                                 feedback_bytes: 1048576,
                             },
-                            limits: tofu_runtime::progress::Limits::default(),
+                            limits: tofu_runtime::agent_checkpoint::Limits::default(),
                             model_account: None,
                             deadline_unix_ms: None,
                         })

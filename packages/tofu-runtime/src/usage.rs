@@ -1,16 +1,19 @@
 //! Provider consumption evidence only: aliases/cache conventions and completeness.
-//! Entry observed_totals; aliases derive from lib/cost.py. No pricing, estimates,
-//! reservation, durability or provider retry authority. Unsupported wide counters
-//! fail explicitly instead of turning consumed tokens into zero.
-use crate::execution_contract::*;
+//! Entry `observed_totals`; unsupported wide counters fail explicitly instead of
+//! turning consumed tokens into zero.
+use crate::execution_contract::{
+    USAGE_CACHE_READ_KEYS, USAGE_CACHE_READ_NESTED, USAGE_CACHE_WRITE_KEYS, USAGE_INPUT_KEYS,
+    USAGE_OUTPUT_KEYS, USAGE_THINKING_KEYS, USAGE_THINKING_NESTED,
+};
 use serde_json::{Map, Value};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Observation {
+pub(crate) struct Observation {
     pub tokens: u64,
     pub complete: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
+pub(crate) enum Error {
     CounterOverflow,
     UnsupportedNumericText,
 }
@@ -130,8 +133,6 @@ fn parsed(usage: &Map<String, Value>, key: &str) -> Result<u64, Error> {
 }
 struct InputObservation {
     total: u64,
-    observed_total: Option<u64>,
-    observed_read: Option<u64>,
     complete: bool,
 }
 
@@ -181,23 +182,13 @@ fn observe_input(usage: &Map<String, Value>) -> Result<InputObservation, Error> 
     };
     Ok(InputObservation {
         total: total_input,
-        observed_total: input.known().then_some(total_input),
-        observed_read: read.present.then_some(read.first),
         complete: input.known()
             && !cache_fallback
             && ((!read.invalid && !write.invalid) || !anthropic),
     })
 }
 
-pub(crate) fn cache_input_counts(usage: &Value) -> (Option<u64>, Option<u64>) {
-    usage
-        .as_object()
-        .and_then(|usage| observe_input(usage).ok())
-        .map(|input| (input.observed_total, input.observed_read))
-        .unwrap_or_default()
-}
-
-pub fn observed_totals(usage: &Value) -> Result<Observation, Error> {
+pub(crate) fn observed_totals(usage: &Value) -> Result<Observation, Error> {
     let Some(usage) = usage.as_object() else {
         return Ok(Observation {
             tokens: 0,
@@ -216,17 +207,4 @@ pub fn observed_totals(usage: &Value) -> Result<Observation, Error> {
         tokens,
         complete: input.complete && output.known(),
     })
-}
-
-/// Bounded JSON evidence for host accounting; unsupported counts stay unknown.
-pub fn evidence(usage: &Value) -> Value {
-    match observed_totals(usage) {
-        Ok(value) => {
-            serde_json::json!({"tokens":value.tokens,"complete":value.complete,"error":null})
-        }
-        Err(error) => serde_json::json!({"tokens":null,"complete":false,"error": match error {
-            Error::CounterOverflow => "counter_overflow",
-            Error::UnsupportedNumericText => "unsupported_numeric_text",
-        }}),
-    }
 }

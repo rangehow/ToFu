@@ -12,7 +12,7 @@ use crate::channels::contracts::channels_contract;
 use crate::channels::github::parse_time_ms;
 use crate::channels::model::{bot_channels, session_owns_status};
 use crate::channels::runtime::safe_media_name;
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 
 fn wechat_cfg() -> &'static Value {

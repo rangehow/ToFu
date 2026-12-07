@@ -719,7 +719,7 @@ observations on a shared host, not production latency.
 
 ## Native TeX compilation runs only behind the paper-build supervisor
 
-Every `latexmk`/engine invocation goes through `packages/tofu-paper-build/`
+Every `latexmk`/engine invocation goes through `packages/tofu-paper/src/build_runner/`
 (POSIX rlimits, parent-sampled RSS, process-group kill, Windows Job Object,
 subreaper) with frozen input snapshots, disk-bounded logs, shell-escape
 disabled, and independent PDF structure validation before publication. Raw
@@ -1075,7 +1075,7 @@ boundary: the preceding job's Future waited 200.327ms in the original kernel,
 while the revised kernel completed it in 0.030ms under the same start stall.
 This is a component fault test, not a live latency or native-storage SLO claim.
 
-Decision: `packages/tofu-execution-host/` never holds the scheduler condition across
+Decision: `packages/tofu-server/src/execution_host/` never holds the scheduler condition across
 `Thread.start()`. Registration and startup reservations share one condition
 hold. New pending items remain provisional and non-consumable until their own
 physical startup succeeds (ownership rules below; targeted wake-ups:
@@ -1209,7 +1209,7 @@ Only Joined acknowledges release. **Alternatives rejected:** locking only the
 handle extraction proves transfer, not quiescence; treating an absent failed
 handle as success erases cleanup debt. This serializes one reader's teardown,
 never task admission or unrelated readers. Owner:
-`packages/tofu-runtime/src/cli_agent_control.rs::ReaderLease::finish`.
+`packages/tofu-runtime/src/` (retired CLI stdio reader lease `ReaderLease::finish`).
 Specs cover blocked concurrent release, actor panic/retry, exact tail ownership
 and real stdio cancel/checkpoint/model-control boundaries. Persistent worker
 reuse must use this barrier before advertising readiness; no reuse is currently

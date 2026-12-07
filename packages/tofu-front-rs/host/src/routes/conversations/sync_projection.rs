@@ -342,7 +342,12 @@ pub(super) async fn handle_sync_snapshot(
         }
         adapt_turn_read(turn);
         if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
-            return None;
+            return Some(crate::routes::v4_native_runtime_unavailable(
+                method,
+                "Stored turn projection could not be normalized.",
+                &format!("/api/v4/conversations/{conv_id}/sync"),
+                request_id,
+            ));
         }
     }
 

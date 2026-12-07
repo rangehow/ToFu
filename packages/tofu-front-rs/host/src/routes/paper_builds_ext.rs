@@ -18,8 +18,9 @@ use crate::auth::AuthContext;
 use crate::routes::execution::{PaperBuildControl, PaperBuildExecutionRequest};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, ApiStoragePort, NativeRoutes, RouteStorageError,
+    v4_bad_request, v4_forbidden, v4_json_response, v4_native_route_unavailable, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, ApiStoragePort, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,17 +38,6 @@ enum PaperBuildExtRoute {
     BuildStatus(String),
     BuildDetach(String),
     BuildRenew(String),
-}
-
-fn paper_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
-    v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "paper_runtime_unavailable",
-        "This paper build action needs the resident paper runtime",
-        path,
-        request_id,
-    )
 }
 
 fn match_route(method: &Method, path: &str) -> Option<PaperBuildExtRoute> {
@@ -109,7 +99,11 @@ struct RegisteredPaperBuild {
 
 impl Drop for RegisteredPaperBuild {
     fn drop(&mut self) {
-        self.registry.0.lock().unwrap().remove(&self.key);
+        self.registry
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -117,12 +111,19 @@ impl ActivePaperBuilds {
     fn register(&self, owner: i64, task_id: &str, expiry: i64) -> RegisteredPaperBuild {
         let key = (owner, task_id.to_owned());
         let control = Arc::new(PaperBuildControl::new(task_id.to_owned(), expiry));
-        self.0.lock().unwrap().insert(key.clone(), Arc::clone(&control));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&control));
         RegisteredPaperBuild { registry: self.clone(), key, control }
     }
 
     fn control(&self, owner: i64, task_id: &str) -> Option<Arc<PaperBuildControl>> {
-        self.0.lock().unwrap().get(&(owner, task_id.to_owned())).cloned()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner, task_id.to_owned()))
+            .cloned()
     }
 }
 
@@ -424,9 +425,6 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            if routes.has_execution_activity() {
-                return Some(paper_runtime_unavailable(method, path, request_id));
-            }
             Some(v4_problem_with_code(
                 method,
                 StatusCode::NOT_FOUND,
@@ -519,7 +517,12 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 )),
-                Ok(_) => None,
+                Ok(_) => Some(v4_native_route_unavailable(
+                    method,
+                    "Paper document source editing is not implemented in the native host.",
+                    path,
+                    request_id,
+                )),
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
@@ -546,7 +549,12 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Overleaf project selection is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         PaperBuildExtRoute::ArxivImport => {
             let parsed = match parse_json_body(
@@ -571,7 +579,12 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "arXiv paper import is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         PaperBuildExtRoute::BuildStatus(task_id) => {
             let record = match routes
@@ -935,7 +948,9 @@ pub(crate) async fn handle(
             let result = tokio::task::spawn_blocking(move || {
                 // Hold the local lease only across this subscriber edit. A
                 // final publication already in progress commits before it.
-                let mut lease = control.as_ref().map(|control| control.state.lock().unwrap());
+                let mut lease = control
+                    .as_ref()
+                    .map(|control| control.state.lock().unwrap_or_else(|e| e.into_inner()));
                 let result = revise_task(store.as_ref(), owner, &updated_task, |value| {
                     if value["subscriber_id"] != subscriber || value["detached"] == true {
                         return false;

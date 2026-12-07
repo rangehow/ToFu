@@ -17,7 +17,7 @@ use crate::datapaths;
 use crate::envpolicy::{self, process_environment, Env};
 use crate::json::{python_pretty, Object, ObjectExt};
 use crate::local_placement::{expanduser, realpath_non_strict};
-use crate::runtime::FlockLease;
+use crate::flock::FlockLease;
 use crate::timing::{now, sleep, Deadline};
 use crate::toml_lite;
 use serde_json::{json, Value};
@@ -42,7 +42,6 @@ pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
 pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
 /// The unified workspace target; `tofu-db` is built here by `make build-native`.
 pub const MANAGED_ENGINE_ROOT: &str = "target";
-const LEGACY_MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
 pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
 pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
 
@@ -628,12 +627,6 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
         let outcome = (|| -> Result<(), String> {
             let staged_bin = staging.join(binary_name);
             copy2(binary, &staged_bin).map_err(|e| e.to_string())?;
-            if let Some(parent) = binary.parent() {
-                let lib = parent.join("libtofu_db.so");
-                if lib.is_file() {
-                    copy2(&lib, &staging.join("libtofu_db.so")).map_err(|e| e.to_string())?;
-                }
-            }
             let copied_sha = sha256_file(&staged_bin).map_err(|e| e.to_string())?;
             if copied_sha != digest {
                 return Err(format!(
@@ -856,123 +849,6 @@ fn source_head(root: &Path) -> Option<String> {
     } else {
         Some(format!("{head}-dirty"))
     }
-}
-
-/// Attest a sibling `libtofu_db.so` inside the current process (called by
-/// `tofu-manager probe-library <path>` so the parent manager never loads a
-/// candidate `.so` into its own address space).
-pub fn probe_library_attestation(library: &Path) -> Result<String, String> {
-    let raw = CString::new(library.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: dlopen loads a dynamic library; called only from an isolated probe child.
-    let handle = unsafe { libc::dlopen(raw.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        // SAFETY: dlerror returns a static/thread-local C string or null.
-        let msg = unsafe {
-            let ptr = libc::dlerror();
-            if ptr.is_null() {
-                "dlopen failed".to_owned()
-            } else {
-                std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
-            }
-        };
-        return Err(msg);
-    }
-    let sym_id = CString::new("tofudb_embed_source_sha256").unwrap();
-    let sym_alloc = CString::new("tofudb_embed_allocator_kind").unwrap();
-    // SAFETY: handle is valid non-null dlopen handle.
-    let id_ptr = unsafe { libc::dlsym(handle, sym_id.as_ptr()) };
-    let alloc_ptr = unsafe { libc::dlsym(handle, sym_alloc.as_ptr()) };
-    if id_ptr.is_null() || alloc_ptr.is_null() {
-        unsafe { libc::dlclose(handle) };
-        return Err("missing embedded library identity symbols".into());
-    }
-    type IdentityFn = unsafe extern "C" fn(*mut u8, libc::size_t) -> libc::ssize_t;
-    type AllocatorFn = unsafe extern "C" fn() -> u32;
-    // SAFETY: symbols match packages/tofu-db/src/embed_ffi.rs C ABI.
-    let identity_fn: IdentityFn = unsafe { std::mem::transmute(id_ptr) };
-    let allocator_fn: AllocatorFn = unsafe { std::mem::transmute(alloc_ptr) };
-    let mut buf = [0u8; 65];
-    let size = unsafe { identity_fn(buf.as_mut_ptr(), buf.len()) };
-    let allocator = unsafe { allocator_fn() };
-    unsafe { libc::dlclose(handle) };
-    if size != 64 {
-        return Ok("invalid".into());
-    }
-    let sha = std::str::from_utf8(&buf[..64]).map_err(|e| e.to_string())?;
-    Ok(format!("{sha}:{allocator}"))
-}
-
-/// Private subprocess entry used by the manager and the unified CLI.
-pub fn run_library_probe(args: &[String]) -> i32 {
-    let [path] = args else {
-        eprintln!("usage: probe-library PATH");
-        return 2;
-    };
-    match probe_library_attestation(Path::new(path)) {
-        Ok(identity) => {
-            println!("{identity}");
-            0
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            1
-        }
-    }
-}
-
-fn verify_library_source(binary: &Path, expected: &str) -> Result<(), String> {
-    let library = binary
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("libtofu_db.so");
-    if !library.is_file() {
-        return Err("The candidate embedded library is missing; publication was cancelled.".into());
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let env = process_environment();
-    let reported = child::run(Spec {
-        argv: vec![
-            exe.to_string_lossy().into_owned(),
-            "probe-library".into(),
-            library.to_string_lossy().into_owned(),
-        ],
-        cwd: library.parent().unwrap_or(Path::new("/")),
-        environment: &env,
-        timeout: SMOKE_TIMEOUT_SECS,
-        progress: None,
-        termination_grace: 2.0,
-        failure_subject: "Embedded library attestation",
-        stdin: None,
-    })
-    .map_err(|err| {
-        format!("The candidate embedded library could not be attested; publication was cancelled. {err}")
-    })?
-    .stdout;
-
-    let Some((actual_source, allocator)) = reported.trim().split_once(':') else {
-        return Err(
-            "The candidate embedded library returned invalid build metadata; publication was cancelled."
-                .into(),
-        );
-    };
-    if !is_sha256(actual_source) || !allocator.chars().all(|c| c.is_ascii_digit()) {
-        return Err(
-            "The candidate embedded library returned invalid build metadata; publication was cancelled."
-                .into(),
-        );
-    }
-    if actual_source != expected {
-        return Err(format!(
-            "The candidate embedded library source identity differs from the binary (expected {expected}, got {actual_source}); publication was cancelled."
-        ));
-    }
-    let selected_allocator = if cfg!(target_os = "linux") { "1" } else { "0" };
-    if allocator != selected_allocator {
-        return Err(format!(
-            "The candidate embedded library allocator is incompatible (expected {selected_allocator}, got {allocator}); publication was cancelled."
-        ));
-    }
-    Ok(())
 }
 
 /// Smoke-check a candidate engine binary with a no-arg run (any exit code is
@@ -1242,12 +1118,6 @@ pub fn deploy_engine(
         ));
     }
     smoke_check_candidate(&candidate)?;
-    if candidate.with_file_name("libtofu_db.so").is_file() {
-        let source_sha = certification::build_source_identity(&candidate)
-            .map_err(|e| format!("candidate embedded engine pair is invalid: {e}"))?;
-        verify_library_source(&candidate, &source_sha)
-            .map_err(|e| format!("candidate embedded engine pair is invalid: {e}"))?;
-    }
     let digest = sha256_file(&candidate).map_err(|e| e.to_string())?;
     let same_file = candidate == dest;
     let previous = read_previous_pin(&dest);
@@ -1264,14 +1134,6 @@ pub fn deploy_engine(
             copy2(&dest, &bak).map_err(|e| e.to_string())?;
         }
         atomic_install_file(&candidate, &dest, INSTALLED_ARTIFACT_MODE)?;
-        let cdylib = candidate.with_file_name("libtofu_db.so");
-        let lib_dest = dest_parent.join("libtofu_db.so");
-        if cdylib.is_file() {
-            atomic_install_file(&cdylib, &lib_dest, INSTALLED_ARTIFACT_MODE)?;
-        } else if lib_dest.exists() {
-            let bak = backup_path(&lib_dest, &today);
-            fs::rename(&lib_dest, &bak).map_err(|e| e.to_string())?;
-        }
     }
 
     let dest_name = dest
@@ -1314,12 +1176,6 @@ pub fn deploy_engine(
         fields.insert("source_sha256".into(), json!(source_sha));
     }
     fields.remove("library_sha256");
-    let lib_dest = dest_parent.join("libtofu_db.so");
-    if lib_dest.is_file() {
-        if let Ok(lib_sha) = sha256_file(&lib_dest) {
-            fields.insert("library_sha256".into(), json!(lib_sha));
-        }
-    }
     if !note.is_empty() {
         fields.insert("certification".into(), json!(note));
     }
@@ -1418,13 +1274,7 @@ pub fn restore_known_good(
 // ── Source-bound engine preparation ────────────────────────────────────
 
 pub fn managed_engine_root(root: &Path) -> PathBuf {
-    let unified = root.join(MANAGED_ENGINE_ROOT);
-    let legacy = root.join(LEGACY_MANAGED_ENGINE_ROOT);
-    if unified.join("release/tofu-db").is_file() || !legacy.join("release/tofu-db").is_file() {
-        unified
-    } else {
-        legacy
-    }
+    root.join(MANAGED_ENGINE_ROOT)
 }
 
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
@@ -1434,7 +1284,7 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
         .map(String::as_str);
     let path = match raw {
         Some(custom) => expanduser(custom),
-        None => managed_engine_root(root).join("release/tofu-db"),
+        None => root.join("target/release/tofu-db"),
     };
     realpath_non_strict(&path)
 }
@@ -1506,16 +1356,9 @@ fn pinned_engine_digest(binary: &Path, environment: &Env) -> Result<String, Stri
     Ok(digest)
 }
 
-fn installed_engine_identity(
-    binary: &Path,
-    environment: &Env,
-    embedded: bool,
-) -> Result<(String, String), String> {
+fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<(String, String), String> {
     let source = certification::build_source_identity(binary)?;
     let digest = pinned_engine_digest(binary, environment)?;
-    if embedded {
-        verify_library_source(binary, &source)?;
-    }
     Ok((source, digest))
 }
 
@@ -1529,15 +1372,12 @@ pub fn prepare_managed_engine(
 ) -> Result<Value, String> {
     let project = &fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let binary = managed_engine_destination(project, environment);
-    let embedded = environment
-        .get("TOFUDB_TRANSPORT")
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("embedded"));
     let Some(source) = source_fingerprint(project)? else {
         // Without a checkout-owned engine source there is no source identity to
         // compare; a configured external engine stays under its owner's path,
         // but its configured pin still has to match its bytes.
-        if binary.starts_with(managed_engine_root(project)) {
-            installed_engine_identity(&binary, environment, embedded)?;
+        if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
+            installed_engine_identity(&binary, environment)?;
             store_features_require_readable(project, &binary, "restart preparation")?;
         } else {
             pinned_engine_digest(&binary, environment)?;
@@ -1547,7 +1387,7 @@ pub fn prepare_managed_engine(
     let contract = storage_contract_sha256(project)?;
     let _gate = try_gate_lock_nonblocking(project)?
         .ok_or("another storage engine preparation is in progress")?;
-    let installed = installed_engine_identity(&binary, environment, embedded);
+    let installed = installed_engine_identity(&binary, environment);
     let previous_config = envpolicy::read_dotenv(&project.join(".env"))?;
     let require_unchanged_inputs = || -> Result<(), String> {
         if source_fingerprint(project)?.as_deref() != Some(&source)
@@ -1596,12 +1436,6 @@ pub fn prepare_managed_engine(
         ));
     if manages_destination {
         if let Ok(record) = &record {
-            if embedded && record.library_sha256.is_none() {
-                return Err(
-                    "The selected embedded storage transport requires a certified engine library."
-                        .into(),
-                );
-            }
             require_unchanged_inputs()?;
             deploy_engine(
                 project,
@@ -1626,9 +1460,6 @@ pub fn prepare_managed_engine(
                 return Err(
                     "The candidate storage engine reports a different source identity.".into(),
                 );
-            }
-            if embedded {
-                verify_library_source(&candidate, &source)?;
             }
             let digest = sha256_file(&candidate).map_err(|error| error.to_string())?;
             crate::resident::ResidentService::new(crate::resident::Kind::Storage, project)

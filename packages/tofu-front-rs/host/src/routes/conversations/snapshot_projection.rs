@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 use tofu_conversation_sync::tool_results::turns_with_lazy_tool_results;
-use tofu_core_lib::pycompat::{py_str, py_truthy};
-use tofu_core_lib::turn_projection::{
+use tofu_core_utils::pycompat::{py_str, py_truthy};
+use tofu_core_utils::turn_projection::{
     projection_with_reference_tool_segments, stable_segments_finalize, stable_segments_prepare,
     turn_without_provider_replay, turns_with_lazy_legacy_images, turns_with_shared_tool_documents,
 };

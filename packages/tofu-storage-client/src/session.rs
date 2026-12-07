@@ -1,6 +1,6 @@
 //! One authenticated storage.v2 connection (`tofu_db/wire.py::StorageV2Session`).
 //!
-//! Frames and message types are the engine's own (`tofu_db::protocol`); this
+//! Frames and message types live in `tofu_contracts::storage_protocol`; this
 //! module owns the client half of the session contract: Hello exactly once,
 //! exact correlation/schema checks, bounded request upload streams for
 //! payloads larger than one frame, strict response-chunk reassembly, and
@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::cancel::Cancellation;
 
 use serde_json::{Map, Value};
-use tofu_db::protocol::{
+use tofu_contracts::storage_protocol::{
     read_frame_or_eof_with_admission, write_frame, BlobChunk, Hello, Message, Request, Response,
     MAX_BLOB_CHUNK_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
 };
@@ -277,7 +277,7 @@ impl Session {
         timeout: Duration,
         cancellation: Option<&Cancellation>,
     ) -> TransportResult<Self> {
-        let token = tofu_db::daemon::derive_auth_token(secret)
+        let token = tofu_contracts::storage_protocol::derive_auth_token(secret)
             .map_err(|error| TransportError::Codec(error.to_string()))?;
         let mut schemas = schema_ids.to_vec();
         schemas.sort_unstable();

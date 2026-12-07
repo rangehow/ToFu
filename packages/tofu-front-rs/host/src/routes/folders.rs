@@ -16,8 +16,8 @@ use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
     is_strict_int, now_millis, optional_list_str, parse_json_body, percent_decode_segment,
     random_hex, require_owner_id, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response, v4_not_found,
-    v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
+    v4_native_runtime_unavailable, v4_not_found, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -416,10 +416,8 @@ async fn handle_create_folder(
             request_id,
         ));
     }
-    // A folder preset may name any owner project root. The Router projects
-    // that root separately, so an unregistered path is stored natively instead
-    // of being proxied; only a tenant outside the bound TofuDB tenant still
-    // belongs to the multi-user upstream.
+    // A folder preset may name any owner project root. A tenant outside the
+    // bound storage tenant cannot be served by this single-tenant host.
     if project_paths.len() == 1
         && principal
             .and_then(|auth| auth.tenant_id.as_deref())
@@ -430,7 +428,12 @@ async fn handle_create_folder(
                     .is_none_or(|bound| tenant != bound.to_string())
             })
     {
-        return None;
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Folder creation for an unbound tenant requires a matching tenant-bound storage authority.",
+            path,
+            request_id,
+        ));
     }
     let primary_project = project_paths.first().cloned().unwrap_or_default();
 

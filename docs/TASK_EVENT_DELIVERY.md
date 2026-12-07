@@ -176,7 +176,7 @@ the owning crate's test suite.
 ## A Turn at its settleable ceiling closes instead of wedging
 
 Problem: the native authority keeps a reserve so every Turn can still settle
-(`validate_settleable_turn_size` in `packages/tofu-db/src/turn.rs`) and refuses
+(`validate_settleable_turn_size` in `packages/tofu-db/src/turn/events_and_recovery.rs`) and refuses
 a non-terminal event that would consume it with a non-retryable
 `database_resource_exhausted` ("Turn reconstructed state exceeds its settleable
 snapshot budget"). The client treated that verdict as an ordinary permanent

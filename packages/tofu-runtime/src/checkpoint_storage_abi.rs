@@ -107,7 +107,7 @@ pub unsafe extern "C" fn tofu_checkpoint_storage_open(
             context,
         );
         let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| STATUS_INTERNAL)?;
         handles().lock().map_err(|_| STATUS_INTERNAL)?.insert(
             id,

@@ -22,8 +22,8 @@ once, in the core, for every app.
   keys, IDs and outbox vocabulary), `adapter` (the adapter base), `host`
   (the core's endpoint of one adapter session), `stdio` (the JSON-RPC 2.0
   binding for adapters in another process or runtime).
-- **Executable specification:** `packages/tofu-channel-stdio/` runs every
-  protocol case against every adapter (Conformance below).
+- **Executable specification:** `packages/tofu-channels-router/src/channels/` runs
+  protocol cases against every adapter (Conformance below).
 - **Status:** stage 2. The contract, SDK and conformance suite exist, and the
   core closes the gaps the reference adapter exposed (migration step 1):
   every `reference` and `reference-stdio` case passes. The adapters still
@@ -798,7 +798,7 @@ Every adapter declares `inbound.quotes`. Conformance:
 
 ## Conformance
 
-`packages/tofu-channel-stdio/` makes the protocol executable:
+`packages/tofu-channels-router/src/channels/` makes the protocol executable:
 
 - `cases.py`: one function per promise (duplicate delivery, out-of-order,
   edits, recalls, auth expiry, displacement, rate limits, partial history
@@ -830,7 +830,7 @@ Every adapter declares `inbound.quotes`. Conformance:
   in-process adapter: echo facts, edits and recalls, deferrals and the
   documented rate-limit window, the catch-up and its typed health.
 
-Run `the test suite packages/tofu-channel-stdio/ -q`. No case reaches a real platform.
+Run `cargo test --locked --offline -p tofu-channels-router`. No case reaches a real platform.
 
 ## Migration
 
@@ -877,7 +877,7 @@ new knob.
    preview) and the one-message lookup (`message`) move from `adapter.py`
    into the bridge, and robot posts stay registered under their item.
    Accept: every applicable 大象 case passes, and the 大象 tests in
-   `packages/tofu-channel-stdio/` (bridge contract, adapter, robot, shared robot,
+   `packages/tofu-channels-router/` (bridge contract, adapter, robot, shared robot,
    attachments, media) pass with only the port-level changes recorded.
 3. **GitHub second**, chosen because it stresses the abstraction most: after
    大象 it runs the most cases (14 of 17 applicable), it owns the most
@@ -924,7 +924,7 @@ new knob.
    health once per transition), envelopes with deterministic `eventId`s,
    `send` (one platform message per intent, a truthful receipt), and the
    optional methods the descriptor declares. No retries, timers or policy.
-4. Write a platform fake under `packages/tofu-channel-stdio/` (never a real endpoint), a
+4. Write a platform fake under `packages/tofu-channels-router/` (never a real endpoint), a
    conformance driver, and record the row in `baseline.json`; a new adapter
    passes every applicable case except the core gaps already recorded.
 5. Credentials in `channel.u<owner>.<channel>.*`; a Settings section in the

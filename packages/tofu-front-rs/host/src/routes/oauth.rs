@@ -4,12 +4,6 @@
 //! - `GET` / `HEAD` `/api/v4/oauth/egress-agent`
 //! - `POST` `/api/v4/oauth/egress-agent`
 //! - `GET` / `HEAD` `/api/v4/oauth/antigravity` probes the local ACP session.
-//!
-//! Dynamic fallthrough: whenever `routes.has_recent_desktop_poll()` is active
-//! (a desktop bridge polled within the last 30 seconds), `GET` and non-empty
-//! `POST` fall through cleanly to Python so live in-memory `online_agents()`
-//! remain authoritative. Clearing the pin (`agent_id == ""`) is always pure
-//! storage (`desktop.egress_agent.set`).
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;

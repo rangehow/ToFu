@@ -974,14 +974,33 @@ pub fn supervise_main(args: &[OsString]) -> u8 {
     };
     tree.track(&child);
     let streams = (child.stdout.take(), child.stderr.take());
-    let pump = platform::Pump::start(streams, frames.clone());
+    let pump = match platform::Pump::start(streams, frames.clone()) {
+        Ok(pump) => pump,
+        Err(error) => {
+            tree.stop();
+            let _ = platform::wait_leader(&mut child, &tree);
+            tree.retire();
+            report(125, Some(spawn_error(&error, program)), false);
+            return 125;
+        }
+    };
     let watcher_tree = tree.clone();
-    std::thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        // Any byte, EOF or error: the node asked to stop or died.
-        let _ = io::stdin().read(&mut byte);
-        watcher_tree.stop();
-    });
+    if let Err(error) = std::thread::Builder::new()
+        .name("tofu-exec-stdin".into())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            // Any byte, EOF or error: the node asked to stop or died.
+            let _ = io::stdin().read(&mut byte);
+            watcher_tree.stop();
+        })
+    {
+        tree.stop();
+        let _ = platform::wait_leader(&mut child, &tree);
+        tree.retire();
+        pump.finish();
+        report(125, Some(spawn_error(&error, program)), false);
+        return 125;
+    }
     let waited = platform::wait_leader(&mut child, &tree);
     tree.retire();
     pump.finish();
@@ -1311,10 +1330,12 @@ mod platform {
         pub fn start(
             streams: (Option<ChildStdout>, Option<ChildStderr>),
             frames: Arc<Frames>,
-        ) -> Pump {
-            let (wake, woken) = UnixStream::pair().expect("socketpair");
-            let thread = std::thread::spawn(move || pump(streams, woken, &frames));
-            Pump { wake, thread }
+        ) -> io::Result<Pump> {
+            let (wake, woken) = UnixStream::pair()?;
+            let thread = std::thread::Builder::new()
+                .name("tofu-exec-pump".into())
+                .spawn(move || pump(streams, woken, &frames))?;
+            Ok(Pump { wake, thread })
         }
 
         pub fn finish(mut self) {
@@ -1557,7 +1578,7 @@ mod platform {
         pub fn start(
             streams: (Option<ChildStdout>, Option<ChildStderr>),
             frames: Arc<Frames>,
-        ) -> Pump {
+        ) -> io::Result<Pump> {
             let mut readers: Vec<(Box<dyn Read + Send>, u8)> = Vec::new();
             if let Some(out) = streams.0 {
                 readers.push((Box::new(out), FRAME_STDOUT));
@@ -1565,23 +1586,23 @@ mod platform {
             if let Some(err) = streams.1 {
                 readers.push((Box::new(err), FRAME_STDERR));
             }
-            Pump(
-                readers
-                    .into_iter()
-                    .map(|(mut reader, tag)| {
-                        let frames = frames.clone();
-                        std::thread::spawn(move || {
-                            let mut buffer = vec![0u8; READ_BYTES];
-                            while let Ok(n) = reader.read(&mut buffer) {
-                                if n == 0 {
-                                    break;
-                                }
-                                frames.send(tag, &buffer[..n]);
+            let mut handles = Vec::with_capacity(readers.len());
+            for (mut reader, tag) in readers {
+                let frames = frames.clone();
+                let handle = std::thread::Builder::new()
+                    .name("tofu-exec-pump".into())
+                    .spawn(move || {
+                        let mut buffer = vec![0u8; READ_BYTES];
+                        while let Ok(n) = reader.read(&mut buffer) {
+                            if n == 0 {
+                                break;
                             }
-                        })
-                    })
-                    .collect(),
-            )
+                            frames.send(tag, &buffer[..n]);
+                        }
+                    })?;
+                handles.push(handle);
+            }
+            Ok(Pump(handles))
         }
 
         pub fn finish(self) {

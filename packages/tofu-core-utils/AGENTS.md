@@ -30,11 +30,11 @@ make test-contracts
 ## Module ownership
 
 Every public module is named here; extraction is demand-driven:
-`artifacts`, `compat`, `cost_experiments`, `database_panel`,
-`design_sys`, `durable_worker`, `error`, `error_envelope`, `experiments`,
-`feishu`, `file_history`, `json_store`, `key_stats`, `llm_sanitize`,
-`mcp_settings`, `model_catalog`, `pricing`, `provider_endpoint`, `repo_map`,
-`rpc`, `self_update`, `server_config`, `video_analysis`.
+`artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`,
+`experiments`, `git_benchmark`, `json_store`, `key_stats`, `llm_sanitize`,
+`mcp_settings`, `network_auth`, `ops_state`, `pricing`, `provider_endpoint`,
+`pycompat`, `self_update`, `server_config`, `telemetry_traj`, `turn_contracts`,
+`turn_projection`, `turn_timeline`, `vault_api_utils`.
 
 Antigravity CLI account checks moved to `packages/tofu-oauth/src/antigravity.rs`;
 their consumers already depend on `tofu-oauth`. A shared utility with

@@ -189,8 +189,6 @@ fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) 
     for relative in [
         format!("target/release/{name}"),
         format!("target/debug/{name}"),
-        format!("packages/{name}/target/release/{name}"),
-        format!("packages/{name}/target/debug/{name}"),
     ] {
         let candidate = project.join(relative);
         if candidate.is_file() {

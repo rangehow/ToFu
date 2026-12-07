@@ -13,7 +13,7 @@ use crate::inference::{
 use crate::json_util::{as_plain_object, py_text_or_empty, py_truthy};
 use crate::model_defaults::ModelDefaultsTable;
 use crate::offering::apply_inherited_model_fields_val;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 

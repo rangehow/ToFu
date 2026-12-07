@@ -21,3 +21,5 @@ sha2 = "0.10"
 getrandom = "0.2"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"

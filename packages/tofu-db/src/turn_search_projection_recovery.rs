@@ -176,47 +176,29 @@ mod tests {
     }
 
     #[test]
-    fn both_native_transports_reach_readiness_after_projection_integrity_failure() {
-        for embedded in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let source = directory.path().join("source");
-            let projection = directory.path().join("projection");
-            drop(AuthorityDatabase::initialize(&source).unwrap());
-            let source_control = fs::read(source.join("CONTROL")).unwrap();
-            drop(TurnSearchProjection::initialize(&projection, 1 << 20).unwrap());
-            corrupt_acknowledged_suffix(&projection);
-            let mut secret = [b's'; 32];
-            if embedded {
-                let runtime = crate::embed::EmbeddedRuntime::open(
-                    &source,
-                    11,
-                    Some(7),
-                    Some(&projection),
-                    &mut secret,
-                )
-                .unwrap();
-                drop(runtime);
-            } else {
-                let config = crate::daemon::DaemonConfig::new(&source, 11, Some(7), &mut secret)
-                    .unwrap()
-                    .with_search_projection_dir(&projection)
-                    .unwrap();
-                let mut readiness = Vec::new();
-                crate::daemon::serve_supervised(
-                    config,
-                    io::Cursor::new(Vec::new()),
-                    &mut readiness,
-                )
-                .unwrap();
-                let document: serde_json::Value = serde_json::from_slice(&readiness).unwrap();
-                assert_eq!(
-                    document["resourceBudget"]["searchProjectionAvailable"],
-                    false
-                );
-            }
-            assert_eq!(fs::read(source.join("CONTROL")).unwrap(), source_control);
-            assert!(TurnSearchProjection::open(&projection, 1 << 20).is_ok());
-        }
+    fn daemon_reaches_readiness_after_projection_integrity_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let projection = directory.path().join("projection");
+        drop(AuthorityDatabase::initialize(&source).unwrap());
+        let source_control = fs::read(source.join("CONTROL")).unwrap();
+        drop(TurnSearchProjection::initialize(&projection, 1 << 20).unwrap());
+        corrupt_acknowledged_suffix(&projection);
+        let mut secret = [b's'; 32];
+        let config = crate::daemon::DaemonConfig::new(&source, 11, Some(7), &mut secret)
+            .unwrap()
+            .with_search_projection_dir(&projection)
+            .unwrap();
+        let mut readiness = Vec::new();
+        crate::daemon::serve_supervised(config, io::Cursor::new(Vec::new()), &mut readiness)
+            .unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&readiness).unwrap();
+        assert_eq!(
+            document["resourceBudget"]["searchProjectionAvailable"],
+            false
+        );
+        assert_eq!(fs::read(source.join("CONTROL")).unwrap(), source_control);
+        assert!(TurnSearchProjection::open(&projection, 1 << 20).is_ok());
     }
 
     #[test]

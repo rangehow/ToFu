@@ -39,8 +39,6 @@ use crate::generated_tofudb_ir::{
     RAW_ARCHIVE_TASK_ROUND_INDEX_NAMESPACE, RAW_ARCHIVE_TENANT_USAGE_NAMESPACE,
 };
 
-pub(crate) mod migration;
-
 pub(crate) const ID_CLAIM_NAMESPACE: &str = RAW_ARCHIVE_ID_CLAIM_NAMESPACE;
 pub(crate) const TENANT_USAGE_NAMESPACE: &str = RAW_ARCHIVE_TENANT_USAGE_NAMESPACE;
 
@@ -2037,30 +2035,61 @@ mod tests {
                 },
             )
             .unwrap();
-            db.commit(tx).unwrap();
-            crate::turn::attempt_migration::execute(db, 7, 11, "migration.attempt.restore", json!({
-                "attempt_id":format!("{conversation}-attempt"),"conversation_id":conversation,
-                "turn_id":format!("{conversation}-turn"),"command_id":format!("{conversation}-command"),
-                "task_id":format!("{conversation}-task"),"operation":"generate","dispatch_mode":"",
-                "queue_id":"","queue_state":"","status":"completed","base_projection_revision":1,
-                "resume_anchor":{},"config":{},"error":{},"timing_trace":{},"created_at":1,
-                "started_at":2,"settled_at":3,"superseded_at":null
-            }))
-            .unwrap();
-            crate::turn::migration::execute(
+            crate::turn::create_pair(
                 db,
-                7,
-                11,
-                "migration.turn.restore",
-                json!({
-                    "turn_id":format!("{conversation}-turn"),"conversation_id":conversation,
-                    "presentation_id":"","lane_id":"main","parent_turn_id":null,"ordinal":1,
-                    "actor":"assistant","kind":"reply","run_id":"","status":"completed",
-                    "current_attempt_id":format!("{conversation}-attempt"),"projection":{},
-                    "projection_revision":1,"settlement":{},"created_at":1,"updated_at":3
-                }),
+                &mut tx,
+                &crate::turn::CreatePairRequest {
+                    automation_agent: None,
+                    require_new_conversation: false,
+                    dispatch_worker: false,
+                    dispatch_principal: None,
+                    project_birth: None,
+                    conversation_id: conversation.into(),
+                    command_id: format!("{conversation}-command"),
+                    dispatch_mode: String::new(),
+                    lane_id: "main".into(),
+                    input_actor: "user".into(),
+                    output_actor: "assistant".into(),
+                    input_projection: Map::new(),
+                    input_presentation_id: String::new(),
+                    output_presentation_id: String::new(),
+                    input_kind: "message".into(),
+                    output_kind: "reply".into(),
+                    run_id: String::new(),
+                    config: Map::new(),
+                    parent_turn_id: None,
+                    require_lane_idle: false,
+                    require_parent_is_lane_tail: false,
+                    expected_parent_projection_revision: None,
+                    expected_conversation_revision: None,
+                    require_parent_not_stopped: false,
+                    reject_if_human_queued: false,
+                    input_turn_id: format!("{conversation}-input-turn"),
+                    output_turn_id: format!("{conversation}-turn"),
+                    input_attempt_id: None,
+                    output_attempt_id: format!("{conversation}-attempt"),
+                    queue_binding: None,
+                    created_at_ms: 1,
+                    committed_at_ms: 1,
+                    defaults: crate::conversation_header::TurnDefaults {
+                        allow_create: false,
+                        title: String::new(),
+                        settings_json: b"{}".to_vec(),
+                        created_at_ms: 1,
+                    },
+                },
             )
             .unwrap();
+            crate::turn::attempt_bind(
+                db,
+                &mut tx,
+                &format!("{conversation}-attempt"),
+                &format!("{conversation}-task"),
+                "",
+                2,
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
         }
 
         fn put_request(

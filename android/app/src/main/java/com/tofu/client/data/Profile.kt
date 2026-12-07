@@ -58,7 +58,7 @@ data class SshEndpoint(
         /** The SSH protocol's registered port. */
         const val DEFAULT_PORT = 22
 
-        /** Tofu's default listen port (`server.py`, `PORT`). */
+        /** Tofu's default listen port (`tofu-server`, `PORT`). */
         const val DEFAULT_REMOTE_PORT = 15000
     }
 }

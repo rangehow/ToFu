@@ -10,7 +10,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_split_execution, optional_str, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
+    v4_bad_request, v4_json_response, v4_native_runtime_unavailable, v4_not_found, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -311,7 +312,6 @@ pub async fn handle(
     if path == "/api/v4/agents/paper/report/poll" && matches!(method, &Method::GET | &Method::HEAD)
     {
         return crate::routes::paper::handle_paper_poll_idle(
-            routes.has_recent_paper_report_start(),
             true,
             "task not found (may have expired)",
             method,
@@ -325,7 +325,6 @@ pub async fn handle(
         && matches!(method, &Method::GET | &Method::HEAD)
     {
         return crate::routes::paper::handle_paper_poll_idle(
-            routes.has_recent_paper_translate_start(),
             true,
             "task not found (expired?)",
             method,
@@ -341,8 +340,13 @@ pub async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            if is_split_execution() || routes.has_execution_activity() {
-                return None;
+            if is_split_execution() {
+                return Some(v4_native_runtime_unavailable(
+                    method,
+                    "Resident execution host is required to abort a live swarm.",
+                    path,
+                    request_id,
+                ));
             }
             return Some(v4_not_found(method, "Swarm not found", path, request_id));
         }

@@ -506,26 +506,6 @@ async fn send_raw(
     (status, headers, parsed)
 }
 
-async fn spawn_spy_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_bg = Arc::clone(&hits);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut s, _)) = listener.accept().await else {
-                break;
-            };
-            hits_bg.fetch_add(1, Ordering::SeqCst);
-            let mut tmp = [0u8; 1024];
-            let _ = s.read(&mut tmp).await;
-            let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUPSTREAM_HIT!";
-            let _ = s.write_all(resp).await;
-        }
-    });
-    (addr, hits)
-}
-
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -1176,7 +1156,6 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         .canonicalize()
         .unwrap();
 
-    let (upstream_addr, upstream_hits) = spawn_spy_upstream().await;
     let store = Wave7MockStore::new();
     store.seed_conversation(
         1,
@@ -1233,12 +1212,8 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     let front_addr = listener.local_addr().unwrap();
     let cfg = Config {
         listen: front_addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: repo_root.clone(),
         index_file: repo_root.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(cfg)
         .unwrap()
@@ -1654,13 +1629,6 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     .await;
     assert_eq!(st, 202);
 
-    // ZERO upstream hops across every single Wave 7 probe!
-    assert_eq!(
-        upstream_hits.load(Ordering::SeqCst),
-        0,
-        "Expected ZERO upstream hits on native Wave 7 routes"
-    );
-
     let _ = shutdown_tx.send(());
     server_task.abort();
 }
@@ -1971,15 +1939,10 @@ async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result
     let address = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: tmp.0.clone(),
         index_file: tmp.0.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
-    .with_standalone(true)
     .with_auth(gate)
     .with_native_routes(routes);
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

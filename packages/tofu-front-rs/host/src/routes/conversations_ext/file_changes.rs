@@ -70,6 +70,9 @@ pub(super) async fn mutate_or_replay(
     if matches!(operation, "undo" | "redo") {
         use super::managed_undo::apply;
         if let Some(principal) = principal {
+            let Some(command_id) = request["commandId"].as_str() else {
+                return bad_request("commandId must contain 1 to 256 characters");
+            };
             match apply(
                 routes,
                 principal,
@@ -78,7 +81,7 @@ pub(super) async fn mutate_or_replay(
                 turn_id,
                 &turn,
                 operation,
-                request["commandId"].as_str().unwrap(),
+                command_id,
                 revision,
             )
             .await
@@ -89,7 +92,10 @@ pub(super) async fn mutate_or_replay(
             }
         }
     }
-    let decision = plan_file_changes_command(operation, &request, turn.as_object().unwrap(), None);
+    let Some(turn_obj) = turn.as_object() else {
+        return v4_not_found(method, "Turn not found", path, request_id);
+    };
+    let decision = plan_file_changes_command(operation, &request, turn_obj, None);
     if decision["ok"] != true {
         return bad_request(
             decision["message"]

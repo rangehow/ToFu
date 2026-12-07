@@ -18,12 +18,7 @@ pub const OUTPUT_LIMIT: usize = 64 * 1024;
 pub const STREAM_LIMIT: usize = 2 * 1024 * 1024;
 const LINE_LIMIT: usize = 4096;
 
-const SECRET_ENV_NAMES: &[&str] = &[
-    "LLM_API_KEY",
-    "LLM_API_KEYS",
-    "PIP_PASSWORD",
-    "UV_INDEX_PASSWORD",
-];
+const SECRET_ENV_NAMES: &[&str] = &["LLM_API_KEY", "LLM_API_KEYS"];
 
 fn redact_url_credentials(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -278,10 +273,7 @@ pub fn run_command(
         Some(map) => map.clone(),
         None => std::env::vars().collect(),
     };
-    child_env.insert("PIP_NO_INPUT".into(), "1".into());
     child_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-    child_env.insert("UV_NO_PROGRESS".into(), "1".into());
-    child_env.insert("PYTHONUNBUFFERED".into(), "1".into());
 
     let Some(program) = command.first() else {
         return (2, "a command is required".into());

@@ -700,7 +700,6 @@ fn unique_scratch_dir(tag: &str) -> PathBuf {
 
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     data_dir: PathBuf,
 }
@@ -720,31 +719,6 @@ async fn spawn_host(
     tokens: HashMap<String, AuthContext>,
     data_dir: PathBuf,
 ) -> TestServer {
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&upstream_hits);
-    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let up_addr = up_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = up_listener.accept().await else {
-                break;
-            };
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let _ = sock.read(&mut buf).await;
-                hits.fetch_add(1, Ordering::SeqCst);
-                let body = r#"{"data":{"upstream":true}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
     let mode_provider = Arc::new(move || AuthModeState {
         mode,
         since: 0.0,
@@ -762,12 +736,8 @@ async fn spawn_host(
     let host_addr = host_listener.local_addr().unwrap();
     let cfg = Config {
         listen: host_addr,
-        upstream: format!("http://{up_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(cfg)
         .unwrap()
@@ -780,7 +750,6 @@ async fn spawn_host(
 
     TestServer {
         addr: host_addr,
-        upstream_hits,
         shutdown: Some(tx),
         data_dir,
     }
@@ -993,7 +962,6 @@ async fn orchestration_run_retains_owned_ephemeral_cursor_replay() {
     )});
     let response = send_body(host.addr, "POST", path, &owner, effectful.to_string().as_bytes()).await;
     assert_eq!(response.status, 501);
-    assert_eq!(host.upstream_hits.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
@@ -1049,7 +1017,6 @@ async fn orchestration_task_runs_inline_control_flow_and_refuses_effects() {
     assert_eq!(response.status, 501);
     assert_eq!(response.json()["code"], "execution_operation_unsupported");
     assert_eq!(store.orch_runs.lock().unwrap().len(), 1);
-    assert_eq!(host.upstream_hits.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
@@ -1100,7 +1067,6 @@ async fn managed_local_deployments_reopen_the_owner_ledger() {
     assert_eq!(rows[3]["log_tail"], "native test model ready\n");
     model_hit.await.unwrap();
     assert_eq!(body["data"]["engines"]["llamacpp"], "llama.cpp");
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read_to_string(&ledger).unwrap(), raw);
     std::fs::write(&ledger, "invalid ledger").unwrap();
     assert_eq!(send(srv.addr, "GET", path, &auth).await.status, 500);
@@ -1229,7 +1195,6 @@ async fn wave6_new_domains_usage_activity_local_serve_model_intel_dispatch() {
         assert_eq!(r.status, 200, "GET {ep}");
     }
 
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Non-empty AA key save triggers live HTTPS refresh -> dynamic fallthrough!
     let put_aa_live = send_body(
@@ -1244,7 +1209,6 @@ async fn wave6_new_domains_usage_activity_local_serve_model_intel_dispatch() {
     )
     .await;
     assert_eq!(put_aa_live.status, 200);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1383,7 +1347,6 @@ async fn wave6_fernet_credentials_users_skills_and_provider_secrets() {
     .await;
     assert_eq!(sec_put_miss.status, 404);
 
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1449,19 +1412,14 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hub = Arc::new(tofu_front_push::hub::PushHub::new());
+        let hub = Arc::new(tofu_front_host::push::hub::PushHub::new());
         let aborts = Arc::new(AbortRecorder::default());
         let host = FrontHost::new(Config {
             listen: addr,
-            upstream: "http://127.0.0.1:1".parse().unwrap(),
             static_root: PathBuf::new(),
             index_file: PathBuf::new(),
-            push_secret: None,
-            push_bridge: None,
-            proxy_secret: None,
         })
         .unwrap()
-        .with_standalone(true)
         .with_auth(Arc::new(AuthGate::with_policy(
             Arc::new(MockValidator { tokens: default_tokens() }),
             AuthMode::Private,
@@ -1586,7 +1544,6 @@ async fn active_timer_cancellation_is_native_and_owner_scoped() {
     let timers = store.timers.lock().unwrap();
     assert_eq!(timers[&(1, "owned".to_owned())], "cancelled");
     assert_eq!(timers[&(2, "foreign".to_owned())], "active");
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1898,7 +1855,6 @@ async fn wave6_batch_a_automations_config_browser_devices_adapter_scheduler() {
         assert_eq!(r.status, 404, "POST timer {act}");
     }
 
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2073,7 +2029,6 @@ async fn wave6_batch_b_uploads_channels_and_paper_synctex() {
         assert!(matches!(r.status, 400 | 404), "POST {ep} -> {}", r.status);
     }
 
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2128,7 +2083,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
     )
     .await;
     assert_eq!(cal.status, 200);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0, "after cal");
     let bf = send_body(
         srv.addr,
         "POST",
@@ -2138,7 +2092,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
     )
     .await;
     assert!(matches!(bf.status, 200 | 400));
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0, "after bf");
 
     // mcp: install status (400 missing id, 404 unknown id), updates (0 servers), uninstall
     assert_eq!(
@@ -2178,16 +2131,10 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
         .status,
         200
     );
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0, "after mcp");
 
     // research/capabilities (0 enabled MCP servers)
     let cap = send(srv.addr, "GET", "/api/v4/research/capabilities", &h_admin).await;
     assert_eq!(cap.status, 200);
-    assert_eq!(
-        srv.upstream_hits.load(Ordering::SeqCst),
-        0,
-        "after research"
-    );
 
     // oauth: antigravity (unless agy binary exists on PATH), flows/{id} (404), usage/quotas (200)
     let flow = send(
@@ -2204,7 +2151,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
             .status,
         200
     );
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0, "after oauth");
 
     // router: owner-delegation (revoke false works natively with Idempotency-Key)
     let deleg = send_body(
@@ -2220,7 +2166,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
     )
     .await;
     assert_eq!(deleg.status, 200);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0, "after router");
 
     // site-packs POST validation
     let sp_bad = send_body(
@@ -2313,7 +2258,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
         sf_reg.status
     );
 
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
     // A non-empty relay burst is written natively; it must never proxy to the
     // retired Python host.
@@ -2330,7 +2274,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
     let log = std::fs::read_to_string(srv.data_dir.join("logs/frontend.log")).unwrap();
     assert!(log.contains("[WARNING] frontend [tofu-front-host]"), "{log}");
     assert!(log.contains("[client:wave6-native] durable browser relay fixture"), "{log}");
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2859,7 +2802,6 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     );
 
     // Every single native path above must have zero upstream hits!
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
     // 6. A non-empty ordinary compaction needs the resident summarizer and
     // reports a typed conflict instead of proxying to a retired host.
@@ -2891,7 +2833,6 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     assert_eq!(mv_regen_done.status, 503);
     assert_eq!(mv_regen_done.json()["code"], "motion_worker_unavailable");
     assert_eq!(mv_regen_done.headers.get("x-proxied-by"), None);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]

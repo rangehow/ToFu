@@ -6,7 +6,7 @@ use tofu_conversation_sync::command_policy::{
     plan_execute_plan_turn_args, prepare_execute_plan_config, validate_execute_plan_request,
     validate_execute_plan_source, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
-use tofu_core_lib::turn_contracts::plan_execution_document;
+use tofu_core_utils::turn_contracts::plan_execution_document;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
@@ -64,9 +64,9 @@ pub(super) async fn execute(
     else {
         return bad_request("expectedProjectionRevision must be a non-negative integer");
     };
-    let command = request["commandId"]
-        .as_str()
-        .expect("validated plan command");
+    let Some(command) = request["commandId"].as_str() else {
+        return bad_request("Invalid commandId");
+    };
     if command.trim().is_empty() || command.chars().count() > 256 {
         return bad_request("Invalid commandId");
     }
@@ -94,7 +94,9 @@ pub(super) async fn execute(
         Ok(_) => return v4_not_found(method, "Turn not found", path, request_id),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let plan_id = request["planId"].as_str().expect("validated plan identity");
+    let Some(plan_id) = request["planId"].as_str() else {
+        return bad_request("Invalid planId");
+    };
     let selected = match validate_execute_plan_source(&source, revision, plan_id) {
         Ok(selected) => selected,
         Err((kind, detail)) if kind == "conflict:stale_projection" => return stale(&detail),
@@ -112,11 +114,10 @@ pub(super) async fn execute(
         .or_else(|| metadata.and_then(|metadata| metadata.get("settings")))
         .and_then(Value::as_object)
         .map(prepare_execute_plan_config);
-    let config = prepare_execute_plan_config(
-        request["config"]
-            .as_object()
-            .expect("validated plan config"),
-    );
+    let Some(request_config) = request["config"].as_object() else {
+        return bad_request("Invalid plan config");
+    };
+    let config = prepare_execute_plan_config(request_config);
     if [&config]
         .into_iter()
         .chain(settings.as_ref())
@@ -152,10 +153,14 @@ pub(super) async fn execute(
         &handoff,
         request_started_at_ms as f64 / 1000.0,
     );
-    let mut payload = planned["kwargs"]
-        .as_object()
-        .expect("plan birth kwargs")
-        .clone();
+    let Some(mut payload) = planned["kwargs"].as_object().cloned() else {
+        return v4_internal_error(
+            method,
+            "Plan execution payload is unavailable",
+            path,
+            request_id,
+        );
+    };
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation)),
         ("user_id".into(), json!(owner)),

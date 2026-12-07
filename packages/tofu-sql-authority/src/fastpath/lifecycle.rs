@@ -1,6 +1,7 @@
 //! Commit-notified one-second WAL shipping, joined before writer teardown.
 use super::{storage, Fastpath};
 use crate::error::{OpResult, StorageError};
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,8 +19,8 @@ impl Fastpath {
     /// The checkpoint callback acquires the backend writer before snapshot().
     /// It must capture a Weak backend so the shipper cannot keep its owner alive.
     pub fn start(self: &Arc<Self>, checkpoint: Arc<dyn Fn(Instant) -> OpResult<()> + Send + Sync>) -> OpResult<()> {
-        let mut worker = self.lifecycle.worker.lock().expect("shipper worker");
-        if self.lifecycle.wake.0.lock().expect("shipper lifecycle").0 {
+        let mut worker = lock_unpoisoned(&self.lifecycle.worker);
+        if lock_unpoisoned(&self.lifecycle.wake.0).0 {
             return Err(StorageError::new("database_unavailable", "WAL shipper is closed").into());
         }
         if worker.is_some() {
@@ -32,9 +33,9 @@ impl Fastpath {
                 .name("storage-wal-shipper".into())
                 .spawn(move || loop {
                     let (lock, condition) = &*wake;
-                    let mut flags = lock.lock().expect("shipper lifecycle");
+                    let mut flags = lock_unpoisoned(lock);
                     if !flags.0 && !flags.1 {
-                        flags = condition.wait_timeout(flags, Duration::from_secs(1)).expect("shipper wait").0;
+                        flags = wait_timeout_unpoisoned(condition, flags, Duration::from_secs(1)).0;
                     }
                     if flags.0 {
                         break;
@@ -43,7 +44,7 @@ impl Fastpath {
                     drop(flags);
                     let Some(owner) = owner.upgrade() else { break };
                     let needs_snapshot = {
-                        let state = owner.state.lock().expect("fastpath state");
+                        let state = lock_unpoisoned(&owner.state);
                         !state.ready
                             || storage::size(&storage::appended(&owner.local_db, "-wal"))
                                 .is_ok_and(|bytes| bytes >= owner.rebase_trigger)
@@ -62,17 +63,17 @@ impl Fastpath {
         Ok(())
     }
     pub fn notify(&self) {
-        let mut flags = self.lifecycle.wake.0.lock().expect("shipper lifecycle");
+        let mut flags = lock_unpoisoned(&self.lifecycle.wake.0);
         flags.1 = true;
         self.lifecycle.wake.1.notify_one();
     }
     pub fn close(&self) -> OpResult<()> {
         {
-            let mut flags = self.lifecycle.wake.0.lock().expect("shipper lifecycle");
+            let mut flags = lock_unpoisoned(&self.lifecycle.wake.0);
             flags.0 = true;
             self.lifecycle.wake.1.notify_one();
         }
-        let worker = self.lifecycle.worker.lock().expect("shipper worker").take();
+        let worker = lock_unpoisoned(&self.lifecycle.worker).take();
         if let Some(worker) = worker {
             worker.join().map_err(|_| StorageError::new("database_internal", "WAL shipper worker panicked"))?;
             self.ship()?;

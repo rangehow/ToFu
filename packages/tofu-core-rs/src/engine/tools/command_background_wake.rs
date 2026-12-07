@@ -103,7 +103,7 @@ pub(super) fn admit(
             "Background batch lost the original conversation attempt",
         ));
     }
-    let mut config = tofu_core_lib::ops_state::bg_deliv_completion_config(
+    let mut config = tofu_core_utils::ops_state::bg_deliv_completion_config(
         &source["config"],
         "_projectDispatchAdmission",
     );

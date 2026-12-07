@@ -5,10 +5,8 @@
 //!   fetch client with fail-closed SSRF protection on initial targets AND every
 //!   redirect hop, bounded redirects/body size, explicit proxy routing, and
 //!   immediate `CancelToken` socket shutdown.
-//! - Demand-spawned JSON-lines client (`SearchCliClient`) speaking the
-//!   `tofu-search-cli jsonl` protocol (`query-plan`, `parse-provider`,
-//!   `fuse-rank`, `format-results`), with pure-Rust fallbacks
-//!   when the `tofu-search-cli` binary is not present.
+//! - Native in-process `tofu_search_native` search provider parsing,
+//!   dedup/fusion/BM25+RRF ranking, and result formatting.
 //! - Shared native document extraction and query-focused passage selection.
 //! - Concurrent batch `web_search` and `web_fetch` execution spawning one OS
 //!   thread per query/URL (Design Principle 3: zero CPU/RAM pool caps or
@@ -18,11 +16,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -35,9 +31,17 @@ pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
 use tofu_search_native::evidence::{
     document_sections, select_document_sections, DocumentSection, EvidencePage,
 };
+use tofu_search_native::formatting::{format_search_for_tool_response, FormatOptions};
+use tofu_search_native::fusion::{
+    fuse_and_rank_batches, FusePipelineOptions, SearchCandidate,
+};
 use tofu_search_native::passages::select_relevant_passages;
+use tofu_search_native::providers_api;
 use tofu_search_native::readability::{
     decode_html_bytes, extract_readable_document, parse_charset_from_ct,
+};
+use tofu_search_native::vertical_parsers::{
+    parse_ddg_instant_answer_json, parse_gateway_json, parse_searxng_json, EngineRow,
 };
 
 use crate::engine::cancel::CancelToken;
@@ -47,7 +51,6 @@ use crate::engine::provider_wire::{
 use crate::engine::types::ToolRun;
 
 use super::browser::BrowserPageReader;
-use super::command::scrubbed_child_environment;
 use super::mcp::McpHostClient;
 use super::web_archive::{ArchivedPage, EvidenceArchive};
 use super::web_evidence::{augment_search, prior_evidence_output, SearchHit};
@@ -190,7 +193,6 @@ pub struct HomeResourceEndpoint {
 #[derive(Clone)]
 pub struct WebToolConfig {
     pub search_enabled: bool,
-    pub search_cli_bin: Option<PathBuf>,
     pub search_endpoint: Option<String>,
     pub search_provider: SearchProviderKind,
     pub search_api_key: Option<String>,
@@ -230,7 +232,6 @@ impl Default for WebToolConfig {
     fn default() -> Self {
         Self {
             search_enabled: true,
-            search_cli_bin: None,
             search_endpoint: None,
             search_provider: SearchProviderKind::Auto,
             search_api_key: None,
@@ -258,7 +259,6 @@ impl Default for WebToolConfig {
 impl fmt::Debug for WebToolConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebToolConfig")
-            .field("search_cli_bin", &self.search_cli_bin)
             .field("search_endpoint", &self.search_endpoint)
             .field("search_provider", &self.search_provider)
             .field(
@@ -1222,271 +1222,7 @@ fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, H
     )))
 }
 
-// ── Demand-spawned `tofu-search-cli jsonl` client ────────────────────────────
-
-type PendingSearchSlot = Arc<(Mutex<Option<Result<Value, String>>>, Condvar)>;
-
-struct LiveSearchCli {
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
-    child: Mutex<Option<Child>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
-    pending: Arc<Mutex<HashMap<u64, PendingSearchSlot>>>,
-    closed: Arc<AtomicBool>,
-}
-
-/// Thread-safe JSON-lines client to `tofu-search-cli jsonl`.
-pub struct SearchCliClient {
-    binary: PathBuf,
-    next_id: AtomicU64,
-    process: Mutex<Option<Arc<LiveSearchCli>>>,
-}
-
-impl SearchCliClient {
-    pub fn new(binary: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            binary,
-            next_id: AtomicU64::new(1),
-            process: Mutex::new(None),
-        })
-    }
-
-    /// Discover a compiled `tofu-search-cli` binary from an explicit path or
-    /// standard workspace/PATH locations without introducing unregistered env knobs.
-    pub fn discover_binary(explicit: Option<&Path>, repo_hint: Option<&Path>) -> Option<PathBuf> {
-        if let Some(path) = explicit {
-            return is_executable_file(path).then(|| path.to_path_buf());
-        }
-        if let Some(root) = repo_hint {
-            for rel in [
-                "target/release/tofu-search-cli",
-                "target/debug/tofu-search-cli",
-                "packages/tofu-search/rust/target/release/tofu-search-cli",
-                "packages/tofu-search/rust/target/debug/tofu-search-cli",
-            ] {
-                let candidate = root.join(rel);
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("tofu-search-cli");
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    }
-
-    fn ensure_started(&self) -> Result<Arc<LiveSearchCli>, String> {
-        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.as_ref() {
-            if !existing.closed.load(Ordering::SeqCst) {
-                return Ok(Arc::clone(existing));
-            }
-        }
-        if !is_executable_file(&self.binary) {
-            return Err(format!(
-                "tofu-search-cli binary is not executable: {}",
-                self.binary.display()
-            ));
-        }
-
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("jsonl")
-            .env_clear()
-            .envs(scrubbed_child_environment())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: async-signal-safe session/OOM isolation for child.
-            unsafe {
-                cmd.pre_exec(super::command::apply_child_work_process_isolation);
-            }
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("failed spawning tofu-search-cli: {err}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "tofu-search-cli stdin unavailable".to_owned())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "tofu-search-cli stdout unavailable".to_owned())?;
-
-        let stdin = Arc::new(Mutex::new(Some(stdin)));
-        let pending: Arc<Mutex<HashMap<u64, PendingSearchSlot>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let closed = Arc::new(AtomicBool::new(false));
-
-        let reader_pending = Arc::clone(&pending);
-        let reader_closed = Arc::clone(&closed);
-        let reader = thread::spawn(move || {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Some(Ok(line)) = lines.next() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let Some(id) = msg.get("id").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let outcome = if msg.get("ok").and_then(Value::as_bool) == Some(true) {
-                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
-                } else {
-                    let err = msg
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tofu-search-cli error")
-                        .to_owned();
-                    Err(err)
-                };
-                if let Some(waiter) = reader_pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id)
-                {
-                    let (lock, cv) = &*waiter;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(outcome);
-                    cv.notify_all();
-                }
-            }
-            reader_closed.store(true, Ordering::SeqCst);
-            let remaining: Vec<PendingSearchSlot> = reader_pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, s)| s)
-                .collect();
-            for waiter in remaining {
-                let (lock, cv) = &*waiter;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(Err("tofu-search-cli stream closed".into()));
-                cv.notify_all();
-            }
-        });
-
-        let proc = Arc::new(LiveSearchCli {
-            stdin,
-            child: Mutex::new(Some(child)),
-            reader: Mutex::new(Some(reader)),
-            pending,
-            closed,
-        });
-        *slot = Some(Arc::clone(&proc));
-        Ok(proc)
-    }
-
-    pub fn call(&self, op: &str, payload: Value, cancel: &CancelToken) -> Result<Value, String> {
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        let proc = self.ensure_started()?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let waiter: PendingSearchSlot = Arc::new((Mutex::new(None), Condvar::new()));
-        proc.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::clone(&waiter));
-
-        let req = json!({ "id": id, "op": op, "payload": payload });
-        let write_res = (|| -> io::Result<()> {
-            let mut bytes = serde_json::to_vec(&req)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            bytes.push(b'\n');
-            let mut guard = proc.stdin.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(pipe) = guard.as_mut() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "tofu-search-cli stdin closed",
-                ));
-            };
-            pipe.write_all(&bytes)?;
-            pipe.flush()
-        })();
-        if let Err(err) = write_res {
-            proc.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            return Err(format!("failed writing to tofu-search-cli: {err}"));
-        }
-
-        let cancel_waiter = Arc::clone(&waiter);
-        let _cancel_guard = cancel.on_cancel(move || {
-            let (lock, cv) = &*cancel_waiter;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(Err("cancelled".into()));
-                cv.notify_all();
-            }
-        });
-
-        let (lock, cv) = &*waiter;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
-            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        guard.take().unwrap_or_else(|| Err("empty response".into()))
-    }
-
-    pub fn close(&self) {
-        let proc = self
-            .process
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let Some(proc) = proc else {
-            return;
-        };
-        proc.closed.store(true, Ordering::SeqCst);
-        proc.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(reader) = proc.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = reader.join();
-        }
-        if let Some(mut child) = proc.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = child.wait();
-        };
-    }
-}
-
-impl Drop for SearchCliClient {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-// ── Pure-Rust HTML extraction & search formatting fallbacks ──────────────────
+// ── Pure-Rust HTML extraction & search result helpers ───────────────────────
 
 fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -1788,29 +1524,73 @@ fn parse_search_results_json(body: &str, provider: SearchProviderKind) -> Vec<Se
     out
 }
 
-fn format_search_results_fallback(
+fn candidate_from_engine_row(row: EngineRow) -> SearchCandidate {
+    SearchCandidate {
+        title: row.title,
+        snippet: row.snippet,
+        url: row.url,
+        source: row.source,
+        full_content: row.full_content,
+        published_date: row.published_date,
+        upstream_engines: row.upstream_engines,
+        engine_count: row.engine_count,
+        ..Default::default()
+    }
+}
+
+fn parse_provider_candidates(
+    body: &str,
+    provider: SearchProviderKind,
     query: &str,
-    rows: &[SearchResultRow],
-    max_chars: usize,
-) -> String {
-    if rows.is_empty() {
-        return format!("No results found for query: {query}");
-    }
-    let mut out = format!("Search results for: {query}\n\n");
-    for (idx, row) in rows.iter().enumerate() {
-        use std::fmt::Write as _;
-        let _ = writeln!(out, "[{}] {} ({})", idx + 1, row.title, row.source);
-        let _ = writeln!(out, "URL: {}", row.url);
-        if !row.snippet.is_empty() {
-            let _ = writeln!(out, "{}", row.snippet);
+    max_results: usize,
+    freshness: &str,
+    api_key: &str,
+) -> Vec<SearchCandidate> {
+    match provider {
+        SearchProviderKind::Searxng => parse_searxng_json(body, max_results)
+            .map(|parsed| {
+                parsed
+                    .rows
+                    .into_iter()
+                    .map(candidate_from_engine_row)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        SearchProviderKind::Tavily | SearchProviderKind::Brave => {
+            let pname = match provider {
+                SearchProviderKind::Tavily => "tavily",
+                SearchProviderKind::Brave => "brave_api",
+                _ => unreachable!(),
+            };
+            providers_api::parse_provider_response(pname, body, max_results)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|r| SearchCandidate {
+                            title: r.title,
+                            snippet: r.snippet,
+                            url: r.url,
+                            source: r.source,
+                            full_content: r.full_content,
+                            published_date: r.published_date,
+                            ..Default::default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
         }
-        out.push('\n');
-    }
-    let (bounded, truncated) = truncate_chars(out.trim_end(), max_chars);
-    if truncated {
-        format!("{bounded}\n...[truncated]")
-    } else {
-        bounded
+        SearchProviderKind::DuckDuckGo => {
+            parse_ddg_instant_answer_json(body, query, max_results)
+                .map(|rows| rows.into_iter().map(candidate_from_engine_row).collect())
+                .unwrap_or_default()
+        }
+        SearchProviderKind::Gateway => {
+            parse_gateway_json(body, "", "Gateway", api_key, false, freshness, None)
+                .ok()
+                .flatten()
+                .map(|rows| rows.into_iter().map(candidate_from_engine_row).collect())
+                .unwrap_or_default()
+        }
+        SearchProviderKind::Auto => Vec::new(),
     }
 }
 
@@ -2612,11 +2392,11 @@ mod evidence_tests {
         );
         let root = archive_root("revalidate");
         let config = archive_config(&base, &root);
-        let first = tool_web_search(&config, None, None, &json!({
+        let first = tool_web_search(&config, None, &json!({
             "query": "controlling value",
             "max_chars": 8000,
         }), &CancelToken::new());
-        let second = tool_web_search(&config, None, None, &json!({
+        let second = tool_web_search(&config, None, &json!({
             // A new facet keeps the exact archive preflight from answering,
             // so this exercises the page revalidation path.
             "query": "controlling value documented",
@@ -2701,7 +2481,6 @@ mod evidence_tests {
         let run = tool_web_search(
             &config,
             None,
-            None,
             &json!({
                 "query": "FixtureDB repeatable read phantom",
                 "depth": "deep",
@@ -2761,7 +2540,6 @@ mod evidence_tests {
         let run = tool_web_search(
             &config,
             None,
-            None,
             &json!({
                 "query": "Regulation (EU) 2023/2854 Article 50 application date 12 September 2025 2026",
                 "depth": "deep",
@@ -2815,7 +2593,6 @@ mod evidence_tests {
         };
         let run = tool_web_search(
             &config,
-            None,
             None,
             &json!({"query": "controlling value", "max_chars": 8000}),
             &CancelToken::new(),
@@ -2923,7 +2700,6 @@ mod evidence_tests {
         let run = tool_web_search(
             &config,
             None,
-            None,
             &json!({"query": "controlling value", "max_chars": 8000}),
             &CancelToken::new(),
         );
@@ -2971,7 +2747,6 @@ mod evidence_tests {
         let config = archive_config(&base, &root);
         let search = tool_web_search(
             &config,
-            None,
             None,
             &json!({"query": "controlling value", "max_chars": 8000}),
             &CancelToken::new(),
@@ -3168,12 +2943,12 @@ mod evidence_tests {
         );
         let root = archive_root("offline");
         let config = archive_config(&base, &root);
-        let first = tool_web_search(&config, None, None, &json!({
+        let first = tool_web_search(&config, None, &json!({
             "query": "controlling value",
             "max_chars": 8000,
         }), &CancelToken::new());
         assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
-        let second = tool_web_search(&config, None, None, &json!({
+        let second = tool_web_search(&config, None, &json!({
             "query": "controlling value",
             "max_chars": 8000,
         }), &CancelToken::new());
@@ -3220,12 +2995,12 @@ mod evidence_tests {
         );
         let root = archive_root("stale");
         let config = archive_config(&base, &root);
-        let first = tool_web_search(&config, None, None, &json!({
+        let first = tool_web_search(&config, None, &json!({
             "query": "controlling value",
             "max_chars": 8000,
         }), &CancelToken::new());
         assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
-        let second = tool_web_search(&config, None, None, &json!({
+        let second = tool_web_search(&config, None, &json!({
             // A new facet keeps the exact archive preflight from answering,
             // so this exercises the stale-cache fallback.
             "query": "controlling value documented",
@@ -3268,7 +3043,6 @@ mod evidence_tests {
         };
         let run = tool_web_search(
             &config,
-            None,
             None,
             &json!({
                 "query": "WCAG target size",
@@ -3327,7 +3101,6 @@ mod evidence_tests {
         let run = tool_web_search(
             &config,
             None,
-            None,
             &json!({
                 "query": "official target fact",
                 "depth": "deep",
@@ -3372,7 +3145,6 @@ mod evidence_tests {
         };
         let run = tool_web_search(
             &config,
-            None,
             None,
             &json!({"query": "anything", "depth": "scan"}),
             &CancelToken::new(),
@@ -3687,7 +3459,6 @@ struct SearchQuerySpec {
 
 fn execute_single_search(
     config: &WebToolConfig,
-    search_cli: Option<&Arc<SearchCliClient>>,
     managed_search: Option<(&McpHostClient, u64)>,
     spec: &SearchQuerySpec,
     max_chars: usize,
@@ -3827,18 +3598,6 @@ fn execute_single_search(
         };
     };
 
-    // Optional query planning through `tofu-search-cli`.
-    let _plan = search_cli.and_then(|cli| {
-        cli.call(
-            "query-plan",
-            json!({
-                "query": trimmed,
-                "domain": spec.vertical.as_deref().unwrap_or("auto"),
-            }),
-            cancel,
-        )
-        .ok()
-    });
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }
@@ -3932,116 +3691,87 @@ fn execute_single_search(
 
     let body_text = String::from_utf8_lossy(&resp.body);
 
-    // Try `tofu-search-cli` parse-provider -> fuse-rank -> format-results pipeline when available.
-    if let Some(cli) = search_cli {
-        let parsed_rows: Option<Vec<Value>> = config
-            .search_provider
-            .cli_provider_name()
-            .and_then(|pname| {
-                cli.call(
-                    "parse-provider",
-                    json!({
-                        "provider": pname,
-                        "body": body_text.as_ref(),
-                    }),
-                    cancel,
-                )
-                .ok()
-            })
-            .and_then(|v| v.as_array().cloned());
-
-        let fallback_rows = if parsed_rows.is_none() {
-            parse_search_results_json(&body_text, config.search_provider)
-        } else {
-            Vec::new()
-        };
-
-        let candidates: Vec<Value> = match parsed_rows {
-            Some(rows) => rows,
-            None => fallback_rows
-                .iter()
-                .map(|r| {
-                    json!({
-                        "title": r.title,
-                        "url": r.url,
-                        "snippet": r.snippet,
-                        "source": r.source,
-                    })
-                })
-                .collect(),
-        };
-
-        if !candidates.is_empty() {
-            let mut ranked = cli
-                .call(
-                    "fuse-rank",
-                    json!({
-                        "query": trimmed,
-                        "batches": [{"source": "web", "rows": candidates}],
-                    }),
-                    cancel,
-                )
-                .ok()
-                .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
-                .unwrap_or(candidates);
-            ranked.truncate(spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS));
-
-            if let Ok(Value::String(formatted)) = cli.call(
-                "format-results",
-                json!({
-                    "query": trimmed,
-                    "results": &ranked,
-                    "max_chars": max_chars as i64,
-                }),
-                cancel,
-            ) {
-                if !formatted.trim().is_empty() {
-                    if spec.depth != "scan" {
-                        let hits: Vec<SearchHit> = ranked
-                            .iter()
-                            .filter_map(SearchHit::from_json)
-                            .collect();
-                        if let Some(augmented) = augment_search(
-                            config,
-                            trimmed,
-                            &hits,
-                            &formatted,
-                            max_chars,
-                            &spec.depth,
-                            cancel,
-                            deadline,
-                        ) {
-                            return ToolRun::Finished {
-                                output: augmented,
-                                is_error: false,
-                            };
-                        }
-                    }
-                    return ToolRun::Finished {
-                        output: formatted,
-                        is_error: false,
-                    };
-                }
-            }
-        }
-    }
-
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }
 
-    let mut rows = parse_search_results_json(&body_text, config.search_provider);
-    rows.truncate(spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS));
-    let output = format_search_results_fallback(trimmed, &rows, max_chars);
+    let limit = spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS);
+    let mut candidates = parse_provider_candidates(
+        &body_text,
+        config.search_provider,
+        trimmed,
+        limit,
+        spec.freshness.as_deref().unwrap_or(""),
+        config.search_api_key.as_deref().unwrap_or(""),
+    );
+    if candidates.is_empty() {
+        candidates = parse_search_results_json(&body_text, config.search_provider)
+            .into_iter()
+            .map(|r| SearchCandidate {
+                title: r.title,
+                snippet: r.snippet,
+                url: r.url,
+                source: r.source,
+                ..Default::default()
+            })
+            .collect();
+    }
+
+    let ranked = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let opts = FusePipelineOptions {
+            max_results: limit,
+            max_chars,
+            ..FusePipelineOptions::default()
+        };
+        let mut rows = match fuse_and_rank_batches(
+            trimmed,
+            vec![("web".to_owned(), candidates.clone())],
+            &opts,
+        ) {
+            Ok(out) => {
+                if out.results.is_empty() {
+                    out.unverified
+                } else {
+                    out.results
+                }
+            }
+            Err(_) => candidates,
+        };
+        rows.truncate(limit);
+        rows
+    };
+
+    let output = if ranked.is_empty() {
+        format!("No results found for query: {trimmed}")
+    } else {
+        let fmt_opts = FormatOptions {
+            max_total_content_chars: Some(max_chars),
+            ..FormatOptions::default()
+        };
+        let formatted = format_search_for_tool_response(&ranked, None, trimmed, &fmt_opts);
+        let (bounded, truncated) = truncate_chars(formatted.trim_end(), max_chars);
+        if truncated {
+            format!("{bounded}\n...[truncated]")
+        } else {
+            bounded
+        }
+    };
+
     if spec.depth != "scan" {
-        let hits: Vec<SearchHit> = rows
+        let hits: Vec<SearchHit> = ranked
             .iter()
             .map(|row| SearchHit {
                 title: row.title.clone(),
                 url: row.url.clone(),
-                published: String::new(),
+                published: if !row.published_date.is_empty() {
+                    row.published_date.clone()
+                } else {
+                    row.publish_date.clone()
+                },
                 snippet: row.snippet.clone(),
-                content: String::new(),
+                content: row.full_content.clone(),
                 source: if row.source.trim().is_empty() || row.source.eq_ignore_ascii_case("web") {
                     "search".into()
                 } else {
@@ -4076,7 +3806,6 @@ fn execute_single_search(
 /// `queries: [{query, freshness?, vertical?, depth?}]` with zero concurrency cap.
 pub fn tool_web_search(
     config: &WebToolConfig,
-    search_cli: Option<&Arc<SearchCliClient>>,
     managed_search: Option<(&McpHostClient, u64)>,
     args: &Value,
     cancel: &CancelToken,
@@ -4167,7 +3896,6 @@ pub fn tool_web_search(
                     scope.spawn(move || {
                         let run = execute_single_search(
                             config,
-                            search_cli,
                             managed_search,
                             spec,
                             per_budget,
@@ -4238,7 +3966,6 @@ pub fn tool_web_search(
     };
     let run = execute_single_search(
         config,
-        search_cli,
         managed_search,
         &spec,
         max_chars,

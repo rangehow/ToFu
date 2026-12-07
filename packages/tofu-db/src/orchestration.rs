@@ -8,7 +8,6 @@
 #[cfg(feature = "native-runtime-checkpoints")]
 #[path = "orchestration_goal_claim.rs"]
 pub(crate) mod goal_claim;
-pub(crate) mod migration;
 pub(crate) mod text_role;
 
 use std::io;

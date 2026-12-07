@@ -9,7 +9,7 @@ their domain owners.
 ## Routing and delivery
 
 lib/proxy.py owns configured proxies, bypass rules and eligible route
-construction. `packages/tofu-core-lib/src/network_auth.rs` owns reachability, concurrent probe sharing,
+construction. `packages/tofu-core-utils/src/network_auth.rs` owns reachability, concurrent probe sharing,
 preferred routes and recovery. Health belongs to an origin (scheme, host,
 effective port) and one concrete route, never to every destination behind a
 proxy. An enabled global proxy serves any external origin. Subscription scope
@@ -154,7 +154,7 @@ to compose, including operations with their own billing settlement.
 Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.
 Run the Rust test suite with
-`cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml`.
+`cargo test --locked --offline -p tofu-core-utils`.
 
 Problem: only known subscription endpoints received route selection and
 connection failover, while generic and async requests could repeatedly select

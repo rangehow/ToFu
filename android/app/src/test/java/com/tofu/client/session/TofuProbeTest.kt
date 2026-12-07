@@ -7,8 +7,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Locks the Tofu↔gateway 401 discrimination (mirror of the desktop agent's
- * lib/desktop_agent/_probe.py contract).
+ * Locks the Tofu↔gateway 401 discrimination (mirror of the desktop node's
+ * /api/health reachability probe contract).
  *
  * The bug class this guards: behind a VS Code port-forwarding proxy, the edge
  * 401s EVERY unauthenticated request — so a client that treats "401" as

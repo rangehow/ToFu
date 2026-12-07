@@ -239,7 +239,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                     .map_err(|error| error.to_string())?;
                 let wire_tools = if has_tool {
                     let module =
-                        tofu_tools::tool_catalog::static_module_catalog(chain::CHECKLIST_TOOL)
+                        crate::tools_catalog::tool_catalog::static_module_catalog(chain::CHECKLIST_TOOL)
                             .map_err(|error| error.to_string())?;
                     let spec = module["TODO_WRITE_TOOL"].clone();
                     if spec["function"]["name"] != chain::CHECKLIST_TOOL {

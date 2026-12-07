@@ -6,7 +6,6 @@
 //! swarm-key claim prevents cross-owner aliasing; every data read is owner local.
 
 mod lifecycle;
-pub(crate) mod migration;
 mod native_dispatch;
 pub(crate) use lifecycle::guard_run_result_write;
 

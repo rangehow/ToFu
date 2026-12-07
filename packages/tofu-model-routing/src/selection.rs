@@ -9,7 +9,7 @@ use crate::creator_identity::canonical_key;
 use crate::domain::{normalize_document, ModelRef, NativeModelSelection, ProviderOfferingRef};
 use crate::json_util::{as_plain_object, py_repr_str, py_text_or_empty};
 use crate::model_defaults::ModelDefaultsTable;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 use crate::subscriptions::{companion_credit_provider_id, known_plan_subscription_ids};
 
 /// Pre-indexed normalized authority document for O(1) lookups during candidate compilation.

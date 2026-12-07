@@ -1,0 +1,104 @@
+//! Execution arms for paper, raw archive, research, optimizer, and knowledge domain steps.
+
+use std::io;
+use super::super::types::{TransactionIrStep};
+use super::PrepareContext;
+
+pub(super) fn execute_step<F: Fn() -> bool>(
+    ctx: &mut PrepareContext<'_, F>,
+    step: &TransactionIrStep,
+) -> io::Result<()> {
+    match step {
+        TransactionIrStep::ResearchDiscoveryBirth { request, updated_at_ms, slot } => {
+            ctx.slots[*slot] = Some(Some(crate::research::discovery_birth::admit(
+                ctx.database, ctx.transaction, request, *updated_at_ms,
+            )?));
+        }
+        TransactionIrStep::ResearchDiscoveryHarvest { task, claim, updated_at_ms, slot } => {
+            ctx.slots[*slot] = Some(Some(crate::research::discovery_birth::harvest(
+                ctx.database, ctx.transaction, task, claim, *updated_at_ms,
+            )?));
+        }
+        TransactionIrStep::ResearchSurveyMap { task, claim, command, updated_at_ms, slot } => {
+            ctx.slots[*slot] = Some(Some(crate::research::survey_map::transition(
+                ctx.database, ctx.transaction, task, claim, command.clone(), *updated_at_ms,
+            )?));
+        }
+        TransactionIrStep::ResearchReviewTransition { task, command, updated_at_ms, slot } => {
+            ctx.slots[*slot] = Some(Some(crate::research::discovery_publication::transition_review(
+                ctx.database, ctx.transaction, task, command, *updated_at_ms,
+            )?));
+        }
+        TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
+            crate::research::discovery_publication::verify(ctx.database, ctx.transaction, task, evidence)?;
+        }
+        TransactionIrStep::Paper { request, slot } => {
+            ctx.slots[*slot] = Some(crate::paper::execute(ctx.database, ctx.transaction, request)?);
+        }
+        TransactionIrStep::PaperLibrary { request, slot } => {
+            ctx.slots[*slot] = Some(crate::paper_library::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::PaperArtifact { request, slot } => {
+            ctx.slots[*slot] = Some(crate::paper_artifact::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::PaperBuildArtifact { request, slot } => {
+            ctx.slots[*slot] = Some(crate::paper_build_artifact::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::PaperDocument { request, slot } => {
+            ctx.slots[*slot] = Some(crate::paper_document::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::PaperPodcast { request, slot } => {
+            ctx.slots[*slot] = Some(crate::paper_podcast::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::RawArchive { request, slot } => {
+            ctx.slots[*slot] = Some(crate::raw_archive::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::Research { request, slot } => {
+            ctx.slots[*slot] = Some(crate::research::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::Optimizer { request, slot } => {
+            ctx.slots[*slot] = Some(crate::optimizer::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        TransactionIrStep::Knowledge { request, slot } => {
+            ctx.slots[*slot] = Some(crate::knowledge::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
+        }
+        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (knowledge_paper)"),
+    }
+    Ok(())
+}

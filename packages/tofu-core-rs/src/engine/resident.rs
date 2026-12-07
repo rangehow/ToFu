@@ -176,6 +176,7 @@ fn generate_bearer_token() -> io::Result<String> {
     let mut hex = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write as _;
+        // Infallible: `fmt::Write` for `String` never returns an error.
         let _ = write!(hex, "{b:02x}");
     }
     Ok(hex)
@@ -287,6 +288,9 @@ impl ControlEndpoint {
 
     fn read_service_state(
         path: &Path,
+        // Incarnation liveness verification relies on Linux `/proc/{pid}/stat`
+        // start ticks (`processStartTime`), which are only published on Linux.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         verify_incarnation: bool,
         required_capability: Option<&str>,
     ) -> Result<Option<(Self, Option<u32>)>, String> {
@@ -342,8 +346,6 @@ impl ControlEndpoint {
                 return Ok(None);
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = verify_incarnation;
         Ok(Some((endpoint, pid)))
     }
 }
@@ -465,6 +467,7 @@ fn wait_for_handoff_stop(
                     && libc::kill(-group, libc::SIGTERM) == 0
             };
         if let Some(reply) = reply {
+            // Best-effort reply: caller may have dropped its receiver; still reap the child.
             let _ = reply.send(signalled && !timed_out);
         }
         if signalled {
@@ -572,6 +575,9 @@ impl BackgroundCommandHandle {
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
         completion: Option<super::tools::command_background::Completion>,
+        // `HandoffStop` (which enforces `handoff_scope` matching against Linux
+        // `/proc` process identity) is Linux-only.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         handoff_scope: Option<BackgroundCommandScope>,
     ) -> Arc<Self> {
         let started_at_ms = completion.as_ref()
@@ -599,8 +605,6 @@ impl BackgroundCommandHandle {
             })
             .flatten()
             .unzip();
-        #[cfg(not(target_os = "linux"))]
-        let _ = handoff_scope;
         #[cfg(target_os = "linux")]
         let notify_poll = completion.as_ref().map(super::tools::command_background::Completion::poll_notifier);
         let reaper = thread::spawn(move || {
@@ -693,7 +697,12 @@ impl BackgroundCommandHandle {
         #[cfg(target_os = "linux")]
         if let Some(handoff_stop) = &self.handoff_stop {
             handoff_stop.request();
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!(
+                    "resident: background command {} reaper thread panicked",
+                    self.command_id
+                );
+            }
             return;
         }
         if self.is_running() && self.pid > 0 {
@@ -704,7 +713,12 @@ impl BackgroundCommandHandle {
                 libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
             }
         }
-        let _ = handle.join();
+        if handle.join().is_err() {
+            eprintln!(
+                "resident: background command {} reaper thread panicked",
+                self.command_id
+            );
+        }
     }
 }
 
@@ -2275,43 +2289,52 @@ impl ResidentControlHandler {
         })
     }
 
+    fn bind_once<T>(slot: &OnceLock<T>, name: &'static str, value: T) -> bool {
+        if slot.set(value).is_err() {
+            eprintln!("resident: ignoring duplicate {name} binding");
+            return false;
+        }
+        true
+    }
+
     /// Bind the listening loopback endpoint after `CommandControlServer::start`
     /// so `health` RPCs report exact `serviceId`, `host`, and `port`.
     pub fn bind_endpoint(&self, endpoint: ControlEndpoint) {
-        let _ = self.endpoint.set(endpoint);
+        Self::bind_once(&self.endpoint, "endpoint", endpoint);
     }
 
     /// Bind the authoritative `StorageV2Client` for storage-backed RPCs (`wake`,
     /// `manual_detect`, metrics observer).
     pub fn bind_browser(&self, browser: Arc<tofu_browser::bridge::BrowserBridge>) {
-        let _ = self.browser.set(browser);
+        Self::bind_once(&self.browser, "browser", browser);
     }
 
     pub fn bind_github_account_probe(&self, probe: GitHubAccountProbe) {
-        let _ = self.github_account_probe.set(probe);
+        Self::bind_once(&self.github_account_probe, "github_account_probe", probe);
     }
 
     pub fn bind_storage_client(&self, client: Arc<StorageV2Client>) {
-        client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
-        let _ = self.storage_client.set(client);
+        if Self::bind_once(&self.storage_client, "storage_client", Arc::clone(&client)) {
+            client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
+        }
     }
 
     pub(super) fn bind_durable_job_kinds(&self, kinds: &[&'static str]) {
-        let _ = self.durable_job_kinds.set(kinds.to_vec());
+        Self::bind_once(&self.durable_job_kinds, "durable_job_kinds", kinds.to_vec());
     }
 
     /// Bind a wake callback invoked by the resident `wake` RPC to unblock `worker_watch`.
     pub fn bind_wake_hook(&self, hook: WakeCallback) {
-        let _ = self.wake_hook.set(hook);
+        Self::bind_once(&self.wake_hook, "wake_hook", hook);
     }
 
     /// Bind a shutdown callback invoked by the resident `shutdown` RPC to trigger clean drain.
     pub fn bind_shutdown_hook(&self, hook: ShutdownCallback) {
-        let _ = self.shutdown_hook.set(hook);
+        Self::bind_once(&self.shutdown_hook, "shutdown_hook", hook);
     }
 
     pub fn bind_mcp_catalog(&self, client: Arc<super::tools::McpHostClient>) {
-        let _ = self.mcp_catalog.set(client);
+        Self::bind_once(&self.mcp_catalog, "mcp_catalog", client);
     }
 
     /// Bind an async MCP reconciliation worker callback (invoked on a fresh
@@ -3241,6 +3264,7 @@ impl CommandControlServer {
                     continue;
                 };
                 if accept_shared.closing.load(Ordering::SeqCst) {
+                    // Best-effort teardown: server is closing, drop the late peer connection.
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
                 }
@@ -3269,7 +3293,9 @@ impl CommandControlServer {
                     .collect();
                 for id in finished_ids {
                     if let Some(done) = handles.remove(&id) {
-                        let _ = done.join();
+                        if done.join().is_err() {
+                            eprintln!("resident: control connection worker {id} panicked");
+                        }
                     }
                 }
                 handles.insert(conn_id, handle);
@@ -3319,13 +3345,15 @@ impl CommandControlServer {
 
     fn shutdown_and_join(&mut self) {
         self.shared.closing.store(true, Ordering::SeqCst);
-        // Unblock listener.incoming() cleanly on loopback.
+        // Best-effort loopback wakeup connect to unblock `listener.incoming()`.
         let addr: SocketAddr = format!("{}:{}", self.endpoint.host, self.endpoint.port)
             .parse()
             .expect("loopback control address parses");
         let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
         if let Some(acceptor) = self.acceptor.take() {
-            let _ = acceptor.join();
+            if acceptor.join().is_err() {
+                eprintln!("resident: control server acceptor thread panicked");
+            }
         }
         let handles: Vec<JoinHandle<()>> = {
             let mut map = self
@@ -3336,7 +3364,9 @@ impl CommandControlServer {
             map.drain().map(|(_, h)| h).collect()
         };
         for handle in handles {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                eprintln!("resident: control connection worker panicked during shutdown");
+            }
         }
     }
 }
@@ -3369,6 +3399,7 @@ fn run_paper_control(
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handler.handle_paper_build(request, &cancel)
         }));
+        // Best-effort half-close to wake the scoped reader monitoring peer disconnect.
         let _ = stream.shutdown(Shutdown::Read);
         result.unwrap_or_else(|_| Err("control_failed".into()))
     })
@@ -3376,8 +3407,13 @@ fn run_paper_control(
 
 fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn ControlHandler) {
     let ack_timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
-    let _ = stream.set_read_timeout(Some(ack_timeout));
-    let _ = stream.set_write_timeout(Some(ack_timeout));
+    if let Err(err) = stream.set_read_timeout(Some(ack_timeout)) {
+        eprintln!("resident: failed setting control connection read timeout: {err}");
+    }
+    if let Err(err) = stream.set_write_timeout(Some(ack_timeout)) {
+        eprintln!("resident: failed setting control connection write timeout: {err}");
+    }
+    // Best-effort TCP_NODELAY latency hint for small loopback control frames.
     let _ = stream.set_nodelay(true);
 
     let mut request_id = String::new();
@@ -3438,10 +3474,24 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
         "result": result,
         "error": error,
     });
-    if let Ok(encoded) = encode_frame(&response) {
-        let _ = stream.write_all(&encoded);
-        let _ = stream.flush();
+    match encode_frame(&response) {
+        Ok(encoded) => {
+            if let Err(err) = stream.write_all(&encoded).and_then(|()| stream.flush()) {
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ) {
+                    eprintln!("resident: failed writing control response frame: {err}");
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("resident: failed encoding control response frame: {err}");
+        }
     }
+    // Best-effort socket teardown after sending the control response.
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -3629,15 +3679,19 @@ impl CommandControlClient {
             })?;
         let method = payload["method"].as_str().unwrap_or("");
         let deadline_unix_ms = payload["deadlineUnixMs"].as_u64().unwrap_or(0);
-        match reply_read_timeout(method, deadline_unix_ms) {
-            Some(reply_timeout) => {
-                let _ = stream.set_read_timeout(Some(reply_timeout));
-            }
-            None => {
-                let _ = stream.set_read_timeout(None);
-            }
-        }
-        let _ = stream.set_write_timeout(Some(timeout));
+        stream
+            .set_read_timeout(reply_read_timeout(method, deadline_unix_ms))
+            .map_err(|err| ControlClientError {
+                code: "control_unavailable".into(),
+                detail: format!("set read timeout failed: {err}"),
+            })?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|err| ControlClientError {
+                code: "control_unavailable".into(),
+                detail: format!("set write timeout failed: {err}"),
+            })?;
+        // Best-effort TCP_NODELAY latency hint for small loopback control frames.
         let _ = stream.set_nodelay(true);
         let encoded = encode_frame(payload).map_err(|err| ControlClientError {
             code: "control_failed".into(),
@@ -3659,7 +3713,8 @@ impl CommandControlClient {
                 detail: format!("could not own the viewer control socket: {error}"),
             })?;
             Some(cancel.on_cancel(move || {
-                // Leave the response half open for the resident's settlement.
+                // Best-effort half-close on cancellation; leave the response half open
+                // for the resident's settlement (peer/socket may already be closed).
                 let _ = peer.shutdown(Shutdown::Write);
             }))
         } else {

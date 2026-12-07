@@ -30,7 +30,7 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, local_iso_now, local_now, normalize_project_path, now_millis, now_seconds,
-    parse_json_body, parse_query_pairs, random_hex, require_owner_id, resolve_realpath_lexical,
+    parse_json_body, parse_query_pairs, random_hex, require_owner_id, require_principal, resolve_realpath_lexical,
     sha256_hex, sort_json_value, unix_secs_from_civil, update_json_file_atomic, v4_bad_request,
     v4_conditional_read_response, v4_forbidden, v4_json_response, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes, RouteStorageError,
@@ -3196,7 +3196,11 @@ async fn handle_router_projects(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(resp) => return Some(resp),
+    };
+    let Some(owner_id) = require_owner_id(Some(auth)) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
     let params = match parse_unique_query(query, &["cursor"], "routerProjectsQuery") {
@@ -3263,7 +3267,7 @@ async fn handle_router_projects(
                 }
                 match super::project_workspace::read_router_worker_summary(
                     routes,
-                    principal.expect("authenticated owner"),
+                    auth,
                     &binding,
                 )
                 .await

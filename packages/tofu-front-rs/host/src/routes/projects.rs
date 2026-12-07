@@ -49,7 +49,7 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, now_seconds, parse_json_body, parse_query_pairs, query_param,
-    random_hex, require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
+    random_hex, require_owner_id, require_principal, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
     v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
     RouteStorageError,
@@ -5940,8 +5940,12 @@ async fn handle_coordination_assignments(
             request_id,
         ));
     }
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(resp) => return Some(resp),
+    };
     Some(super::project_workspace::read_assignment_history(
-        routes, method, path, headers, principal.expect("authenticated chat principal"),
+        routes, method, path, headers, auth,
         &query, request_id,
     ).await)
 }
@@ -6130,13 +6134,17 @@ async fn handle_coordination_batches(
         Ok(query) => query,
         Err(error) => return Some(v4_bad_request(method, &error, path, request_id)),
     };
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(resp) => return Some(resp),
+    };
     Some(
         super::project_workspace::read_batch_receipt(
             routes,
             method,
             path,
             headers,
-            principal.expect("authenticated chat principal"),
+            auth,
             &query,
             request_id,
         )
@@ -6315,7 +6323,10 @@ async fn handle_coordination_responsibilities_control(
         Ok(id) => id,
         Err(response) => return Some(*response),
     };
-    let auth = principal.expect("authenticated chat principal");
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(response) => return Some(response),
+    };
     let (project, identity, expected, command) = match parse_resp_command_body(body, headers) {
         Ok(input) => input,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),

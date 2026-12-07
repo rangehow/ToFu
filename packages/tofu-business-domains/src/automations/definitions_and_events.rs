@@ -24,7 +24,9 @@ use crate::schema::{
 
 fn entity_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$").expect("valid static entity id regex")
+    })
 }
 
 // ── Action Contracts (`registry.py`) ─────────────────────────────────────────
@@ -179,12 +181,18 @@ pub fn validate_action_contract_doc(value: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let id = obj["id"].as_str().unwrap_or("");
-    let version = as_strict_i64(&obj["version"]);
-    let effect = obj["effect"].as_str().unwrap_or("");
-    let recovery = obj["recovery"].as_str().unwrap_or("");
+    let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let version = obj.get("version").and_then(as_strict_i64);
+    let effect = obj.get("effect").and_then(Value::as_str).unwrap_or("");
+    let recovery = obj.get("recovery").and_then(Value::as_str).unwrap_or("");
+    let Some(version) = version.filter(|&v| v >= 1) else {
+        return Err(RpcError::automation_error(
+            "invalid_action_contract",
+            "Invalid action identity or effect policy",
+            None,
+        ));
+    };
     if !entity_id_re().is_match(id)
-        || version.is_none_or(|v| v < 1)
         || !matches!(effect, "read" | "presentation" | "write" | "agent")
         || !matches!(recovery, "replay" | "reconcile")
     {
@@ -194,7 +202,11 @@ pub fn validate_action_contract_doc(value: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let Some(scopes_arr) = obj["requiredScopes"].as_array().filter(|a| !a.is_empty()) else {
+    let Some(scopes_arr) = obj
+        .get("requiredScopes")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
         return Err(RpcError::automation_error(
             "invalid_action_contract",
             "Action requires explicit unique scopes",
@@ -228,13 +240,15 @@ pub fn validate_action_contract_doc(value: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    check_schema_meta_safety(&obj["input"])?;
-    check_schema_meta_safety(&obj["output"])?;
-    let input_json = canonical_json_utf8(&obj["input"]).map_err(RpcError::value_error)?;
-    let output_json = canonical_json_utf8(&obj["output"]).map_err(RpcError::value_error)?;
+    let input_val = obj.get("input").unwrap_or(&Value::Null);
+    let output_val = obj.get("output").unwrap_or(&Value::Null);
+    check_schema_meta_safety(input_val)?;
+    check_schema_meta_safety(output_val)?;
+    let input_json = canonical_json_utf8(input_val).map_err(RpcError::value_error)?;
+    let output_json = canonical_json_utf8(output_val).map_err(RpcError::value_error)?;
     Ok(json!({
         "id": id,
-        "version": version.unwrap(),
+        "version": version,
         "input_schema_json": input_json,
         "output_schema_json": output_json,
         "effect": effect,
@@ -275,8 +289,7 @@ pub fn action_contract_validate_value_op(payload: &Value) -> RpcResult<Value> {
     Ok(json!({"ok": true}))
 }
 
-pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
-    let doc = actions_catalog_doc();
+pub fn validate_actions_catalog(doc: &Value) -> RpcResult<Vec<Value>> {
     let Some(obj) = doc.as_object() else {
         return Err(RpcError::automation_error(
             "invalid_action_catalogue",
@@ -284,10 +297,16 @@ pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
             None,
         ));
     };
+    let Some(actions) = obj.get("actions").and_then(Value::as_array) else {
+        return Err(RpcError::automation_error(
+            "invalid_action_catalogue",
+            "Unsupported automation action catalogue",
+            None,
+        ));
+    };
     if obj.len() != 3
-        || as_strict_i64(obj.get("schemaVersion").unwrap_or(&Value::Null)) != Some(1)
+        || obj.get("schemaVersion").and_then(as_strict_i64) != Some(1)
         || obj.get("contract").and_then(Value::as_str) != Some("tofu.automation-actions/v1")
-        || !obj.get("actions").is_some_and(Value::is_array)
     {
         return Err(RpcError::automation_error(
             "invalid_action_catalogue",
@@ -295,11 +314,15 @@ pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let mut validated = Vec::new();
-    for item in obj["actions"].as_array().unwrap() {
+    let mut validated = Vec::with_capacity(actions.len());
+    for item in actions {
         validated.push(validate_action_contract_doc(item)?);
     }
-    Ok(Value::Array(validated))
+    Ok(validated)
+}
+
+pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
+    Ok(Value::Array(validate_actions_catalog(actions_catalog_doc())?))
 }
 
 // ── Definition Compilation (`definitions.py`) ────────────────────────────────
@@ -316,8 +339,8 @@ fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<
                     ));
                 }
                 out.push(src);
-            } else if map.contains_key("source") && map.contains_key("operator") {
-                out.push(&map["source"]);
+            } else if let (Some(src), Some(_)) = (map.get("source"), map.get("operator")) {
+                out.push(src);
             } else {
                 for child in map.values() {
                     collect_sources(child, out)?;
@@ -410,17 +433,41 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
             Some(path),
         ));
     }
-    let obj = value.as_object().unwrap();
-    if obj["name"].as_str().unwrap_or("").trim().is_empty() {
+    let obj = value.as_object().ok_or_else(|| {
+        RpcError::automation_error(
+            "invalid_definition",
+            "Automation definition must be an object",
+            Some("/".to_owned()),
+        )
+    })?;
+    if obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
         return Err(RpcError::automation_error(
             "invalid_definition",
             "Name cannot be whitespace",
             Some("/name".to_owned()),
         ));
     }
-    let trigger = obj["trigger"].as_object().unwrap();
-    if trigger["kind"].as_str() == Some("schedule") {
-        let tz_str = trigger["timezone"].as_str().unwrap_or("");
+    let trigger = obj
+        .get("trigger")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                "Trigger must be an object",
+                Some("/trigger".to_owned()),
+            )
+        })?;
+    if trigger.get("kind").and_then(Value::as_str) == Some("schedule") {
+        let tz_str = trigger
+            .get("timezone")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if Tz::from_str(tz_str).is_err() {
             return Err(RpcError::automation_error(
                 "invalid_timezone",
@@ -430,12 +477,37 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         }
     }
 
-    let steps_arr = obj["steps"].as_array().unwrap();
+    let steps_arr = obj
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                "Steps must be an array",
+                Some("/steps".to_owned()),
+            )
+        })?;
     let mut step_order_in: Vec<String> = Vec::with_capacity(steps_arr.len());
     let mut steps: HashMap<String, &Map<String, Value>> = HashMap::new();
     for s in steps_arr {
-        let so = s.as_object().unwrap();
-        let sid = so["id"].as_str().unwrap().to_owned();
+        let so = s.as_object().ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                "Step must be an object",
+                Some("/steps".to_owned()),
+            )
+        })?;
+        let sid = so
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::automation_error(
+                    "invalid_definition",
+                    "Step requires a string id",
+                    Some("/steps".to_owned()),
+                )
+            })?
+            .to_owned();
         if steps.contains_key(&sid) {
             return Err(RpcError::automation_error(
                 "duplicate_step",
@@ -446,10 +518,34 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         step_order_in.push(sid.clone());
         steps.insert(sid, so);
     }
+    let mut step_after: HashMap<&str, Vec<&str>> = HashMap::with_capacity(steps.len());
     for sid in &step_order_in {
-        let step = steps[sid];
-        for p in step["after"].as_array().unwrap() {
-            let ps = p.as_str().unwrap_or("");
+        let step = steps.get(sid.as_str()).ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                format!("Missing step definition: {sid}"),
+                None,
+            )
+        })?;
+        let after_arr = step
+            .get("after")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                RpcError::automation_error(
+                    "invalid_definition",
+                    format!("Step {sid} requires an after array"),
+                    Some(format!("/steps/{sid}/after")),
+                )
+            })?;
+        let mut deps = Vec::with_capacity(after_arr.len());
+        for p in after_arr {
+            let ps = p.as_str().ok_or_else(|| {
+                RpcError::automation_error(
+                    "invalid_definition",
+                    format!("Step {sid} dependency must be a string"),
+                    Some(format!("/steps/{sid}/after")),
+                )
+            })?;
             if !steps.contains_key(ps) {
                 return Err(RpcError::automation_error(
                     "unknown_dependency",
@@ -457,7 +553,9 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
                     None,
                 ));
             }
+            deps.push(ps);
         }
+        step_after.insert(sid.as_str(), deps);
     }
 
     let mut ordered: Vec<String> = Vec::with_capacity(steps.len());
@@ -467,11 +565,9 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
             .iter()
             .filter(|sid| {
                 !ancestors.contains_key(*sid)
-                    && steps[*sid]["after"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|p| ancestors.contains_key(p.as_str().unwrap_or("")))
+                    && step_after
+                        .get(sid.as_str())
+                        .is_some_and(|deps| deps.iter().all(|p| ancestors.contains_key(*p)))
             })
             .cloned()
             .collect();
@@ -484,11 +580,12 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         }
         for sid in ready {
             let mut anc: HashSet<String> = HashSet::new();
-            for p in steps[&sid]["after"].as_array().unwrap() {
-                let ps = p.as_str().unwrap();
-                anc.insert(ps.to_owned());
-                if let Some(pa) = ancestors.get(ps) {
-                    anc.extend(pa.iter().cloned());
+            if let Some(deps) = step_after.get(sid.as_str()) {
+                for &ps in deps {
+                    anc.insert(ps.to_owned());
+                    if let Some(pa) = ancestors.get(ps) {
+                        anc.extend(pa.iter().cloned());
+                    }
                 }
             }
             ancestors.insert(sid.clone(), anc);
@@ -500,8 +597,23 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
     let mut contracts: Map<String, Value> = Map::new();
     let mut has_agent = false;
     for key in &ordered {
-        let step = steps[key];
-        let action_id = step["action"].as_str().unwrap();
+        let step = steps.get(key.as_str()).ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                format!("Missing step definition: {key}"),
+                None,
+            )
+        })?;
+        let action_id = step
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::automation_error(
+                    "invalid_definition",
+                    format!("Step {key} requires a string action"),
+                    Some(format!("/steps/{key}/action")),
+                )
+            })?;
         let Some(contract_doc) = registry_docs.get(action_id) else {
             return Err(RpcError::automation_error(
                 "unknown_action",
@@ -514,8 +626,9 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         }
         contracts.insert(action_id.to_owned(), contract_doc.clone());
 
+        let step_args = step.get("arguments").unwrap_or(&Value::Null);
         let ref_schema = reference_schema(&contract_doc["input"], source_def);
-        if let Err(v) = validate_schema(&ref_schema, &ref_schema, &step["arguments"]) {
+        if let Err(v) = validate_schema(&ref_schema, &ref_schema, step_args) {
             return Err(RpcError::automation_error(
                 "invalid_action_arguments",
                 v.message,
@@ -523,7 +636,7 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
             ));
         }
         let mut arg_sources = Vec::new();
-        collect_sources(&step["arguments"], &mut arg_sources)?;
+        collect_sources(step_args, &mut arg_sources)?;
         for src in arg_sources {
             if let Err(v) = validate_schema(def_schema, source_def, src) {
                 return Err(RpcError::automation_error(
@@ -532,31 +645,53 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
                     None,
                 ));
             }
-            let from_s = src["from"].as_str().unwrap_or("");
-            if from_s != "event" && !ancestors[key].contains(&from_s[6..]) {
-                return Err(RpcError::automation_error(
-                    "unbound_source",
-                    format!("{key} references a step outside its dependencies"),
-                    None,
-                ));
+            let from_s = src.get("from").and_then(Value::as_str).unwrap_or("");
+            if from_s != "event" {
+                let target_step = from_s.strip_prefix("steps/").ok_or_else(|| {
+                    RpcError::automation_error("invalid_source", "Invalid evidence source", None)
+                })?;
+                if !ancestors
+                    .get(key)
+                    .is_some_and(|anc| anc.contains(target_step))
+                {
+                    return Err(RpcError::automation_error(
+                        "unbound_source",
+                        format!("{key} references a step outside its dependencies"),
+                        None,
+                    ));
+                }
             }
         }
         let when_val = step.get("when").unwrap_or(&Value::Bool(true));
         let mut when_sources = Vec::new();
         collect_sources(when_val, &mut when_sources)?;
         for src in when_sources {
-            let from_s = src["from"].as_str().unwrap_or("");
-            if from_s != "event" && !ancestors[key].contains(&from_s[6..]) {
-                return Err(RpcError::automation_error(
-                    "unbound_source",
-                    format!("{key} condition references a step outside its dependencies"),
-                    None,
-                ));
+            let from_s = src.get("from").and_then(Value::as_str).unwrap_or("");
+            if from_s != "event" {
+                let target_step = from_s.strip_prefix("steps/").ok_or_else(|| {
+                    RpcError::automation_error("invalid_source", "Invalid evidence source", None)
+                })?;
+                if !ancestors
+                    .get(key)
+                    .is_some_and(|anc| anc.contains(target_step))
+                {
+                    return Err(RpcError::automation_error(
+                        "unbound_source",
+                        format!("{key} condition references a step outside its dependencies"),
+                        None,
+                    ));
+                }
             }
         }
     }
 
-    if has_agent && obj["policy"]["maxModelTokens"].as_i64() == Some(0) {
+    if has_agent
+        && obj
+            .get("policy")
+            .and_then(|p| p.get("maxModelTokens"))
+            .and_then(Value::as_i64)
+            == Some(0)
+    {
         return Err(RpcError::automation_error(
             "agent_budget_missing",
             "Agent actions require a positive token budget",
@@ -606,10 +741,13 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
     {
         return Err(err());
     }
-    let Some(compiled) = rec_obj["compiled"].as_object() else {
+    let Some(compiled) = rec_obj.get("compiled").and_then(Value::as_object) else {
         return Err(err());
     };
-    let Some(grant) = rec_obj["grant"].as_object() else {
+    let Some(grant) = rec_obj.get("grant").and_then(Value::as_object) else {
+        return Err(err());
+    };
+    let Some(rec_def_val) = rec_obj.get("definition") else {
         return Err(err());
     };
     if compiled.len() != 3
@@ -626,11 +764,11 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
     let parsed_def: Value = serde_json::from_str(definition_json).map_err(|_| err())?;
     let parsed_actions: Value = serde_json::from_str(actions_json).map_err(|_| err())?;
     let canon_parsed_def = canonical_json_utf8(&parsed_def).map_err(|_| err())?;
-    let canon_rec_def = canonical_json_utf8(&rec_obj["definition"]).map_err(|_| err())?;
+    let canon_rec_def = canonical_json_utf8(rec_def_val).map_err(|_| err())?;
     if canon_parsed_def != canon_rec_def {
         return Err(err());
     }
-    let Some(def) = rec_obj["definition"].as_object() else {
+    let Some(def) = rec_def_val.as_object() else {
         return Err(err());
     };
     let Some(entity_id) = def.get("id").and_then(Value::as_str) else {
@@ -638,10 +776,13 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
     };
     let expected_digest = sha256_hex(format!("{definition_json}\n{actions_json}").as_bytes());
     let canon_parsed_act = canonical_json_utf8(&parsed_actions).map_err(|_| err())?;
-    let canon_rec_act = canonical_json_utf8(&compiled["actions"]).map_err(|_| err())?;
+    let Some(compiled_actions_val) = compiled.get("actions") else {
+        return Err(err());
+    };
+    let canon_rec_act = canonical_json_utf8(compiled_actions_val).map_err(|_| err())?;
     if !entity_id_re().is_match(entity_id)
         || !def.get("enabled").is_some_and(Value::is_boolean)
-        || compiled["digest"].as_str() != Some(expected_digest.as_str())
+        || compiled.get("digest").and_then(Value::as_str) != Some(expected_digest.as_str())
         || canon_parsed_act != canon_rec_act
     {
         return Err(err());
@@ -671,7 +812,7 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
     if steps.is_empty() || steps.len() > max_steps {
         return Err(err());
     }
-    let Some(order_arr) = compiled["stepOrder"].as_array() else {
+    let Some(order_arr) = compiled.get("stepOrder").and_then(Value::as_array) else {
         return Err(err());
     };
     let mut ids: Vec<&str> = Vec::with_capacity(steps.len());
@@ -706,8 +847,15 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
         return Err(err());
     }
     for s in steps {
-        let so = s.as_object().unwrap();
-        let sid = so["id"].as_str().unwrap();
+        let Some(so) = s.as_object() else {
+            return Err(err());
+        };
+        let Some(sid) = so.get("id").and_then(Value::as_str) else {
+            return Err(err());
+        };
+        let Some(&step_pos) = positions.get(sid) else {
+            return Err(err());
+        };
         let Some(after) = so.get("after").and_then(Value::as_array) else {
             return Err(err());
         };
@@ -715,18 +863,26 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
             let Some(p) = pv.as_str() else {
                 return Err(err());
             };
-            if positions.get(p).is_none_or(|&pos| pos >= positions[sid]) {
+            if positions.get(p).is_none_or(|&pos| pos >= step_pos) {
                 return Err(err());
             }
         }
     }
-    let catalog_map: HashMap<&str, &Value> = actions_catalog_doc()["actions"]
-        .as_array()
-        .unwrap()
+    let Some(catalog_actions) = actions_catalog_doc()
+        .get("actions")
+        .and_then(Value::as_array)
+    else {
+        return Err(RpcError::automation_error(
+            "invalid_action_catalogue",
+            "Unsupported automation action catalogue",
+            None,
+        ));
+    };
+    let catalog_map: HashMap<&str, &Value> = catalog_actions
         .iter()
         .filter_map(|a| Some((a.get("id")?.as_str()?, a)))
         .collect();
-    let Some(actions_obj) = compiled["actions"].as_object() else {
+    let Some(actions_obj) = compiled_actions_val.as_object() else {
         return Err(err());
     };
     let act_keys: HashSet<&str> = actions_obj.keys().map(String::as_str).collect();
@@ -752,7 +908,10 @@ pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
             }
         }
     }
-    let approved_by = grant["approvedBy"].as_str().unwrap_or("");
+    let approved_by = grant
+        .get("approvedBy")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let ab_len = approved_by.chars().count();
     if !(1..=256).contains(&ab_len) {
         return Err(err());
@@ -813,11 +972,16 @@ pub fn subscription_key_op(payload: &Value) -> RpcResult<Value> {
         return Ok(Value::Null);
     };
     let enabled = def.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    let trigger = def.get("trigger").and_then(Value::as_object);
-    if !enabled || trigger.and_then(|t| t.get("kind")).and_then(Value::as_str) != Some("event") {
+    let Some(trig) = def
+        .get("trigger")
+        .and_then(Value::as_object)
+        .filter(|t| t.get("kind").and_then(Value::as_str) == Some("event"))
+    else {
+        return Ok(Value::Null);
+    };
+    if !enabled {
         return Ok(Value::Null);
     }
-    let trig = trigger.unwrap();
     let project_key = match def.get("projectId").and_then(Value::as_str) {
         Some(p) if !p.is_empty() => sha256_hex(p.as_bytes()),
         _ => "*".to_owned(),
@@ -1000,34 +1164,65 @@ pub fn validate_event_job_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let jp_obj = job_payload.as_object().unwrap();
-    let event = jp_obj["event"].as_object().unwrap();
-    let evidence = event["evidence"].as_object().unwrap();
+    let Some(jp_obj) = job_payload.as_object() else {
+        return Err(RpcError::automation_error(
+            "invalid_event_job",
+            "Invalid event-delivery payload",
+            None,
+        ));
+    };
+    let Some(event) = jp_obj.get("event").and_then(Value::as_object) else {
+        return Err(RpcError::automation_error(
+            "invalid_event_job",
+            "Invalid event-delivery payload",
+            None,
+        ));
+    };
+    let Some(evidence) = event.get("evidence").and_then(Value::as_object) else {
+        return Err(RpcError::automation_error(
+            "invalid_event_job",
+            "Invalid event-delivery payload",
+            None,
+        ));
+    };
     let mut ctx = Map::new();
     ctx.insert("tenantId".to_owned(), Value::String(tenant.to_owned()));
-    ctx.insert("origin".to_owned(), event["origin"].clone());
+    ctx.insert(
+        "origin".to_owned(),
+        event.get("origin").cloned().unwrap_or(Value::Null),
+    );
     ctx.insert(
         "automationChain".to_owned(),
-        event["automationChain"].clone(),
+        event.get("automationChain").cloned().unwrap_or(Value::Null),
     );
     if let Some(pid) = event.get("projectId") {
         ctx.insert("projectId".to_owned(), pid.clone());
     }
     let ctx_val = Value::Object(ctx);
-    let started_ms =
-        (evidence["startedAt"].as_f64().unwrap_or(0.0) * 1000.0).round_ties_even() as i64;
+    let started_ms = (evidence
+        .get("startedAt")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        * 1000.0)
+        .round_ties_even() as i64;
     let built = task_started_job_op(&json!({
         "owner": owner,
         "context": ctx_val,
-        "attempt_id": evidence["attemptId"],
-        "task_id": evidence["taskId"],
-        "conversation_id": evidence["conversationId"],
-        "turn_id": evidence["turnId"],
+        "attempt_id": evidence.get("attemptId").cloned().unwrap_or(Value::Null),
+        "task_id": evidence.get("taskId").cloned().unwrap_or(Value::Null),
+        "conversation_id": evidence.get("conversationId").cloned().unwrap_or(Value::Null),
+        "turn_id": evidence.get("turnId").cloned().unwrap_or(Value::Null),
         "started_at_ms": started_ms,
         "principal_payload": payload.get("expected_principal"),
     }))?;
-    let expected_id = built["job_id"].as_str().unwrap_or("");
-    let mut expected_doc = built["document"].as_object().unwrap().clone();
+    let expected_id = built.get("job_id").and_then(Value::as_str).unwrap_or("");
+    let mut expected_doc = built
+        .get("document")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| {
+            RpcError::automation_error("invalid_event_job", "Invalid event-delivery payload", None)
+        })?;
     expected_doc.remove("delivery");
     let mut frozen = jp_obj.clone();
     frozen.remove("delivery");
@@ -1043,17 +1238,25 @@ pub fn validate_event_job_op(payload: &Value) -> RpcResult<Value> {
         ));
     }
     let prefixes = build_subscription_prefixes(owner, &ctx_val)?;
-    let default_cursor = json!({"index": 0, "afterKey": "", "processed": 0});
-    let cursor = jp_obj
-        .get("delivery")
-        .unwrap_or(&default_cursor)
-        .as_object()
-        .unwrap();
-    let c_idx = cursor["index"].as_u64().unwrap_or(0) as usize;
-    let c_after = cursor["afterKey"].as_str().unwrap_or("");
+    let default_cursor = Map::from_iter([
+        ("index".to_owned(), json!(0)),
+        ("afterKey".to_owned(), Value::String(String::new())),
+        ("processed".to_owned(), json!(0)),
+    ]);
+    let cursor = match jp_obj.get("delivery") {
+        Some(v) => v.as_object().ok_or_else(|| {
+            RpcError::automation_error("invalid_event_cursor", "Invalid event cursor", None)
+        })?,
+        None => &default_cursor,
+    };
+    let c_idx = cursor.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let c_after = cursor.get("afterKey").and_then(Value::as_str).unwrap_or("");
     if c_idx > prefixes.len()
         || (c_idx == prefixes.len() && !c_after.is_empty())
-        || (!c_after.is_empty() && !c_after.starts_with(prefixes[c_idx].as_str()))
+        || (!c_after.is_empty()
+            && prefixes
+                .get(c_idx)
+                .is_none_or(|p| !c_after.starts_with(p.as_str())))
     {
         return Err(RpcError::automation_error(
             "invalid_event_cursor",
@@ -1089,23 +1292,58 @@ pub fn validate_delivery_advance_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let next_cursor = next_cursor_val.as_object().unwrap();
-    let cur_idx = current["index"].as_u64().unwrap_or(0) as usize;
-    let next_idx = next_cursor["index"].as_u64().unwrap_or(0) as usize;
-    let cur_after = current["afterKey"].as_str().unwrap_or("");
-    let next_after = next_cursor["afterKey"].as_str().unwrap_or("");
-    let cur_proc = current["processed"].as_i64().unwrap_or(0);
-    let next_proc = next_cursor["processed"].as_i64().unwrap_or(0);
-    let delta = next_proc - cur_proc;
+    let Some(next_cursor) = next_cursor_val.as_object() else {
+        return Err(RpcError::automation_error(
+            "invalid_event_cursor",
+            "Invalid event cursor",
+            None,
+        ));
+    };
+    let cursor_err = || {
+        RpcError::automation_error("invalid_event_cursor", "Invalid event cursor", None)
+    };
+    let cur_idx = current
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or_else(cursor_err)? as usize;
+    let next_idx = next_cursor
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or_else(cursor_err)? as usize;
+    let cur_after = current
+        .get("afterKey")
+        .and_then(Value::as_str)
+        .ok_or_else(cursor_err)?;
+    let next_after = next_cursor
+        .get("afterKey")
+        .and_then(Value::as_str)
+        .ok_or_else(cursor_err)?;
+    let cur_proc = current
+        .get("processed")
+        .and_then(Value::as_i64)
+        .ok_or_else(cursor_err)?;
+    let next_proc = next_cursor
+        .get("processed")
+        .and_then(Value::as_i64)
+        .ok_or_else(cursor_err)?;
+    let Some(delta) = next_proc.checked_sub(cur_proc) else {
+        return Err(RpcError::automation_error(
+            "invalid_event_cursor",
+            "Event cursor must advance one bounded indexed batch",
+            None,
+        ));
+    };
     let batch_rows = storage_schema()["x-event"]["batchRows"]
         .as_i64()
         .unwrap_or(16);
     let same = next_idx == cur_idx
-        && cur_idx < prefixes.len()
-        && next_after.starts_with(prefixes[cur_idx].as_str())
+        && prefixes
+            .get(cur_idx)
+            .is_some_and(|p| next_after.starts_with(p.as_str()))
         && next_after > cur_after
         && delta > 0;
-    let following = next_idx == cur_idx + 1 && next_idx <= prefixes.len() && next_after.is_empty();
+    let following =
+        cur_idx.checked_add(1) == Some(next_idx) && next_idx <= prefixes.len() && next_after.is_empty();
     if !(0 <= delta && delta <= batch_rows && (same || following)) {
         return Err(RpcError::automation_error(
             "invalid_event_cursor",
@@ -1118,23 +1356,32 @@ pub fn validate_delivery_advance_op(payload: &Value) -> RpcResult<Value> {
 
 // ── Task-Start Presentation (`presentation.py`, `presentation_index.py`) ─────
 
-fn show_time_action_doc() -> &'static Value {
-    static S: OnceLock<Value> = OnceLock::new();
+fn show_time_action_doc() -> RpcResult<&'static Value> {
+    static S: OnceLock<Option<Value>> = OnceLock::new();
     S.get_or_init(|| {
-        actions_catalog_doc()["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some("task.show_time"))
-            .expect("task.show_time action must exist")
-            .clone()
+        actions_catalog_doc()
+            .get("actions")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|a| a.get("id").and_then(Value::as_str) == Some("task.show_time"))
+                    .cloned()
+            })
+    })
+    .as_ref()
+    .ok_or_else(|| {
+        RpcError::automation_error(
+            "invalid_action_catalogue",
+            "task.show_time action is missing from automation action catalogue",
+            None,
+        )
     })
 }
 
 pub fn show_task_start_time_op(payload: &Value) -> RpcResult<Value> {
     let arguments = payload.get("arguments").unwrap_or(&Value::Null);
     let event = payload.get("event").unwrap_or(&Value::Null);
-    let contract = show_time_action_doc();
+    let contract = show_time_action_doc()?;
     validate_action_value(&contract["input"], arguments, false)?;
     let Some(ev_obj) = event.as_object() else {
         return Err(RpcError::automation_error(
@@ -1296,23 +1543,42 @@ pub fn completed_presentations_op(payload: &Value) -> RpcResult<Value> {
         .get("run")
         .and_then(Value::as_object)
         .ok_or_else(|| RpcError::value_error("run required"))?;
-    let event = run["trigger"].as_object().unwrap();
-    let event_id = event["id"].as_str().unwrap_or("");
+    let event = run
+        .get("trigger")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("run.trigger object required"))?;
+    let event_id = event.get("id").and_then(Value::as_str).unwrap_or("");
     if !event_id.starts_with("task-start:") {
         return Ok(json!([]));
     }
-    if event["kind"].as_str() != Some("task.started") {
+    if event.get("kind").and_then(Value::as_str) != Some("task.started") {
         return Err(RpcError::value_error("Presentation producer kind differs"));
     }
-    let contract = show_time_action_doc();
+    let contract = show_time_action_doc()?;
+    let snapshot_steps = run
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("run.snapshot.steps array required"))?;
+    let run_steps = run
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?;
+    let prev_steps = previous
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("previous.steps object required"))?;
     let mut out = Vec::new();
-    for step in run["snapshot"]["steps"].as_array().unwrap() {
-        if step["action"].as_str() != Some("task.show_time") {
+    for step in snapshot_steps {
+        if step.get("action").and_then(Value::as_str) != Some("task.show_time") {
             continue;
         }
-        let step_id = step["id"].as_str().unwrap();
-        let current = &run["steps"][step_id];
-        let old = &previous["steps"][step_id];
+        let step_id = step
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("step.id string required"))?;
+        let current = run_steps.get(step_id).unwrap_or(&Value::Null);
+        let old = prev_steps.get(step_id).unwrap_or(&Value::Null);
         if old["status"].as_str() == Some("succeeded") {
             if !json_schema_equal(current, old) {
                 return Err(RpcError::value_error("Published time output is immutable"));
@@ -1342,16 +1608,25 @@ pub fn completed_presentations_op(payload: &Value) -> RpcResult<Value> {
                 ));
             }
         }
+        let attempt_id = evidence
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Presentation source identity is missing"))?;
+        let task_id = evidence
+            .get("taskId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Presentation source identity is missing"))?;
+        let turn_id = evidence
+            .get("turnId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Presentation source identity is missing"))?;
+        let conversation_id = evidence
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Presentation source identity is missing"))?;
         let src_id = format!(
             "task-start:{}",
-            sha256_hex(
-                format!(
-                    "{}:{}",
-                    evidence["attemptId"].as_str().unwrap(),
-                    evidence["taskId"].as_str().unwrap()
-                )
-                .as_bytes()
-            )
+            sha256_hex(format!("{attempt_id}:{task_id}").as_bytes())
         );
         if event_id != src_id {
             return Err(RpcError::value_error(
@@ -1386,13 +1661,13 @@ pub fn completed_presentations_op(payload: &Value) -> RpcResult<Value> {
         }
         out.push(json!({
             "id": sha256_hex(eff_key.as_bytes()),
-            "runId": run["id"],
+            "runId": run.get("id").cloned().unwrap_or(Value::Null),
             "stepId": step_id,
-            "ownerId": run["ownerId"],
-            "tenantId": run["tenantId"],
-            "conversationId": evidence["conversationId"],
-            "attemptId": evidence["attemptId"],
-            "turnId": evidence["turnId"],
+            "ownerId": run.get("ownerId").cloned().unwrap_or(Value::Null),
+            "tenantId": run.get("tenantId").cloned().unwrap_or(Value::Null),
+            "conversationId": conversation_id,
+            "attemptId": attempt_id,
+            "turnId": turn_id,
         }));
     }
     Ok(Value::Array(out))
@@ -1414,9 +1689,12 @@ fn validate_project_payload(payload: &Value) -> RpcResult<String> {
     let Some(obj) = payload.as_object() else {
         return Err(RpcError::value_error("Invalid project registration fields"));
     };
-    let props = sroot["$defs"]["projectUpdate"]["properties"]
-        .as_object()
-        .unwrap();
+    let props = sroot
+        .get("$defs")
+        .and_then(|d| d.get("projectUpdate"))
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("Invalid project registration schema"))?;
     if obj.len() != props.len() || !props.keys().all(|k| obj.contains_key(k)) {
         return Err(RpcError::value_error("Invalid project registration fields"));
     }
@@ -1425,17 +1703,18 @@ fn validate_project_payload(payload: &Value) -> RpcResult<String> {
             "Invalid project registration payload",
         ));
     }
-    let root_str = obj["root"].as_str().unwrap_or("");
+    let root_str = obj.get("root").and_then(Value::as_str).unwrap_or("");
     if root_str.contains('\0') {
         return Err(RpcError::value_error(
             "Project root contains a null character",
         ));
     }
-    let uid = obj["user_id"].as_i64().unwrap_or(0);
-    let tenant = obj["tenant_id"].as_str().unwrap_or("");
+    let uid = obj.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+    let tenant = obj.get("tenant_id").and_then(Value::as_str).unwrap_or("");
     let prefix = format!("{uid}:{}:", &sha256_hex(tenant.as_bytes())[..32]);
     let identity = project_id_for_root(root_str);
-    if obj["project_key"].as_str() != Some(format!("{prefix}{identity}").as_str()) {
+    if obj.get("project_key").and_then(Value::as_str) != Some(format!("{prefix}{identity}").as_str())
+    {
         return Err(RpcError::value_error(
             "Project registration escaped its owner/root",
         ));
@@ -1467,50 +1746,64 @@ pub fn project_record_op(payload: &Value) -> RpcResult<Value> {
     let body = payload.get("payload").unwrap_or(&Value::Null);
     let current = payload.get("current").and_then(Value::as_object);
     let identity = validate_project_payload(body)?;
-    let obj = body.as_object().unwrap();
+    let obj = body
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("Invalid project registration fields"))?;
     let contract = storage_schema()["x-project"]["contract"]
         .as_str()
         .unwrap_or("tofu.automation-project/v1");
-    let tenant_val = match obj["tenant_id"].as_str() {
+    let tenant_val = match obj.get("tenant_id").and_then(Value::as_str) {
         Some("") | None => Value::Null,
         Some(s) => Value::String(s.to_owned()),
     };
+    let user_id = obj
+        .get("user_id")
+        .and_then(as_strict_i64)
+        .ok_or_else(|| RpcError::value_error("Invalid project registration payload"))?;
+    let now_ms = obj
+        .get("now_ms")
+        .and_then(as_strict_i64)
+        .ok_or_else(|| RpcError::value_error("Invalid project registration payload"))?;
     let created = if let Some(cur) = current {
         let Some(old) = cur.get("value").and_then(Value::as_object) else {
             return Err(RpcError::value_error(
                 "Stored project registration identity differs",
             ));
         };
+        let Some(old_created) = old.get("createdAt").and_then(as_strict_i64) else {
+            return Err(RpcError::value_error(
+                "Stored project registration identity differs",
+            ));
+        };
         if old.get("contract").and_then(Value::as_str) != Some(contract)
             || old.get("id").and_then(Value::as_str) != Some(identity.as_str())
-            || old.get("ownerId").and_then(as_strict_i64) != obj["user_id"].as_i64()
+            || old.get("ownerId").and_then(as_strict_i64) != Some(user_id)
             || old.get("tenantId") != Some(&tenant_val)
             || old.get("root") != obj.get("root")
-            || old.get("createdAt").and_then(as_strict_i64).is_none()
         {
             return Err(RpcError::value_error(
                 "Stored project registration identity differs",
             ));
         }
-        old["createdAt"].as_i64().unwrap()
+        old_created
     } else {
-        obj["now_ms"].as_i64().unwrap()
+        now_ms
     };
     let digest = compute_project_digest(body)?;
     Ok(json!({
         "contract": contract,
         "id": identity,
-        "ownerId": obj["user_id"],
+        "ownerId": user_id,
         "tenantId": tenant_val,
-        "root": obj["root"],
-        "label": obj["label"],
-        "active": obj["active"],
+        "root": obj.get("root").cloned().unwrap_or(Value::Null),
+        "label": obj.get("label").cloned().unwrap_or(Value::Null),
+        "active": obj.get("active").cloned().unwrap_or(Value::Null),
         "createdAt": created,
-        "updatedAt": obj["now_ms"],
+        "updatedAt": now_ms,
         "command": {
-            "id": obj["request_id"],
+            "id": obj.get("request_id").cloned().unwrap_or(Value::Null),
             "digest": digest,
-            "actorSubjectId": obj["actor_subject_id"],
+            "actorSubjectId": obj.get("actor_subject_id").cloned().unwrap_or(Value::Null),
         },
     }))
 }
@@ -1522,10 +1815,25 @@ pub fn project_validate_binding_op(payload: &Value) -> RpcResult<Value> {
         .unwrap_or("");
     let version = payload.get("version").and_then(as_strict_i64).unwrap_or(0);
     let value = payload.get("value").and_then(Value::as_object);
-    let xproj = storage_schema()["x-project"].as_object().unwrap();
-    let contract = xproj["contract"].as_str().unwrap_or("");
-    let root_max = xproj["rootCharacters"].as_u64().unwrap_or(2048) as usize;
-    let label_max = xproj["labelCharacters"].as_u64().unwrap_or(160) as usize;
+    let xproj = storage_schema()
+        .get("x-project")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RpcError::automation_error(
+                "automation_storage_integrity",
+                "Invalid project binding schema",
+                None,
+            )
+        })?;
+    let contract = xproj.get("contract").and_then(Value::as_str).unwrap_or("");
+    let root_max = xproj
+        .get("rootCharacters")
+        .and_then(Value::as_u64)
+        .unwrap_or(2048) as usize;
+    let label_max = xproj
+        .get("labelCharacters")
+        .and_then(Value::as_u64)
+        .unwrap_or(160) as usize;
     let ok = value.is_some_and(|v| {
         let root_ok = v.get("root").and_then(Value::as_str).is_some_and(|r| {
             !r.is_empty()

@@ -25,7 +25,23 @@ const CANCELLABLE_PENDING_STEP_STATES: &[&str] = &["pending", "waiting_permissio
 
 fn entity_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$").expect("valid static entity id regex")
+    })
+}
+
+fn step_state_mut<'a>(
+    result: &'a mut Map<String, Value>,
+    step_id: &str,
+) -> RpcResult<&'a mut Map<String, Value>> {
+    result
+        .get_mut("steps")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?
+        .get_mut(step_id)
+        .ok_or_else(|| RpcError::key_error(step_id))?
+        .as_object_mut()
+        .ok_or_else(|| RpcError::value_error(format!("run.steps.{step_id} must be an object")))
 }
 
 fn require_now(v: Option<&Value>) -> RpcResult<f64> {
@@ -149,44 +165,74 @@ pub fn prepare_approval_op(payload: &Value) -> RpcResult<Value> {
     }
 
     let step_id = req.get("step_id").and_then(Value::as_str).unwrap_or("");
-    let step = run["snapshot"]["steps"].as_array().and_then(|arr| {
-        arr.iter()
-            .find(|s| s.get("id").and_then(Value::as_str) == Some(step_id))
-    });
-    let state = run["steps"].as_object().and_then(|s| s.get(step_id));
+    let step = run
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(step_id))
+        });
+    let state = run
+        .get("steps")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get(step_id));
     let (Some(step), Some(state)) = (step, state) else {
         return Err(RpcError::automation_conflict(
             "Approval step does not exist",
             None,
         ));
     };
-    let action_name = step["action"].as_str().unwrap_or("");
-    let action_doc = &run["actions"][action_name];
+    let action_name = step.get("action").and_then(Value::as_str).unwrap_or("");
+    let action_doc = run
+        .get("actions")
+        .and_then(|a| a.get(action_name))
+        .unwrap_or(&Value::Null);
     let validated_action = validate_action_contract_doc(action_doc)?;
-    for sc in validated_action["required_scopes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-    {
+    let req_scopes = validated_action
+        .get("required_scopes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("validated action missing required_scopes"))?;
+    for sc in req_scopes.iter().filter_map(Value::as_str) {
         if !actor_scopes.contains(sc) {
             return Err(RpcError::permission_error(format!(
                 "Missing required scope: {sc}"
             )));
         }
     }
-    let effect = validated_action["effect"].as_str().unwrap_or("");
-    let now_s = req["now_ms"].as_f64().unwrap_or(0.0) / 1000.0;
-    let deadline_at = run["deadlineAt"].as_f64().unwrap_or(0.0);
+    let effect = validated_action
+        .get("effect")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let now_s = req
+        .get("now_ms")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_timestamp",
+                "Approval requires a valid now_ms timestamp",
+                None,
+            )
+        })?
+        / 1000.0;
+    let deadline_at = run
+        .get("deadlineAt")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
     let has_approval = state
         .get("approval")
         .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
     let has_cancel = run
         .get("cancelCommand")
         .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
-    if run["status"].as_str() != Some("waiting_permission")
-        || state["status"].as_str() != Some("waiting_permission")
-        || run["snapshot"]["policy"]["permissionMode"].as_str() != Some("manual")
+    let perm_mode = run
+        .get("snapshot")
+        .and_then(|s| s.get("policy"))
+        .and_then(|p| p.get("permissionMode"))
+        .and_then(Value::as_str);
+    if run.get("status").and_then(Value::as_str) != Some("waiting_permission")
+        || state.get("status").and_then(Value::as_str) != Some("waiting_permission")
+        || perm_mode != Some("manual")
         || !matches!(effect, "write" | "agent")
         || has_approval
         || has_cancel
@@ -220,25 +266,24 @@ pub fn prepare_approval_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
+    let request_id = req
+        .get("request_id")
+        .cloned()
+        .ok_or_else(|| RpcError::value_error("payload.request_id required"))?;
 
     let mut result = run.clone();
     let req_digest = compute_approval_request_digest(req)?;
     let approval_doc = json!({
-        "requestId": req["request_id"],
+        "requestId": request_id,
         "requestDigest": req_digest,
         "actorSubjectId": actor_subject_id,
         "approvedAt": now_s,
         "argumentsDigest": sha256_hex(args_json_str.as_bytes()),
         "actionDigest": sha256_hex(action_json_str.as_bytes()),
-        "effectKey": state["effectKey"],
+        "effectKey": state.get("effectKey").cloned().unwrap_or(Value::Null),
     });
-    let step_mut = result["steps"]
-        .as_object_mut()
-        .unwrap()
-        .get_mut(step_id)
-        .unwrap()
-        .as_object_mut()
-        .unwrap();
+    let step_mut = step_state_mut(&mut result, step_id)
+        .map_err(|_| RpcError::automation_conflict("Approval step does not exist", None))?;
     step_mut.insert("approval".to_owned(), approval_doc);
     step_mut.insert("status".to_owned(), Value::String("pending".to_owned()));
     result.insert("status".to_owned(), Value::String("running".to_owned()));
@@ -266,8 +311,14 @@ pub fn validate_approval_progress_op(payload: &Value) -> RpcResult<Value> {
         .get("updated")
         .and_then(Value::as_object)
         .ok_or_else(|| RpcError::value_error("updated run required"))?;
-    let cur_steps = current["steps"].as_object().unwrap();
-    let upd_steps = updated["steps"].as_object().unwrap();
+    let cur_steps = current
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("current.steps object required"))?;
+    let upd_steps = updated
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("updated.steps object required"))?;
     let cur_keys: HashSet<&String> = cur_steps.keys().collect();
     let upd_keys: HashSet<&String> = upd_steps.keys().collect();
     if cur_keys != upd_keys {
@@ -277,15 +328,39 @@ pub fn validate_approval_progress_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let mut actions: HashMap<&str, &Value> = HashMap::new();
-    for step in current["snapshot"]["steps"].as_array().unwrap() {
-        let sid = step["id"].as_str().unwrap();
-        let act = step["action"].as_str().unwrap();
-        actions.insert(sid, &current["actions"][act]);
+    let snapshot_steps = current
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("current.snapshot.steps array required"))?;
+    let current_actions = current.get("actions").unwrap_or(&Value::Null);
+    let mut actions: HashMap<&str, &Value> = HashMap::with_capacity(snapshot_steps.len());
+    for step in snapshot_steps {
+        let sid = step
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("snapshot step id string required"))?;
+        let act = step
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("snapshot step action string required"))?;
+        actions.insert(sid, &current_actions[act]);
     }
     for (step_id, previous) in cur_steps {
-        let state = &upd_steps[step_id];
-        let action = actions[step_id.as_str()];
+        let state = upd_steps.get(step_id).ok_or_else(|| {
+            RpcError::automation_error(
+                "step_identity_changed",
+                "Worker cannot add or remove frozen steps",
+                None,
+            )
+        })?;
+        let action = *actions.get(step_id.as_str()).ok_or_else(|| {
+            RpcError::automation_error(
+                "step_identity_changed",
+                "Worker cannot add or remove frozen steps",
+                None,
+            )
+        })?;
         let effect = action["effect"].as_str().unwrap_or("");
         let prev_status = previous["status"].as_str().unwrap_or("");
         let new_status = state.get("status").and_then(Value::as_str).unwrap_or("");
@@ -328,11 +403,32 @@ pub fn validate_approval_progress_op(payload: &Value) -> RpcResult<Value> {
             )?;
         }
     }
-    if current["snapshot"]["policy"]["permissionMode"].as_str() == Some("manual") {
-        for step in current["snapshot"]["steps"].as_array().unwrap() {
-            let sid = step["id"].as_str().unwrap();
-            let state = &upd_steps[sid];
-            let action = actions[sid];
+    if current
+        .get("snapshot")
+        .and_then(|s| s.get("policy"))
+        .and_then(|p| p.get("permissionMode"))
+        .and_then(Value::as_str)
+        == Some("manual")
+    {
+        for step in snapshot_steps {
+            let sid = step
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::value_error("snapshot step id string required"))?;
+            let state = upd_steps.get(sid).ok_or_else(|| {
+                RpcError::automation_error(
+                    "step_identity_changed",
+                    "Worker cannot add or remove frozen steps",
+                    None,
+                )
+            })?;
+            let action = *actions.get(sid).ok_or_else(|| {
+                RpcError::automation_error(
+                    "step_identity_changed",
+                    "Worker cannot add or remove frozen steps",
+                    None,
+                )
+            })?;
             let effect = action["effect"].as_str().unwrap_or("");
             let st = state.get("status").and_then(Value::as_str).unwrap_or("");
             let has_app = state
@@ -389,9 +485,9 @@ pub fn validate_trigger(trigger: &Value) -> RpcResult<()> {
             None,
         ));
     }
-    let tid = obj["id"].as_str().unwrap_or("");
-    let kind = obj["kind"].as_str().unwrap_or("");
-    let origin = obj["origin"].as_str().unwrap_or("");
+    let tid = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    let origin = obj.get("origin").and_then(Value::as_str).unwrap_or("");
     if tid.is_empty()
         || tid.chars().count() > 256
         || !matches!(
@@ -399,7 +495,7 @@ pub fn validate_trigger(trigger: &Value) -> RpcResult<()> {
             "manual" | "schedule" | "task.started" | "skills.updated"
         )
         || !matches!(origin, "human" | "automation")
-        || !obj["evidence"].is_object()
+        || !obj.get("evidence").is_some_and(Value::is_object)
     {
         return Err(RpcError::automation_error(
             "invalid_trigger",
@@ -408,7 +504,7 @@ pub fn validate_trigger(trigger: &Value) -> RpcResult<()> {
         ));
     }
     require_now(obj.get("occurredAt"))?;
-    let Some(chain) = obj["automationChain"].as_array() else {
+    let Some(chain) = obj.get("automationChain").and_then(Value::as_array) else {
         return Err(RpcError::automation_error(
             "trigger_depth_exceeded",
             "Trigger lineage exceeds its bound",
@@ -477,8 +573,19 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
     let trigger = payload.get("trigger").unwrap_or(&Value::Null);
 
     let run_id = compute_occurrence_id(def_id, trigger)?;
-    let trig_obj = trigger.as_object().unwrap();
-    let chain = trig_obj["automationChain"].as_array().unwrap();
+    let trig_obj = trigger.as_object().ok_or_else(|| {
+        RpcError::automation_error("invalid_trigger", "Invalid trigger evidence envelope", None)
+    })?;
+    let chain = trig_obj
+        .get("automationChain")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_trigger",
+                "Invalid trigger evidence envelope",
+                None,
+            )
+        })?;
     if chain.iter().any(|v| v.as_str() == Some(def_id)) {
         return Err(RpcError::automation_error(
             "recursive_trigger",
@@ -486,7 +593,12 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let rule = stored["definition"].as_object().unwrap();
+    let rule_val = stored
+        .get("definition")
+        .ok_or_else(|| RpcError::value_error("stored.definition object required"))?;
+    let rule = rule_val
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("stored.definition object required"))?;
     let deleted = stored
         .get("deleted")
         .and_then(Value::as_bool)
@@ -495,7 +607,7 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let tkind = trig_obj["kind"].as_str().unwrap_or("");
+    let tkind = trig_obj.get("kind").and_then(Value::as_str).unwrap_or("");
     if deleted || (!enabled && tkind != "manual") {
         return Err(RpcError::automation_error(
             "automation_disabled",
@@ -516,12 +628,15 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
             ));
         }
     }
-    let expected = rule["trigger"].as_object().unwrap();
+    let expected = rule
+        .get("trigger")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("stored.definition.trigger object required"))?;
     if tkind != "manual" {
-        let exp_kind = if expected["kind"].as_str() == Some("event") {
+        let exp_kind = if expected.get("kind").and_then(Value::as_str) == Some("event") {
             expected.get("event").and_then(Value::as_str).unwrap_or("")
         } else {
-            expected["kind"].as_str().unwrap_or("")
+            expected.get("kind").and_then(Value::as_str).unwrap_or("")
         };
         if tkind != exp_kind {
             return Err(RpcError::automation_error(
@@ -530,9 +645,9 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
                 None,
             ));
         }
-        if expected["kind"].as_str() == Some("event") {
+        if expected.get("kind").and_then(Value::as_str) == Some("event") {
             let scope = expected.get("scope").and_then(Value::as_str).unwrap_or("");
-            let origin = trig_obj["origin"].as_str().unwrap_or("");
+            let origin = trig_obj.get("origin").and_then(Value::as_str).unwrap_or("");
             if scope != "all" && scope != origin {
                 return Err(RpcError::automation_error(
                     "trigger_scope_mismatch",
@@ -542,12 +657,27 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
             }
         }
     }
+    let compiled = stored
+        .get("compiled")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("stored.compiled object required"))?;
     let mut new_chain = chain.clone();
     new_chain.push(Value::String(def_id.to_owned()));
-    let max_runtime = rule["policy"]["maxRuntimeSeconds"].as_f64().unwrap_or(0.0);
-    let mut steps_map = Map::new();
-    for s in rule["steps"].as_array().unwrap() {
-        let sid = s["id"].as_str().unwrap();
+    let max_runtime = rule
+        .get("policy")
+        .and_then(|p| p.get("maxRuntimeSeconds"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let rule_steps = rule
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("stored.definition.steps array required"))?;
+    let mut steps_map = Map::with_capacity(rule_steps.len());
+    for s in rule_steps {
+        let sid = s
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("definition step id string required"))?;
         steps_map.insert(
             sid.to_owned(),
             json!({
@@ -562,10 +692,10 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
         "id": run_id,
         "definitionId": def_id,
         "definitionRevision": def_version,
-        "definitionDigest": stored["compiled"]["digest"],
-        "snapshot": stored["definition"],
-        "actions": stored["compiled"]["actions"],
-        "stepOrder": stored["compiled"]["stepOrder"],
+        "definitionDigest": compiled.get("digest").cloned().unwrap_or(Value::Null),
+        "snapshot": rule_val,
+        "actions": compiled.get("actions").cloned().unwrap_or(Value::Null),
+        "stepOrder": compiled.get("stepOrder").cloned().unwrap_or(Value::Null),
         "trigger": trigger,
         "triggerDigest": canon_digest(trigger)?,
         "automationChain": new_chain,
@@ -601,10 +731,11 @@ fn check_owned_run(run: &Value, fence: &Value, now: f64) -> RpcResult<Map<String
     Ok(out)
 }
 
-fn settle_cancellation_in_place(result: &mut Map<String, Value>, now: f64) {
-    let active = result["steps"]
-        .as_object()
-        .unwrap()
+fn settle_cancellation_in_place(result: &mut Map<String, Value>, now: f64) -> RpcResult<()> {
+    let active = result
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?
         .values()
         .any(|s| ACTIVE_EFFECT_STEP_STATES.contains(&s["status"].as_str().unwrap_or("")));
     if active {
@@ -614,6 +745,7 @@ fn settle_cancellation_in_place(result: &mut Map<String, Value>, now: f64) {
         result.insert("status".to_owned(), Value::String("cancelled".to_owned()));
         result.insert("completedAt".to_owned(), json!(now));
     }
+    Ok(())
 }
 
 fn do_request_cancel(run: &Value, reason: &str, now: f64) -> RpcResult<Value> {
@@ -637,21 +769,26 @@ fn do_request_cancel(run: &Value, reason: &str, now: f64) -> RpcResult<Value> {
     let mut result = obj.clone();
     result.insert("updatedAt".to_owned(), json!(now));
     result.insert("cancelReason".to_owned(), Value::String(reason.to_owned()));
-    let active = result["steps"]
-        .as_object()
-        .unwrap()
+    let active = result
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?
         .values()
         .any(|s| ACTIVE_EFFECT_STEP_STATES.contains(&s["status"].as_str().unwrap_or("")));
     result.insert(
         "status".to_owned(),
         Value::String(if active { "cancelling" } else { "cancelled" }.to_owned()),
     );
-    for state in result["steps"].as_object_mut().unwrap().values_mut() {
+    let steps_mut = result
+        .get_mut("steps")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?;
+    for state in steps_mut.values_mut() {
         let sst = state["status"].as_str().unwrap_or("");
         if CANCELLABLE_PENDING_STEP_STATES.contains(&sst) {
             state
                 .as_object_mut()
-                .unwrap()
+                .ok_or_else(|| RpcError::value_error("run step state must be an object"))?
                 .insert("status".to_owned(), Value::String("cancelled".to_owned()));
         }
     }
@@ -676,7 +813,9 @@ pub fn bind_fence_op(payload: &Value) -> RpcResult<Value> {
         ));
     }
     let old = run.get("fence").and_then(Value::as_object);
-    let new_f = fence.as_object().unwrap();
+    let new_f = fence
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("fence object required"))?;
     let mut same_fence = false;
     if let Some(o) = old {
         let old_tok = o.get("token").and_then(as_strict_i64).unwrap_or(0);
@@ -704,22 +843,38 @@ pub fn bind_fence_op(payload: &Value) -> RpcResult<Value> {
     ) {
         result.insert("status".to_owned(), Value::String("running".to_owned()));
     }
-    let step_actions: HashMap<String, String> = result["snapshot"]["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| {
-            (
-                s["id"].as_str().unwrap().to_owned(),
-                s["action"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    let actions = result["actions"].clone();
-    let mut run_status = result["status"].as_str().unwrap().to_owned();
-    for (step_id, state) in result["steps"].as_object_mut().unwrap().iter_mut() {
+    let snapshot_steps = result
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("run.snapshot.steps array required"))?;
+    let mut step_actions: HashMap<String, String> = HashMap::with_capacity(snapshot_steps.len());
+    for s in snapshot_steps {
+        let sid = s
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("snapshot step id string required"))?;
+        let act = s
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("snapshot step action string required"))?;
+        step_actions.insert(sid.to_owned(), act.to_owned());
+    }
+    let actions = result.get("actions").cloned().unwrap_or(Value::Null);
+    let mut run_status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::value_error("run.status string required"))?
+        .to_owned();
+    let steps_mut = result
+        .get_mut("steps")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?;
+    for (step_id, state) in steps_mut.iter_mut() {
         if state["status"].as_str() == Some("dispatching") && !same_fence {
-            let act_name = &step_actions[step_id];
+            let act_name = step_actions.get(step_id).ok_or_else(|| {
+                RpcError::value_error(format!("snapshot missing step definition for {step_id}"))
+            })?;
             let recovery = actions[act_name]["recovery"].as_str().unwrap_or("");
             let next_st = if recovery == "replay" && run_status != "cancelling" {
                 "pending"
@@ -728,7 +883,7 @@ pub fn bind_fence_op(payload: &Value) -> RpcResult<Value> {
             };
             state
                 .as_object_mut()
-                .unwrap()
+                .ok_or_else(|| RpcError::value_error("run step state must be an object"))?
                 .insert("status".to_owned(), Value::String(next_st.to_owned()));
             if next_st == "reconciliation_required" && run_status != "cancelling" {
                 run_status = "reconciliation_required".to_owned();
@@ -744,11 +899,11 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
     let run = payload.get("run").unwrap_or(&Value::Null);
     let fence = payload.get("fence").unwrap_or(&Value::Null);
     let mut result = check_owned_run(run, fence, now)?;
-    if now >= result["deadlineAt"].as_f64().unwrap_or(0.0) {
+    if now >= result.get("deadlineAt").and_then(Value::as_f64).unwrap_or(0.0) {
         let cancelled = do_request_cancel(&Value::Object(result), "deadline_exceeded", now)?;
         return Ok(json!({"run": cancelled, "step_id": Value::Null}));
     }
-    let st = result["status"].as_str().unwrap_or("");
+    let st = result.get("status").and_then(Value::as_str).unwrap_or("");
     if matches!(
         st,
         "waiting_permission" | "cancelling" | "reconciliation_required"
@@ -756,7 +911,11 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
         return Ok(json!({"run": Value::Object(result), "step_id": Value::Null}));
     }
     let mut step_evidence = Map::new();
-    for (k, s) in result["steps"].as_object().unwrap() {
+    let steps_snapshot = result
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?;
+    for (k, s) in steps_snapshot {
         if s["status"].as_str() == Some("succeeded") {
             if let Some(out) = s.get("output") {
                 step_evidence.insert(k.clone(), out.clone());
@@ -764,35 +923,55 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
         }
     }
     let evidence = json!({
-        "event": result["trigger"]["evidence"],
+        "event": result
+            .get("trigger")
+            .and_then(|t| t.get("evidence"))
+            .cloned()
+            .unwrap_or(Value::Null),
         "steps": Value::Object(step_evidence),
     });
-    let defs: HashMap<String, Value> = result["snapshot"]["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| (s["id"].as_str().unwrap().to_owned(), s.clone()))
-        .collect();
-    let step_order: Vec<String> = result["stepOrder"]
-        .as_array()
-        .unwrap()
+    let snapshot_steps = result
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("run.snapshot.steps array required"))?;
+    let mut defs: HashMap<String, Value> = HashMap::with_capacity(snapshot_steps.len());
+    for s in snapshot_steps {
+        let sid = s
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("snapshot step id string required"))?;
+        defs.insert(sid.to_owned(), s.clone());
+    }
+    let step_order: Vec<String> = result
+        .get("stepOrder")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("run.stepOrder array required"))?
         .iter()
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    let perm_mode = result["snapshot"]["policy"]["permissionMode"]
-        .as_str()
+    let policy = result
+        .get("snapshot")
+        .and_then(|s| s.get("policy"))
+        .unwrap_or(&Value::Null);
+    let perm_mode = policy
+        .get("permissionMode")
+        .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let max_attempts = result["snapshot"]["policy"]
+    let max_attempts = policy
         .get("maxStepAttempts")
         .and_then(Value::as_i64)
         .unwrap_or(3);
-    let actions = result["actions"].clone();
+    let actions = result.get("actions").cloned().unwrap_or(Value::Null);
 
     for step_id in &step_order {
-        let cur_st = result["steps"][step_id]["status"]
-            .as_str()
+        let cur_st = result
+            .get("steps")
+            .and_then(|s| s.get(step_id))
+            .and_then(|s| s.get("status"))
+            .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
         if cur_st == "waiting_agent" || cur_st == "dispatching" {
@@ -801,18 +980,29 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
         if cur_st != "pending" {
             continue;
         }
-        let step = &defs[step_id];
-        let parent_statuses: Vec<String> = step["after"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| {
-                result["steps"][p.as_str().unwrap()]["status"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned()
-            })
-            .collect();
+        let step = defs.get(step_id).ok_or_else(|| {
+            RpcError::value_error(format!("snapshot missing step definition for {step_id}"))
+        })?;
+        let after_arr = step
+            .get("after")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                RpcError::value_error(format!("snapshot step {step_id} missing after array"))
+            })?;
+        let mut parent_statuses: Vec<String> = Vec::with_capacity(after_arr.len());
+        for p in after_arr {
+            let ps = p.as_str().ok_or_else(|| {
+                RpcError::value_error(format!("snapshot step {step_id} after entry must be string"))
+            })?;
+            let pst = result
+                .get("steps")
+                .and_then(|s| s.get(ps))
+                .and_then(|s| s.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            parent_statuses.push(pst);
+        }
         if parent_statuses
             .iter()
             .any(|s| s != "succeeded" && s != "skipped")
@@ -826,13 +1016,7 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
             evaluate_condition(step.get("when").unwrap_or(&Value::Bool(true)), &evidence)?
         };
         if any_skipped || !cond_ok {
-            let sm = result["steps"]
-                .as_object_mut()
-                .unwrap()
-                .get_mut(step_id)
-                .unwrap()
-                .as_object_mut()
-                .unwrap();
+            let sm = step_state_mut(&mut result, step_id)?;
             sm.insert("status".to_owned(), Value::String("skipped".to_owned()));
             sm.insert(
                 "reason".to_owned(),
@@ -848,21 +1032,20 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
             continue;
         }
         let arguments = resolve_arguments(&step["arguments"], &evidence)?;
-        let action_doc = &actions[step["action"].as_str().unwrap()];
+        let action_name = step.get("action").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::value_error(format!("snapshot step {step_id} missing action string"))
+        })?;
+        let action_doc = &actions[action_name];
         let validated_act = validate_action_contract_doc(action_doc)?;
         let effect = validated_act["effect"].as_str().unwrap_or("");
-        let has_approval = result["steps"][step_id]
-            .as_object()
-            .unwrap()
+        let has_approval = result
+            .get("steps")
+            .and_then(|s| s.get(step_id))
+            .and_then(Value::as_object)
+            .ok_or_else(|| RpcError::value_error(format!("run.steps.{step_id} must be an object")))?
             .contains_key("approval");
         if matches!(effect, "write" | "agent") && perm_mode == "manual" && !has_approval {
-            let sm = result["steps"]
-                .as_object_mut()
-                .unwrap()
-                .get_mut(step_id)
-                .unwrap()
-                .as_object_mut()
-                .unwrap();
+            let sm = step_state_mut(&mut result, step_id)?;
             sm.insert(
                 "status".to_owned(),
                 Value::String("waiting_permission".to_owned()),
@@ -875,17 +1058,20 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
             return Ok(json!({"run": Value::Object(result), "step_id": Value::Null}));
         }
         if has_approval {
-            validate_approved_dispatch(&result["steps"][step_id], action_doc, &arguments)?;
+            let step_val = result
+                .get("steps")
+                .and_then(|s| s.get(step_id))
+                .unwrap_or(&Value::Null);
+            validate_approved_dispatch(step_val, action_doc, &arguments)?;
         }
-        let attempts = result["steps"][step_id]["attempts"].as_i64().unwrap_or(0);
+        let attempts = result
+            .get("steps")
+            .and_then(|s| s.get(step_id))
+            .and_then(|s| s.get("attempts"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         if attempts >= max_attempts {
-            let sm = result["steps"]
-                .as_object_mut()
-                .unwrap()
-                .get_mut(step_id)
-                .unwrap()
-                .as_object_mut()
-                .unwrap();
+            let sm = step_state_mut(&mut result, step_id)?;
             sm.insert("status".to_owned(), Value::String("failed".to_owned()));
             sm.insert(
                 "error".to_owned(),
@@ -896,13 +1082,7 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
             return Ok(json!({"run": Value::Object(result), "step_id": Value::Null}));
         }
         validate_action_value(&action_doc["input"], &arguments, false)?;
-        let sm = result["steps"]
-            .as_object_mut()
-            .unwrap()
-            .get_mut(step_id)
-            .unwrap()
-            .as_object_mut()
-            .unwrap();
+        let sm = step_state_mut(&mut result, step_id)?;
         sm.insert("status".to_owned(), Value::String("dispatching".to_owned()));
         sm.insert("arguments".to_owned(), arguments);
         sm.insert("attempts".to_owned(), json!(attempts + 1));
@@ -911,9 +1091,10 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
         return Ok(json!({"run": Value::Object(result), "step_id": step_id}));
     }
 
-    let all_done = result["steps"]
-        .as_object()
-        .unwrap()
+    let all_done = result
+        .get("steps")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("run.steps object required"))?
         .values()
         .all(|s| matches!(s["status"].as_str(), Some("succeeded" | "skipped")));
     if all_done {
@@ -932,8 +1113,9 @@ pub fn record_output_op(payload: &Value) -> RpcResult<Value> {
 
     let mut result = check_owned_run(run, fence, now)?;
     check_json_bounds(output, DEFAULT_JSON_DEPTH, DEFAULT_JSON_NODES)?;
-    let cur_st = result["steps"]
-        .as_object()
+    let cur_st = result
+        .get("steps")
+        .and_then(Value::as_object)
         .and_then(|s| s.get(step_id))
         .and_then(|s| s.get("status"))
         .and_then(Value::as_str)
@@ -944,33 +1126,33 @@ pub fn record_output_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let step = result["snapshot"]["steps"]
-        .as_array()
-        .unwrap()
+    let step = result
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("run.snapshot.steps array required"))?
         .iter()
         .find(|s| s["id"].as_str() == Some(step_id))
-        .unwrap()
+        .ok_or_else(|| RpcError::key_error(step_id))?
         .clone();
-    let action_name = step["action"].as_str().unwrap();
-    let action_doc = result["actions"][action_name].clone();
+    let action_name = step
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::value_error("snapshot step action string required"))?;
+    let action_doc = result
+        .get("actions")
+        .and_then(|a| a.get(action_name))
+        .cloned()
+        .unwrap_or(Value::Null);
     let validated_act = validate_action_contract_doc(&action_doc)?;
     validate_action_value(&action_doc["output"], output, true)?;
 
     let effect = validated_act["effect"].as_str().unwrap_or("");
-    let cancelling = result["status"].as_str() == Some("cancelling");
+    let cancelling = result.get("status").and_then(Value::as_str) == Some("cancelling");
     let out_status = output.get("status").and_then(Value::as_str).unwrap_or("");
-    {
-        let sm = result["steps"]
-            .as_object_mut()
-            .unwrap()
-            .get_mut(step_id)
-            .unwrap()
-            .as_object_mut()
-            .unwrap();
-        sm.insert("output".to_owned(), output.clone());
-    }
+    step_state_mut(&mut result, step_id)?.insert("output".to_owned(), output.clone());
     if effect == "agent" && matches!(out_status, "queued" | "running") {
-        result["steps"][step_id].as_object_mut().unwrap().insert(
+        step_state_mut(&mut result, step_id)?.insert(
             "status".to_owned(),
             Value::String("waiting_agent".to_owned()),
         );
@@ -981,7 +1163,7 @@ pub fn record_output_op(payload: &Value) -> RpcResult<Value> {
             );
         }
     } else if effect == "agent" && matches!(out_status, "failed" | "cancelled") {
-        let sm = result["steps"][step_id].as_object_mut().unwrap();
+        let sm = step_state_mut(&mut result, step_id)?;
         sm.insert("status".to_owned(), Value::String("failed".to_owned()));
         sm.insert(
             "error".to_owned(),
@@ -993,7 +1175,7 @@ pub fn record_output_op(payload: &Value) -> RpcResult<Value> {
         );
         result.insert("completedAt".to_owned(), json!(now));
     } else if action_name == "result.verify" && output.get("passed") != Some(&Value::Bool(true)) {
-        let sm = result["steps"][step_id].as_object_mut().unwrap();
+        let sm = step_state_mut(&mut result, step_id)?;
         sm.insert("status".to_owned(), Value::String("failed".to_owned()));
         sm.insert(
             "error".to_owned(),
@@ -1002,7 +1184,7 @@ pub fn record_output_op(payload: &Value) -> RpcResult<Value> {
         result.insert("status".to_owned(), Value::String("failed".to_owned()));
         result.insert("completedAt".to_owned(), json!(now));
     } else {
-        let sm = result["steps"][step_id].as_object_mut().unwrap();
+        let sm = step_state_mut(&mut result, step_id)?;
         sm.insert("status".to_owned(), Value::String("succeeded".to_owned()));
         sm.insert("completedAt".to_owned(), json!(now));
         if cancelling {
@@ -1013,7 +1195,7 @@ pub fn record_output_op(payload: &Value) -> RpcResult<Value> {
         }
     }
     if cancelling {
-        settle_cancellation_in_place(&mut result, now);
+        settle_cancellation_in_place(&mut result, now)?;
     }
     Ok(Value::Object(result))
 }
@@ -1050,8 +1232,9 @@ pub fn record_failure_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    let cur_st = result["steps"]
-        .as_object()
+    let cur_st = result
+        .get("steps")
+        .and_then(Value::as_object)
         .and_then(|s| s.get(step_id))
         .and_then(|s| s.get("status"))
         .and_then(Value::as_str)
@@ -1062,30 +1245,41 @@ pub fn record_failure_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     }
-    result["steps"][step_id]
-        .as_object_mut()
-        .unwrap()
-        .insert("error".to_owned(), error.clone());
-    let step = result["snapshot"]["steps"]
-        .as_array()
-        .unwrap()
+    step_state_mut(&mut result, step_id)?.insert("error".to_owned(), error.clone());
+    let step = result
+        .get("snapshot")
+        .and_then(|s| s.get("steps"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("run.snapshot.steps array required"))?
         .iter()
         .find(|s| s["id"].as_str() == Some(step_id))
-        .unwrap()
+        .ok_or_else(|| RpcError::key_error(step_id))?
         .clone();
-    let recovery = result["actions"][step["action"].as_str().unwrap()]["recovery"]
-        .as_str()
+    let action_name = step
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::value_error("snapshot step action string required"))?;
+    let recovery = result
+        .get("actions")
+        .and_then(|a| a.get(action_name))
+        .and_then(|a| a.get("recovery"))
+        .and_then(Value::as_str)
         .unwrap_or("");
-    let attempts = result["steps"][step_id]["attempts"].as_i64().unwrap_or(0);
-    let max_attempts = result["snapshot"]["policy"]
-        .get("maxStepAttempts")
+    let attempts = result
+        .get("steps")
+        .and_then(|s| s.get(step_id))
+        .and_then(|s| s.get("attempts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let max_attempts = result
+        .get("snapshot")
+        .and_then(|s| s.get("policy"))
+        .and_then(|p| p.get("maxStepAttempts"))
         .and_then(Value::as_i64)
         .unwrap_or(3);
-    let cancelling = result["status"].as_str() == Some("cancelling");
+    let cancelling = result.get("status").and_then(Value::as_str) == Some("cancelling");
     if retryable && recovery == "replay" && !cancelling && attempts < max_attempts {
-        result["steps"][step_id]
-            .as_object_mut()
-            .unwrap()
+        step_state_mut(&mut result, step_id)?
             .insert("status".to_owned(), Value::String("pending".to_owned()));
         result.insert("status".to_owned(), Value::String("running".to_owned()));
         return Ok(Value::Object(result));
@@ -1095,16 +1289,14 @@ pub fn record_failure_op(payload: &Value) -> RpcResult<Value> {
     } else {
         "failed"
     };
-    result["steps"][step_id]
-        .as_object_mut()
-        .unwrap()
+    step_state_mut(&mut result, step_id)?
         .insert("status".to_owned(), Value::String(next_st.to_owned()));
     if cancelling {
-        settle_cancellation_in_place(&mut result, now);
+        settle_cancellation_in_place(&mut result, now)?;
     } else {
         result.insert("status".to_owned(), Value::String(next_st.to_owned()));
     }
-    if TERMINAL_RUN_STATES.contains(&result["status"].as_str().unwrap_or("")) {
+    if TERMINAL_RUN_STATES.contains(&result.get("status").and_then(Value::as_str).unwrap_or("")) {
         result.insert("completedAt".to_owned(), json!(now));
     }
     Ok(Value::Object(result))
@@ -1278,7 +1470,13 @@ pub fn definition_view_op(payload: &Value) -> RpcResult<Value> {
     let has_grant = value
         .get("grant")
         .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
-    let enabled = value["definition"]["enabled"].as_bool().unwrap_or(false);
+    let definition = value
+        .get("definition")
+        .ok_or_else(|| RpcError::value_error("value.definition required"))?;
+    let enabled = definition
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let status = if deleted {
         "retired"
     } else if !has_grant {
@@ -1291,10 +1489,14 @@ pub fn definition_view_op(payload: &Value) -> RpcResult<Value> {
     Ok(json!({
         "id": id,
         "revision": version,
-        "definition": value["definition"],
-        "digest": value["compiled"]["digest"],
+        "definition": definition,
+        "digest": value
+            .get("compiled")
+            .and_then(|c| c.get("digest"))
+            .cloned()
+            .unwrap_or(Value::Null),
         "status": status,
-        "updatedAt": value["updatedAt"],
+        "updatedAt": value.get("updatedAt").cloned().unwrap_or(Value::Null),
     }))
 }
 

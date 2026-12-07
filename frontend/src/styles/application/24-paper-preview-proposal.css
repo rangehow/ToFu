@@ -31,7 +31,7 @@
 .paper-proposal-accept-all, .paper-proposal-accept { border-color: var(--success-border); color: var(--success-text); }
 .paper-proposal-reject-all, .paper-proposal-reject { border-color: var(--error-border); color: var(--error-text); }
 .paper-proposal-busy { opacity: 0.75; }
-.paper-proposal-hunks { display: flex; flex-direction: column; gap: 1px; }
+.paper-proposal-hunks { display: flex; flex-direction: column; gap: var(--control-edge-inset); }
 .paper-proposal-hunk { border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); overflow: hidden; }
 .paper-proposal-hunk + .paper-proposal-hunk { margin-top: var(--space-1); }
 .paper-proposal-hunk-summary {

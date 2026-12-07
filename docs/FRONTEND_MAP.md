@@ -11,7 +11,7 @@ Fast single-hop inventory of every frontend entry point, declarative surface, ty
 | Full CI verification including Vite build + Chromium canary | `npm run check:frontend` |
 | Headless Chromium UI Lab screenshot + WCAG / dark-mode audit | `npm run audit:ui -- --fail-on-warnings` |
 | Regenerate styles / runtime / settings panels / actions / map | `npm run generate:styles && npm run generate:runtime && npm run generate:settings-panels && npm run generate:actions && npm run generate:frontend-map` |
-| Inspect live mounted declarative surfaces in browser console | `window.__tofuInspect.inspectSurfaceTree()` |
+| Inspect live mounted surfaces & theme/connection diagnostics in browser console | `window.__tofuInspect.getDiagnosticsSnapshot()` |
 
 ## Vite Entry Points (`frontend/authoring-inputs.json`)
 
@@ -29,11 +29,12 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | Surface | Directory | `index.ts` | `view.ts` | `surface.css` | `surface.test.ts` |
 | --- | --- | --- | --- | --- | --- |
 | `command-palette` | `frontend/src/surfaces/command-palette/` | yes | yes | yes | yes |
-| `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | no |
-| `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | no |
-| `onboarding` | `frontend/src/surfaces/onboarding/` | yes | yes | no | no |
-| `studio-launchpad` | `frontend/src/surfaces/studio-launchpad/` | yes | yes | no | no |
-| `world-empty` | `frontend/src/surfaces/world-empty/` | yes | yes | no | no |
+| `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
+| `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | yes |
+| `onboarding` | `frontend/src/surfaces/onboarding/` | yes | yes | no | yes |
+| `shortcuts-help` | `frontend/src/surfaces/shortcuts-help/` | yes | yes | yes | yes |
+| `studio-launchpad` | `frontend/src/surfaces/studio-launchpad/` | yes | yes | no | yes |
+| `world-empty` | `frontend/src/surfaces/world-empty/` | yes | yes | no | yes |
 
 ## Typed Endpoint Registry (`frontend/src/api/endpoint-registry/`)
 
@@ -116,7 +117,7 @@ All 25 panel fragments are authored here and published verbatim to `static/setti
 
 | Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |
 | --- | --- | --- | --- | --- |
-| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 146 | 40 | 37 |
+| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 142 | 46 | 10 |
 | `static/settings.css` | `frontend/src/styles/settings/manifest.json` | 17 | 0 | 0 |
 
 See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).

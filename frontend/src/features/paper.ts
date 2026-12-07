@@ -5,6 +5,7 @@ import '../styles/application/03-paper-workbench.css';
 import '../styles/application/03-paper-evidence.css';
 import '../styles/application/03-paper-studio.css';
 import '../styles/application/04-paper-reader-themes.css';
+import '../styles/application/05-paper-report-studio.css';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import { getRuntimeService } from '../runtime/app-runtime.js';
 import { featureRegistry } from '../feature-registry';

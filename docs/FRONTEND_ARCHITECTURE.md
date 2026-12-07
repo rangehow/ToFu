@@ -3725,7 +3725,9 @@ These DOM tests do not establish real-browser layout or actual-device behavior.
 
 **Alternatives rejected:** Suppressing 401/403 errors globally in `transport.ts` would hide genuine API credential errors (only outer gateway rejections trigger auth-expiry UX); polling indefinitely on 404/410 conversations wastes battery and bandwidth.
 
-**Tracked backend follow-ups (outside this frontend-only landing due to concurrent host crate work):**
-- `packages/tofu-front-rs/host/src/routes/non_v4.rs`: `/api/health` currently reports `storage.ready: true` unconditionally instead of querying `storage_readiness()`.
-- `packages/tofu-front-rs/host/src/routes/pages.rs`: `index.html` asset hashing still hashes unused `static/settings.css` and reads static files synchronously per request instead of caching by mtime.
+**Tracked backend follow-ups (resolved / refined 2026-12-08):**
+- `packages/tofu-front-rs/host/src/routes/non_v4.rs`: `/api/health` intentionally stays non-blocking liveness-only (`storage.ready: true`); `storage-availability-monitor.ts` now exposes `reportUnavailable()` invoked directly on HTTP 503 `storage_unavailable` responses so post-startup storage outages surface immediately without waiting on liveness probes.
+- `packages/tofu-front-rs/host/src/routes/pages.rs`: `css_link_tag` now caches hashed stylesheet tags by `(mtime, file_size)` instead of re-reading and SHA-256 hashing `static/styles.css` synchronously on every `GET /` request.
+- `frontend/src/application.ts`: `window.__tofuInspect.getDiagnosticsSnapshot()` now exposes read-only theme, resolved core tokens, workspace, active connectivity banners, WS push latency, and mounted declarative surfaces in one call; all 7 surfaces under `frontend/src/surfaces/` carry unit specs.
+
 

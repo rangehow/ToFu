@@ -5208,11 +5208,16 @@ pub(crate) fn append_settled_with_config(
     database.entity_put(transaction, head_key, encode_lane_state(&next_lane_state))?;
     drop(_ta_indexes);
     let _ta_dirty = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TA_DIRTY);
-    crate::search_dirty::mark(
+    let settled_revision = document
+        .get("projectionRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    crate::search_dirty::mark_turn(
         database,
         transaction,
-        TURN_SEARCH_DIRTY_NAMESPACE,
         &request.conversation_id,
+        &request.turn_id,
+        settled_revision,
     )?;
     drop(_ta_dirty);
     // Move the document map into the public projection instead of a
@@ -5994,11 +5999,19 @@ pub(crate) fn create_pair(
             last_turn_id: Some(request.output_turn_id.clone()),
         }),
     )?;
-    crate::search_dirty::mark(
+    crate::search_dirty::mark_turn(
         database,
         transaction,
-        TURN_SEARCH_DIRTY_NAMESPACE,
         &request.conversation_id,
+        &request.input_turn_id,
+        1,
+    )?;
+    crate::search_dirty::mark_turn(
+        database,
+        transaction,
+        &request.conversation_id,
+        &request.output_turn_id,
+        0,
     )?;
     let revision = crate::conversation_header::advance_for_turns(
         database,
@@ -16455,11 +16468,12 @@ fn event_record_with_projection(
         encode_updated_index_value(&turn_id, next_revision)?,
     )?;
     if request.terminal {
-        crate::search_dirty::mark(
+        crate::search_dirty::mark_turn(
             database,
             transaction,
-            TURN_SEARCH_DIRTY_NAMESPACE,
             &loaded_attempt.conversation_id,
+            &turn_id,
+            next_revision,
         )?;
     }
 
@@ -17345,11 +17359,12 @@ pub(crate) fn recover(
             updated_index_key(transaction, &conversation_id, request.now_ms, &turn_id)?,
             encode_updated_index_value(&turn_id, next_revision)?,
         )?;
-        crate::search_dirty::mark(
+        crate::search_dirty::mark_turn(
             database,
             transaction,
-            TURN_SEARCH_DIRTY_NAMESPACE,
             &conversation_id,
+            &turn_id,
+            next_revision,
         )?;
         crate::conversation_header::advance_for_turn(
             database,

@@ -107,6 +107,19 @@ impl TaskNodeState {
             Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled { .. }
         )
     }
+
+    /// True when the node can never make further progress in this DAG revision:
+    /// either it reached a terminal outcome, or an upstream failure/cancellation
+    /// permanently poisoned its dependency chain (`WaitFailedUpstream`).
+    pub fn is_settled_or_poisoned(&self) -> bool {
+        self.is_terminal()
+            || matches!(
+                self,
+                Self::Blocked {
+                    blocker: BlockerReason::WaitFailedUpstream { .. }
+                }
+            )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,21 +231,36 @@ pub fn sweep_stalled_workers(
     };
 
     for node in nodes.values_mut() {
-        let timed_out_conv = match &node.state {
+        let timed_out = match &node.state {
             TaskNodeState::Admitting { admitted_at_ms, .. }
                 if now_ms.saturating_sub(*admitted_at_ms) > ADMITTING_TIMEOUT_MS =>
             {
-                Some(None)
+                Some((None, "WORKER_ADMIT_TIMEOUT", "Worker admission timed out"))
             }
             TaskNodeState::Running {
                 worker_conv_id,
                 lease_expires_at_ms,
                 ..
-            } if now_ms > *lease_expires_at_ms => Some(Some(worker_conv_id.clone())),
+            } if now_ms > *lease_expires_at_ms => Some((
+                Some(worker_conv_id.clone()),
+                "WORKER_LEASE_STALLED",
+                "Worker heartbeat stalled",
+            )),
+            TaskNodeState::Verifying {
+                worker_conv_id,
+                started_verify_at_ms,
+                ..
+            } if now_ms.saturating_sub(*started_verify_at_ms) > DEFAULT_WORKER_LEASE_TTL_MS => {
+                Some((
+                    Some(worker_conv_id.clone()),
+                    "VERIFICATION_STALLED",
+                    "Worker verification timed out",
+                ))
+            }
             _ => None,
         };
 
-        let Some(maybe_conv) = timed_out_conv else {
+        let Some((maybe_conv, error_code, error_prefix)) = timed_out else {
             continue;
         };
         if let Some(ref cid) = maybe_conv {
@@ -250,9 +278,9 @@ pub fn sweep_stalled_workers(
             report.requeued_node_ids.push(node.node_id.clone());
         } else {
             node.state = TaskNodeState::Failed {
-                error_code: "WORKER_LEASE_STALLED".into(),
+                error_code: error_code.into(),
                 error_summary: format!(
-                    "Worker heartbeat stalled and exhausted {} retries",
+                    "{error_prefix} and exhausted {} retries",
                     node.max_retries
                 ),
                 failed_at_ms: now_ms,

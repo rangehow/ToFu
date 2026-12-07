@@ -18,7 +18,7 @@ removed response aliases live only in Git history.
 | Stored-definition use cases | `packages/tofu-orchestration/` |
 | Stored-definition repository | `packages/tofu-orchestration/` → Sidecar `orchestration.definition.*` operations |
 | Graph execution | `packages/tofu-orchestration/`, `execution_runtime.py`, optional `native_flow.py` → Rust `flow_graph.rs` ([contract](../NATIVE_FLOW_CONTROL.md)) |
-| Role invocation execution | `packages/tofu-orchestration/` → shared `packages/tofu-tasks-core/` |
+| Role invocation execution | `packages/tofu-orchestration/` → shared `packages/tofu-tasks/` |
 | Ephemeral and durable start, boot continuity auto-resume | `packages/tofu-orchestration/`, `continuity.py` |
 | Durable run application API | `packages/tofu-orchestration/` |
 | Durable run repository | `packages/tofu-orchestration/` → Sidecar orchestration operations |
@@ -272,6 +272,7 @@ snapshot, cursor and summary pagination intact.
 
 Generated browser artifacts are rebuilt with:
 
+```bash
 These generated browser artifacts are retained; update the orchestration
 contract and its generator, then regenerate. Do not hand-edit them.
 ```

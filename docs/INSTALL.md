@@ -14,11 +14,13 @@ Rust CLI and manager.
 
 New machine (Linux / macOS):
 
+```bash
 curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash
 ```
 
 From a checkout:
 
+```bash
 bash install.sh --no-update
 bash install.sh --no-update --no-launch
 bash install.sh --no-update --result-json "$TMPDIR/tofu-install-result.json"
@@ -102,6 +104,7 @@ that is the zero-configuration path on Linux and macOS. A Linux host that
 already standardizes on system supervisord may hand the same personal worker
 to it with:
 
+```bash
 # Inspect the exact target-host config without changing supervisord.
 bash deploy/supervisor/install.sh --dry-run
 
@@ -157,6 +160,7 @@ or a PostgreSQL/Redis server and refuses tag-only images. Create the referenced
 Secret from already provisioned files, then supply the two immutable release
 digests:
 
+```bash
 kubectl create namespace tofu-system --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n tofu-system create secret generic tofu-external-services \
   --from-file=postgres-dsn=/secure/path/postgres-dsn \
@@ -269,6 +273,7 @@ Removed variables `TOFU_DB_BACKEND`, `TOFU_REQUIRE_PG`, and
 
 ## Docker
 
+```bash
 git clone https://github.com/rangehow/ToFu.git && cd ToFu
 docker compose up -d
 docker compose ps
@@ -293,6 +298,7 @@ or public access, first put `TOFU_AUTH_MODE=private` in `.env`, start once, and
 explicitly recover the one-shot URL (the credential is intentionally redacted
 from general logs):
 
+```bash
 docker compose exec tofu tofu ctl login-url
 ```
 
@@ -305,6 +311,7 @@ All data persists in named Docker volumes. No flags are needed. For production
 SQLite recovery snapshots, put an absolute host/NAS path in the mount-source
 variable (the directory must already be writable by Docker):
 
+```bash
 TOFU_BACKUP_VOLUME=/mnt/remote-backup/tofu docker compose up -d
 ```
 
@@ -315,6 +322,7 @@ but normally remains on the same host and is not disaster recovery.
 The checked-in Compose service builds the current checkout; it does not use a
 published image by default. Upgrade it with:
 
+```bash
 git pull --ff-only
 docker compose up -d --build
 docker compose ps
@@ -365,6 +373,5 @@ Example (replace the runtime directory with your installed runtime):
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 On the GLIBC 2.17 verification host, the private process reports GLIBC 2.36, loads cryptography 50 and completes its encrypt/decrypt probe. The previously blocked metrics-route suite passes (7 cases), as do 22 combined route/delivery-profile/benchmark cases. This validates the chosen process, not a system-wide upgrade. Child processes need their own compatible loader selection; the helper does not rewrite their interpreters.

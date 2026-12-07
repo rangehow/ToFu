@@ -36,8 +36,8 @@ Content dependencies stay acyclic. Activity may reuse compaction subprojection;
 workflow may reuse background-result markup. No content family owns transport,
 durable state, scroll policy or another renderer registry.
 
-Run `npm run check:renderer-boundaries` and the focused renderer tests in `tests/frontend/`, `tests/background/` and
-`tests/tasks_pkg/test_stream_phase_i18n.py`, then `npm run check:frontend`.
-Use the owning real-browser visual tests for focus, disclosure, responsive
-geometry or lazy loading. See `../../README.md#renderer-ownership` for the
-domain-level contract and exact behavioral evidence.
+Run `npm run check:renderer-boundaries`, `tests/conversation_tool_rendering.test.cjs`,
+`tests/conversation_renderer_boundaries.test.cjs`, the co-located Vitest suites
+(`npm run test:unit`), and `npm run check:frontend`. See
+`../../README.md#renderer-ownership` for the domain-level contract and exact
+behavioral evidence.

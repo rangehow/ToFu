@@ -14,7 +14,6 @@ unmatched anchors render at the tail. Context folding cannot cross an anchored
 injection slot. One tool-group session lasts one render; no durable state,
 cache, DOM, timer, request or document listener belongs here.
 
-Verify native outcomes with `test_frontend_segment_timeline_owner.py`, public
-adapter/translation/negative controls with `test_frontend_segment_timeline.py`
-and neighboring tool tests, actual Chromium with
-`tests/visual/test_visual_segment_timeline.py`, then `npm run check:frontend`.
+Verify with the co-located Vitest timeline/tool-group suites (`npm run test:unit`),
+`tests/tool-group-presentation.test.cjs`, `npm run check:frontend`, and
+`make test-visual` for production bundle changes.

@@ -30,6 +30,7 @@ or line outside its column raises `RenderInvariantError` instead of painting.
 
 ## Pipeline
 
+```
 extract_pdf_structure(bytes)                    # lib.pdf_parser.structure
   → page_layout_from_structure(page)            # lib.pdf_parser.layout
   → solve_page(layout, translations)            # lib.pdf_relayout.solver
@@ -101,6 +102,7 @@ source line breaks.
 `packages/tofu-paper-build/` composes the whole path and is the only
 caller that owns the sequence:
 
+```python
 translate_pdf(source_pdf, target_language,
               translate=callable, declared_fonts=..., font_dirs=...)
 ```
@@ -123,6 +125,7 @@ preserved and the page's other blocks are still placed.
 The CLI uses only deterministic fake translators (`identity`, `upper`,
 `overlong`, `raise-first`), so it needs no model or network:
 
+```sh
 python -m lib.paper.builds.pdf_translation \
   --source in.pdf --output out.pdf --target-language zh --translator upper
 ```

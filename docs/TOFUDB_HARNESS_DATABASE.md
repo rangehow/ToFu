@@ -220,7 +220,7 @@ SQLite 列采用现有 SQL context 算法；其 54.117/1.218≈44.43 倍差异�
 
 基线源指纹 `734262b89f53330c0fe7a0555b5e0ee980da9a903b5816587ebb10023bcdc3a0`；
 最终组合候选 `e2e9f48287e1f19ea7fa447bbf2102ddccdb5548876fca75ff5ff03d9523a289`。
-复现入口是 `benchmarks/`；原始进程数据、完整验证、
+复现入口是 benchmarks/ (retired to git history)；原始进程数据、完整验证、
 同库关闭/重开与首次认证成本见运行机器的
 `data/benchmarks/`。
 `run_progression_matrix.py` 保存本轮的交替调度与起止身份校验，`before/`、`after-final/`
@@ -400,22 +400,16 @@ N=1k/100k、B=32、D=32 的 16 个正式进程全部正常退出，24 组 exact 
 | `RealVfs` 单次 `fsync` 屏障 | `packages/tofu-db/src/vfs.rs` | 通过 `requires_double_sync_barrier()` 区分真实文件系统（单次同步屏障）与 `DeterministicVfs`（保留双屏障故障注入模型），`EncryptingVfs` 透传底层能力；所有 `DropSync` 断电认证回归继续全绿。 |
 | `Condvar` 准入唤醒 | `packages/tofu-db/src/server.rs`、`authority_admission.rs` | 以 generation-checked `Condvar::wait_timeout` 替换 1 ms 轮询睡眠，在释放 authority 互斥锁后立即唤醒等待中的前台与后台请求。 |
 | 生产级 O(1) 可写 COW 分支 | `packages/tofu-db/src/entity_branch.rs` | 在现有不可变内容寻址 B+Tree 页上零破坏性格式变更实现 `BranchScope` 多租户 O(1) 可写 COW 分支（保留命名空间 `__tofu_branches_v1__` 存储元数据），提供 CAS generation 防 ABA 提交、跳过相同 `BlockId` 子树的结构 Diff、三路结构 Merge（`AbortOnConflict` / `SourceWins` / `DestinationWins`），并将 `base_root` / `head_root` 接入离线/在线 GC、备份与校验可达性图。 |
-| 认证链伴随产物补齐 | `scripts/`、`gate.py` | 补齐 `tofu-sql-authority` 与 `tofu-agent-core-cli` 的自动构建、指纹缓存与发布打包，并由 the owning crate's test suite 锁定回归。 |
+| 认证链伴随产物补齐 | `packages/tofu-sql-authority/`、`packages/tofu-core-rs/` | 补齐 `tofu-sql-authority` 与 `tofu-engine` 的自动构建、指纹缓存与发布打包，并由各自 crate 测试锁定回归。 |
 
-### 2. 三层独立纯 Rust 栈与生态 SDK
+### 2. 事务混合索引与历史 Route B 独立栈记录
 
-面向独立 Agent 框架与外部嵌入式接入，Route B 抽离出双许可（`MIT OR Apache-2.0`）、零 C-SQLite 依赖的独立架构栈：
-
-- **存储内核 — [`packages/tofu-engine`](../packages/tofu-engine/README.md)**：`#![forbid(unsafe_code)]` 纯 Rust 嵌入式事务存储引擎。提供显式多租户 `Scope { tenant_id, owner_id }`、内容寻址 COW B+Tree（`B = 32`、无墓碑 COW 删除与重平衡、子树跳过结构 Diff 与三路 Merge）、双槽 `CONTROL` + 哈希链 WAL、WAL 内联 COW 块束 `TWB1`（将多层 B+Tree 提交收敛为单次 `fdatasync`）、锁驱动 Leader-Follower WAL Group Commit、每块/每帧随机 96-bit Nonce AES-256-GCM 静态加密、只读零修改 `ReadOnlyShadowVfs` 离线校验/抢救，以及 12 种子 × 6 次 = 72 次模拟断电崩溃（明文与加密交替，1,320 步逐状态核对）的确定性模拟测试（DST）。
-- **事务混合索引 — [`packages/tofu-harness-index`](../packages/tofu-harness-index/README.md)**：完全构建在有序 COW-KV 之上的 Unicode NFKC / 零词典 CJK / 代码符号感知 Okapi BM25（8 字节 posting 内联 `doc_token_len` 并延迟解码最终 top-k `DocMeta` JSON，兼容旧 4 字节 posting）+ 纯 Rust HNSW 稠密向量 ANN（确定性 `BLAKE3(doc_id)` 层级选择，`<= 256` 向量精确扫描快路径）+ RRF 融合索引。因所有索引与图邻接表均驻留于同一 COW B+Tree，分支分叉即 O(1) 隔离记忆索引，并与执行状态同事务原子提交或三路合并。
-- **独立 Harness 数据库 — [`packages/tofu-harness-db`](../packages/tofu-harness-db/README.md)**：面向 Agent 执行生命周期的一体化数据库，提供不可变 BLAKE3 链式执行 DAG、O(1) 可写分支与结构 Diff / 三路语义 Merge、认证 O(delta) 上下文续读（`ContextCursor` 校验失败或历史压缩/编辑时 fail-closed 自动完整重建）、原子 `ExecutionFrame` 提交与 `command_id` 幂等工具副作用账本（`Intent → Completed / Failed`）、零返工崩溃前沿恢复（`recover_frontier` 复用已完成步与工具结果并标记未决调用为 `OutcomeUnknown`）、Checkpoint O(1) 时间旅行分叉、内容寻址制品库，以及纯 Rust `tokio + hyper` HTTP/JSON/SSE 服务、CLI 与 C-ABI（`include/tofu_harness_db.h`）。
-- **多语言 SDK**：
-  - packages/tofu-harness-py：纯 Rust PyO3 `abi3-py310` 原生扩展（全阻塞路径通过 `py.detach` 释放 GIL）、`AsyncHarnessDB` 并发异步封装，以及开箱即用的 LangGraph `TofuHarnessSaver` 与 Agent SDK `TofuAgentSession` 适配器。
-  - [`packages/tofu-harness-ts`](../packages/tofu-harness-ts/README.md)：零运行时依赖 `@tofu/harness-db` TypeScript/Node.js（20+/22+）SDK，提供完整类型契约、托管子进程启动、作用域隔离 SSE 事件订阅与真实 Rust 服务集成测试。
+- **事务混合索引 — [`packages/tofu-harness-index`](../packages/tofu-harness-index/README.md)**（现役）：完全构建在有序 COW-KV 之上的 Unicode NFKC / 零词典 CJK / 代码符号感知 Okapi BM25（8 字节 posting 内联 `doc_token_len` 并延迟解码最终 top-k `DocMeta` JSON，兼容旧 4 字节 posting）+ 纯 Rust HNSW 稠密向量 ANN（确定性 `BLAKE3(doc_id)` 层级选择，`<= 256` 向量精确扫描快路径）+ RRF 融合索引。因所有索引与图邻接表均驻留于同一 COW B+Tree，分支分叉即 O(1) 隔离记忆索引，并与执行状态同事务原子提交或三路合并。
+- **历史 Route B 独立实验栈**（已于统一工作区收敛阶段移入 Git 历史）：原独立存储内核 `tofu-engine`、独立数据库 `tofu-harness-db` 及 `tofu-harness-py` / `tofu-harness-ts` 实验 SDK 仅作架构验证参考，生产存储权威统一由 `packages/tofu-db/` 与 `packages/tofu-harness-index/` 承载。
 
 ### 3. 严格实测摘要与诚实负例
 
-完整基准源码与原始 JSON/Markdown 证据位于 [`benchmarks/harness_db_bench/RESULTS.md`](../benchmarks/harness_db_bench/RESULTS.md)（2026-12-02 UTC，`--release`，`rustc 1.100.0`，Linux 6.8.0-149，AMD EPYC 7402，ext4 **`HDD (ROTA=1, ST16000NM001G-2K)`**）。对照基线为同耐久档位的调优 SQLite `3.46.0`（`WAL + synchronous=FULL + 64 MiB cache + FTS5 + raw f32 BLOB` 余弦扫描）与每步 `sync_data()` 的 JSONL 文件 Harness。
+以下历史基准数据采集自 2026-12-02 UTC（原 harness_db_bench 结果存档于 Git 历史；`--release`，`rustc 1.100.0`，Linux 6.8.0-149，AMD EPYC 7402，ext4 **`HDD (ROTA=1, ST16000NM001G-2K)`**）。对照基线为同耐久档位的调优 SQLite `3.46.0`（`WAL + synchronous=FULL + 64 MiB cache + FTS5 + raw f32 BLOB` 余弦扫描）与每步 `sync_data()` 的 JSONL 文件 Harness。
 
 | 基准项（`Durability::Strict`） | `tofu-harness-db` 实测 | 对照基线 | 结果与物理归因 |
 |---|---|---|---|

@@ -20,14 +20,15 @@ Cargo workspace (`packages/tofu-xtask`).
   `docs/PACKAGE_MAP.md` from first-party Cargo manifests and ratchets crates
   without an `AGENTS.md`/`README.md` owner guide.
 - `tofu-xtask docs-paths [--check|--write-baseline]` (`make docs-paths` /
-  `make docs-paths-check`): reports stale repository paths in tracked Markdown
-  and validates `docs/catalog.json`.
+  `make docs-paths-check`): verifies backticked repository paths across
+  `docs/**/*.md` and all tracked `AGENTS.md` files, rejects unbalanced Markdown
+  code fences, and rejects missing or duplicate entries in `docs/catalog.json`.
 - `tofu-xtask native-proof <engine-wire|sql-wire>` (`make test-source-bound`):
   exports a clean committed source tree, builds declared native test targets
   offline, and records source archive and executable hashes (see
   `docs/RUST_BUILDS.md`).
-- `tofu-xtask server-test-authority`: prints the local standalone storage
-  authority binary path for `make test-server`.
+- `tofu-xtask server-test-authority`: prints the local storage authority binary
+  path for `make test-server`.
 
 ## Generator modules
 

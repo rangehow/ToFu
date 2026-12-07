@@ -12,6 +12,7 @@ Pages page, or a gist served as a page) and paste that URL into the
 dashboard's **Privacy policy** field. Do not paste the text into the field —
 it wants a URL.
 
+```
 Tofu Browser Bridge — Privacy Policy
 
 Last updated: 2026-08-26
@@ -140,6 +141,7 @@ Check the items that apply. For a faithful disclosure of what the extension is
 There is a separate question about remote code. Answer **Yes**, and in the
 explanation box paste:
 
+```
 The extension long-polls the user's own self-hosted Tofu server for commands. Some commands ask it to run a JavaScript expression in a page or paused call frame the user's task targets (browser-automation/debugging primitives equivalent to Selenium/Playwright evaluate). That code originates from the user's own server, which the user operates — not from a third party. The extension ships no bundled remote-code loader and pulls no code from any author-controlled endpoint.
 ```
 

@@ -25,6 +25,7 @@ Redis endpoint is outside the supported distributed topology.
 
 Every distributed Pod sets:
 
+```text
 TOFU_DEPLOYMENT_MODE=distributed
 TOFU_DISTRIBUTED_PREVIEW_MODE=read-only
 TOFU_PROCESS_ROLE=api|worker|scheduler
@@ -103,6 +104,7 @@ acceptance gates in this runbook plus an explicit release change.
 
 The importer is plan-only by default and does not connect to PostgreSQL:
 
+```bash
 python scripts/migrate_sqlite_to_postgres.py \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \
@@ -112,6 +114,7 @@ python scripts/migrate_sqlite_to_postgres.py \
 Run the copy only inside the approved stop-write window, after the Sidecar and
 Web process are stopped:
 
+```bash
 python scripts/migrate_sqlite_to_postgres.py \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \

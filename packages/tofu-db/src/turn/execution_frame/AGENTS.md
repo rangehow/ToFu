@@ -30,8 +30,7 @@ producer batch, process cache or passive replay protocol.
   conservative size admission.
 - The containing `execution_frame.rs::record` and its multi-step IR port remain
   `cfg(test)` experiments. Do not infer producer batching from those tests.
-- Runtime contracts: `src/turn_execution_frame_runtime_tests.rs`; real producer
-  capture: `tests/turn_lifecycle/test_execution_frame_producer.py` and the shared
-  root `tests/fixtures/execution_frame_producer.json` fixture. Opt-in work/timing
-  cases use the same owner, with explicit profiling and durability settings.
+- Runtime contracts: `packages/tofu-db/src/turn_execution_frame_runtime_tests.rs`
+  and the shared root fixture `tests/fixtures/execution_frame_producer.json`.
+  Verify with `cargo test --locked --offline -p tofu-db --lib execution_frame`.
 - Decision, limitations and measurements: `docs/TOFUDB_EXECUTION_FRAMES.md`.

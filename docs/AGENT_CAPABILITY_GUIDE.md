@@ -1,8 +1,8 @@
 # 新 Agent 能力上手指南 — 挂在共享底盘上,不要重造轮子
 
 > **铁律(charter 2026-07-27,owner 拍板):** 新增任何 agent 驱动的功能 MUST 建在共享底盘上:
-> agent 循环用 `packages/tofu-lib-tail/` 的 `run_agent_loop`(+ `AbortSignal`),
-> 「一句话 → 成品」类能力用 `packages/tofu-server-platform/src/production/` 的 ProductionRuntime +
+> agent 循环用 `packages/tofu-core-lib/` 的 `run_agent_loop`(+ `AbortSignal`),
+> 「一句话 → 成品」类能力用 `packages/tofu-media-studio/` 的 ProductionRuntime +
 > `AgentToolWorkflow` 固定节点契约，编译到共享阶段图。
 > **禁止**新增私有的多轮工具调用循环、私有的中止逻辑、私有的崩溃恢复。
 > 棘轮 the owning crate's test suite 会把新私有循环打成红。
@@ -34,6 +34,7 @@
 底盘拥有**控制流 + 三处中止检查**(轮前 / 流后 / 工具间——第三处修过「Stop 点了没反应」的真 bug,不可省);
 你的引擎只提供几个钩子,所有引擎特定的 I/O(事件、内容缓冲、usage 累加)都留在钩子里。
 
+```python
 from lib.agent_loop.agent_loop import AbortSignal, LoopDirective, run_agent_loop
 
 # ① 中止信号:三种存量机制统一成一个谓词,按你的场景选一个构造器
@@ -94,7 +95,7 @@ web_search / fetch_url 工具,**直接复用** `_execute_report_tool`(它复用 
 | paper 综述/洞察/立意/自由检索 | `survey.py` / `insight_engine/_synthesize.py` / `ideate.py` / `recommend_engine/_research.py` | facade 打补丁纪律(测试 patch 引擎属性而非 dispatch 本体) |
 | scheduler timer | `packages/tofu-scheduler/` | `AbortSignal.never()` 的无中止路径范本 |
 | 视频分镜作者 | `packages/tofu-media-studio/` | 窄工具集 + 每场景 token 预算 + 失败降级范本 |
-| root chat | `packages/tofu-tasks-core/` | typed policy hooks + task wire/event 投影；主迁移范本 |
+| root chat | `packages/tofu-tasks/` | typed policy hooks + task wire/event 投影；主迁移范本 |
 
 ## 5. 私有循环零豁免
 
@@ -107,5 +108,5 @@ the owning crate's test suite 扫描所有受管代码，并用合成 AST
 - [ ] 没有新写 `while` + LLM 调用 + 工具处理的循环(棘轮会红)。
 - [ ] 中止走 `AbortSignal` 三个构造器之一,没有自己读 `task['aborted']` / 自造 Event 谓词。
 - [ ] 工具执行复用或仿照 `make_research_tool_executor`,没有平行实现 search/fetch。
-- [ ] 崩溃恢复/去重/进度若是「成品类」能力,走 `packages/tofu-server-platform/src/production/` 而非自建 TaskRuntime。
+- [ ] 崩溃恢复/去重/进度若是「成品类」能力,走 `packages/tofu-media-studio/` 而非自建 TaskRuntime。
 - [ ] 跑了 the owning crate's test suite 与 the owning crate's test suite。

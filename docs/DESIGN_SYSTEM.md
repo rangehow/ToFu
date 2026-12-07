@@ -3,7 +3,7 @@
 Status: **phases 0–4 landed** (token layer + full component catalog +
 style gate + value-identical legacy sweep). This document is the authority
 for the design-token contract and the shared-control catalog; the living
-preview is `designs/ui-gallery/`.
+preview is designs/ui-gallery/ (retired to git history).
 
 ## Why this exists
 
@@ -18,12 +18,13 @@ The design system removes the vacuum instead of policing taste:
   fixed vocabulary — misalignment becomes unrepresentable.
 - **The UI kit** (`30-ui-kit.css` + `frontend/src/ui/`) provides one
   implementation per control, consumed through factories.
-- **The gallery** (`designs/ui-gallery/`) makes every control inspectable in
+- **The gallery** (designs/ui-gallery/ (retired to git history)) makes every control inspectable in
   all three themes at desktop and mobile widths, with structural and
   contrast proofs (`verify.py`, `capture.py`).
 
 ## Architecture
 
+```
 00-design-tokens.css   vocabulary: space/type/color/geometry/motion/z
 30-ui-kit.css          controls, tokens only, .ui-* classes, zero [data-theme]
 frontend/src/ui/       TS factories — the ONLY app-facing entry (index.ts)
@@ -114,7 +115,7 @@ a blanket font reduction loses the distinction between answers and process.
 
 Application code uses ONLY the factories in `frontend/src/ui/index.ts`;
 it never hand-writes `ui-*` class strings. (Static design prototypes under
-`designs/` may write markup directly — they are the kit's documentation,
+designs/ (retired to git history) may write markup directly — they are the kit's documentation,
 not application code.)
 
 `createButton(options, ownerDocument?)` and the existing menu-row primitive `createMenuItem(entry, ownerDocument?)` default to the browser document; independent list popups reuse menu-row controls without creating a second control family.
@@ -211,7 +212,7 @@ Problem: Settings accumulated explanation instead of controls. Everyday
 switches folded into disclosures left General mostly blank, while other tabs
 repeated one sentence as description, hint and empty state, narrated
 implementation details, and drew diagrams that controlled nothing.
-Decision: every tab passes the same audit (`designs/ui-gallery/`
+Decision: every tab passes the same audit (designs/ui-gallery/ (retired to git history)
 and its checklist): everyday controls on the first screen, at most one short
 hint per control, no implementation narration or decoration, one visual
 vocabulary, one language per locale. Disclosures hold only rarely used or
@@ -227,7 +228,7 @@ Three artifacts land together, or the control does not ship:
    first — add TS only for what the platform lacks).
 2. Styles in `30-ui-kit.css` (tokens only; no `[data-theme]` selectors;
    `.ui-*` scoped).
-3. Gallery entry in `designs/ui-gallery/index.html`, then regenerate
+3. Gallery entry in designs/ui-gallery/index.html (retired to git history), then regenerate
    `previews/` and run `verify.py`.
 
 ## Usage rules for feature CSS
@@ -267,7 +268,7 @@ A value-identical codemod normalized the legacy sheets in one pass:
 | whole-value scale px in `font-size` → `var(--font-size-*)` | 1,156 | same px |
 | exact hex == token inside the matching `[data-theme]` block → `var(--token)` | 29 | same value in that scope; unthemed rules untouched (per-theme vars differ) |
 
-Evidence (`designs/ui-gallery/migration/`): welcome + settings surfaces in
+Evidence (designs/ui-gallery/migration/ (retired to git history)): welcome + settings surfaces in
 all three themes screenshotted before/after; pixel drift ≤0.01% on 5/6
 surfaces and 0.33% on settings-tofu, which equals that surface's
 dynamic-content noise floor measured by an identical-code control run
@@ -296,7 +297,7 @@ other retired `.agents/skills` development guides) routes any "build me a new
 project/page" request (翻译项目、企业项目、new feature UI) into this
 workflow, so an agent lands on the kit instead of a blank stylesheet:
 
-1. Clone `designs/ui-gallery/scaffold.html` (app shell built only from the
+1. Clone designs/ui-gallery/scaffold.html (retired to git history) (app shell built only from the
    kit; rebrand = retune token values, zero markup change).
 2. Controls come from `frontend/src/ui/` factories exclusively; new shared
    controls land as factory + `30-ui-kit.css` + gallery entry together.
@@ -520,7 +521,7 @@ shell markup. It checks chronological boundaries, label alignment, actual-surfac
 contrast, 320/390px wrapping, native keyboard disclosure, replay focus and history
 settlement in three themes. Shell captures verify layout only; live-app boot is
 owned by the existing conversation-reading shell test. Reviewed images live in
-`designs/ui-gallery/previews/*.png`.
+designs/ui-gallery/previews/*.png (retired to git history).
 the owning crate's test suite checks real pointer and keyboard
 expansion, stationary controls, complete facts, pane containment and narrow-pane
 fallback in three themes and both languages. Its live-shell case checks the
@@ -530,7 +531,7 @@ and program-surface suites own neighboring interaction and lifecycle contracts.
 
 ## Verification
 
-- `python3 designs/ui-gallery/` — structural checks (height
+- *python3 designs/ui-gallery/* (retired to git history) — structural checks (height
   ramp, theme-invariant geometry, 320px overflow, dialog/drawer focus trap
   and dismissal paths, tabs roving tabindex, dropdown keyboard map, toast
   region bounds, alert dismiss, progress, tooltip reveal, field error
@@ -539,16 +540,16 @@ and program-surface suites own neighboring interaction and lifecycle contracts.
   viewport containment clipped its long captures; the check verifies footer
   scrolling and actual footer pixels in the full-page PNG without changing
   production shell styles.
-- `python3 designs/ui-gallery/` — regenerates
+- *python3 designs/ui-gallery/* (retired to git history) — regenerates
   `previews/{desktop,mobile,dialog}-{tofu,dark,light}.png` +
   `contrast-report.json` (feedback text ≥4.5:1 gate; legacy on-accent
   cases WARN), and refreshes `previews/rich-components-*.png` and
   `previews/dynamic-*.png` by running the visual tests that render them.
 - `npm run check:styles` — composed stylesheet stays in sync.
 - `npm run typecheck` — factories type-check under the repo tsconfig.
-- `python3 designs/ui-gallery/ <out>` — screenshots and a
+- *python3 designs/ui-gallery/ <out>* (retired to git history) — screenshots and a
   copy inventory for every Settings tab, reviewed with the checklist in
-  `designs/ui-gallery/README.md` ("Settings audit").
+  designs/ui-gallery/README.md (retired to git history) ("Settings audit").
 
 **Test-rendered previews.** Problem: the rich-response and dynamic-surface
 visual tests screenshotted straight into the tracked `previews/`, so every
@@ -589,7 +590,7 @@ flat accent buttons; and visual iteration required booting the full backend.
   `#projectBar[data-active="false"]` and `#turnNav[data-empty="true"]`, and
   hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
   is mounted.
-- Add `designs/ui-lab/` (`index.html` + `audit.py`): a pure-static visual
+- Add designs/ui-lab/ (retired to git history) (`index.html` + `audit.py`): a pure-static visual
   workbench that captures 30 scenes (chat desktop & 390px mobile, composer,
   topbar, settings, settings sub-panels including Local Deploy hardware/fit/state
   cards and `.btn-danger`, onboarding API form, context cards, paper reader,

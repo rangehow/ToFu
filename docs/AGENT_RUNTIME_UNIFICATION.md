@@ -263,6 +263,7 @@ Not yet wired in this change:
 
 ## Verification
 
+```sh
 cargo test -p tofu-agent-runtime
 cargo test -p tofu-agent-runtime --test capability_audit
 cargo test -p tofu-agent-runtime --test stdio_handoff
@@ -276,7 +277,6 @@ Python subscription semantics:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 
 ## Capability audit

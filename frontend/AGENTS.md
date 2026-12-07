@@ -50,9 +50,7 @@ change crosses serving, layout, or a user-critical browser journey.
 The served graph `static/vite/` is build output. A published checkout may
 carry a verified graph so release installs need no Node, but a task checkout
 never delivers its own build: task capture keeps the parent's graph and the
-landing rebuilds it from merged sources. Boot
-checks only its integrity (`lib/vite_assets.validate_published_vite_artifact`);
-`serverctl start`/`restart` and the in-app restart first run
-`serverctl.prepare_source_frontend_artifact`, which in a source checkout
-rebuilds a graph that is stale against `frontend/src`. A build in the shared
-checkout also bundles other writers' uncommitted `frontend/src` edits.
+landing rebuilds it from merged sources. `tofu ctl prepare-frontend`
+(`packages/tofu-cli/src/prepare.rs`) validates the published graph and rebuilds
+it in a source checkout when stale against `frontend/src`. A build in the
+shared checkout also bundles other writers' uncommitted `frontend/src` edits.

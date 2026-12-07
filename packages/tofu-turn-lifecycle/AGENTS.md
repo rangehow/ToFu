@@ -33,7 +33,7 @@ Modules:
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-turn-lifecycle/Cargo.toml
+cargo test --locked --offline -p tofu-turn-lifecycle
 make test-project
 make test-server
 ```

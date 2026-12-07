@@ -10,21 +10,19 @@ process boundaries are in `docs/ARCHITECTURE.md`.
 - Every refusal is decided before `stop_locked(.., keep_desired_running=true)`
   in `LifecycleManager::restart` (the commit point); after it, failures go to
   `replacement_failed` and the failure budget, never to a latch.
-- Zero policy bridge: `serverctl_pkg/manager_bridge.py` and `src/bridge.rs`
-  have been eliminated. Resource composition (`resource_policy.rs`, derived
-  from `contracts/resource_policy_v1.json`), local placement
-  (`local_placement.rs`), bytecode cache leasing/sweeps (`bytecode_cache.rs`),
-  worker runtime replica selection/rejection/builds (`runtime.rs`), storage
+- Native Rust lifecycle policies: resource composition (`src/resource_policy.rs`,
+  derived from `contracts/resource_policy_v1.json`), local placement
+  (`src/local_placement.rs`), bytecode cache leasing/sweeps (`src/bytecode_cache.rs`),
+  worker runtime replica selection/rejection/builds (`src/runtime.rs`), storage
   contract identity, source-bound engine preparation and known-good
-  retention/rollback deployment (`toml_lite.rs`, `native_engine.rs`,
-  `certification.rs`), log retention (`log_retention.rs`), lead audit
-  (`lead_audit.rs`), process-owner exit records (`process_owner.rs`), and
-  execution-plan drift checks (`execution_plan.rs`) all run natively in Rust.
-  Only the external preparation (`tofu ctl prepare-frontend`), resident host
-  children (`resident.rs`), and the optional front-door child (`front_door.rs`,
-  activated only when `TOFU_FRONT_LISTEN` is explicitly set; zero new env knobs)
-  remain subprocess boundaries; detached Python background workers
-  (`runtime_replica build`, `python_bytecode_cache sweep`) are retired no-ops.
+  retention/rollback deployment (`src/toml_lite.rs`, `src/native_engine.rs`,
+  `src/certification.rs`), log retention (`src/log_retention.rs`), lead audit
+  (`src/lead_audit.rs`), process-owner exit records (`src/process_owner.rs`),
+  and execution-plan drift checks (`src/execution_plan.rs`) all run natively
+  in Rust. Only external frontend preparation (`tofu ctl prepare-frontend`),
+  resident host children (`src/resident.rs`), and the optional front-door child
+  (`src/front_door.rs`, activated only when `TOFU_FRONT_LISTEN` is explicitly
+  set; zero new env knobs) remain subprocess boundaries.
 - `resident.rs` starts native storage and independent execution children.
   It preserves the selected storage connection and recognizes old process
   records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.
@@ -37,7 +35,6 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   (`ownership.rs`, watching the native manager manifest) follow the exact
   lease and ownership contracts; kernel faults (`EDQUOT`, `TCP_NODELAY`) are
   verified with `parity_shim.c` (`LD_PRELOAD`).
-- Verify with `cargo fmt -p tofu-manager --check`,
+- Verify with `cargo fmt -p tofu-manager -- --check`,
   `cargo clippy --locked --offline -p tofu-manager --all-targets -- -D warnings`,
-  `cargo test --locked --offline -p tofu-manager`. The inventory in
-  `tests/server/rust_manager_parity/mapping.json` records lifecycle contract coverage.
+  and `cargo test --locked --offline -p tofu-manager`.

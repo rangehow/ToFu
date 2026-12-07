@@ -23,11 +23,11 @@ interfaces and explicit compatibility adapters. The API constitution is
 | OpenAI adapter | `packages/tofu-front-rs/host/src/routes/`, compat translator |
 | Anthropic adapter | `packages/tofu-front-rs/host/src/routes/`, compat translator |
 | OpenAI wire values and chunk shape | lib/compat/openai_projection.py |
-| MCP integration | `lib/mcp/`, MCP routes |
+| MCP integration | `packages/tofu-mcp/`, MCP routes |
 | Desktop bridge | `packages/tofu-runtime-ops/`, desktop routes |
 | Feishu bot bridge and its sender authority | lib/feishu/, lib/feishu/authority.py |
-| External channels (大象, GitHub, 企业微信, QQ, 微信): ingress, subscriptions, outbox, 大象 bridge, GitHub poller, bot platform sessions | `packages/tofu-channels-router/src/channels/`, `packages/tofu-front-rs/host/src/routes/` — [`../CHANNELS.md`](../CHANNELS.md); tests `tests/channels/` |
-| Channel protocol: envelopes, intents and receipts, capability descriptors, typed health, the in-process and stdio bindings | `packages/tofu-channels-router/src/channels/` — [`../CHANNEL_PROTOCOL.md`](../CHANNEL_PROTOCOL.md); tests `tests/channels/conformance/` |
+| External channels (大象, GitHub, 企业微信, QQ, 微信): ingress, subscriptions, outbox, 大象 bridge, GitHub poller, bot platform sessions | `packages/tofu-channels-router/src/channels/`, `packages/tofu-front-rs/host/src/routes/` — [`../CHANNELS.md`](../CHANNELS.md); tests `packages/tofu-channel-stdio/` |
+| Channel protocol: envelopes, intents and receipts, capability descriptors, typed health, the in-process and stdio bindings | `packages/tofu-channels-router/src/channels/` — [`../CHANNEL_PROTOCOL.md`](../CHANNEL_PROTOCOL.md); tests `packages/tofu-channel-stdio/` |
 | SDKs | clients/python/, `clients/typescript/` |
 
 ## Dependency direction
@@ -222,7 +222,7 @@ needed only one config key.
 
 Decision: `FeishuSender.execution_profile` is `THIRD_PARTY_TEXT` for every
 non-owner and `pipeline.run_task_pipeline` passes it to `run_task_sync`; the
-owner's chat is unchanged. The profile (`packages/tofu-tasks-core/`)
+owner's chat is unchanged. The profile (`packages/tofu-tasks/`)
 is attached only by `create_task(execution_profile=...)`, never read from
 request configuration. `create_task` replaces the request config with the
 profile's (model selection only; every capability off, personal capabilities
@@ -308,7 +308,6 @@ environment). Verify the owning crate's test suite.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 If a listed suite was renamed, locate the focused replacement with
 `rg --files tests | rg '(api_contract|error_envelope|auth|compat|task_http)'`.

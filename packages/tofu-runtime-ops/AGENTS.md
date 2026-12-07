@@ -22,6 +22,6 @@ Entry points: `src/rootless_vm/`, `src/desktop/`, `src/desktop_dist/`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-runtime-ops/Cargo.toml
+cargo test --locked --offline -p tofu-runtime-ops
 make test-runtime-ops
 ```

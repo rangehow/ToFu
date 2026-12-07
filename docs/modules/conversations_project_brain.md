@@ -48,7 +48,7 @@ Schema: [`project_brain_v1.schema.json`](../../contracts/project_brain_v1.schema
 | Read projection and human command HTTP API | `packages/tofu-front-rs/host/src/routes/` |
 | Retained browser UI | `frontend/src/runtime/sections/project-brain.js` |
 | Git candidate/quarantine and canonical delivery | lib/integration_control.py, `packages/tofu-project/` |
-| Registered task roots and terminal delivery intent | `packages/tofu-tasks-core/` |
+| Registered task roots and terminal delivery intent | `packages/tofu-tasks/` |
 
 Restart recovery records workspace terminal intent through
 `workspace_delivery.record_task_workspace_intents`; it does not run checkpoint
@@ -78,6 +78,7 @@ remain distinct; see [restart handoff](../CONTINUOUS_DELIVERY.md#decision-and-ex
 
 One physical task maps to one deterministic work ID:
 
+```text
 pw_ + sha256(taskId)[:24]
 ```
 

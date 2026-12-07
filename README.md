@@ -33,13 +33,13 @@ Most AI tools stop at a chat box that invents citations, hallucinates numbers, a
 | **Verified Deliverable Recipes** | Column-preserving bilingual PDF translation, editable Morph PPTX, Paper Podcasts, and narrated Motion explainer videos | Drop one PDF or brief and ship publication-ready deliverables across every format |
 | **Multi-Subscription Overflow Routing** | Unifies ChatGPT Codex, Claude, Gemini/Antigravity, Kimi, and Coding Plans with companion API credits ("API 增金") | Deterministic tier routing (`primary → companion API credits → BYO`) squeezes full value out of subscriptions you already own |
 | **Logged-in Browser Bridge & Multi-Device Fabric** | Chrome/Edge extension operates inside your real logged-in tabs; Resource Fabric pairs laptops, workstations, and lab GPU servers | Reach intranet/paywalled pages and route heavy runs across machines with zero-trust `tofu://` workspaces |
-| **TofuDB & Standalone `tofu-harness-db` (Pure-Rust Agent Harness Database)** | Personal default Rust authority (`packages/tofu-db`, 392/392 ops) plus standalone 3-layer pure-Rust stack (`tofu-engine` + `tofu-harness-index` + `tofu-harness-db`, Python/TS SDKs) | O(1) COW writable branches, BLAKE3-certified O(delta) context continuations, zero-rework crash frontier recovery, and branch-isolated BM25+HNSW memory — zero C-SQLite |
+| **TofuDB & Pure-Rust Hybrid Index** | Personal default Rust storage authority (`packages/tofu-db`) paired with transactional COW-KV hybrid search (`packages/tofu-harness-index`) | Crash-safe WAL, B+Tree entities, certified O(delta) context continuations, and Unicode/CJK BM25 + pure-Rust HNSW vector ANN with zero C-SQLite in the default path |
 
 ## Editions (Open Core + Commercial)
 
 | Edition | Best for | Highlights |
 |---|---|---|
-| **Community (MIT Open Core)** | Personal exploration & developers | Full local workspace, `tofu-agent` runtime & SDKs, `tofu-search`, standard 2D Office view, full paper audit summaries & preview exports |
+| **Community (MIT Open Core)** | Personal exploration & developers | Full local workspace, native Rust runtime & TypeScript SDK, `tofu-search`, standard 2D Office view, full paper audit summaries & preview exports |
 | **Studio Pro** | Researchers, PhDs, indie builders & solo founders | Watermark-free LaTeX/PDF/PPTX/HD video exports, multi-subscription overflow routing, zero-config WeChat/Feishu/Telegram cloud relay, up to 5 Resource Fabric devices (BYOK — no token markup; offline Ed25519 license) |
 | **Research Lab & Team** | University labs & R&D teams (10–50 seats) | Air-gapped / intranet deployment on lab GPU clusters, multi-user PostgreSQL authority, unlimited nodes, shared venue templates & private overlays |
 
@@ -75,18 +75,17 @@ task's replay cursor. The [headless API reference](docs/contracts/HEADLESS_API.m
 defines credentials, model selection, and streaming. Use
 `GET /api/v4/meta` to verify the server's API major.
 
-## Standalone Agent Harness Database (`tofu-harness-db`)
+## Native Storage & Hybrid Search Index
 
-Need durable, branchable, crash-safe agent execution state outside the full Tofu workspace (for LangGraph, Claude Agent SDK, Vercel AI SDK, or custom harnesses)? Tofu ships a standalone, dual-licensed (`MIT OR Apache-2.0`), **100% pure-Rust** three-layer Agent Harness Database stack with zero C-SQLite or sidecar vector-DB dependencies:
+Tofu ships a pure-Rust storage and retrieval stack inside the unified workspace:
 
-| Layer / SDK | Package | Responsibility |
+| Crate | Package | Responsibility |
 |---|---|---|
-| Storage kernel | [`packages/tofu-engine`](packages/tofu-engine/README.md) | `#![forbid(unsafe_code)]` COW B+Tree, `TWB1` single-`fdatasync` WAL, Leader-Follower Group Commit, per-block/frame random-nonce AES-256-GCM, `ReadOnlyShadowVfs`, and 12-seed / 72-crash DST |
-| Hybrid memory index | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | Transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + RRF — forks and merges in O(1) with branches |
-| Agent Harness DB | [`packages/tofu-harness-db`](packages/tofu-harness-db/README.md) | Execution DAG, O(1) writable COW branches, structural diff & 3-way semantic merge, certified O(delta) context cursors, idempotent tool ledgers, `recover_frontier()`, time-travel checkpoints, HTTP/JSON/SSE server, CLI, and C-ABI |
-| TypeScript / Node SDK | [`packages/tofu-harness-ts`](packages/tofu-harness-ts/README.md) | Zero-dependency `@tofu/harness-db` client (Node 20+/22+), managed Rust server launcher, and scoped SSE streaming |
+| Native storage authority | [`packages/tofu-db`](packages/tofu-db/AGENTS.md) | Personal default storage.v2 engine: checksummed `CONTROL` slots, buffered WAL barrier, COW B+Tree entities, 9-domain Transaction IR, certified context continuations, online GC/backup, and crash recovery |
+| SQL storage authority | [`packages/tofu-sql-authority`](packages/tofu-sql-authority/AGENTS.md) | Storage.v1 SQL sidecar for explicit SQLite override and multi-user PostgreSQL deployments behind the same semantic contract |
+| Hybrid memory index | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | Transactional COW-KV Unicode/CJK Okapi BM25 + pure-Rust HNSW vector ANN + reciprocal rank fusion |
 
-Matched-durability (`Durability::Strict`) `--release` benchmarks on `ext4` HDD against tuned SQLite `3.46.0` (`WAL + synchronous=FULL + 64 MiB cache + FTS5`) and `sync_data` JSONL — including explicit negative controls (1-worker HDD commit `0.81×`, cold open P99, 2k small-corpus hybrid query P50, and raw unhashed 50k bulk load) — are published in [`benchmarks/harness_db_bench/RESULTS.md`](benchmarks/harness_db_bench/RESULTS.md) (50k-step certified continuation `0.020 ms` / **3,559×** vs SQLite & **7,440×** vs JSONL; 256 branches `1.17 MB` / **470×–617×** smaller & `0.121 ms` structural diff; 8-worker Strict writes **5.02×** throughput / **56.3×** lower P99; real `SIGKILL` zero-loss recovery in `2.92 ms` with 100% tool-receipt reuse). See [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md) for the full architecture and evidence ledger.
+See [`docs/STORAGE_TOFUDB.md`](docs/STORAGE_TOFUDB.md) and [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md) for architecture and design invariants.
 
 ## Run the full workspace
 
@@ -163,20 +162,26 @@ install dialog instead; a remote browser cannot read the server's filesystem.
 
 ## Develop and release
 
-Requirements are Python 3.12 and a compatible Node.js runtime. Use the version
-line in [`.node-version`](.node-version) for repository builds; supported
-versions are declared in [`package.json`](package.json). `npm ci` rejects
-incompatible project or dependency engine requirements.
+Requirements are **Rust 1.85+** (unified root Cargo workspace in [`Cargo.toml`](Cargo.toml) + single [`Cargo.lock`](Cargo.lock)) and **Node.js 22** (pinned in [`.node-version`](.node-version) and [`package.json`](package.json)).
 
 ```bash
-uv sync --frozen --extra dev
+# Build all production Rust binaries into target/release/
+make build-native
+
+# Fast core Rust workspace tests
+make test
+
+# Frontend dependencies, generated-asset checks, and unit tests
 npm ci
 npm run check:frontend
-uv run make test-unit
+npm run test:unit
+
+# Full CI gate: fmt, unified lock check, package-map, docs-paths, contracts (153 files), full workspace tests
+make ci
 ```
 
-`vX.Y.Z` tags build and verify `tofu-agent`, `tofu-sdk`,
-`@rangehow/tofu-sdk`, and the multi-platform `tofu-agent` OCI target before
+`vX.Y.Z` tags build and verify the native Rust binaries, desktop packages, and
+`@rangehow/tofu-sdk` ([`clients/typescript/`](clients/typescript/)) before
 publishing them. Package versions are kept equal to
 [`VERSION`](https://github.com/rangehow/ToFu/blob/main/VERSION).
 
@@ -192,11 +197,11 @@ development rules live in
 | Native process lifecycle and installation | [tofu-manager](packages/tofu-manager/) and [tofu-cli](packages/tofu-cli/) |
 | Server composition and HTTP/SSE/WebSocket routes | [tofu-server](packages/tofu-server/) and [tofu-front-rs/host](packages/tofu-front-rs/host/) |
 | Resident task execution and Turn engine | [tofu-execution-host](packages/tofu-execution-host/) and [tofu-core-rs](packages/tofu-core-rs/) |
-| Durable state | [TofuDB](packages/tofu-db/) and [SQL authority](packages/tofu-sql-authority/) |
+| Durable state and hybrid search | [TofuDB](packages/tofu-db/), [SQL authority](packages/tofu-sql-authority/), and [tofu-harness-index](packages/tofu-harness-index/) |
 | Browser and API client | [frontend](frontend/src/) and [TypeScript SDK](clients/typescript/) |
-| Wire contracts and runnable verification | [contracts](contracts/) and [Rust build guide](docs/RUST_BUILDS.md) |
+| Wire contracts and runnable verification | [contracts](contracts/), [tofu-xtask](packages/tofu-xtask/), and [Rust build guide](docs/RUST_BUILDS.md) |
 
-See the [documentation map](docs/README.md) for subsystem owners.
+See the [documentation map](docs/README.md) and [package map](docs/PACKAGE_MAP.md) for all subsystem owners.
 
 ## Security
 

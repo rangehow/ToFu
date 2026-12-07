@@ -30,7 +30,7 @@ Entry points:
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-channels-router/Cargo.toml
+cargo test --locked --offline -p tofu-channels-router
 make test-channel-stdio
 make test-project
 make test-server

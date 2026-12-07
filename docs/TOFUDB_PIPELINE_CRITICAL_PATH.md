@@ -3,7 +3,7 @@
 Owner: `packages/tofu-db/src/turn_search_worker.rs`,
 `packages/tofu-db/src/listener.rs`,
 `packages/tofu-db/src/semantic_search_backfill.rs`,
-`benchmarks/` and `scripts/`.
+benchmarks/ (retired to git history) and `scripts/`.
 Publication still depends on the existing source activation and WAL witness;
 benchmark interpretation depends on process identity and completed populations.
 

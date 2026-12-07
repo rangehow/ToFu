@@ -308,7 +308,7 @@ Those observations identify a server contributor, not the user's full network
 path. The authenticated forwarded URL could not be measured from the diagnostic
 client (outer proxy returned 401).
 
-**Decision:** `packages/tofu-server-platform/src/http_transport/` adapts the existing
+**Decision:** `packages/tofu-front-rs/host/src/routes/http_client.rs` adapts the existing
 Hypercorn application/send boundary per stream, for H1 and H2. Messages of at
 least 64 KiB bytes/characters encode in the serving loop's existing demand
 executor; small control frames keep the synchronous fast path. This threshold
@@ -326,7 +326,7 @@ sockets, compressed/uncompressed text and binary, Unicode, simultaneous sends,
 protocol ping, cancellation, encoder failure and disconnect delivery. The old
 encoder fails the heartbeat-progress and serving-thread assertions.
 
-Run `python3 benchmarks/` for a storage-free ABBA comparison:
+Run *python3 benchmarks/* (retired to git history) for a storage-free ABBA comparison:
 independent client/server loops, seed 27, four identical 2 MiB messages per leg,
 exact decoded equality, compressed wire bytes and concurrent application pings.
 On 2026-10-27, synchronous legs had maximum ping RTTs of 428.56/439.39 ms;

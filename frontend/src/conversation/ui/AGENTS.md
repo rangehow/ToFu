@@ -32,9 +32,8 @@
   only writes the `data-turn-context-rail` latch the shell reserves from.
 
 First verification: focused Surface, lifecycle, viewport, window, equality and
-controller Vitest suites, plus `tests/conversation_surface_retention.test.cjs`.
-Then use `tests/frontend/test_frontend_conversation_surface_vite.py` for the
-production renderer graph and the grouped-turn-layout/scroll-history visual
-journeys for focus, disclosure and residency. Current behavior lives in
+controller Vitest suites (`npm run test:unit`), plus
+`tests/conversation_surface_retention.test.cjs`, `npm run check:frontend`, and
+`make test-visual` for production bundle startup. Current behavior lives in
 `docs/FRONTEND_ARCHITECTURE.md`, `docs/RENDER_CONTRACT.md`, and retention
 measurements in `docs/RESOURCE_CONTROL.md`.

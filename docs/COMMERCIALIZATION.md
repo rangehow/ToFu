@@ -43,8 +43,8 @@ Deliverable Studio**:
   companion API credit overflow), and logged-in browser automation. High visual
   shareability keeps customer acquisition cost near zero.
 - **Primary revenue wedge (first cash-flow engine):** the **Paper & Research
-  Studio** (`lib/longform/documents/`, `packages/tofu-paper/`, `packages/tofu-research/`,
-  lib/pdf_translate/, `lib/slides/`, `lib/motion_video/`). Academic researchers,
+  Studio** (`packages/tofu-research/src/longform/`, `packages/tofu-paper/`, `packages/tofu-research/`,
+  lib/pdf_translate/, `packages/tofu-media-studio/`, `lib/motion_video/`). Academic researchers,
   PhD students, faculty, and R&D teams worldwide share one English-first, high-urgency
   workflow where hallucinated numbers or fabricated citations are fatal — a vertical
   frontier model vendors will not maintain per venue year.

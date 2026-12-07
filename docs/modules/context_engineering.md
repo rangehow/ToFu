@@ -13,17 +13,17 @@ limits into bounded model messages. Durable transcript authority remains
 
 | Concern | Owner |
 |---|---|
-| Context assembly, provider order, sections and tail carriers | `packages/tofu-tasks-runtime/src/context_composer/` |
-| Automatic injection registry, necessity and receipts | `packages/tofu-tasks-runtime/src/context_composer/registry.rs`, `sections.rs` |
-| Snapshot selection, budget and final render | `packages/tofu-tasks-runtime/src/context_composer/render_and_inspect.rs` |
-| Request Inspector projection | `packages/tofu-tasks-runtime/src/context_composer/`, `packages/tofu-tasks-core/src/request_inspector.rs` |
+| Context assembly, provider order, sections and tail carriers | `packages/tofu-core-rs/src/engine/` |
+| Automatic injection registry, necessity and receipts | `packages/tofu-core-rs/src/engine/`, `sections.rs` |
+| Snapshot selection, budget and final render | `packages/tofu-core-rs/src/engine/` |
+| Request Inspector projection | `packages/tofu-core-rs/src/engine/`, `packages/tofu-tasks/src/wire_inspector.rs` |
 | Compaction budgets, L1/L2 transforms, summaries and receipts | `packages/tofu-compaction/src/` |
 | Automatic compaction admission and handoff | `packages/tofu-core-rs/src/engine/compaction.rs`, `session.rs` |
 | Token counting | `packages/tofu-runtime/src/token_rank_counter.rs`, `token_ranks/` |
 | Message sanitization and lineage | `packages/tofu-core-utils/src/llm_sanitize/` |
 | Working facts and long-term memory | `packages/tofu-memory/src/`, `docs/contracts/WORKING_FACTS.md` |
-| Conversation message construction | `packages/tofu-tasks-handlers/src/conv_message_builder.rs` |
-| Provider request/replay | `packages/tofu-llm/src/`, `packages/tofu-core-rs/src/engine/provider_wire.rs` |
+| Conversation message construction | `packages/tofu-tasks/src/message_builder.rs` |
+| Provider request/replay | `packages/tofu-core-rs/src/`, `packages/tofu-core-rs/src/engine/provider_wire.rs` |
 
 Contracts: `contracts/context_lineage_v1.schema.json`,
 `contracts/model_context_v1.schema.json` and the generated wire contracts.
@@ -132,6 +132,7 @@ unconsumed tool batch is protected until a model response proves consumption.
 
 ## Verification
 
+```sh
 cargo test --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-compaction/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-memory/Cargo.toml

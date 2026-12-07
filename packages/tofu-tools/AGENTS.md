@@ -27,7 +27,7 @@ Entry points: `src/registry_core.rs`, `tool_catalog.rs`, `tool_lifecycle.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-tools/Cargo.toml
+cargo test --locked --offline -p tofu-tools
 make test-mcp
 make test-contracts
 ```

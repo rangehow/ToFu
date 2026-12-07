@@ -2145,7 +2145,7 @@ it (C13).
 - `packages/tofu-channels-router/src/channels/` — owner commands/views shared by HTTP and tools.
 - `packages/tofu-channels-router/src/channels/` — `channel_threads`, `channel_read`, `channel_send`,
   `channel_configure_thread`, `channel_subscribe`, `channel_unsubscribe`,
-  `channel_outbox`, `channel_outbox_approve` (handler `packages/tofu-tasks-handlers/`).
+  `channel_outbox`, `channel_outbox_approve` (handler `packages/tofu-tasks/`).
 - `packages/tofu-channels-router/src/channels/` — router answer → command-chat thread.
 - `packages/tofu-channels-router/src/channels/` — Turn authority, the review ceiling and scope, approval codes,
   draft notices and owner notes (C11); `lib.router.policy.router_tool_ceiling` asks it.
@@ -2235,7 +2235,7 @@ forwarded message quoting the owner, a prompt in an attached file or voice
 transcript); the owning crate's test suite covers the reply-flow
 table, steered batches, approval codes in the owner's own words, owner notes,
 subscriptions as owner decisions, the audit and its HTTP surface (C11).
-`tests/channels/` covers dedup under replay, every mode and default, echo
+`packages/tofu-channel-stdio/` covers dedup under replay, every mode and default, echo
 suppression (including a forged marker), subscription passthrough with the
 router observation, steer/queue/start delivery and failure replay (per
 target after a partial failure), outbox
@@ -2280,7 +2280,7 @@ fake file host (file headers, credential-free redirect, refusals);
 the owning crate's test suite stores originals in a real
 knowledge Sidecar; the owning crate's test suite persists
 the attachments in the real turn authority.
-`tests/channels/{normalize,adapter,account}.py` run the real
+`packages/tofu-channel-stdio/{normalize,adapter,account}.py` run the real
 GitHub client against a fake REST server (no network): normalization and
 event IDs, `Last-Modified`/`304`, `X-Poll-Interval` as the cadence, catch-up
 after a failed route, watched-thread ETags, rate limits and `needs_login`,
@@ -2301,7 +2301,7 @@ Quote replies (C13):
 - the owning crate's test suite: persists a quote reply
   in the real Turn authority.
 
-Bot platforms (C12): `tests/channels/{wecom,qq,wechat}.py` run each
+Bot platforms (C12): `packages/tofu-channel-stdio/{wecom,qq,wechat}.py` run each
 real transport against the hermetic fakes in the owning crate's test suite
 (WebSocket servers for 企业微信 and the QQ gateway, HTTP fakes of QQ's token
 endpoint and OpenAPI and of iLink; no network): authentication and token

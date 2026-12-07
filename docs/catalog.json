@@ -222,7 +222,7 @@
     },
     {
       "path": "contracts/llm_request_evidence_v1.schema.json",
-      "description": "Bounded per-attempt LLM request/cache-exchange receipt shared by Python and native producers.",
+      "description": "Bounded per-attempt LLM request/cache-exchange receipt shared by native producers.",
       "doc": "docs/modules/llm_io.md"
     },
     {
@@ -392,9 +392,6 @@
       "path": "contracts/channels_v1.schema.json"
     },
     {
-      "path": "contracts/channels_v1.schema.json"
-    },
-    {
       "path": "contracts/channel_protocol_v1.schema.json"
     },
     {
@@ -402,6 +399,57 @@
     },
     {
       "path": "contracts/hope_queue_policy_v1.schema.json"
+    },
+    {
+      "path": "contracts/agent_tool_workflow_v1.schema.json"
+    },
+    {
+      "path": "contracts/codex_session_audit_v2.schema.json"
+    },
+    {
+      "path": "contracts/command_control_v1.json"
+    },
+    {
+      "path": "contracts/context_registry_v1.json"
+    },
+    {
+      "path": "contracts/conversation_control_v1.json"
+    },
+    {
+      "path": "contracts/durable_worker_runtime_v1.json"
+    },
+    {
+      "path": "contracts/environment_operations_storage_v1.json"
+    },
+    {
+      "path": "contracts/episode_seal_payload_v1.schema.json"
+    },
+    {
+      "path": "contracts/era_rollup_payload_v1.schema.json"
+    },
+    {
+      "path": "contracts/native_commit_watch_abi_v1.h"
+    },
+    {
+      "path": "contracts/native_storage_connection_v2.json"
+    },
+    {
+      "path": "contracts/oauth_accounts_v1.schema.json"
+    },
+    {
+      "path": "contracts/oauth_usage_v1.schema.json"
+    },
+    {
+      "path": "contracts/sql_authority_schema_v1.json"
+    },
+    {
+      "path": "contracts/storage_v1_rpc.json"
+    },
+    {
+      "path": "contracts/trading_replay_worker_v1.json"
+    },
+    {
+      "path": "contracts/worker_control_v1.json"
     }
   ],
   "authority": [
@@ -486,7 +534,15 @@
     "docs/contracts/TOOL_RESULT_QUERY.md",
     "docs/ANDROID_LOCAL_KERNEL.md",
     "docs/ANDROID_KERNELS.md",
-    "docs/PROJECT_TOOLCHAINS.md"
+    "docs/PROJECT_TOOLCHAINS.md",
+    "docs/INDEX_FASTPATH.md",
+    "docs/MECHANISM_ARCHITECTURE.md",
+    "docs/NATIVE_STORAGE_LIFECYCLE.md",
+    "docs/PORTABILITY.md",
+    "docs/TOFUDB_DOMAIN_ROOTS.md",
+    "docs/TOFUDB_EXECUTION_FRAMES.md",
+    "docs/TOFUDB_HARNESS_DATABASE.md",
+    "docs/TOFUDB_SQLITE_CONTROLS.md"
   ],
   "domain_maps": [
     "docs/modules/auth_providers_billing.md",
@@ -555,7 +611,17 @@
     "docs/SLIDE_MOTION.md",
     "docs/SLIDES_BENCHMARK.md",
     "docs/CRATE_STRUCTURE.md",
-    "docs/WORKSPACE_HYGIENE.md"
+    "docs/WORKSPACE_HYGIENE.md",
+    "docs/DECISION_MODEL_EVALUATION.md",
+    "docs/PDF_RELAYOUT.md",
+    "docs/PDF_TRANSLATE.md",
+    "docs/PDF_TRANSLATION_RENDER.md",
+    "docs/RESEARCH_EVALUATION.md",
+    "docs/SELECTED_CHAT_ARCHIVE_VIEW.md",
+    "docs/SELECTED_CHAT_PORTABILITY.md",
+    "docs/SELECTED_CHAT_RESTORE_CLI.md",
+    "docs/SKILL_LIBRARY.md",
+    "docs/evidence/rust-migration-status-20261204/README.md"
   ],
   "operator_guides": [
     "android/README.md",
@@ -567,6 +633,7 @@
     "docs/ROOTLESS_VM_SANDBOX.md",
     "docs/PROXY_RUNTIME.md",
     "docs/runbooks/EPIC_D_SCALE_ROLLOUT_RUNBOOK.md",
+    "docs/runbooks/TOFUDB_CUTOVER.md",
     "docs/contracts/TRB-fastpath.md",
     "docs/contracts/COMPAT_OPENAI.md",
     "docs/contracts/COMPAT_ANTHROPIC.md"
@@ -593,6 +660,18 @@
     {
       "path": "docs/stale_paths_baseline.json",
       "generator": "packages/tofu-xtask/src/docs_paths.rs"
+    },
+    {
+      "path": "contracts/generated/file_receipts_v1.json",
+      "generator": "packages/tofu-xtask/src/schema_ts.rs"
+    },
+    {
+      "path": "contracts/generated/paper_build_v1.json",
+      "generator": "packages/tofu-xtask/src/schema_ts.rs"
+    },
+    {
+      "path": "contracts/generated_sqlite_import_plan_inventory_v1.json",
+      "generator": "packages/tofu-xtask"
     }
   ]
 }

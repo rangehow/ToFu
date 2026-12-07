@@ -27,6 +27,7 @@ the custom schemas and their handlers. It is created in the route, attached to
 the task as `task['_tool_env']`, and disposed when the task reaches a terminal
 state. **No process-global registry is ever mutated by a request.**
 
+```
 ToolEnvironment
   handle_id          unique id (custom_env_<hex>)
   owner              opaque audit tag (api key id)
@@ -52,10 +53,11 @@ source completeness/freshness. Transport/MCP envelopes are different contracts.
 
 ## 3. The inverted handler lookup (the one core change)
 
-`_execute_tool_one` (`packages/tofu-tasks-core/`) already receives the live
+`_execute_tool_one` (`packages/tofu-tasks/`) already receives the live
 `task` dict. The only behavioural change is to consult the task-local
 resolver **before** the global registry:
 
+```python
 handler = None
 _env = task.get('_tool_env')
 if _env is not None:
@@ -106,6 +108,7 @@ a custom read tool would never dedup.
 Fix: compute the partition **per task** at the top of `execute_tool_pipeline`,
 unioning the import-time base with the env's declared flags:
 
+```python
 def _task_partitions(task):
     env = task.get('_tool_env')
     if env is None:
@@ -248,6 +251,7 @@ retained process state, and replay cannot replace a settled result.
 
 ## 9. Request shape
 
+```jsonc
 POST /api/v4/agent/run
 {
   "model": {"creator_id":"openai","model_id":"gpt-x"},
@@ -278,6 +282,7 @@ schema reaches the LLM (it sees only `{type, function}`).
 
 Client-handoff result callback:
 
+```jsonc
 POST /api/v4/tasks/{task_id}/tool_result
 { "call_id": "ctool_ab12…", "content": "72°F and sunny", "is_error": false }
 ```
@@ -290,9 +295,9 @@ POST /api/v4/tasks/{task_id}/tool_result
 |---|---|
 | `packages/tofu-tools/` | `ToolEnvironment`, `_CustomTool`, `ToolLimits`, three backends, `mint_tool_env` / `dispose_tool_env`, client-result registry, validation |
 | `packages/tofu-tools/` | `ToolSpec('custom', _build_custom, …)` registered last |
-| `packages/tofu-tasks-core/` | per-task resolver consulted before global lookup in `_execute_tool_one` |
-| `packages/tofu-tasks-runtime/src/tool_dispatch/` | `_task_partitions(task)` — per-task write/idempotent union |
-| `packages/tofu-swarm/` | `RunArtifactTools`: the run's artifact tools in front of the parent's `_tool_env`, whose flag and handoff attributes it passes through |
+| `packages/tofu-tasks/` | per-task resolver consulted before global lookup in `_execute_tool_one` |
+| `packages/tofu-core-rs/src/engine/tools/` | `_task_partitions(task)` — per-task write/idempotent union |
+| `packages/tofu-front-rs/host/src/routes/swarm/` | `RunArtifactTools`: the run's artifact tools in front of the parent's `_tool_env`, whose flag and handoff attributes it passes through |
 | `packages/tofu-front-rs/host/src/routes/` | parse `tools`, mint env, attach to task, dispose on terminal + every error path |
 | `packages/tofu-front-rs/host/src/routes/` | `POST /api/v4/tasks/{id}/tool_result` callback |
 | the owning crate's test suite | Isolation guards |

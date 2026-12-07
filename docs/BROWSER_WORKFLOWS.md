@@ -13,6 +13,7 @@ items/step, 120 seconds, 65,536 input characters and 4,096–80,000 output chara
 `foreach` selects one named field from a preceding array result into one declared
 operation parameter; it is not an expression evaluator. For example:
 
+```json
 {"site":"modelplaza","workflow":{"steps":[
   {"id":"hits","operation":"search","params":{"query":"Claude","limit":3}},
   {"id":"details","operation":"detail","foreach":{"step":"hits","field":"url","parameter":"url","limit":3}}

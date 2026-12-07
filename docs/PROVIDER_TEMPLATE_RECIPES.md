@@ -34,6 +34,7 @@ profiles. See [Model inheritance](MODEL_REGISTRATION.md#declared-inference-profi
 
 ## Authored shape
 
+```json
 {
   "recipe_version": "tofu.provider-offering-recipe/v1",
   "key": "example-relay",
@@ -323,7 +324,7 @@ repository boundary; it is never included in the public template or bundle.
    resources through bounded CAS; user policy fields survive refresh.
 5. Successful import deletes the stage. A missing credential leaves it intact
    for an idempotent retry.
-6. After setup, `packages/tofu-llm-dispatch/` keeps the
+6. After setup, `packages/tofu-model-routing/` keeps the
    configured provider current: on a bounded cadence it re-lists the
    provider's authenticated `/models` and CAS-appends NEW wire identities as
    pending offerings. The pass is strictly add-only (existing rows —
@@ -436,7 +437,7 @@ the Claude Code identity line, or whose `X-Working-Dir` header is
 missing/empty (HTTP 400 "Request is not allowed"); `X-Client-Token` /
 `X-Timestamp` and the other CLI headers are NOT validated. Those two
 fingerprints are applied at the wire boundary by
-`packages/tofu-llm/`, keyed on the base-url host — no per-template
+`packages/tofu-core-rs/`, keyed on the base-url host — no per-template
 `extra_headers` are needed. The roster mirrors the CatPaw whitelist from the
 internal CatPaw doc; probes verified 2026-09-09 for kimi-k3, glm-5.3 and
 deepseek-v4-pro over both streaming and non-streaming paths

@@ -1,19 +1,16 @@
 # tofu-desktop
 
-Pure-Rust desktop bridge state authority for the Tofu server side.
+Pure-Rust desktop bridge state authority library (`packages/tofu-desktop`,
+member of the unified root Cargo workspace).
 
 ## Scope
 
 `DesktopEngine` owns every mutable desktop-bridge record: agent registration
 and liveness, the last poll timestamp, queued commands and claims, pending
 batch ordering, result settlement, output streams and their replay TTLs, and
-device-routing decisions. `lib/desktop/bridge.py` is a thin fail-closed
-JSON-lines RPC facade over `tofu-desktop-cli`; it keeps only process-local wake
-notifications and relay selection.
-
-Pure admission/ordering plans are delegated to
+device-routing decisions. Pure admission/ordering plans are delegated to
 `tofu-runtime-ops::desktop::bridge` (`desktop_bridge_*`); this crate applies
-their plans to owned state. Contract values (protocol version, liveness window,
+those plans to owned state. Contract values (protocol version, liveness window,
 replay retention, batch ceiling) are embedded from
 `contracts/desktop_bridge_v3.schema.json` and
 `contracts/device_routing_v1.schema.json` at compile time.
@@ -21,19 +18,18 @@ replay retention, batch ceiling) are embedded from
 ## Entry points
 
 - `src/state.rs`: `DesktopEngine` state machine.
-- `src/rpc.rs`: `tofu-desktop-cli` operation names and dispatch.
-- `src/bin/tofu_desktop_cli.rs`: single-shot operations and `jsonl` daemon.
+- `src/rpc.rs`: RPC operation names and dispatch (embedded by `tofu-front-host`
+  and `tofu-runtime-ops`).
+- `src/config.rs`, `src/error.rs`: configuration bounds and typed errors.
 - `src/tests.rs`: executable specs for liveness, queue/claims, streams, device
-  routing, settlement and TTL expiry.
+  routing, settlement, and TTL expiry.
 
 ## Verification
 
 ```sh
-cargo test --locked --offline
-cargo clippy --locked --offline --all-targets
+cargo test --locked --offline -p tofu-desktop
+cargo clippy --locked --offline -p tofu-desktop --all-targets
 ```
 
-The owning Python boundary is verified by `tests/desktop/` (bridge addressing,
-v3 negotiation, bounded streams, exec streaming, device routing/waits, node
-registry/protocol/pairing, relay) and the task/browser/paper callers that use
-`lib.desktop.bridge`.
+HTTP/front-host device integration is covered by
+`cargo test --locked --offline -p tofu-front-host --test native_routes_wave7`.

@@ -111,7 +111,7 @@ tools but no workflow judgment; no default skill root reaches every owner; and
 the vendors' own skill packages (Tencent Docs, Kingsoft Docs) wrap the same MCP
 endpoint behind a CLI that hides read/write intent and stores tokens outside
 the owner's MCP configuration. Decision: a curated MCP catalog entry may name an
-in-tree package under `lib/mcp/companion_skills/` (`companion_skill`), and the
+in-tree package under `packages/tofu-mcp/` (`companion_skill`), and the
 catalog install route calls `lib/skills/` for
 the requesting owner. It reuses `promote.inspect_package` and the digest-pinned
 installer with `source_registry='tofu-companion'`: a missing guide is installed,
@@ -318,7 +318,7 @@ retain scope selection, localized toasts, diagnostics, and refresh policy.
 The Meituan workflow set keeps separate instruction owners for Hope/MLP jobs,
 LongCat canvas evaluation (a legacy read/diagnose reference only: per the
 2026-11-05 owner directive our evaluations run on our own launchers under
-`evaluations/` with our project's API keys, never on the canvas), 学城
+evaluations/ (retired to git history) with our project's API keys, never on the canvas), 学城
 documents, EnvSandbox read-only forensics,
 CodeLab SSH, image/container provisioning, and FRIDAY/AIGC LLM-gateway usage
 for synthesis/distillation traffic. Team operating evidence (dated, cited to
@@ -394,7 +394,6 @@ not rewrite the frozen index mid-task.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Online verification demand — Problem: concurrent catalog searches queued exact-version verification behind four local workers. Decision: one shared demand generation owns each eligible candidate; the legacy worker value is an idle hint. Genuine unstarted worker failure preserves that candidate as unverified/uninstallable with the existing safe catalog-unavailable code, while siblings still verify in input order. Batch counts belong to each executor generation, so closing an old batch cannot retire a new generation. Installation admission, archive/path/digest limits, search evidence and cache lifetimes remain. Alternatives: larger quotas retain queues; unknown verification cannot authorize installation; detached workers lose teardown ownership. Rendezvous, failure and lifecycle tests verify the boundary. Measurement: 32 exact-version verifications across eight concurrent searches completed in 19.81 ms; zero workers remain after shutdown.
 

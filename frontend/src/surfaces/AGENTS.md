@@ -30,6 +30,6 @@ frontend/src/surfaces/<surface-name>/
 4. **Token-only CSS**: surface stylesheets consume `00-design-tokens.css` tokens
    exclusively — never hardcode hex colors, `rgba()`, raw px spacing, or
    `[data-theme=...]` overrides.
-5. **Visual verification**: run `.venv/bin/python3 designs/ui-lab/audit.py`
-   after visual changes to inspect desktop/mobile screenshots and automated
-   contrast/overflow/coherence checks in ~10 seconds.
+5. **Verification**: run the surface's `surface.test.ts` (`npm run test:unit`),
+   `npm run check:styles`, and `npm run check:frontend` (plus `make test-visual`
+   for production bundle layout verification).

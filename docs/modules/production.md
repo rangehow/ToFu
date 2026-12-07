@@ -10,19 +10,19 @@ This domain is the shared execution layer for long-running “prompt to delivera
 
 | Concern | Owner |
 |---|---|
-| Fixed agent-tool definitions, typed nodes and stage compilation | `packages/tofu-server-platform/src/production/`, `contracts/agent_tool_workflow_v1.schema.json` |
-| Stage graph and checkpoint file | `packages/tofu-server-platform/src/production/` |
-| Demand workers and joined pool observations | `packages/tofu-server-platform/src/production/` |
-| Long-job registry, deduplication, retention | `packages/tofu-server-platform/src/production/` |
-| Crash-resume manifest and rescan | `packages/tofu-server-platform/src/production/` |
-| Media-neutral narrative/source contracts | `packages/tofu-server-platform/src/production/` |
-| Time-aware research evidence and gates | `packages/tofu-server-platform/src/production/` |
-| Finite background model/image transport budgets | `packages/tofu-server-platform/src/production/`, `packages/tofu-server-platform/src/production/` |
+| Fixed agent-tool definitions, typed nodes and stage compilation | `packages/tofu-media-studio/`, `contracts/agent_tool_workflow_v1.schema.json` |
+| Stage graph and checkpoint file | `packages/tofu-media-studio/` |
+| Demand workers and joined pool observations | `packages/tofu-media-studio/` |
+| Long-job registry, deduplication, retention | `packages/tofu-media-studio/` |
+| Crash-resume manifest and rescan | `packages/tofu-media-studio/` |
+| Media-neutral narrative/source contracts | `packages/tofu-media-studio/` |
+| Time-aware research evidence and gates | `packages/tofu-media-studio/` |
+| Finite background model/image transport budgets | `packages/tofu-media-studio/`, `packages/tofu-media-studio/` |
 | Generic task discovery and streaming | `packages/tofu-front-rs/host/src/routes/`, task runtime |
-| Shared candidate critic and blind A/B (slides, film, documents) | `packages/tofu-server-platform/src/production/` |
-| Capability recipes | `lib/motion_video/`, `lib/slides/`, `lib/longform/` (reports; staged papers/resumes in `lib/longform/documents/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `packages/tofu-research/`, `packages/tofu-paper/` |
+| Shared candidate critic and blind A/B (slides, film, documents) | `packages/tofu-media-studio/` |
+| Capability recipes | `lib/motion_video/`, `packages/tofu-media-studio/`, `packages/tofu-research/src/longform/` (reports; staged papers/resumes in `packages/tofu-research/src/longform/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `packages/tofu-research/`, `packages/tofu-paper/` |
 | Binary publication | each capability’s artifact/deliverable service |
-| Headless launch contract, model-free preflight, run outcome taxonomy | `packages/tofu-server-platform/src/production/`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/ run` ([below](#headless-deliverable-launch-contract)) |
+| Headless launch contract, model-free preflight, run outcome taxonomy | `packages/tofu-media-studio/`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/ run` ([below](#headless-deliverable-launch-contract)) |
 
 `lib.production` is the only public Python entry point for shared production contracts. A capability imports the specific owner module when it needs a narrow dependency. Historical capability-local copies and import shims are not part of the architecture.
 
@@ -38,7 +38,7 @@ projection failure still propagates. **Alternatives rejected:** an early scan
 cutoff loses the exact total and newest rows; another cache adds identity and
 invalidation owners; a heap is unnecessary to remove the dominant projection work.
 Specs: the owning crate's test suite and the shared
-WorkUnit/quality-axis tests. `benchmarks/` compares frozen
+WorkUnit/quality-axis tests. benchmarks/ (retired to git history) compares frozen
 trees with identical response and fixture digests; its counts and warm CPU clocks
 exclude storage, HTTP encoding and startup.
 Three alternating fresh-process pairs on the same seeded 1,000/10,000-task
@@ -380,7 +380,7 @@ default near-black labels vanished on dark decks while the HTML preview
 PowerPoint's reserve, so that size is the fitted size: the exporter writes
 `noAutofit` by default, an explicit `fit: shrink` writes `normAutofit` with
 its measured `fontScale` (100%), and table cells honour `fit`. Package QA
-rejects a bare `normAutofit`. `evaluations/slides_bench/` renders
+rejects a bare `normAutofit`. evaluations/slides_bench/ (retired to git history) renders
 a forced-`noAutofit` copy with LibreOffice (PowerPoint's open-time view) and
 reports text spans that leave their frame. Chart text colours come from
 `pptd.readable_text_colors`, shared by preview and export: `$ink`/`$muted`
@@ -945,7 +945,7 @@ and failure semantics. Audit (2026-11-18):
 
 | Deliverable | Launch path before | Shared with |
 |---|---|---|
-| Slides (PPT) | `evaluations/slides_bench/` + `run_arm_all.sh`; renderer proven only at the render stage | `llm_bridge` endpoint route |
+| Slides (PPT) | evaluations/slides_bench/ (retired to git history) + `run_arm_all.sh`; renderer proven only at the render stage | `llm_bridge` endpoint route |
 | Paper / resume | `scripts/ run`; missing toolchain surfaced mid-run as a traceback (exit 1) | `llm_bridge` endpoint route |
 | Motion video | Chat tool / HTTP → `packages/tofu-media-studio/::start_motion_video` (owner-bound TaskRuntime job in a server process) | production runtime |
 | Research | Chat/HTTP → `packages/tofu-research/::start_research_action` (owner-bound TaskRuntime, versioned program CAS) | production runtime |
@@ -1186,9 +1186,9 @@ This measures UI residency and request counts, not provider throughput or RSS.
 
 | Change | Start here | Verify |
 |---|---|---|
-| Stage/recovery semantics | `packages/tofu-server-platform/src/production/` | resume, suffix invalidation, gate, abort |
-| Dedup/retention/task lifecycle | `packages/tofu-server-platform/src/production/` | concurrent claim, terminal pruning, restored identity and owner checks |
-| Restart behavior | `packages/tofu-server-platform/src/production/` | corrupt manifest, idempotent rescan, respawn failure |
+| Stage/recovery semantics | `packages/tofu-media-studio/` | resume, suffix invalidation, gate, abort |
+| Dedup/retention/task lifecycle | `packages/tofu-media-studio/` | concurrent claim, terminal pruning, restored identity and owner checks |
+| Restart behavior | `packages/tofu-media-studio/` | corrupt manifest, idempotent rescan, respawn failure |
 | Shared content contracts | `contracts.py`, `research.py` | every consuming recipe and finite validation |
 | One media recipe | its capability package | quality gate, artifact publication, task settlement |
 | Generic task projection | `packages/tofu-front-rs/host/src/routes/` | discovery, events, stream, abort |
@@ -1198,7 +1198,6 @@ This measures UI residency and request counts, not provider throughput or RSS.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Stage runners accept caller-declared `abort_exceptions` and propagate them
 unchanged. Research supplies the shared `AbortedError`, including model budget

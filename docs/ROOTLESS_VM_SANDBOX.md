@@ -114,6 +114,7 @@ private prefix. No system package manager, Docker daemon, `sudo`, setuid
 helper, or write outside that prefix is used by the bootstrap. Install the
 native verification CLI first and make it available on `PATH`.
 
+```bash
 cargo install --locked --path packages/tofu-runtime-ops
 
 # Run from the DolphinFS checkout; do not substitute host /tmp.
@@ -167,6 +168,7 @@ official Alpine 3.24.1 BIOS/cloud-init image plus the URL, byte size, and digest
 of every APK needed for QEMU Guest Agent, Docker, containerd, and runc. Build it
 as the same ordinary user that runs the benchmark:
 
+```bash
 mkdir -m 700 $TOFU_EVAL_ROOT/.base-disk
 
 /path/to/eval-venv/bin/python -m rootless_vm build-base \
@@ -191,6 +193,7 @@ because a real OS boot writes timestamps and filesystem state.
 
 ## Diagnostic
 
+```bash
 export ROOTLESS_VM_QEMU=/absolute/path/qemu-system-x86_64
 export ROOTLESS_VM_QEMU_IMG=/absolute/path/qemu-img
 export ROOTLESS_VM_EGRESS_BRIDGE=/absolute/path/rootless-egress-bridge
@@ -273,6 +276,7 @@ cache and rejects the Docker fallback. An optional digest-pinned Python image ca
 
 Example (paths and hashes are intentionally explicit):
 
+```bash
 export ROOTLESS_VM_QEMU=$TOFU_QEMU_ROOT/runtime/bin/qemu-system-x86_64
 export ROOTLESS_VM_QEMU_IMG=$TOFU_QEMU_ROOT/runtime/bin/qemu-img
 export ROOTLESS_VM_EGRESS_BRIDGE=$TOFU_QEMU_ROOT/runtime/bin/rootless-egress-bridge
@@ -426,6 +430,7 @@ The reservation starts at 1.5× the heuristic prompt estimate and raises that
 ratio from observed provider token counts, with an additional fixed 2,048-token
 margin for serialization variance.
 
+```bash
 python scripts/rootless_terminal_bench_21.py write-config \
   --tasks-root /absolute/terminal-bench/tasks \
   --assets-root $TOFU_EVAL_ROOT/tb21/assets \
@@ -467,6 +472,7 @@ After an interruption or infrastructure-invalid trial, generate replacement
 configs from the current audited ledger instead of maintaining a static retry
 list:
 
+```bash
 python scripts/rootless_terminal_bench_21.py write-retry-configs \
   $TOFU_EVAL_ROOT/tb21/jobs/deepseek-v4-attempt-* \
   --tasks-root /absolute/terminal-bench/tasks \
@@ -520,6 +526,7 @@ needlessly rerunning unaffected trials.
 Collect portable, privacy-safe trajectories and matching root-cause records
 after any run:
 
+```bash
 python scripts/rootless_terminal_bench_21.py collect-trajectories \
   $TOFU_EVAL_ROOT/tb21/jobs/deepseek-v4-attempt-1 \
   --output-root $TOFU_EVAL_ROOT/tb21/trajectory-bundle \

@@ -11,6 +11,7 @@ policy above the repository layer.
 
 ## One authority
 
+```text
 route / application service / worker
   -> owner-scoped repository or semantic operation
   -> StorageClient query | command            (packages/tofu-storage-client/)
@@ -56,7 +57,7 @@ an unverified migration as complete.
 | Native storage.v2 wire and semantic operations | `packages/tofu-db/src/`, `contracts/storage_v2.json`, `contracts/storage_operations_v1.json` |
 | SQL authority server and operation dispatch | `packages/tofu-sql-authority/src/` |
 | SQLite/PostgreSQL adaptation | `packages/tofu-sql-authority/src/` |
-| Offline import and migration | `packages/tofu-storage-ops/src/`, `tofu-sql-authority` migration commands |
+| Offline import and migration | `packages/tofu-db/src/`, `tofu-sql-authority` migration commands |
 | Native engine certification and supervision | `packages/tofu-manager/src/native_engine.rs`, `resident.rs` |
 | Backup, restore, verification and maintenance | `packages/tofu-db/src/online_backup.rs`, `verify.rs`; `docs/STORAGE_OPERATIONS.md` |
 
@@ -196,6 +197,7 @@ reports a wedged holder; the manager's liveness path is the recycler.
 
 ## Operations and verification
 
+```sh
 make test-tofudb
 make test-sql-authority
 make test-storage-recovery

@@ -1354,7 +1354,7 @@ hide growth (silently loses unclosed evidence).
 folds, outcome supersession, malformed/tampered/cross-owner state, exact budgeting,
 manual rebuild, and the floor fold (planner, summary input, contract and carried
 count). Provider, cancellation, archive/resume and manual CAS suites
-cover the production boundaries. `benchmarks/` replays
+cover the production boundaries. benchmarks/ (retired to git history) replays
 frozen real archive inputs and captured summaries; it measures evidence retention
 and packet size, not live model behavior or avoided task rounds.
 
@@ -1424,6 +1424,7 @@ Copy/download share this projection and distinguish unavailable (`null`) from em
 The [archive API](contracts/API_CONTRACT.md) explicitly labels this capture boundary;
 legacy missing snapshots are not reconstructed from current messages.
 
+```text
 request-local messages → L2 / final recovery result → saved postMessages → drawer
                                                 ↘ runtime recomposition
                                                   → admission → provider body

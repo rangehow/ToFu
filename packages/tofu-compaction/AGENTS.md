@@ -27,7 +27,7 @@ Entry points: `src/budget.rs`, `budget_v2.rs`, `anchor.rs`, `builtin_steps.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-compaction/Cargo.toml
+cargo test --locked --offline -p tofu-compaction
 make test-engine
 make test-contracts
 ```

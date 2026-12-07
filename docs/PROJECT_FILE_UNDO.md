@@ -405,7 +405,7 @@ which orders one file's pre-images across processes; its project-wide
 `tracked.json` read-modify-write now takes `json_store.locked_path` so two
 processes staging different files cannot lose an entry.
 
-Measurement (`benchmarks/`, 1,000 commits from four
+Measurement (benchmarks/ (retired to git history), 1,000 commits from four
 threads to distinct files of one journal, folds disabled; fresh processes, base
 tree = project admission with append log): two runs each
 (after this change vs before), medians of per-commit wall time.
@@ -547,7 +547,7 @@ full read. Alternatives rejected: skipping the generation bump (lets a reader
 publish over a newer commit, which
 `test_reader_never_publishes_its_snapshot_over_a_newer_commit` forbids); a
 reader lock (reads take no lock by owner decision).
-Measurement of both changes (`benchmarks/`, a copy
+Measurement of both changes (benchmarks/ (retired to git history), a copy
 of the live journal with 17,629 rows and a 15 MB index on this host's FUSE
 mount, 4 threads with different conversations each making 10 `write_file`
 calls followed by the settlement metadata read, fresh alternating processes,

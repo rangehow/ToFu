@@ -14,4 +14,4 @@ uncommitted blobs in a private temporary object database.
 
 Use fresh-file write/sync/rename/directory-sync publication for durable state. Validate paths at every public boundary, preserve symlink targets and executable modes, and refuse to overwrite uncommitted or unexpected content. No hardlinked editable working files.
 
-Run `cargo test --manifest-path packages/tofu-workspace/Cargo.toml`. Keep tests synthetic, local, parallel-safe, and independent of Git and the application.
+Run `cargo test -p tofu-workspace`. Keep tests synthetic, local, parallel-safe, and independent of Git and the application.

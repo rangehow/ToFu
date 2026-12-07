@@ -14,6 +14,7 @@ before running the installation only when a source build is about to run.
 For a new install, fetch the installer and use an empty destination; it
 downloads the platform bundle or clones/builds the source:
 
+```bash
 receipt_dir="$(mktemp -d "${TMPDIR:-/tmp}/tofu-install.XXXXXXXX")"
 curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \
   -o "$receipt_dir/install.sh"
@@ -26,6 +27,7 @@ and local edits (the checkout always builds from source). Use your command
 runner’s background support if its foreground timeout is shorter than the
 build.
 
+```bash
 receipt_dir="$(mktemp -d "${TMPDIR:-/tmp}/tofu-install.XXXXXXXX")"
 bash install.sh --no-update --non-interactive --dir "$PWD" \
   --result-json "$receipt_dir/result.json"

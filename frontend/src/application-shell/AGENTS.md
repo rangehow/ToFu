@@ -14,9 +14,8 @@ Verify with application-shell fragment tests, workspace browser journeys,
 geometry, shell shortcuts and viewport height through explicit ports. It is
 constructed only by retained boot and disposed by the composition scope.
 Domain actions stay in their existing owners; constructors start no requests.
-Verify with `node --test tests/application_interactions.test.cjs` and
-`tests/visual/test_visual_application_interactions.py`, then the shared
-lifecycle/sync browser contracts and the frontend gate.
+Verify with `node --test tests/application_interactions.test.cjs`, the
+co-located Vitest suites (`npm run test:unit`), and `npm run check:frontend`.
 
 `model-picker/` projects generated routing DTOs and owns composer model menu
 DOM, its render-local search index and one scoped provider popup. Inject the

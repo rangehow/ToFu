@@ -23,7 +23,7 @@ with `stop_details`, or an OpenAI-compatible filter — is a model refusal. A
 provider 5xx whose normalized error message starts with `user sensitive words
 detected:` is the same deterministic refusal: it skips same-model/key retries
 and takes the configured fallback immediately; other 5xx classifications stay
-unchanged. The fallback layer (`packages/tofu-tasks-handlers/`) bills the attempt as
+unchanged. The fallback layer (`packages/tofu-tasks/`) bills the attempt as
 a non-authoring `R<n>-REFUSED` round, retires its partial text and early tool
 work (`delta_reset(discard=true)`), and retries the round once on the
 configured fallback model.
@@ -262,7 +262,7 @@ Registering forced a decision on two reasons that read as a person's Stop:
   `failed/generation_error`.
 
 `awaiting_user_action` is a third guard. The user-action guard
-(`packages/tofu-tasks-core/`) plants it after a round that kept a
+(`packages/tofu-tasks/`) plants it after a round that kept a
 call from its tool, because a typed error earlier in the Turn requires the user
 (`TOOL_EXECUTION_POLICY.md`, "Errors that need the user"). The Turn settles
 `failed/generation_error`. Finalization keeps the guard's own non-retryable
@@ -286,7 +286,7 @@ superseding task) actually requested. Internal storage/attempt fences —
 `_abort_reason` in `INTERNAL_FENCE_ABORT_REASONS` (`storage_authority_integrity`,
 `storage_frame_overflow`, `turn_attempt_stale_fence`,
 `conversation_attempt_stale_fence`, planted by `packages/tofu-turn-lifecycle/` /
-`packages/tofu-tasks-handlers/` when the authority deterministically
+`packages/tofu-tasks/` when the authority deterministically
 rejects this turn's writes, e.g. `database_integrity`, or refuses to grow a
 Turn into its settleable reserve, which also stamps the `storage_fence`
 envelope before the producer unwinds; see `docs/TASK_EVENT_DELIVERY.md`; and
@@ -424,6 +424,7 @@ not forwarded through the owner Stop port: the shared child beacon owns its caus
 
 The terminal turn stores:
 
+```json
 {
   "outcome": "completed|interrupted|truncated|failed",
   "cause": "provider_finished|user_abort|generation_error|...",
@@ -700,7 +701,7 @@ and must preserve accumulated usage and committed child evidence.
 A normal parent settlement detaches its swarm even if the last child finished
 between the final inbox drain and the parent's `done` commit. Natural completion
 must neither call child cancellation nor delete unread result/inbox evidence.
-After a successful terminal commit, `packages/tofu-swarm/` rechecks the same
+After a successful terminal commit, `packages/tofu-front-rs/host/src/routes/swarm/` rechecks the same
 session settle hook; the continuation policy, rather than the finalizer, owns
 batch eligibility, Stop, deduplication and retry limits. A failed terminal commit
 cannot authorize a successor. Explicit Stop signals the workers and clears only
@@ -854,7 +855,7 @@ refused as a stale fence, and nothing resumed them. Production hit the same on
 settled failed and was not continued, and its failure attribution blamed a
 review call that had failed hours earlier. A terminal's attribution now names
 only the newest model batch's call, its unanswered call first, else its failed
-one (`packages/tofu-tasks-core/`). Alternatives rejected: keeping a
+one (`packages/tofu-tasks/`). Alternatives rejected: keeping a
 fenced claim alive across the storage restart (a storage contract change in
 both authorities, and the epoch fence is what protects every writer from a
 previous claim); a failed settlement with a manual Continue (it strands
@@ -1221,7 +1222,7 @@ and cold snapshots could reject otherwise valid retried turns.
 Decision: `TurnSettlement.retryChain` is optional and contains at most eight
 typed `TurnRetryReceipt` entries (`attempt`, `kind`, `backoff_s`, `at`, optional
 bounded `detail` and `failureAttribution`). The producer in
-`packages/tofu-tasks-core/` remains the authority; snapshot and
+`packages/tofu-tasks/` remains the authority; snapshot and
 attempt-event decoders accept the same durable receipts. Strict settlement
 and receipt field validation remains enabled.
 
@@ -1262,7 +1263,7 @@ commit, retained partial output, and the diagnostic-write ordering.
 ## Registered workspace delivery is not Turn completion
 
 Problem: terminal model/task success and candidate integration can precede
-canonical publication. Decision: `packages/tofu-tasks-core/` derives
+canonical publication. Decision: `packages/tofu-tasks/` derives
 publication eligibility from the canonical verdict, while
 `packages/tofu-project/` owns the separate durable `origin.delivery` receipt.
 Only terminal success plus a completed verdict authorizes publication. Missing

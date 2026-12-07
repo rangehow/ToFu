@@ -8,6 +8,7 @@ production default or replace the existing lane authority.
 
 Build the release measurement worker and run:
 
+```sh
 CARGO_TARGET_DIR=/tmp/tofu-native-workspace-target \
   cargo build --release --locked --manifest-path packages/tofu-workspace/Cargo.toml \
   --bin workspace_measure

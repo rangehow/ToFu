@@ -1,6 +1,6 @@
 # Model-context SQLite transport controls
 
-`benchmarks/` owns controlled comparisons of the same
+benchmarks/ (retired to git history) owns controlled comparisons of the same
 `turn.context.read` operation. It reuses the exact fixtures, complete Turn
 equality and independent history-proof reconstruction from
 `tofudb_context_read.py`. These controls
@@ -80,6 +80,7 @@ capacity-SLO, memory, power-loss or universal physical-engine claim.
 
 ## Running and verification
 
+```sh
 python benchmarks/tofudb_context_controls.py --arm sqlite-object \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/object.json
 python benchmarks/tofudb_context_controls.py --arm sqlite-json \

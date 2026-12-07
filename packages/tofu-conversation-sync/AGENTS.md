@@ -24,7 +24,7 @@ Entry points: the modules in `src/lib.rs`; the CLI/JSON-lines surface is
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-conversation-sync/Cargo.toml
+cargo test --locked --offline -p tofu-conversation-sync
 make test-contracts
 make test-frontend
 ```

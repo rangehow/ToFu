@@ -1533,20 +1533,6 @@ pub(crate) async fn coordinator_conversation_id(
         .then_some(binding.conversation_id)
 }
 
-pub(super) async fn registered_folder_project(
-    routes: &NativeRoutes,
-    owner: i64,
-    project_path: &str,
-) -> Result<bool, ProjectRouteError> {
-    if canonical_abs_project_path(project_path).is_err()
-        || normalize_project_path(project_path) != project_path
-    {
-        return Ok(false);
-    }
-    let binding = read_coordination_binding(routes, owner, project_path).await?;
-    Ok(binding.availability == "available")
-}
-
 pub(super) async fn coordinator_turn_scope(
     routes: &NativeRoutes,
     owner: i64,
@@ -5741,24 +5727,43 @@ async fn handle_coordination_progress(
         Ok(s) => s,
         Err(err) => return Some(project_error_response(method, path, request_id, err)),
     };
-    let board = state
-        .head
-        .clone()
-        .map(Value::Object)
-        .unwrap_or(Value::Null);
-    let data = json!({
-        "projectPath": project,
-        "conversationId": state.binding.conversation_id,
-        "bindingRevision": state.binding.revision,
-        "board": board,
-        "workEvidence": {
+    let mut data = Map::new();
+    data.insert("projectPath".to_owned(), Value::String(project));
+    data.insert(
+        "conversationId".to_owned(),
+        Value::String(state.binding.conversation_id.clone()),
+    );
+    data.insert(
+        "bindingRevision".to_owned(),
+        Value::from(state.binding.revision),
+    );
+    // The head already carries the validated board and its display metadata;
+    // `data.board` is the board itself, with commitments/taskKeys/translation
+    // beside it, matching the Python route. `workEvidence` stays explicit so
+    // the office can distinguish unknown evidence from an absent field.
+    let head = state.head.as_ref();
+    data.insert(
+        "board".to_owned(),
+        head.and_then(|h| h.get("board"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    for key in ["commitments", "taskKeys", "translation"] {
+        if let Some(value) = head.and_then(|h| h.get(key)) {
+            data.insert(key.to_owned(), value.clone());
+        }
+    }
+    data.insert(
+        "workEvidence".to_owned(),
+        json!({
             "scope": "latest_request",
             "coverage": "unknown",
             "requestId": Value::Null,
             "sourceTurnId": Value::Null,
             "rows": [],
-        },
-    });
+        }),
+    );
+    let data = Value::Object(data);
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))

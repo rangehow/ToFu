@@ -118,8 +118,12 @@ pub fn place_http_service(
     now: f64,
 ) -> Option<(NodeId, HttpService)> {
     let topology = NetworkTopology::build(inventory, now).ok()?;
-    HttpServicePlacement::new(inventory, &topology, now)
-        .place_for(consumer, id, shared_export, |_| true)
+    HttpServicePlacement::new(inventory, &topology, now).place_for(
+        consumer,
+        id,
+        shared_export,
+        |_| true,
+    )
 }
 
 /// Named HTTP placement across one current provider inventory.
@@ -135,18 +139,33 @@ impl<'a> HttpServicePlacement<'a> {
         let mut services: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for export in &inventory.network_exports {
             if let Some(service) = HttpService::from_export(export) {
-                services.entry(service.id().clone()).or_default().push((service, export));
+                services
+                    .entry(service.id().clone())
+                    .or_default()
+                    .push((service, export));
             }
         }
-        Self { inventory, topology, services, now }
+        Self {
+            inventory,
+            topology,
+            services,
+            now,
+        }
     }
 
     pub fn place_for(
-        &self, consumer: &NodeId, id: &ServiceId, shared_export: bool,
+        &self,
+        consumer: &NodeId,
+        id: &ServiceId,
+        shared_export: bool,
         provider_supports_http: impl Fn(&NodeId) -> bool,
     ) -> Option<(NodeId, HttpService)> {
         let services = self.services.get(id)?;
-        let supported = || services.iter().filter(|(_, export)| provider_supports_http(&export.provider_node_id));
+        let supported = || {
+            services
+                .iter()
+                .filter(|(_, export)| provider_supports_http(&export.provider_node_id))
+        };
         let (service, _) = supported().next()?;
         let request = NetworkPlacementRequest {
             task_id: None,
@@ -159,7 +178,11 @@ impl<'a> HttpServicePlacement<'a> {
             data_classification: DataClassification::Internal,
             requires_source_egress: false,
             preferred_provider_nodes: Vec::new(),
-            excluded_provider_nodes: if shared_export { Default::default() } else { [consumer.clone()].into() },
+            excluded_provider_nodes: if shared_export {
+                Default::default()
+            } else {
+                [consumer.clone()].into()
+            },
         };
         // The alias is the consumer address. The grant, declaration and
         // observation all bind the exact endpoint on the provider.
@@ -168,17 +191,25 @@ impl<'a> HttpServicePlacement<'a> {
             self.topology,
             &request,
             self.now,
-            if shared_export { PlacementPaths::ApprovedRelay } else { PlacementPaths::Ordinary },
+            if shared_export {
+                PlacementPaths::ApprovedRelay
+            } else {
+                PlacementPaths::Ordinary
+            },
             |_| false,
             |export| export.target.as_str(),
             supported().filter_map(|(service, export)| {
                 (export.data_policy.allowed_environments.is_empty()
-                    && self.inventory.manifest(&export.provider_node_id)
+                    && self
+                        .inventory
+                        .manifest(&export.provider_node_id)
                         .is_some_and(|manifest| service.is_declared_by(manifest, self.now)))
                 .then_some(*export)
             }),
-        ).ok()?;
-        let (service, _) = services.iter()
+        )
+        .ok()?;
+        let (service, _) = services
+            .iter()
             .find(|(_, export)| selected.export_id.as_deref() == Some(export.id.as_str()))?;
         Some((selected.provider_node_id, service.clone()))
     }

@@ -187,11 +187,13 @@ impl<'a> ScopedFilesystem<'a> {
     }
 
     pub fn read_edit_preimage(&self, relative: &str) -> io::Result<Vec<u8>> {
-        self.read_edit_preimage_with_limit(relative, None).map(|(bytes, _)| bytes)
+        self.read_edit_preimage_with_limit(relative, None)
+            .map(|(bytes, _)| bytes)
     }
 
     pub fn read_edit_preimage_bounded(&self, relative: &str, bound: usize) -> io::Result<Vec<u8>> {
-        self.read_edit_preimage_with_limit(relative, Some(bound)).map(|(bytes, _)| bytes)
+        self.read_edit_preimage_with_limit(relative, Some(bound))
+            .map(|(bytes, _)| bytes)
     }
 
     /// Return absence only for the target of an existing, verified parent.
@@ -218,13 +220,17 @@ impl<'a> ScopedFilesystem<'a> {
 
     /// Read an edit's complete bytes and inode through the same verified parent.
     pub fn read_edit_preimage_and_identity(
-        &self, relative: &str, bound: usize,
+        &self,
+        relative: &str,
+        bound: usize,
     ) -> io::Result<(Vec<u8>, [u64; 2])> {
         self.read_edit_preimage_with_limit(relative, Some(bound))
     }
 
     fn read_edit_preimage_with_limit(
-        &self, relative: &str, bound: Option<usize>,
+        &self,
+        relative: &str,
+        bound: Option<usize>,
     ) -> io::Result<(Vec<u8>, [u64; 2])> {
         self.require(FileAccess::Write(relative))?;
         let (parent, name) = self.parent(relative, false)?;
@@ -235,7 +241,8 @@ impl<'a> ScopedFilesystem<'a> {
         }
         let mut bytes = Vec::new();
         if let Some(bound) = bound {
-            file.take((bound as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+            file.take((bound as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
             if bytes.len() > bound {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
@@ -272,7 +279,12 @@ impl<'a> ScopedFilesystem<'a> {
     ) -> io::Result<String> {
         self.require_root(root_identity)?;
         super::mutation::replace_journaled_file(
-            self, relative, Some(previous), content, stage_name, before_publish,
+            self,
+            relative,
+            Some(previous),
+            content,
+            stage_name,
+            before_publish,
         )
     }
 
@@ -287,7 +299,12 @@ impl<'a> ScopedFilesystem<'a> {
     ) -> io::Result<String> {
         self.require_root(root_identity)?;
         super::mutation::replace_journaled_file(
-            self, relative, None, content, stage_name, before_publish,
+            self,
+            relative,
+            None,
+            content,
+            stage_name,
+            before_publish,
         )
     }
 
@@ -302,7 +319,14 @@ impl<'a> ScopedFilesystem<'a> {
         staged_identity: [u64; 2],
     ) -> io::Result<()> {
         self.require_root(root_identity)?;
-        super::mutation::resume_journaled_file(self, relative, previous, content, stage, staged_identity)
+        super::mutation::resume_journaled_file(
+            self,
+            relative,
+            previous,
+            content,
+            stage,
+            staged_identity,
+        )
     }
 
     /// Persist a rename verified from the evidence of an interrupted process.
@@ -462,12 +486,22 @@ mod tests {
         };
         let scoped = ScopedFilesystem::open(&root, &authorize).unwrap();
         let identity = scoped.root_identity().unwrap();
-        assert_eq!(scoped.read_write_preimage_bounded("created.txt", 30).unwrap(), None);
-        assert!(matches!(scoped.read_write_preimage_bounded("missing-parent/created.txt", 30),
-            Err(error) if error.kind() == io::ErrorKind::NotFound));
+        assert_eq!(
+            scoped
+                .read_write_preimage_bounded("created.txt", 30)
+                .unwrap(),
+            None
+        );
+        assert!(
+            matches!(scoped.read_write_preimage_bounded("missing-parent/created.txt", 30),
+            Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
 
         let result = scoped.create_journaled_file(
-            "created.txt", b"candidate", identity, temporary,
+            "created.txt",
+            b"candidate",
+            identity,
+            temporary,
             &mut |_| fs::write(&file, b"concurrent user file"),
         );
         assert!(matches!(result, Err(error)
@@ -477,9 +511,15 @@ mod tests {
         assert!(!root.join(temporary).exists());
 
         fs::remove_file(&file).unwrap();
-        scoped.create_journaled_file(
-            "created.txt", b"candidate", identity, temporary, &mut |_| Ok(()),
-        ).unwrap();
+        scoped
+            .create_journaled_file(
+                "created.txt",
+                b"candidate",
+                identity,
+                temporary,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"candidate");
     }
 
@@ -503,16 +543,27 @@ mod tests {
         let scoped = ScopedFilesystem::open(&root, &authorize).unwrap();
         let root_identity = scoped.root_identity().unwrap();
         let resume = |expected, identity| {
-            scoped.resume_journaled_file("note.txt", expected, b"old", root_identity, temporary, identity)
+            scoped.resume_journaled_file(
+                "note.txt",
+                expected,
+                b"old",
+                root_identity,
+                temporary,
+                identity,
+            )
         };
         assert!(resume(b"new", [staged[0], staged[1] + 1]).is_err());
         assert!(resume(b"elsewhere", staged).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"new");
         assert_eq!(fs::read(&stage).unwrap(), b"old");
         resume(b"new", staged).unwrap();
-        assert!(matches!(fs::metadata(&stage), Err(error) if error.kind() == io::ErrorKind::NotFound));
+        assert!(
+            matches!(fs::metadata(&stage), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
         assert_eq!(
-            scoped.read_edit_preimage_and_identity("note.txt", 3).unwrap(),
+            scoped
+                .read_edit_preimage_and_identity("note.txt", 3)
+                .unwrap(),
             (b"old".to_vec(), staged)
         );
     }

@@ -1368,12 +1368,7 @@ fn advance_for_turn_changes(
         now_ms,
     )?;
     if mark_search_dirty {
-        crate::search_dirty::mark(
-            database,
-            transaction,
-            CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-            conversation_id,
-        )?;
+        crate::search_dirty::mark_recency(database, transaction, conversation_id)?;
     }
     Ok(revision)
 }
@@ -1497,12 +1492,7 @@ pub(crate) fn advance_for_turn_append(
         previous_updated_at_ms,
         now_ms,
     )?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        conversation_id,
-    )?;
+    crate::search_dirty::mark_recency(database, transaction, conversation_id)?;
     Ok((epoch, revision))
 }
 

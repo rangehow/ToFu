@@ -2157,7 +2157,12 @@ fn store_changed_lane_turn(
     stored: Vec<u8>,
 ) -> io::Result<()> {
     if lane_id == "main" {
-        crate::transcript_archive::invalidate(database, transaction, conversation_id)?;
+        crate::transcript_archive::invalidate_at_ordinal(
+            database,
+            transaction,
+            conversation_id,
+            ordinal,
+        )?;
     }
     database.entity_put(
         transaction,
@@ -5203,11 +5208,16 @@ pub(crate) fn append_settled_with_config(
     database.entity_put(transaction, head_key, encode_lane_state(&next_lane_state))?;
     drop(_ta_indexes);
     let _ta_dirty = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TA_DIRTY);
-    crate::search_dirty::mark(
+    let settled_revision = document
+        .get("projectionRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    crate::search_dirty::mark_turn(
         database,
         transaction,
-        TURN_SEARCH_DIRTY_NAMESPACE,
         &request.conversation_id,
+        &request.turn_id,
+        settled_revision,
     )?;
     drop(_ta_dirty);
     // Move the document map into the public projection instead of a
@@ -5989,11 +5999,19 @@ pub(crate) fn create_pair(
             last_turn_id: Some(request.output_turn_id.clone()),
         }),
     )?;
-    crate::search_dirty::mark(
+    crate::search_dirty::mark_turn(
         database,
         transaction,
-        TURN_SEARCH_DIRTY_NAMESPACE,
         &request.conversation_id,
+        &request.input_turn_id,
+        1,
+    )?;
+    crate::search_dirty::mark_turn(
+        database,
+        transaction,
+        &request.conversation_id,
+        &request.output_turn_id,
+        0,
     )?;
     let revision = crate::conversation_header::advance_for_turns(
         database,
@@ -10966,6 +10984,25 @@ pub(crate) fn materialize_lane_range(
     end: u64,
     execution_epoch: u64,
 ) -> io::Result<Vec<Value>> {
+    materialize_lane_range_with_max_ordinal(
+        database,
+        transaction,
+        conversation_id,
+        start,
+        end,
+        execution_epoch,
+    )
+    .map(|(messages, _)| messages)
+}
+
+pub(crate) fn materialize_lane_range_with_max_ordinal(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    start: u64,
+    end: u64,
+    execution_epoch: u64,
+) -> io::Result<(Vec<Value>, Option<u64>)> {
     let prefix = lane_prefix(conversation_id, "main")?;
     let (scan_start, scan_end) = EntityKey::prefix_range(
         transaction.tenant_id(),
@@ -10982,6 +11019,7 @@ pub(crate) fn materialize_lane_range(
         ));
     }
     let mut messages = Vec::with_capacity((end - start) as usize);
+    let mut max_ordinal: Option<u64> = None;
     let mut cursor = scan_start;
     let mut position = 0_u64;
     while position < end {
@@ -10992,8 +11030,17 @@ pub(crate) fn materialize_lane_range(
         }
         let last = &rows.last().expect("nonempty lane page").0;
         cursor = after_key(last, transaction, TURN_LANE_INDEX_NAMESPACE)?;
-        for (_, stored) in rows {
+        for (row_key, stored) in rows {
             if position >= start {
+                let row_bytes = row_key.key_bytes();
+                if row_bytes.len() == prefix.len() + 8 {
+                    let ord = u64::from_be_bytes(
+                        row_bytes[prefix.len()..prefix.len() + 8]
+                            .try_into()
+                            .expect("8-byte ordinal"),
+                    );
+                    max_ordinal = Some(max_ordinal.map_or(ord, |prev| prev.max(ord)));
+                }
                 let turn = public_turn(
                     materialize_turn(database, transaction, &stored)?,
                     execution_epoch,
@@ -11006,7 +11053,7 @@ pub(crate) fn materialize_lane_range(
     if messages.len() as u64 != end - start {
         return Err(invalid_data("lane window is shorter than its count"));
     }
-    Ok(messages)
+    Ok((messages, max_ordinal))
 }
 
 fn legacy_message(turn: Value) -> io::Result<Value> {
@@ -11142,7 +11189,7 @@ pub(crate) fn legacy_messages(
     // only its ABSENCE (predating the maintained count) takes the exact
     // legacy path — the same gate as before the fusion.
     let lane_state = read_lane_state(database, transaction, conversation_id, "main")?;
-    let count_value = match lane_state.and_then(|state| state.count) {
+    let count_value = match lane_state.as_ref().and_then(|state| state.count) {
         Some(count) => Some(count),
         None => database
             .entity_get(
@@ -11205,52 +11252,88 @@ pub(crate) fn legacy_messages(
             "turn list exceeds 10000 rows",
         ));
     }
-    let scanned =
-        database.entity_scan_reverse(transaction, &scan_start, &scan_end, skip + take + 1)?;
-    // Normal outcomes: `start > 0` yields skip+take+1 entries (older rows
-    // legitimately exist beyond the window); `start == 0` yields exactly
-    // skip+take. Fewer than skip+take means the count overstates the lane
-    // beyond the window's need; an extra entry at `start == 0` means it
-    // understates the lane. Either disagreement takes the authoritative
-    // full read.
-    if scanned.len() < skip + take || (start == 0 && scanned.len() > skip + take) {
-        return legacy_messages_full(
-            database,
-            transaction,
-            conversation_id,
-            window,
-            before_sequence,
-            deadline_elapsed,
-        );
-    }
-    // Archive fast path: the same window out of compact page documents
-    // (fenced on the maintained lane count the exact path uses).
-    {
-        let lane_count = read_lane_state(database, transaction, conversation_id, "main")?
-            .and_then(|state| state.count);
-        if let Some(lane_count) = lane_count {
-            if let Some((messages, archived_total, archived_start, archived_end)) =
-                crate::transcript_archive::read_window(
-                    database,
-                    transaction,
-                    conversation_id,
-                    window,
-                    before_sequence,
-                    lane_count,
-                )?
-            {
-                if archived_total == total && archived_start == start && archived_end == end {
-                    return Ok((messages, total, start, end));
-                }
+    let lane_ordinal = |key: &EntityKey| -> Option<u64> {
+        let bytes = key.key_bytes();
+        (bytes.len() == prefix.len() + 8).then(|| {
+            u64::from_be_bytes(
+                bytes[prefix.len()..prefix.len() + 8]
+                    .try_into()
+                    .expect("8-byte lane ordinal"),
+            )
+        })
+    };
+    // Dense-ordinal O(page) fast path: when `before_sequence` slices deep into
+    // a dense 0..total lane, jump straight to `lane_index_key(..., end)` and
+    // scan ONLY `take + 1` rows instead of `skip + take + 1` rows (turning
+    // O(N^2) backward pagination into O(page)). Any ordinal gap or count
+    // disagreement falls through to the exact scan / full-lane authority read.
+    let dense_window = if skip > 0 && lane_ordinal(&newest[0].0) == Some((total - 1) as u64) {
+        let window_end = lane_index_key(transaction, conversation_id, "main", end as u64)?;
+        let candidate =
+            database.entity_scan_reverse(transaction, &scan_start, &window_end, take + 1)?;
+        let aligned = candidate.len() >= take
+            && ((start == 0 && candidate.len() == take)
+                || (start > 0 && candidate.len() == take + 1))
+            && lane_ordinal(&candidate[0].0) == Some((end - 1) as u64)
+            && lane_ordinal(&candidate[take - 1].0) == Some(start as u64);
+        if aligned {
+            let mut entries = candidate;
+            entries.truncate(take);
+            entries.reverse();
+            Some(entries)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Archive fast path: checked BEFORE falling back to an expensive O(skip+take)
+    // reverse scan when the maintained lane state already certifies the window.
+    if let Some(lane_count) = lane_state.and_then(|state| state.count) {
+        if let Some((messages, archived_total, archived_start, archived_end)) =
+            crate::transcript_archive::read_window(
+                database,
+                transaction,
+                conversation_id,
+                window,
+                before_sequence,
+                lane_count,
+            )?
+        {
+            if archived_total == total && archived_start == start && archived_end == end {
+                return Ok((messages, total, start, end));
             }
         }
     }
+    let window_entries = if let Some(entries) = dense_window {
+        entries
+    } else {
+        let scanned =
+            database.entity_scan_reverse(transaction, &scan_start, &scan_end, skip + take + 1)?;
+        // Normal outcomes: `start > 0` yields skip+take+1 entries (older rows
+        // legitimately exist beyond the window); `start == 0` yields exactly
+        // skip+take. Fewer than skip+take means the count overstates the lane
+        // beyond the window's need; an extra entry at `start == 0` means it
+        // understates the lane. Either disagreement takes the authoritative
+        // full read.
+        if scanned.len() < skip + take || (start == 0 && scanned.len() > skip + take) {
+            return legacy_messages_full(
+                database,
+                transaction,
+                conversation_id,
+                window,
+                before_sequence,
+                deadline_elapsed,
+            );
+        }
+        let mut entries = scanned;
+        entries.truncate(skip + take);
+        entries.drain(..skip);
+        entries.reverse();
+        entries
+    };
     let execution_epoch =
         crate::conversation_header::execution_epoch(database, transaction, conversation_id)?;
-    let mut window_entries = scanned;
-    window_entries.truncate(skip + take);
-    window_entries.drain(..skip);
-    window_entries.reverse();
     let mut messages = Vec::with_capacity(take);
     let mut response_bytes = 2_usize;
     for (_, stored) in window_entries {
@@ -16385,24 +16468,26 @@ fn event_record_with_projection(
         encode_updated_index_value(&turn_id, next_revision)?,
     )?;
     if request.terminal {
-        crate::search_dirty::mark(
+        crate::search_dirty::mark_turn(
             database,
             transaction,
-            TURN_SEARCH_DIRTY_NAMESPACE,
             &loaded_attempt.conversation_id,
+            &turn_id,
+            next_revision,
         )?;
     }
 
     drop(_store_stage);
     let _publish_stage =
         crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TURN_EVENT_PUBLISH);
-    crate::conversation_header::advance_for_turn(
+    crate::conversation_header::advance_for_turn_with_search_dirty(
         database,
         transaction,
         &loaded_attempt.conversation_id,
         request.now_ms,
         request.now_ms,
         false,
+        request.terminal || starts_attempt,
     )?;
     let next_projection_bytes = projection_bytes;
     // Legacy terminal writes always materialize the settled projection and
@@ -17274,11 +17359,12 @@ pub(crate) fn recover(
             updated_index_key(transaction, &conversation_id, request.now_ms, &turn_id)?,
             encode_updated_index_value(&turn_id, next_revision)?,
         )?;
-        crate::search_dirty::mark(
+        crate::search_dirty::mark_turn(
             database,
             transaction,
-            TURN_SEARCH_DIRTY_NAMESPACE,
             &conversation_id,
+            &turn_id,
+            next_revision,
         )?;
         crate::conversation_header::advance_for_turn(
             database,

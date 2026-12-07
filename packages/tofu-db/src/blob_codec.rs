@@ -3,12 +3,41 @@
 //! Only pool metadata is locked. Leases and idle contexts die with their owner;
 //! no TLS cache, worker, admission queue or durable state is introduced.
 use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use zstd::bulk::Compressor;
+
+thread_local! {
+    /// Strictly request-scoped memo avoiding duplicate Zstd compression across
+    /// `rehearse_exclusive_execution`, exclusive execution, and `defer_spill`
+    /// replay within the same request. Dropped unconditionally on guard exit.
+    static REQUEST_CHUNK_MEMO: RefCell<Option<HashMap<[u8; 32], Vec<u8>>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ChunkEncodingMemoGuard {
+    previous: Option<HashMap<[u8; 32], Vec<u8>>>,
+}
+
+impl ChunkEncodingMemoGuard {
+    pub(crate) fn enter() -> Self {
+        let previous = REQUEST_CHUNK_MEMO.with(|cell| cell.borrow_mut().replace(HashMap::new()));
+        Self { previous }
+    }
+}
+
+impl Drop for ChunkEncodingMemoGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        let _ = REQUEST_CHUNK_MEMO.try_with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
 
 const LEAN_IDLE_BYTES: usize = 8 * crate::blob::BLOB_CHUNK_BYTES;
 const IDLE_HEADROOM_DIVISOR: u64 = 128;
@@ -147,6 +176,19 @@ impl ChunkEncoder {
                 "blob chunk is empty or exceeds 1 MiB",
             ));
         }
+        self.require_live()?;
+        let memo_active = REQUEST_CHUNK_MEMO.with(|cell| cell.borrow().is_some());
+        let raw_hash = if memo_active {
+            let hash = *blake3::hash(raw).as_bytes();
+            if let Some(cached) = REQUEST_CHUNK_MEMO
+                .with(|cell| cell.borrow().as_ref().and_then(|map| map.get(&hash).cloned()))
+            {
+                return Ok(cached);
+            }
+            Some(hash)
+        } else {
+            None
+        };
         let mut lease = self.lease()?;
         let compress =
             crate::request_profile::Probe::new(crate::request_profile::BLOB_CODEC_COMPRESS);
@@ -154,10 +196,21 @@ impl ChunkEncoder {
         drop(compress);
         // Retain the lease through framing: a panic anywhere in encoding must
         // preserve the original shared encoder's fail-closed poison boundary.
-        let frame = crate::blob::encode_compressed_chunk(raw, &compressed);
+        let frame = match raw_hash {
+            Some(ref hash) => crate::blob::encode_compressed_chunk_with_hash(raw, hash, &compressed),
+            None => crate::blob::encode_compressed_chunk(raw, &compressed),
+        };
         drop(lease);
         self.require_live()?;
-        frame
+        let frame = frame?;
+        if let Some(hash) = raw_hash {
+            REQUEST_CHUNK_MEMO.with(|cell| {
+                if let Some(map) = cell.borrow_mut().as_mut() {
+                    map.insert(hash, frame.clone());
+                }
+            });
+        }
+        Ok(frame)
     }
 
     pub(crate) fn observer(self: &Arc<Self>) -> BlobCodecPoolObserver {

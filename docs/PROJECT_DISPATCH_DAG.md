@@ -76,3 +76,39 @@ same task inputs and acceptance checks. Record first useful result and verified
 delivery latency, total model spend including retries, intervention and detected
 defects. Synthetic provider and storage fixtures measure execution behavior.
 Paid model and research quality comparisons require representative workloads.
+
+### Liveness, verification and worker-policy hardening (2026-12-07)
+
+**Problem:** Writable or checked DAG nodes entered `Verifying` with an `idle()`
+effect and no watchdog timeout; hung live workers bypassed the 180 s lease when
+`probe_worker` observed `terminal.is_none()` or a probe error; `WaitFailedUpstream`
+blocked both `DagAllTerminal` wakes and subsequent DAG admissions; a single
+errored project aborted `sweep_active_projects`; `POST /api/v4/router/worker-model`
+cleared `workerModel`/`fastWorkerModel`/`reviewerModel` instead of saving them;
+and built-in `router_watchdog_review`/`router_portfolio_review` cron tasks had
+no native Rust scheduler caller.
+
+**Decision:**
+- `settle_dag_worker` invokes `DispatchEffectPort::verify_node` after committing
+  `Verifying`: pure scoped writable nodes auto-land through `git_landing_engine::publication::land`
+  and clean up their worktree without a Coordinator LLM turn; nodes with semantic
+  `acceptanceChecks` emit `CoordinatorWakeSignal::NodeAwaitingVerification`; and
+  `sweep_stalled_workers` reaps stalled `Verifying` nodes past `DEFAULT_WORKER_LEASE_TTL_MS`.
+- `TaskControl` tracks `last_activity_at_ms`; `probe_worker` reports
+  `WorkerProbe::Stalled` past `DEFAULT_WORKER_LEASE_TTL_MS` and never exempts an
+  expired lease on probe error. `DomainCliPool` uses a demand-driven idle pool
+  with `DEFAULT_DOMAIN_CLI_TIMEOUT` + cancellation enforcement.
+- `TaskNodeState::is_settled_or_poisoned` unblocks `DagAllTerminal` wakes and
+  subsequent DAG admissions on `WaitFailedUpstream`; `POST /api/v4/projects/dags`
+  exposes `reconcile: true` (`reconcile_dag_revision`) and `sourceDirectiveId`.
+- `load_snapshot` loads active `nodeIds` in parallel (`tokio::try_join!`) instead
+  of scanning retired revisions; `sweep_active_projects` isolates per-project errors
+  and drives due `router_watchdog_review`/`router_portfolio_review` tasks via
+  `scheduler.task.claim_due`.
+- `POST /api/v4/router/worker-model` validates and persists `workerModel`,
+  `fastWorkerModel` and `reviewerModel` natively (clearing only on `null`/empty).
+
+**Alternatives rejected:** adding per-worker concurrency caps or arbitrary
+timeout tuning knobs (violates hardware-never-limits-work and zero-hyperparameter
+policies); leaving `Verifying` solely manual without wake or timeout (guaranteed
+deadlock on writable/checked nodes).

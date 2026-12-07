@@ -12885,9 +12885,23 @@ pub(crate) fn compile_parallel_transaction(
                 | TransactionIrStep::TurnAttemptBind { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnProjectionUpdate { .. }
+                | TransactionIrStep::TurnSteerCommit { .. }
+                | TransactionIrStep::CompactionArchiveCreate { .. }
+                | TransactionIrStep::CompactionArchiveUpdateSummary { .. }
+                | TransactionIrStep::CompactionArchivePrune { .. }
+                | TransactionIrStep::CompactionArchiveDeleteConversation { .. }
+                | TransactionIrStep::ModelContinuation { .. }
+                | TransactionIrStep::CoordinatorBoard { .. }
+                | TransactionIrStep::CoordinatorDeadline { .. }
+                | TransactionIrStep::RecoverCoordinatorDeadline { .. }
+                | TransactionIrStep::CoordinatorReport { .. }
+                | TransactionIrStep::RouterReportNotice { .. }
                 | TransactionIrStep::TurnSyncPrune { .. }
                 | TransactionIrStep::CommandReceiptPrune { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
+                | TransactionIrStep::WorkerJobEnqueue { .. }
+                | TransactionIrStep::WorkerJobDefer { .. }
+                | TransactionIrStep::WorkerJobRequestCancel { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobHeartbeat { .. }
                 | TransactionIrStep::WorkerJobComplete { .. }

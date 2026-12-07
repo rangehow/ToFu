@@ -128,6 +128,33 @@ primary lane, so the successful cases are still slower than Pi: Tofu spends
 most of its time reading self-hosted pages for exact passages, while Pi's Exa
 MCP returns content in one hosted call.
 
+## Recorded run (2026-12-07): highlight early-stop
+
+The evidence pipeline now has one shared stop condition for every page source:
+`evidence::coverage_complete` builds the facet dossier and asks whether every
+facet already has an exact passage. Candidate reads start together and stop
+being consumed once that is true; remaining reads are cancelled. Standalone
+Markdown links no longer count as coverage, so a portal page cannot stop the
+reader before its linked document. Official-source routing runs beside the
+candidate reads and is no longer a gate once readable candidates exist. When a
+free discovery row has no text, the managed search supplements it with keyless
+Exa MCP `web_search_exa` content and keeps the provider label on the evidence
+page.
+
+| Case | Question area | Wall ms | Sources | Coverage | Named facts present |
+|---|---|---:|---:|---|---|
+| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 6,497 | 4 | 9/10 | 2/2 |
+| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 2,031 | 7 | 9/9 | 2/2 |
+| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 3,390 | 13 | 8/9 | 2/2 |
+| `hko-typhoon` | Hong Kong Observatory signal names/directions | 3,850 | 4 | 17/19 | 2/2 |
+| `eu-data-act` | EU Data Act Article 50 dates | 10,116 | 39 | 8/8 | 2/2 |
+| `databricks-university` | Databricks university recruiting audiences | 2,349 | 3 | 6/6 | 2/2 |
+
+All six cases return both named facts: 12/12, 0 errors, 4.7 s mean. Databricks
+is below the Pi arm's time; HKO is 1.4 s slower. WCAG and EU still take longer
+because their source chains are larger. The content lane is a free-tier hosted
+dependency; a 429 is ignored and the self-hosted rows remain.
+
 ## Paired free arm: Pi (2026-12-07)
 
 Pi Coding Agent 1.8.0 with `pi-web-access` 0.48.0, Node 22.23.5, no API keys,
@@ -147,15 +174,15 @@ process; the timer covers the tool call only. Raw records:
 | `databricks-university` | 2/2 | 1/1 | 2,918 | no |
 
 Paired totals: both arms returned 12/12 literal facts with 0 errors and $0
-declared search cost. Pi's mean was 2.7 s versus Tofu's 9.7 s on this manifest.
+declared search cost. Pi's mean was 2.7 s versus Tofu's 4.7 s on this manifest.
 This is not a leaderboard. Exa is a hosted index with its own availability,
 rate limits and retention policy; Tofu's arm is a self-hosted multi-engine
 evidence pipeline with official-source routing, exact passages, coverage gaps
-and an owner-scoped archive, plus the same free Exa MCP tier only as a
-fallback. The six cases were selected before the Pi arm existed and do not
+and an owner-scoped archive, plus the same free Exa MCP tier as a content
+supplement. The six cases were selected before the Pi arm existed and do not
 discriminate those capabilities or anti-bot behavior. They show that accuracy
-is now matched on this cohort, but the hosted content path is still much
-faster; Tofu cannot claim a speed advantage.
+is matched and the gap is now 2.0 s rather than 7.0 s, but Tofu still cannot
+claim a speed advantage.
 
 ## What the cases exposed and changed
 

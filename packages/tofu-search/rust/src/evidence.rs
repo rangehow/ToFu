@@ -462,6 +462,29 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
     dossier
 }
 
+/// Whether every query facet already has at least one exact selected passage.
+/// This is the shared stop condition for a content/highlight lane: a provider
+/// that returns excerpts and a self-hosted page reader both feed the same
+/// `EvidencePage` set, and neither needs to fetch more once this is true.
+pub fn coverage_complete(query: &str, pages: &[EvidencePage], max_chars: usize) -> bool {
+    let dossier = build_dossier(query, pages, max_chars);
+    !dossier.facets.is_empty() && dossier.gaps.is_empty()
+}
+
+fn is_link_only_block(text: &str) -> bool {
+    let trimmed = text.trim().trim_start_matches(['-', '*', ' ']);
+    let Some(open) = trimmed.find('[') else {
+        return false;
+    };
+    let Some(mid) = trimmed[open..].find("](") else {
+        return false;
+    };
+    let Some(close) = trimmed[open + mid..].find(')') else {
+        return false;
+    };
+    trimmed[..open].trim().is_empty() && trimmed[open + mid + close + 1..].trim().is_empty()
+}
+
 fn failed_pages(pages: &[EvidencePage]) -> Vec<(String, String)> {
     pages
         .iter()
@@ -514,6 +537,12 @@ fn collect_candidates(
             &block.text.chars().collect::<Vec<_>>(),
         ));
         if key.is_empty() || !seen_blocks.insert(key) {
+            continue;
+        }
+        // A standalone Markdown link is navigation, not a supporting
+        // statement. Counting its anchor text as coverage lets a portal page
+        // stop the reader before the linked document is fetched.
+        if is_link_only_block(&block.text) {
             continue;
         }
         let block_terms: HashSet<String> = lexical::tokenize(&block.text).into_iter().collect();
@@ -1288,6 +1317,38 @@ mod tests {
             assert_eq!(quoted, unit.quote);
             assert!(unit.quote.contains("24 by 24 CSS pixels"));
         }
+    }
+
+    #[test]
+    fn coverage_complete_is_the_shared_stop_condition() {
+        let pages = [page(
+            "https://w3.org/a",
+            "The target size is at least 24 by 24 CSS pixels. Spacing exceptions apply.",
+        )];
+        assert!(coverage_complete(
+            "target size 24 by 24 CSS pixels spacing",
+            &pages,
+            8_000
+        ));
+        assert!(!coverage_complete(
+            "target size phantom serialization",
+            &pages,
+            8_000
+        ));
+    }
+
+    #[test]
+    fn standalone_links_do_not_satisfy_coverage() {
+        let pages = [page(
+            "https://portal.test/",
+            "# Portal\n\n[official target fact](https://portal.test/doc)\n\nThis portal links to the controlling text.",
+        )];
+        assert!(!coverage_complete("official target fact", &pages, 8_000));
+        let linked = [page(
+            "https://portal.test/doc",
+            "The official target fact is 42 units.",
+        )];
+        assert!(coverage_complete("official target fact", &linked, 8_000));
     }
 
     #[test]

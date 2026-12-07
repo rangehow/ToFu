@@ -2027,6 +2027,56 @@ impl OpenTurnSearchProjection {
     /// always read again. A scope built before the newest explicit backfill
     /// is rebuilt: every recorded item is retracted and every source item
     /// read (`ScopeDiff::rebuild`). Read-only.
+    /// O(Δ) incremental counterpart to `diff_scope` when the authority recorded
+    /// exact per-turn dirty hints and no structural deletion/compaction/archive
+    /// or title change occurred. Point-reads only the hinted turns in
+    /// `ITEM_NAMESPACE` instead of scanning all turns and items. Returns `None`
+    /// when a full scope diff/rebuild is required.
+    pub(crate) fn try_incremental_diff_scope(
+        &self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        conversation_id: &str,
+        title: &str,
+        dirty_turns: &std::collections::BTreeMap<String, u64>,
+    ) -> io::Result<Option<ScopeDiff>> {
+        let mut transaction = self.database.begin(tenant_id, owner_user_id)?;
+        let Some((header, _)) = self.current_scope(&mut transaction, conversation_id)? else {
+            return Ok(None);
+        };
+        if header.built_generation < read_rebuild_generation(&self.database, &mut transaction)?
+            || header.title != title
+        {
+            return Ok(None);
+        }
+        let mut retract = Vec::new();
+        let mut turns = Vec::new();
+        for (turn_id, revision) in dirty_turns {
+            let item = ScopeItemKey::turn(turn_id);
+            let stored_key =
+                item_key(&transaction, &header.conversation_id, &header.scope, &item)?;
+            match self.database.entity_get(&mut transaction, &stored_key)? {
+                Some(raw) => {
+                    let state = decode_item(&raw)?.state;
+                    if state.complete && state.revision == *revision {
+                        continue;
+                    }
+                    retract.push(state.item);
+                    turns.push((turn_id.clone(), *revision));
+                }
+                None => {
+                    turns.push((turn_id.clone(), *revision));
+                }
+            }
+        }
+        Ok(Some(ScopeDiff {
+            retract,
+            turns,
+            archives: Vec::new(),
+            rebuild: false,
+        }))
+    }
+
     pub(crate) fn diff_scope(
         &self,
         tenant_id: u64,

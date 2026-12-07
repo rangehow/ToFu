@@ -22,6 +22,13 @@ use crate::versioned_document::{
 pub(crate) mod migration;
 
 pub(crate) const CONTINUATION_NAMESPACE: &str = "model.continuation.v1";
+/// Tiny mutable frontier/meta overlay for delta-segmented live checkpoints so
+/// pure tail appends never rewrite the multi-MB base document at
+/// `CONTINUATION_NAMESPACE`.
+pub(crate) const CONTINUATION_HEAD_NAMESPACE: &str = "model.continuation.v1.head";
+/// Per-append delta slices appended after the base document stored at
+/// `CONTINUATION_NAMESPACE`.
+pub(crate) const CONTINUATION_DELTA_NAMESPACE: &str = "model.continuation.v1.delta";
 /// Conversation-prefixed lane directory for lifecycle cleanup: one tiny entry
 /// per stored continuation lets conversation/turn deletion find and remove
 /// the hash-keyed derived records, matching the legacy authority's
@@ -132,6 +139,9 @@ pub(crate) fn delete_conversation(
         ));
     }
     for (index_key, _) in entries {
+        if let Ok(raw_key) = std::str::from_utf8(index_key.key_bytes()) {
+            delete_segmented_chunks(database, transaction, raw_key)?;
+        }
         let continuation_key = EntityKey::new(
             transaction.tenant_id(),
             transaction.owner_user_id(),
@@ -454,11 +464,223 @@ fn read_record_bytes(
         .transpose()
 }
 
-fn read_record(
+fn head_key(transaction: &AuthorityTransaction, raw_key: &str) -> io::Result<EntityKey> {
+    EntityKey::new(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONTINUATION_HEAD_NAMESPACE,
+        raw_key.as_bytes(),
+    )
+}
+
+fn delta_key(
+    transaction: &AuthorityTransaction,
+    raw_key: &str,
+    base_id: u64,
+    seq: u64,
+) -> io::Result<EntityKey> {
+    EntityKey::new(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONTINUATION_DELTA_NAMESPACE,
+        format!("{raw_key}:{base_id:016x}:{seq:016x}").as_bytes(),
+    )
+}
+
+fn delete_segmented_chunks(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    raw_key: &str,
+) -> io::Result<()> {
+    let h_key = head_key(transaction, raw_key)?;
+    if database.entity_get(transaction, &h_key)?.is_some() {
+        database.entity_delete(transaction, h_key)?;
+    }
+    let prefix = format!("{raw_key}:");
+    let (mut start, end) = EntityKey::prefix_range(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        CONTINUATION_DELTA_NAMESPACE,
+        prefix.as_bytes(),
+    )?;
+    loop {
+        let page = database.entity_scan(transaction, &start, &end, 512)?;
+        if page.is_empty() {
+            break;
+        }
+        let last_bytes = page.last().expect("nonempty chunk page").0.key_bytes().to_vec();
+        for (chunk_key, _) in page {
+            database.entity_delete(transaction, chunk_key)?;
+        }
+        let mut next = last_bytes;
+        next.push(0);
+        start = EntityKey::new(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            CONTINUATION_DELTA_NAMESPACE,
+            &next,
+        )?;
+        if start >= end {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn messages_chain_digest(seed: &[u8; 32], messages: &[Value]) -> io::Result<[u8; 32]> {
+    let mut state = *seed;
+    for msg in messages {
+        let encoded = serde_json::to_vec(msg)
+            .map_err(|_| invalid_data("model continuation message cannot be encoded"))?;
+        let mut hasher = Sha256::new();
+        hasher.update(state);
+        hasher.update((encoded.len() as u64).to_le_bytes());
+        hasher.update(&encoded);
+        state.copy_from_slice(&hasher.finalize());
+    }
+    Ok(state)
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut out, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    out
+}
+
+fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+enum StoredHead {
+    LegacyV1 {
+        frontier: u64,
+        projection: Map<String, Value>,
+    },
+    SegmentedV2 {
+        frontier: u64,
+        base_id: u64,
+        message_count: usize,
+        messages_digest: [u8; 32],
+        delta_seq: u64,
+        meta: Map<String, Value>,
+    },
+}
+
+impl StoredHead {
+    fn frontier(&self) -> u64 {
+        match self {
+            Self::LegacyV1 { frontier, .. } | Self::SegmentedV2 { frontier, .. } => *frontier,
+        }
+    }
+}
+
+pub(super) fn read_updated_at_ms(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     key: &EntityKey,
-) -> io::Result<Option<(u64, Map<String, Value>)>> {
+) -> io::Result<Option<u64>> {
+    let raw_key = std::str::from_utf8(key.key_bytes())
+        .map_err(|_| invalid_data("model continuation key is malformed"))?;
+    let h_key = head_key(transaction, raw_key)?;
+    if let Some(stored_head) = database.entity_get(transaction, &h_key)? {
+        let (_, raw) = materialize_stored_document_bounded(
+            database,
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            &stored_head,
+            CONTINUATION_HEAD_NAMESPACE,
+            MAX_PROJECTION_BYTES + 4 * 1024,
+        )?;
+        let ts = serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("updatedAtMs").and_then(Value::as_u64))
+            .ok_or_else(|| invalid_data("model continuation head timestamp is malformed"))?;
+        return Ok(Some(ts));
+    }
+    let Some(raw) = read_record_bytes(database, transaction, key)? else {
+        return Ok(None);
+    };
+    let ts = serde_json::from_slice::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("updatedAtMs").and_then(Value::as_u64))
+        .ok_or_else(|| invalid_data("model continuation timestamp is malformed"))?;
+    Ok(Some(ts))
+}
+
+fn read_head(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &EntityKey,
+) -> io::Result<Option<StoredHead>> {
+    let raw_key = std::str::from_utf8(key.key_bytes())
+        .map_err(|_| invalid_data("model continuation key is malformed"))?;
+    // Fast path: check tiny mutable head overlay first (0 multi-MB blob reads).
+    let h_key = head_key(transaction, raw_key)?;
+    if let Some(stored_head) = database.entity_get(transaction, &h_key)? {
+        let (logical_key, raw) = materialize_stored_document_bounded(
+            database,
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            &stored_head,
+            CONTINUATION_HEAD_NAMESPACE,
+            MAX_PROJECTION_BYTES + 4 * 1024,
+        )?;
+        if logical_key != raw_key {
+            return Err(invalid_data("model continuation head identity differs"));
+        }
+        let record = serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .ok_or_else(|| invalid_data("model continuation head is malformed"))?;
+        let frontier = record
+            .get("frontier")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("model continuation frontier is malformed"))?;
+        let base_id = record
+            .get("baseId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("model continuation baseId is malformed"))?;
+        let message_count = record
+            .get("messageCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| invalid_data("model continuation messageCount is malformed"))?;
+        let messages_digest = record
+            .get("messagesDigest")
+            .and_then(Value::as_str)
+            .and_then(hex_decode_32)
+            .ok_or_else(|| invalid_data("model continuation messagesDigest is malformed"))?;
+        let delta_seq = record
+            .get("deltaSeq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("model continuation deltaSeq is malformed"))?;
+        let meta = record
+            .get("meta")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| invalid_data("model continuation meta is malformed"))?;
+        return Ok(Some(StoredHead::SegmentedV2 {
+            frontier,
+            base_id,
+            message_count,
+            messages_digest,
+            delta_seq,
+            meta,
+        }));
+    }
     let Some(raw) = read_record_bytes(database, transaction, key)? else {
         return Ok(None);
     };
@@ -475,7 +697,257 @@ fn read_record(
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| invalid_data("model continuation projection is malformed"))?;
-    Ok(Some((frontier, projection)))
+    Ok(Some(StoredHead::LegacyV1 {
+        frontier,
+        projection,
+    }))
+}
+
+fn hydrate_head(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &EntityKey,
+    raw_key: &str,
+    head: StoredHead,
+) -> io::Result<(u64, Map<String, Value>)> {
+    match head {
+        StoredHead::LegacyV1 {
+            frontier,
+            projection,
+        } => Ok((frontier, projection)),
+        StoredHead::SegmentedV2 {
+            frontier,
+            base_id,
+            message_count,
+            delta_seq,
+            mut meta,
+            ..
+        } => {
+            let base_raw = read_record_bytes(database, transaction, key)?
+                .ok_or_else(|| invalid_data("model continuation base record is missing"))?;
+            let base_doc = serde_json::from_slice::<Value>(&base_raw)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .ok_or_else(|| invalid_data("model continuation base record is malformed"))?;
+            let mut messages = base_doc
+                .get("projection")
+                .and_then(|p| p.get("messages"))
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| invalid_data("model continuation base messages are malformed"))?;
+            if delta_seq > 0 {
+                let delta_prefix = format!("{raw_key}:{base_id:016x}:");
+                let (mut scan_start, scan_end) = EntityKey::prefix_range(
+                    transaction.tenant_id(),
+                    transaction.owner_user_id(),
+                    CONTINUATION_DELTA_NAMESPACE,
+                    delta_prefix.as_bytes(),
+                )?;
+                let mut loaded_deltas = 0_u64;
+                loop {
+                    let page = database.entity_scan(transaction, &scan_start, &scan_end, 512)?;
+                    if page.is_empty() {
+                        break;
+                    }
+                    let last_bytes = page.last().expect("nonempty delta page").0.key_bytes().to_vec();
+                    for (d_key, d_stored) in page {
+                        let d_logical = std::str::from_utf8(d_key.key_bytes())
+                            .map_err(|_| invalid_data("model continuation delta key malformed"))?;
+                        let slice = read_chunk_messages(
+                            database,
+                            transaction,
+                            CONTINUATION_DELTA_NAMESPACE,
+                            d_logical,
+                            &d_stored,
+                        )?;
+                        messages.extend(slice);
+                        loaded_deltas += 1;
+                        if messages.len() > MAX_MESSAGES {
+                            return Err(invalid_data("model continuation exceeds message bound"));
+                        }
+                    }
+                    let mut next = last_bytes;
+                    next.push(0);
+                    scan_start = EntityKey::new(
+                        transaction.tenant_id(),
+                        transaction.owner_user_id(),
+                        CONTINUATION_DELTA_NAMESPACE,
+                        &next,
+                    )?;
+                    if scan_start >= scan_end {
+                        break;
+                    }
+                }
+                if loaded_deltas != delta_seq {
+                    return Err(invalid_data("model continuation delta count differs"));
+                }
+            }
+            if messages.len() != message_count {
+                return Err(invalid_data("model continuation message count differs"));
+            }
+            meta.insert("messages".to_owned(), Value::Array(messages));
+            Ok((frontier, meta))
+        }
+    }
+}
+
+fn read_record(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &EntityKey,
+) -> io::Result<Option<(u64, Map<String, Value>)>> {
+    let Some(head) = read_head(database, transaction, key)? else {
+        return Ok(None);
+    };
+    let raw_key = std::str::from_utf8(key.key_bytes())
+        .map_err(|_| invalid_data("model continuation key is malformed"))?;
+    hydrate_head(database, transaction, key, raw_key, head).map(Some)
+}
+
+fn read_chunk_messages(
+    database: &AuthorityDatabase,
+    transaction: &AuthorityTransaction,
+    namespace: &str,
+    expected_logical_key: &str,
+    stored: &[u8],
+) -> io::Result<Vec<Value>> {
+    let (logical_key, raw) = materialize_stored_document_bounded(
+        database,
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        stored,
+        namespace,
+        MAX_PROJECTION_BYTES + 4 * 1024,
+    )?;
+    if logical_key != expected_logical_key {
+        return Err(invalid_data("model continuation chunk identity differs"));
+    }
+    let Value::Array(items) = serde_json::from_slice::<Value>(&raw)
+        .map_err(|_| invalid_data("model continuation chunk is malformed"))?
+    else {
+        return Err(invalid_data("model continuation chunk is not an array"));
+    };
+    Ok(items)
+}
+
+fn write_chunk(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: EntityKey,
+    namespace: &str,
+    messages: &[Value],
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    let encoded = serde_json::to_vec(messages)
+        .map_err(|_| invalid_data("model continuation chunk cannot be encoded"))?;
+    if encoded.len() > MAX_PROJECTION_BYTES + 4 * 1024 {
+        return Err(invalid_input("model continuation chunk exceeds its bound"));
+    }
+    let logical_key = std::str::from_utf8(key.key_bytes())
+        .map_err(|_| invalid_data("model continuation chunk key is malformed"))?
+        .to_owned();
+    let owner = transaction.owner_user_id();
+    put_with_blob_owner_bounded(
+        database,
+        transaction,
+        PutRequest {
+            key,
+            namespace: namespace.to_owned(),
+            logical_key,
+            value_json: encoded,
+            expected_version: None,
+            updated_at_ms,
+        },
+        owner,
+        MAX_PROJECTION_BYTES + 4 * 1024,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_segmented_head(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    raw_key: &str,
+    frontier: u64,
+    base_id: u64,
+    message_count: usize,
+    messages_digest: &[u8; 32],
+    delta_seq: u64,
+    meta: &Map<String, Value>,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    let head = Value::Object(Map::from_iter([
+        ("format".to_owned(), Value::from(2_u64)),
+        ("frontier".to_owned(), Value::from(frontier)),
+        ("updatedAtMs".to_owned(), Value::from(updated_at_ms)),
+        ("baseId".to_owned(), Value::from(base_id)),
+        ("messageCount".to_owned(), Value::from(message_count as u64)),
+        (
+            "messagesDigest".to_owned(),
+            Value::String(hex_encode_32(messages_digest)),
+        ),
+        ("deltaSeq".to_owned(), Value::from(delta_seq)),
+        ("meta".to_owned(), Value::Object(meta.clone())),
+    ]));
+    let encoded = serde_json::to_vec(&head)
+        .map_err(|_| invalid_data("model continuation head cannot be encoded"))?;
+    if encoded.len() > MAX_PROJECTION_BYTES + 4 * 1024 {
+        return Err(invalid_input("model continuation head exceeds its bound"));
+    }
+    let h_key = head_key(transaction, raw_key)?;
+    let owner = transaction.owner_user_id();
+    put_with_blob_owner_bounded(
+        database,
+        transaction,
+        PutRequest {
+            key: h_key,
+            namespace: CONTINUATION_HEAD_NAMESPACE.to_owned(),
+            logical_key: raw_key.to_owned(),
+            value_json: encoded,
+            expected_version: None,
+            updated_at_ms,
+        },
+        owner,
+        MAX_PROJECTION_BYTES + 4 * 1024,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_segmented_base(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: EntityKey,
+    raw_key: &str,
+    frontier: u64,
+    base_id: u64,
+    projection: &Map<String, Value>,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    let messages = projection
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_data("model continuation messages are malformed"))?;
+    let mut meta = projection.clone();
+    meta.remove("messages");
+    let digest = messages_chain_digest(&[0u8; 32], messages)?;
+    // Store the base document in canonical versioned-document format at `key`
+    // (`CONTINUATION_NAMESPACE`) so large continuations remain blob-backed at
+    // their canonical key, and pure tail appends never rewrite `key` again.
+    write_record(database, transaction, key, frontier, projection, updated_at_ms)?;
+    write_segmented_head(
+        database,
+        transaction,
+        raw_key,
+        frontier,
+        base_id,
+        messages.len(),
+        &digest,
+        0,
+        &meta,
+        updated_at_ms,
+    )
 }
 
 fn write_record(
@@ -544,22 +1016,98 @@ fn put_frontier(
     conversation_id: &str,
     lane_id: &str,
 ) -> io::Result<bool> {
-    match read_record(database, transaction, &key)? {
-        Some((actual, stored)) => {
+    match read_head(database, transaction, &key)? {
+        Some(head) => {
+            let actual = head.frontier();
             if frontier < actual {
                 return Ok(false);
             }
             if frontier == actual {
+                let (_, stored) = hydrate_head(database, transaction, &key, raw_key, head)?;
                 return Ok(Value::Object(stored) == Value::Object(projection.clone()));
             }
-            write_record(
-                database,
-                transaction,
-                key,
-                frontier,
-                projection,
-                updated_at_ms,
-            )?;
+            match head {
+                StoredHead::SegmentedV2 {
+                    base_id,
+                    message_count,
+                    messages_digest,
+                    delta_seq,
+                    ..
+                } => {
+                    let new_messages = projection
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| invalid_data("model continuation messages are malformed"))?;
+                    let mut appended = false;
+                    if new_messages.len() >= message_count {
+                        let prefix_digest =
+                            messages_chain_digest(&[0u8; 32], &new_messages[..message_count])?;
+                        if prefix_digest == messages_digest {
+                            let tail = &new_messages[message_count..];
+                            let final_digest = messages_chain_digest(&prefix_digest, tail)?;
+                            let next_delta_seq = if tail.is_empty() {
+                                delta_seq
+                            } else {
+                                let seq = delta_seq
+                                    .checked_add(1)
+                                    .ok_or_else(|| invalid_data("continuation delta overflow"))?;
+                                let d_key = delta_key(transaction, raw_key, base_id, seq)?;
+                                write_chunk(
+                                    database,
+                                    transaction,
+                                    d_key,
+                                    CONTINUATION_DELTA_NAMESPACE,
+                                    tail,
+                                    updated_at_ms,
+                                )?;
+                                seq
+                            };
+                            let mut meta = projection.clone();
+                            meta.remove("messages");
+                            write_segmented_head(
+                                database,
+                                transaction,
+                                raw_key,
+                                frontier,
+                                base_id,
+                                new_messages.len(),
+                                &final_digest,
+                                next_delta_seq,
+                                &meta,
+                                updated_at_ms,
+                            )?;
+                            appended = true;
+                        }
+                    }
+                    if !appended {
+                        delete_segmented_chunks(database, transaction, raw_key)?;
+                        let next_base_id = base_id.saturating_add(1);
+                        write_segmented_base(
+                            database,
+                            transaction,
+                            key,
+                            raw_key,
+                            frontier,
+                            next_base_id,
+                            projection,
+                            updated_at_ms,
+                        )?;
+                    }
+                }
+                StoredHead::LegacyV1 { .. } => {
+                    delete_segmented_chunks(database, transaction, raw_key)?;
+                    write_segmented_base(
+                        database,
+                        transaction,
+                        key,
+                        raw_key,
+                        frontier,
+                        1,
+                        projection,
+                        updated_at_ms,
+                    )?;
+                }
+            }
             let certificate = crate::turn::model_context::certify_frontier(
                 database,
                 transaction,
@@ -576,11 +1124,13 @@ fn put_frontier(
             Ok(true)
         }
         None => {
-            write_record(
+            write_segmented_base(
                 database,
                 transaction,
                 key,
+                raw_key,
                 frontier,
+                1,
                 projection,
                 updated_at_ms,
             )?;
@@ -815,14 +1365,13 @@ pub(crate) fn execute(
             if !crate::conversation_header::active_exists(database, transaction, conversation_id)? {
                 return Ok(Some(b"false".to_vec()));
             }
+            let raw_key = continuation_raw_key(conversation_id, lane_id);
             let key = continuation_key(transaction, conversation_id, lane_id)?;
             let existed = database.entity_get(transaction, &key)?.is_some();
             if existed {
+                delete_segmented_chunks(database, transaction, &raw_key)?;
                 database.entity_delete(transaction, key)?;
-                database.entity_delete(
-                    transaction,
-                    lane_index_key(transaction, &continuation_raw_key(conversation_id, lane_id))?,
-                )?;
+                database.entity_delete(transaction, lane_index_key(transaction, &raw_key)?)?;
             }
             Ok(Some(if existed {
                 b"true".to_vec()
@@ -1069,5 +1618,83 @@ mod tests {
         // Idempotent: an empty directory is a no-op.
         delete_conversation(&database, &mut transaction, "conv-a").unwrap();
         delete_conversation(&database, &mut transaction, "conv-missing").unwrap();
+    }
+
+    #[test]
+    fn segmented_frontier_appends_deltas_without_rewriting_base_and_resets_on_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = AuthorityDatabase::initialize(dir.path()).unwrap();
+        let mut tx = database.begin(7, 11).unwrap();
+        let conv = "conv-seg";
+        let lane = "main";
+        let key = continuation_key(&tx, conv, lane).unwrap();
+        let raw_key = continuation_raw_key(conv, lane);
+
+        let make_proj = |msgs: Vec<Value>, turn_id: &str| {
+            serde_json::json!({
+                "publisher": "rust-resident-text-v1",
+                "model": "test-model",
+                "messages": msgs,
+                "turns": [[turn_id, "0".repeat(64)]],
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+
+        let h_key = head_key(&tx, &raw_key).unwrap();
+        let d1 = delta_key(&tx, &raw_key, 1, 1).unwrap();
+
+        let m1 = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "hello"}),
+        ];
+        let p1 = make_proj(m1.clone(), "t1");
+        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 2, &p1, 100, conv, lane).unwrap());
+        let base1_before = database
+            .entity_get(&mut tx, &key)
+            .unwrap()
+            .expect("base 1 written at canonical key");
+
+        // Pure append onto unchanged prefix writes only delta 1 + tiny head overlay,
+        // leaving the base document at `key` completely untouched.
+        let mut m2 = m1.clone();
+        m2.push(serde_json::json!({"role": "user", "content": "next"}));
+        m2.push(serde_json::json!({"role": "assistant", "content": "reply 2"}));
+        let p2 = make_proj(m2.clone(), "t2");
+        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 4, &p2, 200, conv, lane).unwrap());
+        let base1_after = database
+            .entity_get(&mut tx, &key)
+            .unwrap()
+            .expect("base 1 retained");
+        assert_eq!(base1_before, base1_after, "pure append must not rewrite base");
+        assert!(database.entity_get(&mut tx, &d1).unwrap().is_some());
+        assert!(database.entity_get(&mut tx, &h_key).unwrap().is_some());
+
+        // Hydrating reconstructs exact projection; equal frontier is idempotent, stale rejected.
+        let (frontier, hydrated) = read_record(&database, &mut tx, &key).unwrap().unwrap();
+        assert_eq!(frontier, 4);
+        assert_eq!(hydrated, p2);
+        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 4, &p2, 200, conv, lane).unwrap());
+        assert!(!put_frontier(&database, &mut tx, key.clone(), &raw_key, 3, &p1, 150, conv, lane).unwrap());
+
+        // Prefix rewrite (compaction) deletes delta 1 and replaces base at `key` with base 2.
+        let m3 = vec![
+            serde_json::json!({"role": "user", "content": "compacted summary"}),
+            serde_json::json!({"role": "assistant", "content": "reply 3"}),
+        ];
+        let p3 = make_proj(m3, "t3");
+        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 6, &p3, 300, conv, lane).unwrap());
+        assert!(database.entity_get(&mut tx, &d1).unwrap().is_none());
+        let base2 = database.entity_get(&mut tx, &key).unwrap().expect("base 2 written");
+        assert_ne!(base1_before, base2);
+        let (frontier3, hydrated3) = read_record(&database, &mut tx, &key).unwrap().unwrap();
+        assert_eq!(frontier3, 6);
+        assert_eq!(hydrated3, p3);
+
+        // Conversation deletion cleans up canonical record, head overlay, and deltas.
+        delete_conversation(&database, &mut tx, conv).unwrap();
+        assert!(database.entity_get(&mut tx, &key).unwrap().is_none());
+        assert!(database.entity_get(&mut tx, &h_key).unwrap().is_none());
     }
 }

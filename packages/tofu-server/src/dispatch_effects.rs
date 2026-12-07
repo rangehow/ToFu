@@ -12,15 +12,26 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_execution_host::{
     ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, TaskIdentity,
 };
-use tofu_front_host::project_dispatch_service::{DispatchEffectPort, WorkerProbe};
+use tofu_front_host::project_dispatch_service::{
+    DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe,
+};
 use tofu_project::dag_pump::{AbortWorkerCommand, SpawnWorkerCommand};
+use tofu_project::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS;
 use tofu_storage_client::StorageV2Client;
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 pub struct PreparedDispatchTurn {
     turn_id: String,
@@ -59,6 +70,10 @@ pub trait WorkerConversationPort: Send + Sync {
 
     fn coordinator_model(&self, _owner: i64, _conversation: &str) -> Result<String, String> {
         Err("Project coordinator model unavailable".into())
+    }
+
+    fn fallback_model(&self, _owner: i64, _conversation: &str) -> Option<String> {
+        None
     }
 
     fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
@@ -160,19 +175,46 @@ impl WorkerConversationPort for StorageWorkerConversations {
             result = page(sequence)?;
         }
         let turn = &result["turns"][0];
+        let checkpoint_sha = turn
+            .pointer("/projection/checkpointSha")
+            .or_else(|| turn.pointer("/metadata/checkpointSha"))
+            .and_then(Value::as_str)
+            .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
         match turn["status"].as_str() {
             Some("completed") => Ok(WorkerProbe::Settled {
                 success: true,
                 detail: String::new(),
+                checkpoint_sha,
             }),
             Some("failed" | "interrupted" | "truncated" | "cancelled") => {
                 Ok(WorkerProbe::Settled {
                     success: false,
                     detail: turn["status"].as_str().unwrap_or_default().into(),
+                    checkpoint_sha,
                 })
             }
             _ => Ok(WorkerProbe::Unknown),
         }
+    }
+
+    fn fallback_model(&self, owner: i64, conversation: &str) -> Option<String> {
+        let data = self
+            .client
+            .query(
+                "conversation.get",
+                json!({"user_id": owner, "conv_id": conversation, "include_messages": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .ok()?;
+        data.pointer("/settings/fallbackModel")
+            .or_else(|| data.pointer("/metadata/settings/fallbackModel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
     }
 
     fn coordinator_model(&self, owner: i64, conversation: &str) -> Result<String, String> {
@@ -276,6 +318,9 @@ pub struct NativeDispatchEffects {
     host: Arc<NativeExecutionHost>,
     conversations: Option<Arc<dyn WorkerConversationPort>>,
     worktree_root: Option<PathBuf>,
+    /// Per-repository lock serializing `git worktree add/remove` so parallel
+    /// wave fan-outs never race on `.git/packed-refs.lock` or `.git/config.lock`.
+    repo_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl NativeDispatchEffects {
@@ -287,7 +332,42 @@ impl NativeDispatchEffects {
             host,
             conversations,
             worktree_root: None,
+            repo_git_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn repo_lock(&self, project: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .repo_git_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(project.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn cleanup_worktree(&self, owner: u64, project: &str, attempt: &str) {
+        let Some(worktree_root) = &self.worktree_root else {
+            return;
+        };
+        let branch = format!("dag/{owner}/{attempt}");
+        let root = worktree_root.join(owner.to_string());
+        let Some(root_str) = root.to_str() else {
+            return;
+        };
+        let lock = self.repo_lock(project);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let environment = HashMap::new();
+        let _ = tofu_project::git_lanes_engine::lanes_remove(
+            project,
+            &branch,
+            root_str,
+            &[],
+            true,
+            &environment,
+        );
     }
 
     pub fn with_worktree_root(mut self, root: PathBuf) -> Self {
@@ -324,6 +404,8 @@ impl NativeDispatchEffects {
                 .filter(|path| std::path::Path::new(path).starts_with(root))
                 .map(str::to_owned))
         };
+        let lock = self.repo_lock(project);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(path) = find()? {
             return Ok(path);
         }
@@ -387,6 +469,10 @@ impl DispatchEffectPort for NativeDispatchEffects {
         let actor = u64::try_from(owner).map_err(|_| "invalid owner")?;
         if let Ok(status) = self.host.status(actor, conversation) {
             if status.terminal.is_none() {
+                let idle_ms = now_unix_ms().saturating_sub(status.last_activity_at_ms as i64);
+                if idle_ms > DEFAULT_WORKER_LEASE_TTL_MS {
+                    return Ok(WorkerProbe::Stalled);
+                }
                 return Ok(WorkerProbe::Active);
             }
         }
@@ -394,6 +480,77 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .as_ref()
             .ok_or("Dispatch storage unavailable")?
             .durable_worker_probe(owner, conversation)
+    }
+
+    fn verify_node(
+        &self,
+        owner: i64,
+        project: &str,
+        command: &VerifyNodeCommand,
+    ) -> Result<Option<VerificationOutcome>, String> {
+        // Prose/semantic acceptance checks still belong to Coordinator/reviewer
+        // verification; return None so the Coordinator is woken immediately.
+        if !command.acceptance_checks.is_empty() {
+            return Ok(None);
+        }
+        if command.write_scopes.is_empty() {
+            return Ok(None);
+        }
+        let Some(checkpoint_sha) = command.checkpoint_sha.as_deref() else {
+            return Ok(Some(VerificationOutcome {
+                passed: false,
+                landed_sha: None,
+                evidence: "Writable DAG node completed without a scoped checkpoint commit".into(),
+            }));
+        };
+        let actor = u64::try_from(owner)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or("invalid owner")?;
+        let prefix = format!("dag-{actor}-");
+        let Some(attempt) = command.worker_conv_id.strip_prefix(&prefix) else {
+            return Ok(None);
+        };
+        let branch = format!("dag/{actor}/{attempt}");
+        let environment = HashMap::new();
+        let landed = {
+            let lock = self.repo_lock(project);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            tofu_project::git_landing_engine::publication::land(
+                std::path::Path::new(project),
+                &branch,
+                &environment,
+            )
+        };
+        match landed {
+            Ok(receipt) => {
+                let landed_sha = receipt
+                    .get("commit")
+                    .or_else(|| receipt.get("landedCommit"))
+                    .or_else(|| receipt.get("head"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(
+                            project,
+                        ))
+                        .ok()
+                    });
+                self.cleanup_worktree(actor, project, attempt);
+                Ok(Some(VerificationOutcome {
+                    passed: true,
+                    landed_sha,
+                    evidence: format!(
+                        "Automatically landed scoped checkpoint {checkpoint_sha} from {branch}"
+                    ),
+                }))
+            }
+            Err(error) => Ok(Some(VerificationOutcome {
+                passed: false,
+                landed_sha: None,
+                evidence: format!("Automatic landing failed for {branch}: {error}"),
+            })),
+        }
     }
     fn wake_coordinator(
         &self,
@@ -412,6 +569,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .as_ref()
             .ok_or("Dispatch storage unavailable")?;
         let model = turns.coordinator_model(owner, conversation)?;
+        let fallback_model = turns.fallback_model(owner, conversation);
         let context = json!({
             "projectPath": project, "workspace": project, "model": model,
             "sessionRole": "project_coordinator_l1", "dagCoordinatorWake":true,
@@ -441,8 +599,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                     attempt_id,
                 },
                 model,
-                fallback_model: None,
-                auto_turn_retry_max: 0,
+                fallback_model,
+                auto_turn_retry_max: tofu_core_rs::engine::fallback::AUTO_TURN_RETRY_MAX,
                 messages: vec![Message::text(Role::System, brief.to_owned())],
                 content: String::new(),
                 base_revision,
@@ -455,7 +613,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
     fn abort_worker(
         &self,
         owner_user_id: i64,
-        _project_path: &str,
+        project_path: &str,
         command: &AbortWorkerCommand,
     ) -> Result<(), String> {
         let owner = u64::try_from(owner_user_id)
@@ -467,7 +625,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
         } else {
             command.reason.trim()
         };
-        self.host
+        let aborted = self
+            .host
             .abort(tofu_execution_host::AbortRequest {
                 owner_user_id: owner,
                 task_id: command.worker_conv_id.clone(),
@@ -478,7 +637,14 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 tofu_execution_host::HostError::TaskNotFound { .. }
                 | tofu_execution_host::HostError::TaskNotRunning { .. } => Ok(()),
                 error => Err(format!("{:?}", error.code())),
-            })
+            });
+        // Clean up any isolated DAG worker worktree so aborted attempts do not
+        // leak worktrees/branches on disk.
+        let prefix = format!("dag-{owner}-");
+        if let Some(attempt) = command.worker_conv_id.strip_prefix(&prefix) {
+            self.cleanup_worktree(owner, project_path, attempt);
+        }
+        aborted
     }
 
     fn spawn_worker(
@@ -548,6 +714,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 .map_err(|error| error.to_string())?;
             context["dagWorktreeBase"] = json!(base);
         }
+        let fallback_model = conversations.fallback_model(owner_user_id, &conversation_id);
         self.host
             .start(StartRequest {
                 identity: TaskIdentity {
@@ -558,8 +725,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                     attempt_id,
                 },
                 model,
-                fallback_model: None,
-                auto_turn_retry_max: 0,
+                fallback_model,
+                auto_turn_retry_max: tofu_core_rs::engine::fallback::AUTO_TURN_RETRY_MAX,
                 messages: vec![Message::text(
                     Role::User,
                     command.frozen_task_prompt.clone(),

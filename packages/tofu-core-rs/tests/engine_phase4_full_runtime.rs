@@ -1171,6 +1171,7 @@ impl StorageProjection for SimpleProjection {
         };
         Ok(PreparedTurnEvent {
             projection: json!({"content": ""}).as_object().unwrap().clone(),
+            patch_operations: None,
             base_revision: self.rev.fetch_add(1, Ordering::SeqCst),
             status: status.to_owned(),
             settlement: if terminal.is_some() {
@@ -1381,6 +1382,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
             enable_streaming_tool_exec: false,
             emit_round_usage: true,
             approval_gate: None,
+            require_action_on_open_work: false,
         },
         &CancelToken::new(),
     );
@@ -1530,6 +1532,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
             enable_streaming_tool_exec: false,
             emit_round_usage: false,
             approval_gate: None,
+            require_action_on_open_work: false,
         },
         &CancelToken::new(),
     );
@@ -1711,6 +1714,7 @@ fn concurrent_streaming_executes_readonly_during_stream_and_barriers_mutating() 
             enable_streaming_tool_exec: true,
             emit_round_usage: false,
             approval_gate: None,
+            require_action_on_open_work: false,
         },
         &CancelToken::new(),
     );

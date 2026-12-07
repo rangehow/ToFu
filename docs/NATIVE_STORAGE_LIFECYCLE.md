@@ -866,22 +866,34 @@ and the owning crate's test suite (retained attachment).
 
 ## Engine certification gate
 
-**Current state (2026-12-05).** The Python certification writer
-(`scripts/`, `packages/tofu-manager/` and the
-the test suite gate lanes) was removed with the Python tree. Rust still reads and
-byte-verifies existing records, but nothing writes a new one. Provisioning a
-changed engine is therefore the owner-decided native path below: restart
-preparation compiles that exact source, identity-checks it, smoke-probes it on a
-disposable authority and publishes one `TOFU_ENGINE_DECISION` line; an
-uncertified engine deploys only through the interactive, audited
-`tofu ctl restart --deploy-uncertified-engine REASON`. The manager no longer
-starts a background certifier, because its child entrypoint no longer exists.
-Reintroducing a background gate requires porting the gate checks to Rust first;
-spawning a missing Python module only produced a false "started" receipt.
-Problem: a deleted writer left an automatic hook that could never succeed.
-Decision: remove the hook and keep the native preparation decision as the one
-admission path. Alternative rejected: keeping the spawn and letting it fail
-silently, which hid the capability gap.
+**Current state (2026-12-06).** The Python certification writer
+(`scripts/`, `packages/tofu-manager/` and the test suite gate lanes) was removed
+with the Python tree. Rust still reads and byte-verifies existing records, and
+nothing writes a new one: a rebuild is never certified. Before a managed start
+or planned restart, `tofu ctl prepare-frontend --parts storage-engine` checks
+the installed engine's reported source and configured hash pin. It can deploy an
+existing passing record for the exact source and storage contract (the embedded
+transport requires a certified library), or keep an installed engine whose
+receipt or certification binds its bytes to the current contract.
+
+With `TOFUDB_ENGINE_CERTIFICATION` off or an explicit operator override,
+preparation can compile a candidate locally using locked offline Cargo in a
+separate target directory. It re-checks source, contract and configuration
+stability, verifies the candidate identity and embedded library, probes startup
+on a disposable authority, re-checks the candidate hash, and publishes through
+the same engine deployment path used by rollback. The deployment is audited as
+`storage_engine.uncertified_deployed` and reports one `TOFU_ENGINE_DECISION`
+line. Configured external engines remain under their owner's publication path.
+
+The manager no longer starts a background certifier, because its child
+entrypoint no longer exists. Reintroducing a background gate requires porting the
+gate checks to Rust first; spawning a missing Python module only produced a
+false "started" receipt. Problem: a deleted writer left an automatic hook that
+could never succeed. Decision: remove the hook and keep source-bound preparation
+as the one admission path. Alternative rejected: keeping the spawn and letting
+it fail silently, which hid the capability gap.
+
+### Historical certification workflow
 
 **Owner decision 2026-11-30.** The gate is disabled by configuration:
 `TOFUDB_ENGINE_CERTIFICATION=off` in `.env`. A changed `packages/tofu-db` source

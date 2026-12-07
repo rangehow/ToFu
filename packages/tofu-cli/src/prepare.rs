@@ -6,8 +6,8 @@
 //! The command owns orchestration, deadlines, the frontend build lock and the
 //! Vite validation/rebuild loop natively in Rust. The Vite artifact is
 //! validated by `frontend_artifact.rs` and rebuilt by the declared Node
-//! builder. The managed storage engine is verified in place; rebuilding it is
-//! an explicit Cargo step, never a Python child.
+//! builder. Native storage preparation verifies the installed engine and
+//! stages authorized Cargo builds outside the published release directory.
 //!
 //! No manager HTTP request, approval gate or lifecycle state lives here.
 
@@ -15,7 +15,6 @@ use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -542,15 +541,12 @@ pub fn prepare_source_frontend_artifact(
     }
 }
 
-/// `prepare_native_engine_artifact`: verify the managed native storage engine.
-///
-/// Engine rebuilds are an explicit `cargo build` + deploy step; preparation
-/// must never shell out to the retired Python module. A missing managed engine
-/// fails closed before the serving process is stopped.
+/// `prepare_native_engine_artifact`: adopt, deploy or rebuild the managed
+/// native storage engine before the serving process is stopped.
 pub fn prepare_native_engine_artifact(
     project: &Path,
     environment: &Env,
-    _uncertified_override: Option<&Value>,
+    uncertified_override: Option<&Value>,
 ) -> Result<(), String> {
     let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let backend = tofu_manager::resource_policy::deployment_storage_backend(&root, environment)
@@ -558,20 +554,67 @@ pub fn prepare_native_engine_artifact(
     if backend != "tofudb" {
         return Ok(());
     }
-    let destination = tofu_manager::native_engine::managed_engine_destination(&root, environment);
-    let executable = destination
-        .metadata()
-        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false);
-    if executable {
-        return Ok(());
+    let decision = tofu_manager::native_engine::prepare_managed_engine(
+        &root,
+        environment,
+        uncertified_override,
+        || build_native_engine_candidate(&root, environment),
+    )?;
+    let prefix = tofu_manager::preparation::DECISION_PREFIX;
+    if decision["decision"] == "refused" {
+        eprintln!("{prefix}{decision}");
+        return Err(decision["message"].as_str().unwrap_or_default().to_owned());
     }
-    Err(format!(
-        "managed storage engine is missing or not executable: {}\n\
-         Build and publish it from this checkout, then retry:\n  \
-         cargo build --release --manifest-path packages/tofu-db/Cargo.toml",
-        destination.display()
-    ))
+    println!("{prefix}{decision}");
+    Ok(())
+}
+
+fn build_native_engine_candidate(project: &Path, environment: &Env) -> Result<PathBuf, String> {
+    let workspace = project.join("packages/tofu-db");
+    let staging = project.join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET);
+    let mut argv = vec![
+        "cargo".into(),
+        "build".into(),
+        "--locked".into(),
+        "--offline".into(),
+        "--release".into(),
+        "--bin".into(),
+        "tofu-db".into(),
+        "--lib".into(),
+        "--target-dir".into(),
+        staging.to_string_lossy().into_owned(),
+    ];
+    if cfg!(target_os = "linux") {
+        argv.extend(["--features".into(), "embedded-mimalloc".into()]);
+    }
+    let mut build_environment = envpolicy::process_environment();
+    for key in [
+        "CARGO_HOME",
+        "PATH",
+        "RUSTC",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        if let Some(value) = environment.get(key) {
+            build_environment.insert(key.into(), value.clone());
+        }
+    }
+    let output = run_bounded(
+        &argv,
+        &workspace,
+        &build_environment,
+        NATIVE_CHILD_SECONDS,
+        30.0,
+        true,
+        "Native storage engine build",
+    )?;
+    if output.code != 0 {
+        return Err(format!(
+            "Native storage engine build failed: {}",
+            stderr_tail(&output, 4000)
+        ));
+    }
+    Ok(staging.join("release/tofu-db"))
 }
 
 fn print_prepare_usage() {
@@ -710,7 +753,14 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
 
     match result {
         Ok(()) => {
-            println!("Frontend artifact is ready.");
+            println!(
+                "{}",
+                match parts {
+                    Parts::StorageEngine => "Storage engine artifact is ready.",
+                    Parts::Frontend => "Frontend artifact is ready.",
+                    Parts::All => "Worker artifacts are ready.",
+                }
+            );
             0
         }
         Err(error) => {
@@ -720,7 +770,12 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
             } else {
                 error
             };
-            eprintln!("Frontend preflight failed: {message}");
+            let subject = if parts == Parts::StorageEngine {
+                "Storage engine"
+            } else {
+                "Frontend"
+            };
+            eprintln!("{subject} preflight failed: {message}");
             1
         }
     }

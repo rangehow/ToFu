@@ -10,8 +10,8 @@
 //! [`manager::LifecycleManager`]. Dependencies: the standard library, libc,
 //! serde_json, sha2 and rustls. All lifecycle policy, resource composition,
 //! placement, bytecode cache, runtime replica selection, storage contract
-//! binding, known-good retention/rollback, and background precertification
-//! gating run natively in Rust; only the external preparation and resident
+//! binding, known-good retention/rollback, and source-bound engine preparation
+//! run natively in Rust; only the external preparation and resident
 //! host children remain subprocess boundaries ([`preparation`], [`resident`]).
 //!
 //! Threads: one accept loop, one monitor per project, one thread per accepted

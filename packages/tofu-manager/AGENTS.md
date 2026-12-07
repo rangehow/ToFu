@@ -15,15 +15,15 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   from `contracts/resource_policy_v1.json`), local placement
   (`local_placement.rs`), bytecode cache leasing/sweeps (`bytecode_cache.rs`),
   worker runtime replica selection/rejection/builds (`runtime.rs`), storage
-  contract identity, known-good retention/rollback deployment and background
-  precertification gating (`toml_lite.rs`, `native_engine.rs`,
+  contract identity, source-bound engine preparation and known-good
+  retention/rollback deployment (`toml_lite.rs`, `native_engine.rs`,
   `certification.rs`), log retention (`log_retention.rs`), lead audit
   (`lead_audit.rs`), process-owner exit records (`process_owner.rs`), and
   execution-plan drift checks (`execution_plan.rs`) all run natively in Rust.
   Only the external preparation (the retired `serverctl.py` shim forwards to
   Rust `tofu ctl prepare-frontend`), detached
-  background workers (`runtime_replica build`, `python_bytecode_cache sweep`,
-  `engine_precertify --run`), resident host children (`resident.rs`), and the
+  background workers (`runtime_replica build`, `python_bytecode_cache sweep`),
+  resident host children (`resident.rs`), and the
   optional front-door child (`front_door.rs`, activated only when
   `TOFU_FRONT_LISTEN` is explicitly set; zero new env knobs) remain subprocess
   boundaries.

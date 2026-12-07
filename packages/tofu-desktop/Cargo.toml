@@ -7,9 +7,6 @@ license = "MIT"
 description = "Pure-Rust desktop bridge state authority (agent liveness, command queue, streams, claims, device routing) with JSON-lines RPC daemon and CLI"
 publish = false
 
-# Standalone workspace: never joins the root Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_desktop"
 crate-type = ["rlib"]
@@ -24,7 +21,3 @@ tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

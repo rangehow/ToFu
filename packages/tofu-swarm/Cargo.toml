@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party multi-agent swarm engine: planning, contracts, presentation, coordination, messaging and recovery."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_swarm"
 crate-type = ["rlib"]
@@ -19,18 +16,12 @@ crate-type = ["rlib"]
 name = "tofu-swarm-cli"
 path = "src/bin/tofu_swarm_cli.rs"
 
-[features]
-default = ["harness-store"]
-harness-store = ["dep:thiserror", "dep:tofu-harness-db"]
-
 [dependencies]
 base64 = "0.22"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-thiserror = { version = "2", optional = true }
-tofu-harness-db = { path = "../tofu-harness-db", optional = true }
 uuid = { version = "1", features = ["v4", "v5"] }
 
 [dev-dependencies]

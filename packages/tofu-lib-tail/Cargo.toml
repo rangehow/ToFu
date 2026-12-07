@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party mixed-domain modules: agent loop, task replay, PDF relayout/translate, image generation, document parsing, transcription, chat, site packs, model profiles, acceptance, proof and desktop wire."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_lib_tail"
 crate-type = ["rlib"]
@@ -32,7 +29,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "thin"

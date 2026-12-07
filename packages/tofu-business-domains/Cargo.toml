@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party business domains: PDF parsing, billing, goal runs, embedded agent APIs, automations, conversation references and MyDay."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_business_domains"
 crate-type = ["rlib"]
@@ -35,7 +32,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

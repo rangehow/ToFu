@@ -6,78 +6,77 @@ on:
   pull_request:
 
 jobs:
-  test:
+  gates:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        manifest:
-          - Cargo.toml
-          - packages/tofu-server/Cargo.toml
-          - packages/tofu-execution-host/Cargo.toml
-          - packages/tofu-front-rs/host/Cargo.toml
-          - packages/tofu-project/Cargo.toml
-          - packages/tofu-contracts/Cargo.toml
-          - packages/tofu-channel-stdio/Cargo.toml
-          - packages/tofu-mcp/Cargo.toml
-          - packages/tofu-ops-tools/Cargo.toml
-          - packages/tofu-runtime-ops/Cargo.toml
-          - packages/tofu-harness-index/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
+      - name: Fetch unified workspace dependencies
+        run: cargo fetch --locked
+      - name: Verify single root Cargo.lock
+        run: make check-rust-locks
+      - name: Check formatting across all crates
+        run: cargo fmt --all -- --check
+      - name: Check generated package map, docs paths and contracts
+        run: |
+          cargo run --locked --offline -p tofu-xtask -- package-map --check
+          cargo run --locked --offline -p tofu-xtask -- docs-paths --check
+          cargo run --locked --offline -p tofu-xtask -- contracts --check
+
+  rust-core-and-domains:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
-        if: matrix.manifest == 'packages/tofu-mcp/Cargo.toml'
         with:
           node-version-file: .node-version
-      - name: Format
-        if: matrix.manifest == 'Cargo.toml'
-        run: cargo fmt --all -- --check
-      - name: Check generated package map
-        if: matrix.manifest == 'Cargo.toml'
-        run: |
-          cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
-          cargo run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --check
-      - name: Check documentation paths
-        if: matrix.manifest == 'Cargo.toml'
-        run: cargo run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths --check
-      - name: Fetch locked dependencies
-        run: cargo fetch --locked --manifest-path "${{ matrix.manifest }}"
-      - name: Run tests offline
-        run: cargo test --workspace --locked --offline --manifest-path "${{ matrix.manifest }}"
+      - name: Fetch unified workspace dependencies
+        run: cargo fetch --locked
+      - name: Run all workspace library & domain crates (excluding heavy runtime/storage buckets run in parallel jobs)
+        run: >-
+          cargo test --workspace --locked --offline --no-fail-fast
+          --exclude tofu-db
+          --exclude tofu-sql-authority
+          --exclude tofu-core-rs
+          --exclude tofu-server
+          --exclude tofu-front-host
 
-  engine-lifecycle:
+  rust-http-and-server:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Fetch locked engine dependencies
-        working-directory: packages/tofu-core-rs
+      - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
-      - name: Verify resident execution and restart recovery
-        working-directory: packages/tofu-core-rs
+      - name: Run HTTP front-host, push and composed server suites
         run: >-
-          cargo test --locked --offline
-          --test engine_resident_serve
-          --test engine_restart_projection
-          --test engine_storage_v2
+          RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast
+          -p tofu-front-host -p tofu-front-push -p tofu-server
 
-  storage-recovery:
+  rust-engine:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/tofu-db
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Fetch locked storage dependencies
+      - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
-      - name: Verify recovery after abrupt storage exit
+      - name: Run full resident engine unit and integration suites
+        run: RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast -p tofu-core-rs
+
+  rust-storage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch unified workspace dependencies
+        run: cargo fetch --locked
+      - name: Run full TofuDB and SQL Authority suites
         run: >-
-          cargo test --locked --offline --test online_backup_process
-          restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
+          RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast
+          -p tofu-db -p tofu-sql-authority
 
   frontend:
     runs-on: ubuntu-latest
@@ -90,10 +89,8 @@ jobs:
         with:
           node-version-file: .node-version
           cache: npm
-      - name: Fetch locked Rust dependencies
-        run: |
-          cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
-          cargo fetch --locked --manifest-path packages/tofu-tasks-runtime/Cargo.toml
+      - name: Fetch unified workspace dependencies
+        run: cargo fetch --locked
       - run: npm ci
       - run: make contracts-check test-frontend test-sdk
         env:

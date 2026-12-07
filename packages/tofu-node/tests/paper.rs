@@ -45,7 +45,7 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static CELL: OnceLock<Fixture> = OnceLock::new();
     CELL.get_or_init(|| {
-        set_supervisor_program(PathBuf::from(env!("CARGO_BIN_EXE_tofu")));
+        set_supervisor_program(PathBuf::from(env!("CARGO_BIN_EXE_tofu-node")));
         let base = tempfile::tempdir().unwrap().keep();
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();

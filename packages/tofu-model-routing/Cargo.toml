@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party model-routing engine: candidate compiler, migration and provider admission."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_model_routing"
 crate-type = ["rlib"]

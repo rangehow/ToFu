@@ -5,9 +5,6 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Native TofuDB storage authority: semantic operations, WAL, B+Tree entities, turn/search projections, online GC and backup, and crash recovery."
 
-# Keep the engine standalone when staged below cached Cargo workspaces.
-[workspace]
-
 [package.metadata.tofu]
 # Project-root compile inputs; preparation and build identity share this list.
 external-inputs = [
@@ -48,7 +45,7 @@ recovery-profile = []
 [dependencies]
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-runtime = { path = "../tofu-runtime", optional = true, default-features = false }
-memmap2 = "=0.9.9"
+memmap2 = "0.9"
 tempfile = "3"
 aes-gcm = "0.10"
 base64 = "0.22"
@@ -81,11 +78,3 @@ rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks", "v
 [build-dependencies]
 sha2 = "0.10"
 toml = "1.1"
-
-[profile.release]
-lto = true
-codegen-units = 1
-# Link-time --strip-all reproducibly zeroed initialized .data for one native
-# layout with the build host's GNU linker. Keep symbols while linking; a
-# validated distribution copy may be stripped afterwards (see README).
-strip = false

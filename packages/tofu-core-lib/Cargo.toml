@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party domain modules: turn projection/timeline, cost/telemetry/trajectory, network/proxy/auth, queue/approval/observability, Git integration, and vault/API utilities."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_core_lib"
 crate-type = ["rlib"]
@@ -36,7 +33,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "thin"

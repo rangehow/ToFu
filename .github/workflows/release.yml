@@ -79,19 +79,19 @@ jobs:
           }
           copy_bin target/release/tofu target/release/tofu
           copy_bin target/release/tofu-manager target/release/tofu-manager
-          copy_bin packages/tofu-db/target/release/tofu-db packages/tofu-db/target/release/tofu-db
-          copy_bin packages/tofu-sql-authority/target/release/tofu-sql-authority packages/tofu-sql-authority/target/release/tofu-sql-authority
-          copy_bin packages/tofu-core-rs/target/release/tofu-engine packages/tofu-core-rs/target/release/tofu-engine
-          copy_bin packages/tofu-server/target/release/tofu-server packages/tofu-server/target/release/tofu-server
-          copy_bin packages/tofu-mcp/target/release/tofu-mcp-host packages/tofu-mcp/target/release/tofu-mcp-host
-          copy_bin packages/tofu-project/target/release/tofu-project-cli packages/tofu-project/target/release/tofu-project-cli
-          copy_bin packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli
+          copy_bin target/release/tofu-db target/release/tofu-db
+          copy_bin target/release/tofu-sql-authority target/release/tofu-sql-authority
+          copy_bin target/release/tofu-engine target/release/tofu-engine
+          copy_bin target/release/tofu-server target/release/tofu-server
+          copy_bin target/release/tofu-mcp-host target/release/tofu-mcp-host
+          copy_bin target/release/tofu-project-cli target/release/tofu-project-cli
+          copy_bin target/release/tofu-tasks-runtime-cli target/release/tofu-tasks-runtime-cli
           copy_bin target/release/tofu-overleaf-mcp target/release/tofu-overleaf-mcp
           # The embedded engine library must sit beside the staged engine.
-          if [[ -f packages/tofu-db/target/release/libtofu_db.so ]]; then
-            cp packages/tofu-db/target/release/libtofu_db.so "${stage}/packages/tofu-db/target/release/libtofu_db.so"
-          elif [[ -f packages/tofu-db/target/release/libtofu_db.dylib ]]; then
-            cp packages/tofu-db/target/release/libtofu_db.dylib "${stage}/packages/tofu-db/target/release/libtofu_db.dylib"
+          if [[ -f target/release/libtofu_db.so ]]; then
+            cp target/release/libtofu_db.so "${stage}/target/release/libtofu_db.so"
+          elif [[ -f target/release/libtofu_db.dylib ]]; then
+            cp target/release/libtofu_db.dylib "${stage}/target/release/libtofu_db.dylib"
           fi
           tar -C "${stage}" -czf "dist/${asset}" .
           if command -v sha256sum >/dev/null 2>&1; then

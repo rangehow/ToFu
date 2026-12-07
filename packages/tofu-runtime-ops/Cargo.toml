@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party runtime operations engine for rootless VMs, desktop/remote execution and runtime distribution."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_runtime_ops"
 crate-type = ["rlib"]
@@ -41,7 +38,3 @@ rustix = { version = "1.1", features = ["fs", "process", "thread"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

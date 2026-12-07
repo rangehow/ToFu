@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party translation, skills, knowledge, daily-report and optimizer studio engine."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_knowledge_studio"
 crate-type = ["rlib"]
@@ -43,7 +40,3 @@ rustix = { version = "1", features = ["fs"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

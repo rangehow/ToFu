@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party OAuth engine: PKCE, JWT, provider cloaking, subscriptions, accounts, usage and catalog."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_oauth"
 crate-type = ["rlib"]
@@ -32,7 +30,3 @@ uuid = { version = "1", features = ["v4"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

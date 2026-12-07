@@ -8,10 +8,6 @@ description = "Tofu node program (`tofu node`): the desktop_node_v1 / desktop_br
 build = "build.rs"
 
 [[bin]]
-name = "tofu"
-path = "src/main.rs"
-
-[[bin]]
 name = "tofu-node"
 path = "src/bin/tofu_node.rs"
 
@@ -73,7 +69,3 @@ tray-icon = { version = "0.24", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1

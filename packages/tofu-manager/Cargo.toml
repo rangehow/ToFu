@@ -14,13 +14,13 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
-serde_json = { version = "=1.0.151" }
+serde_json = { version = "1" }
 libc = "0.2"
 sha2 = "0.10"
 tofu-process-identity = { path = "../tofu-process-identity" }
 # Loopback readiness of a worker served over TLS (TOFU_TLS=1); ring keeps the
 # build free of a C toolchain dependency beyond what the workspace already locks.
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [build-dependencies]
 sha2 = "0.10"

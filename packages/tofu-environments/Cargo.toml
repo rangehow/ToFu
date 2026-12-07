@@ -7,13 +7,11 @@ license = "MIT"
 description = "Native environment provider and batch execution SDK"
 publish = false
 
-[workspace]
-
 [dependencies]
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "io-std", "sync"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "1"
 sha2 = "0.10"
 tofu-ops-tools = { path = "../tofu-ops-tools" }
 tofu-storage-client = { path = "../tofu-storage-client" }

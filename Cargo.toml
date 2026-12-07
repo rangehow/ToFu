@@ -1,21 +1,67 @@
 [workspace]
 resolver = "2"
-members = ["packages/tofu-process-identity", "packages/tofu-runtime", "packages/tofu-runtime/vendor/rayon-core", "packages/tofu-manager", "packages/tofu-agent-runtime", "packages/tofu-resource-fabric", "packages/tofu-cli", "packages/tofu-licensing"]
-# Existing engines retain their independent lock/build authorities.
-# Runtime trees are never members: launcher caches build third-party sdists
-# under data/, and .tofu/ holds nested worktrees with their own roots.
+members = [
+    "packages/tofu-agent-core",
+    "packages/tofu-agent-runtime",
+    "packages/tofu-browser",
+    "packages/tofu-business-domains",
+    "packages/tofu-channel-stdio",
+    "packages/tofu-channels-router",
+    "packages/tofu-cli",
+    "packages/tofu-compaction",
+    "packages/tofu-contracts",
+    "packages/tofu-conversation-sync",
+    "packages/tofu-core-lib",
+    "packages/tofu-core-rs",
+    "packages/tofu-core-utils",
+    "packages/tofu-db",
+    "packages/tofu-desktop",
+    "packages/tofu-environments",
+    "packages/tofu-execution-host",
+    "packages/tofu-front-rs/host",
+    "packages/tofu-front-rs/push",
+    "packages/tofu-harness-index",
+    "packages/tofu-knowledge-studio",
+    "packages/tofu-lib-tail",
+    "packages/tofu-licensing",
+    "packages/tofu-llm",
+    "packages/tofu-manager",
+    "packages/tofu-mcp-and-tooling",
+    "packages/tofu-mcp",
+    "packages/tofu-media-studio",
+    "packages/tofu-memory",
+    "packages/tofu-model-routing",
+    "packages/tofu-node",
+    "packages/tofu-oauth",
+    "packages/tofu-ops-tools",
+    "packages/tofu-orchestration",
+    "packages/tofu-overleaf-mcp-rs",
+    "packages/tofu-paper-build",
+    "packages/tofu-paper",
+    "packages/tofu-process-identity",
+    "packages/tofu-project",
+    "packages/tofu-research",
+    "packages/tofu-resource-fabric",
+    "packages/tofu-runtime-ops",
+    "packages/tofu-runtime",
+    "packages/tofu-scheduler",
+    "packages/tofu-search/rust",
+    "packages/tofu-server-platform",
+    "packages/tofu-server",
+    "packages/tofu-sql-authority",
+    "packages/tofu-storage-client",
+    "packages/tofu-swarm",
+    "packages/tofu-tasks-core",
+    "packages/tofu-tasks-handlers",
+    "packages/tofu-tasks-runtime",
+    "packages/tofu-tools",
+    "packages/tofu-turn-lifecycle",
+    "packages/tofu-workspace",
+    "packages/tofu-xtask",
+    "plugins/tofu-trading",
+]
 exclude = [
     "packages/vendor/reqwest",
-    "packages/tofu-db",
-    "packages/tofu-engine",
-    "packages/tofu-harness-index",
-    "packages/tofu-harness-db",
-    "packages/tofu-node",
-    "packages/tofu-front-rs",
-    "packages/tofu-server",
-    "benchmarks/native_event",
-    "benchmarks/context_compiler/native_json",
-    "benchmarks/harness_db_bench",
     "data",
     ".tofu",
 ]
@@ -28,3 +74,7 @@ license = "MIT"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Keep vector/BM25 latency benchmarks in tofu-harness-index optimized during cargo test.
+[profile.test.package.tofu-harness-index]
+opt-level = 3

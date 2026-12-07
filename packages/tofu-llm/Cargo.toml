@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party LLM wire engine: streaming/SSE framing and translation, error classification, request repair, reasoning compilation and prompt caching."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_llm"
 crate-type = ["rlib"]

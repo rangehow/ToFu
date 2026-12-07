@@ -269,6 +269,8 @@ fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
 fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, String> {
     let name = "tofu-sql-authority";
     let local = [
+        project.join("target/release").join(name),
+        project.join("target/debug").join(name),
         project
             .join("packages/tofu-sql-authority/target/release")
             .join(name),
@@ -321,10 +323,10 @@ pub fn resolve_execution_runtime(
     }
 
     for candidate in [
-        project.join("packages/tofu-core-rs/target/release/tofu-engine"),
-        project.join("packages/tofu-core-rs/target/debug/tofu-engine"),
         project.join("target/release/tofu-engine"),
         project.join("target/debug/tofu-engine"),
+        project.join("packages/tofu-core-rs/target/release/tofu-engine"),
+        project.join("packages/tofu-core-rs/target/debug/tofu-engine"),
     ] {
         if let Some(bin) = canonical_executable(&candidate) {
             return Ok(bin);
@@ -339,10 +341,10 @@ pub fn resolve_execution_runtime(
     }
     if let Some(root) = source_root {
         external_candidates.extend([
-            root.join("packages/tofu-core-rs/target/release/tofu-engine"),
-            root.join("packages/tofu-core-rs/target/debug/tofu-engine"),
             root.join("target/release/tofu-engine"),
             root.join("target/debug/tofu-engine"),
+            root.join("packages/tofu-core-rs/target/release/tofu-engine"),
+            root.join("packages/tofu-core-rs/target/debug/tofu-engine"),
         ]);
     }
     for candidate in external_candidates {

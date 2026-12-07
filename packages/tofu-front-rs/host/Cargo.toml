@@ -7,10 +7,6 @@ license = "MIT"
 description = "Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server."
 publish = false
 
-# Standalone like the sibling push crate; tofu-server composes this crate as
-# the production HTTP front door.
-[workspace]
-
 [[bin]]
 name = "tofu-front-host"
 path = "src/main.rs"

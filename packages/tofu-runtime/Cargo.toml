@@ -25,20 +25,19 @@ provider-json-order = ["serde_json/preserve_order"]
 
 [dependencies]
 tofu-process-identity = { path = "../tofu-process-identity" }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["float_roundtrip", "raw_value"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 reqwest = { version = "=0.12.28", path = "../vendor/reqwest", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "stream"] }
-tokio = { version = "=1.51.1", features = ["rt", "time", "sync", "macros", "net", "io-util"] }
+tokio = { version = "1.54", features = ["rt", "time", "sync", "macros", "net", "io-util"] }
 bytes = "1"
-memchr = "=2.8.3"
+memchr = "2"
 sha2 = "0.10"
-serde_core = "=1.0.229"
+serde_core = "1.0.229"
 libc = "0.2"
-tofu-rayon-core = { path = "vendor/rayon-core", version = "=1.13.0" }
 tiktoken-rs = { version = "=0.11.0", default-features = false }
-base64 = "=0.22.1"
+base64 = "0.22"
 fancy-regex = "=0.17.0"
 rustc-hash = "=1.1.0"
 
 [dev-dependencies]
-tempfile = "=3.27.0"
+tempfile = "3"

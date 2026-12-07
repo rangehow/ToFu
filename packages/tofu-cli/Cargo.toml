@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 tofu-manager = { path = "../tofu-manager" }
-serde_json = { version = "=1.0.151" }
+serde_json = { version = "1" }
 sha2 = "0.10"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }

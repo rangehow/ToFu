@@ -8,9 +8,6 @@ publish = false
 
 # Standalone like packages/tofu-db: own lock and build. tofu-db may not link
 # SQLite outside its read-only TofuSQL front (packages/tofu-db/AGENTS.md), so
-# the SQL mode lives in this crate until the single `tofu` binary composes both.
-[workspace]
-
 [lib]
 path = "src/lib.rs"
 
@@ -23,7 +20,7 @@ tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-process-identity = { path = "../tofu-process-identity" }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks"] }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 aes = "0.8.4"
 hmac = "0.12.1"
@@ -33,8 +30,8 @@ base64 = "0.22"
 libc = "0.2"
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "=1.0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"

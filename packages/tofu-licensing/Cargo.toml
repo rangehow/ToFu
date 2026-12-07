@@ -15,12 +15,12 @@ name = "tofu-license"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "=0.22.1"
-ring = "=0.17.14"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151" }
+base64 = "0.22"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
 sha2 = "0.10"
-thiserror = "=2.0.21"
+thiserror = "2"
 
 [lints.rust]
 unsafe_code = "forbid"

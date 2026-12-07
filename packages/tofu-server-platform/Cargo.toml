@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party server-platform modules: HTTP transport, logging, production lifecycle, local serve and runtime."
 publish = false
 
-# Standalone workspace: never joins the root Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_server_platform"
 crate-type = ["rlib"]
@@ -35,7 +32,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

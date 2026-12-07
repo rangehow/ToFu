@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party tasks runtime: orchestrator, tool dispatch, context composer, cache tracking and JSON-lines RPC."
 publish = false
 
-# Standalone workspace: never joins the root Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_tasks_runtime"
 crate-type = ["rlib"]
@@ -27,7 +24,3 @@ sha2 = "0.10"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

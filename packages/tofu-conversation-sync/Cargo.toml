@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party conversation-sync engine and CLI."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_conversation_sync"
 crate-type = ["rlib"]

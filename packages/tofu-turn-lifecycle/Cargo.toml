@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party Turn lifecycle, projection, batch state machine and conversation domain engine."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_turn_lifecycle"
 crate-type = ["rlib"]
@@ -36,7 +34,3 @@ uuid = { version = "1", features = ["v4", "v5"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "thin"

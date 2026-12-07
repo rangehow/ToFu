@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party MCP and tooling engine: provider profiles/probing/catalogs, tool-input repair, model info, tool results and token counting."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_mcp_and_tooling"
 crate-type = ["rlib"]
@@ -34,7 +31,3 @@ uuid = { version = "1", features = ["v4"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

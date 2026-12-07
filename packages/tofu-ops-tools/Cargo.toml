@@ -7,9 +7,6 @@ license = "MIT"
 description = "First-party operational tools: standalone packaging, release and pure-logic scripts."
 publish = false
 
-# Standalone workspace: never joins the root Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_ops_tools"
 crate-type = ["rlib"]
@@ -41,7 +38,3 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "thin"

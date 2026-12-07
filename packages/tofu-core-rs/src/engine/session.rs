@@ -641,6 +641,13 @@ impl Loop<'_> {
         let Some(binding) = self.runtime.ledger.as_ref() else {
             return Ok(());
         };
+        // A coordinator wake can start a Turn with only system context, so the
+        // pending user delta is empty. The ledger has nothing to append and
+        // `turn.ledger.append_group` rejects an empty group; skipping the no-op
+        // keeps the Turn alive without inventing a synthetic user span.
+        if messages.is_empty() {
+            return Ok(());
+        }
         let frame = self.ledger_frame().expect("a bound ledger has a frame");
         let spans: Vec<Value> = messages
             .iter()

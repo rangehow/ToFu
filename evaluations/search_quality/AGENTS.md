@@ -27,7 +27,10 @@ Never promote these diagnostic cohorts into a search leadership claim.
 `web_search` at deep depth without a model and records exact tool receipts; it
 is a delivery inspection, not a new cohort or a ranking score.
 
-`free-depth-cases.json` freezes `free-depth-cases-v1`.
+`free-depth-cases.json` freezes `free-depth-cases-v1`;
+`free-depth-cases-v2.json` freezes the twelve-case broader cohort (v1 plus
+RFC 9110, Python 3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1 and SEC Rule
+10b-5). The live harness loads either manifest through `TOFU_LIVE_MANIFEST`.
 `free-depth-compare.mjs` reads one JSONL tool-output set per arm and reports
 literal facts, authority-host hints, latency, errors and declared cost;
 `free-depth-compare.md` defines the arm contract and limits. It never invokes a

@@ -890,7 +890,7 @@ heading whose normalized text is contained in the query is read as a section.
 This is what keeps a definition and its exception, or an article and its
 application dates, in the same dossier. When the closest Wayback capture is a
 202 anti-bot page, a CDX query filtered to `statuscode:200` supplies a readable
-snapshot instead. See the model-free [live depth cases](../../../evaluations/search_quality/live-depth-cases.md)
+snapshot instead. See the model-free [live depth cases](../../../packages/tofu-core-rs/tests/live_search_cases.rs)
 for one recorded run and its failures.
 
 **Alternatives rejected:** a global cross-owner page cache would leak private

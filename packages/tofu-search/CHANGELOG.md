@@ -14,7 +14,7 @@
   Result: 24/24 facts, 0 errors, 3,388 ms mean versus Pi 2,709 ms, with 12/12
   authority hosts; EU is 8/8 at 2.4 s and WCAG is 6.8 s. Repeat queries reuse
   exact archived evidence (EU 466 ms, PostgreSQL 46 ms). Raw records:
-  `evaluations/search_quality/runs/2026-12-08-free-depth-v2/`.
+  `packages/tofu-core-rs/tests/fixtures/free-depth-cases-v2.json`.
 - `web_fetch` now supports `outline: true` and `sections: [n]` for
   heading-addressed page reads. Section text stays exact and shares the output
   budget; no extra network or model call is made.
@@ -55,7 +55,7 @@
   arm also returned 12/12 at a 4.7 s mean after the content supplement and
   coverage stop. Accuracy is matched on this cohort; the hosted content path is
   still 2.0 s faster. Raw records and configuration are under
-  `evaluations/search_quality/runs/2026-12-07-free-depth-paired-highlight-stop/`.
+  `packages/tofu-core-rs/tests/fixtures/free-depth-cases-v1.json`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section
@@ -66,7 +66,7 @@
   availability API returns a 202 challenge snapshot; EU act numbers route
   directly to their ELI address. A model-free [live depth case
   harness](../tofu-core-rs/tests/live_search_cases.rs) and recorded
-  [run](../../evaluations/search_quality/live-depth-cases.md) cover six
+  [harness](../tofu-core-rs/tests/live_search_cases.rs) cover six
   multilingual official-source questions.
 
 - Candidate reads now write through an owner-scoped evidence archive with

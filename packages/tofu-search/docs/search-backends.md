@@ -90,7 +90,7 @@ errors and $0 at 3,388 ms mean; the v1 subset is 12/12 facts and 6/6 hosts at
 3,970 ms versus Pi 2,714 ms. EU is 8/8 at 2.4 s; WCAG is the slow case at 6.8 s
 with 9/10 coverage. A repeat query reuses exact archived evidence: EU 466 ms,
 PostgreSQL 46 ms. Raw records:
-`evaluations/search_quality/runs/2026-12-08-free-depth-v2/`.
+`packages/tofu-core-rs/tests/fixtures/free-depth-cases-v2.json`.
 
 **Coverage-driven content supplement (2026-12-08).** Keyless Exa MCP
 (`web_search_exa`) is called only when the free rows' content does not cover

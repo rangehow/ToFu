@@ -21,4 +21,5 @@ pub mod route;
 pub mod schema;
 pub mod stream;
 pub mod tool_wire;
+pub mod tools_catalog;
 pub mod wire;

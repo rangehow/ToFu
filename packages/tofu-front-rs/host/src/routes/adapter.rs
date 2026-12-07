@@ -211,7 +211,7 @@ fn adapter_identity(agent: &Value) -> Option<(String, String)> {
 }
 
 fn project_adapter(agent: &str, status: Option<&Value>, catalog: Option<&Value>) -> (Value, Value) {
-    use tofu_desktop::adapter_operation as adapter;
+    use crate::desktop_domain::adapter_operation as adapter;
     let Some(status) =
         status.filter(|status| status["installed"].is_boolean() && status["running"].is_boolean())
     else {
@@ -403,7 +403,7 @@ async fn retire_adapter_catalog(
     let (revision, document) =
         super::model_routing::validate_stored_document(&row).ok_or_else(invalid)?;
     let provider =
-        tofu_desktop::adapter_operation("desktop_adapter_provider_id", &json!({"agent_id":node}))
+        crate::desktop_domain::adapter_operation("desktop_adapter_provider_id", &json!({"agent_id":node}))
             .map_err(|_| invalid())?;
     let provider_id = provider.as_str().ok_or_else(invalid)?;
     let owned: BTreeSet<_> = document["provider_accesses"]

@@ -1873,7 +1873,7 @@ fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>)
             .and_then(Value::as_f64)
             .zip(outcome.get("settledAt").and_then(Value::as_f64))
             .is_some_and(|(ready, settled)| ready >= settled);
-    tofu_core_lib::ops_state::la_observed_restart(
+    tofu_core_utils::ops_state::la_observed_restart(
         &accepted,
         &outcome,
         process_boot_ts(),

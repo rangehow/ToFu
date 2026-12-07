@@ -54,13 +54,13 @@ check-rust-locks: ## Verify the unified root Cargo.lock offline for the local ho
 	$(CARGO) metadata --locked --offline --filter-platform "$$host" --format-version 1 > /dev/null; \
 	printf 'Verified unified root Cargo.lock for %s\n' "$$host"
 
-test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, licensing, fabric)
-	$(RUST_TEST) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-licensing -p tofu-process-identity -p tofu-contracts
+test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fabric)
+	$(RUST_TEST) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
 
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	RUST_TEST_THREADS=8 $(RUST_TEST) --workspace
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
+test-native: test-api test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
 
 test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST) -p tofu-trading
@@ -69,8 +69,8 @@ test-unit: test ## Alias for fast core workspace tests
 
 test-api: test-api-core test-server ## Test native HTTP, SSE, WebSockets and production composition
 
-test-api-core: ## Run the front-host HTTP/SSE suite
-	$(RUST_TEST) -p tofu-front-host -p tofu-front-push
+test-api-core: ## Run the front-host HTTP/SSE/push/desktop/licensing suite
+	$(RUST_TEST) -p tofu-front-host
 
 test-server: ## Run the composed server suite
 	@set -eu; \
@@ -80,8 +80,8 @@ test-server: ## Run the composed server suite
 	fi; \
 	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS=8 $(RUST_TEST) -p tofu-server
 
-test-execution-host: ## Run the native task owner suite
-	$(RUST_TEST) -p tofu-execution-host
+test-execution-host: ## Run the native task owner suite (hosted in tofu-server)
+	$(RUST_TEST) -p tofu-server --lib execution_host --test native_host --test storage_backed
 
 test-engine: ## Run the resident Rust engine suite
 	RUST_TEST_THREADS=8 $(RUST_TEST) -p tofu-core-rs

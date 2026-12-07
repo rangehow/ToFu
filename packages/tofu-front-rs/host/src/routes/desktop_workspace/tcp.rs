@@ -278,7 +278,7 @@ impl TcpAdmission {
 
     async fn run(mut self, local: Option<TcpStream>) {
         let mut cancelled = self.cancel.subscribe();
-        let attach_timeout = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+        let attach_timeout = Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
         let connect = async {
             let [provider_read, provider_write] = &mut self.provider.ready;
             let consumer_ready = async {

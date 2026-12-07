@@ -175,7 +175,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
-use tofu_front_push::hub::PushHub;
+use crate::push::hub::PushHub;
 use tofu_storage_client::StorageV2Client;
 
 const VERSION_FILE: &str = include_str!("../../../../../VERSION");
@@ -253,7 +253,7 @@ pub struct NativeRoutes {
     /// caller wait for "something changed" instead of polling a fixed count.
     paper_build_settlements: Arc<tokio::sync::Notify>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
-    license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
+    license_store: OnceLock<Arc<crate::licensing::LicenseStore>>,
 }
 
 impl NativeRoutes {
@@ -627,15 +627,15 @@ impl NativeRoutes {
     /// Attach a preconfigured commercial license store (used by deterministic tests).
     pub fn with_license_store(
         self: Arc<Self>,
-        store: Arc<tofu_licensing::LicenseStore>,
+        store: Arc<crate::licensing::LicenseStore>,
     ) -> Arc<Self> {
         let _ = self.license_store.set(store);
         self
     }
 
-    pub(crate) fn license_store(&self) -> &Arc<tofu_licensing::LicenseStore> {
+    pub(crate) fn license_store(&self) -> &Arc<crate::licensing::LicenseStore> {
         self.license_store
-            .get_or_init(|| Arc::new(tofu_licensing::LicenseStore::from_env(self.data_dir())))
+            .get_or_init(|| Arc::new(crate::licensing::LicenseStore::from_env(self.data_dir())))
     }
 
     /// Override the resolved `logs/` directory (used by deterministic tests).

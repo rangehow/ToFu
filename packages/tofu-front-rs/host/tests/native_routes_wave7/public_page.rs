@@ -153,7 +153,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     let read = |owner, page| {
         let path = directory.0.clone();
         tokio::task::spawn_blocking(move || {
-            let liveness = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+            let liveness = Duration::from_secs_f64(tofu_front_host::desktop_domain::config::connected_window_s());
             let socket = relay_socket::connect(&path, liveness + Duration::from_secs(10))?;
             relay_socket::request(socket, owner, &page)
         })
@@ -515,7 +515,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
 
         // The preferred provider stops polling without claiming either request.
-        let wait = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+        let wait = Duration::from_secs_f64(tofu_front_host::desktop_domain::config::connected_window_s());
         let handed_off = tokio::time::timeout(wait + Duration::from_secs(5), async {
             let mut commands = std::collections::BTreeMap::new();
             while commands.len() < 2 {

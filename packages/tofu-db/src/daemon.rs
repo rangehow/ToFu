@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::authority::AuthorityDatabase;
@@ -24,9 +23,7 @@ use crate::authority_gc::{
 };
 use crate::background_pack::BackgroundPacker;
 use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
-use crate::generated_storage_v2::{
-    MAX_DAEMON_AUTH_SECRET_BYTES, MIN_DAEMON_AUTH_SECRET_BYTES, PROTOCOL_VERSION,
-};
+use crate::generated_storage_v2::PROTOCOL_VERSION;
 use crate::listener::{LoopbackListenerConfig, LoopbackListenerMetrics, LoopbackServer};
 use crate::maintenance::{MaintenanceScheduler, MaintenanceSchedulerConfig, MaintenanceScope};
 use crate::resource_probe::{
@@ -37,7 +34,6 @@ use crate::semantic::AuthenticatedScope;
 use crate::server::{FrameAdmissionBudget, StorageV2Authenticator};
 use crate::turn_search_projection::TurnSearchProjection;
 
-const AUTH_TOKEN_DOMAIN: &[u8] = b"tofu.storage.v2.auth-token\0";
 const MAX_READINESS_BYTES: usize = 4_096;
 
 pub struct DaemonConfig {
@@ -551,19 +547,7 @@ impl PackAdoptionDriver {
     }
 }
 
-pub fn derive_auth_token(secret: &[u8]) -> io::Result<[u8; 32]> {
-    if !(MIN_DAEMON_AUTH_SECRET_BYTES..=MAX_DAEMON_AUTH_SECRET_BYTES).contains(&secret.len())
-        || !secret.is_ascii()
-    {
-        return Err(invalid_input(
-            "TOFU_STORAGE_TOKEN must contain 32..256 ASCII bytes",
-        ));
-    }
-    let mut digest = Sha256::new();
-    digest.update(AUTH_TOKEN_DOMAIN);
-    digest.update(secret);
-    Ok(digest.finalize().into())
-}
+pub use tofu_contracts::storage_protocol::derive_auth_token;
 
 /// Graceful-stop WAL retirement on both engines (main authority + search
 /// projection). The authority retires its window through the rotation

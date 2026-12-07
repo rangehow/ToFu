@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use tofu_execution_host::{
+use crate::execution_host::{
     ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, TaskIdentity,
 };
 use tofu_front_host::project_dispatch_service::{
@@ -627,15 +627,15 @@ impl DispatchEffectPort for NativeDispatchEffects {
         };
         let aborted = self
             .host
-            .abort(tofu_execution_host::AbortRequest {
+            .abort(crate::execution_host::AbortRequest {
                 owner_user_id: owner,
                 task_id: command.worker_conv_id.clone(),
                 reason: reason.to_owned(),
             })
             .map(|_| ())
             .or_else(|error| match error {
-                tofu_execution_host::HostError::TaskNotFound { .. }
-                | tofu_execution_host::HostError::TaskNotRunning { .. } => Ok(()),
+                crate::execution_host::HostError::TaskNotFound { .. }
+                | crate::execution_host::HostError::TaskNotRunning { .. } => Ok(()),
                 error => Err(format!("{:?}", error.code())),
             });
         // Clean up any isolated DAG worker worktree so aborted attempts do not
@@ -744,7 +744,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tofu_execution_host::{NullEventSink, SessionLauncher, SessionReport, TaskControl};
+    use crate::execution_host::{NullEventSink, SessionLauncher, SessionReport, TaskControl};
     use tofu_project::write_lease_arbiter::WriteIsolationMode;
 
     struct CountingBlockingLauncher {
@@ -756,9 +756,9 @@ mod tests {
             &self,
             task: &StartRequest,
             _control: Arc<TaskControl>,
-            cancel: tofu_execution_host::CancelToken,
-            _sink: Arc<dyn tofu_execution_host::EventSink>,
-        ) -> Result<SessionReport, tofu_execution_host::HostError> {
+            cancel: crate::execution_host::CancelToken,
+            _sink: Arc<dyn crate::execution_host::EventSink>,
+        ) -> Result<SessionReport, crate::execution_host::HostError> {
             self.launches.fetch_add(1, Ordering::SeqCst);
             while !cancel.is_cancelled() {
                 std::thread::sleep(std::time::Duration::from_millis(2));

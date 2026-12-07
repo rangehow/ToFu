@@ -432,7 +432,7 @@ const CONFLICT_OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     (
         "storage_v2",
         &[
-            "packages/tofu-db/src/generated_storage_v2.rs",
+            "packages/tofu-contracts/src/generated_storage_v2.rs",
             "lib/storage/generated_v2_semantics.py",
             "tofu_db/generated_v2.py",
             "scripts/generated_storage_v2.py",

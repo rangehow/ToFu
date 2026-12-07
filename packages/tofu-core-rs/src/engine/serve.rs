@@ -894,7 +894,7 @@ impl StorageProjection for LiveProjection {
             let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
             let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
             let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
-            if delta_bytes <= tofu_db::generated_tofudb_ir::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+            if delta_bytes <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
                 if !content_chunk.is_empty() {
                     guard.content.push_str(content_chunk);
                 }
@@ -1111,7 +1111,7 @@ impl StorageProjection for LiveProjection {
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
             if self.planner && status == "completed" && finish_reason == "stop" {
-                if let Some(plan) = tofu_core_lib::turn_contracts::proposed_plan_document(
+                if let Some(plan) = tofu_core_utils::turn_contracts::proposed_plan_document(
                     None, true, projection.get("content"),
                 ) {
                     projection.insert("proposedPlan".into(), plan);
@@ -2116,7 +2116,7 @@ fn load_initial_messages(
         let mut formatted = content.to_owned();
         if actor == "human" && parent["kind"] == "plan_execution" {
             let handoff = &parent["projection"]["planExecution"];
-            formatted = tofu_core_lib::turn_contracts::plan_execution_model_prompt(handoff)
+            formatted = tofu_core_utils::turn_contracts::plan_execution_model_prompt(handoff)
                 .map_err(|error| error.to_string())?;
             if submitted_parent.as_deref() == Some(parent_id.as_str()) && handoff["contextMode"] == "fresh" {
                 cursor = None;

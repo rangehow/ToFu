@@ -6,7 +6,7 @@ use tofu_conversation_sync::command_policy::{
     plan_execute_plan_turn_args, prepare_execute_plan_config, validate_execute_plan_request,
     validate_execute_plan_source, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
-use tofu_core_lib::turn_contracts::plan_execution_document;
+use tofu_core_utils::turn_contracts::plan_execution_document;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(

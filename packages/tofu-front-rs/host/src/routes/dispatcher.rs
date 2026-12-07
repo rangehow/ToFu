@@ -43,7 +43,7 @@ pub(super) fn max_mutation_body_bytes(method: &Method, path: &str) -> usize {
         return tofu_browser::bridge::MAX_POLL_BODY_BYTES;
     }
     if *method == Method::POST && path == "/api/desktop/poll" {
-        return crate::MAX_NATIVE_JSON_BODY_BYTES + tofu_desktop::config::poll_output_byte_budget();
+        return crate::MAX_NATIVE_JSON_BODY_BYTES + crate::desktop_domain::config::poll_output_byte_budget();
     }
     if (*method == Method::POST
         && matches!(

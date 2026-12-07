@@ -16,17 +16,15 @@ path = "src/lib.rs"
 
 [dependencies]
 bcrypt = "0.17"
-tofu-front-push = { path = "../push" }
 tofu-contracts = { path = "../../tofu-contracts" }
 tofu-business-domains = { path = "../../tofu-business-domains" }
 tofu-conversation-sync = { path = "../../tofu-conversation-sync" }
 tofu-paper = { path = "../../tofu-paper" }
 tofu-research = { path = "../../tofu-research" }
-tofu-licensing = { path = "../../tofu-licensing" }
 tofu-orchestration = { path = "../../tofu-orchestration" }
 tofu-browser = { path = "../../tofu-browser" }
 tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
-tofu-desktop = { path = "../../tofu-desktop" }
+tofu-runtime-ops = { path = "../../tofu-runtime-ops" }
 tofu-storage-client = { path = "../../tofu-storage-client" }
 tofu-turn-lifecycle = { path = "../../tofu-turn-lifecycle" }
 tofu-tasks = { path = "../../tofu-tasks" }
@@ -43,7 +41,6 @@ tofu-channels-router = { path = "../../tofu-channels-router" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-oauth = { path = "../../tofu-oauth" }
 tofu-agent-runtime = { path = "../../tofu-agent-runtime" }
-tofu-core-lib = { path = "../../tofu-core-lib" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tempfile = "3"
@@ -57,8 +54,11 @@ http-body-util = "0.1.5"
 bytes = "1"
 http = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+thiserror = "2"
 url = "2"
 hmac = "0.12"
 ring = "0.17"

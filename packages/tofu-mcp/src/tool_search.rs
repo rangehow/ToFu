@@ -14,11 +14,10 @@
 //! wires stay bounded process state, validated like `lib/mcp/declarations.py`.
 //!
 //! Text semantics are CPython's: `casefold`, `lower`, `\w` and `strip` come
-//! from `generated_pyunicode.rs`.
+//! from `tofu_search_native::chars` (CPython 3.12 Unicode 15.0 tables).
 
 use crate::callback::BindingCalls;
 use crate::errors::CallError;
-use crate::generated_pyunicode as uni;
 use crate::names::parse_namespaced_name;
 use crate::pyjson::{self, py_strip};
 use crate::pyos::{py_str, truthy};
@@ -58,39 +57,38 @@ const META_KEYS: [&str; 8] = [
 
 /// `str.casefold()`.
 pub fn py_casefold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match uni::casefold_mapping(ch) {
-            Some(mapped) => out.push_str(mapped),
-            None => out.push(ch),
-        }
+    #[cfg(feature = "native-network")]
+    {
+        tofu_search_native::chars::casefold(text)
     }
-    out
+    #[cfg(not(feature = "native-network"))]
+    {
+        text.to_lowercase()
+    }
 }
 
 /// `str.lower()`: per-character mappings, with Final_Sigma decided in context.
 pub fn py_lower(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (index, ch) in text.char_indices() {
-        if ch == '\u{3a3}' {
-            // Rust's `str::to_lowercase` implements the same Final_Sigma rule;
-            // the prefix's lowering has the same byte length whichever sigma it chose.
-            let whole = text.to_lowercase();
-            let offset = text[..index].to_lowercase().len();
-            out.push(whole[offset..].chars().next().unwrap_or('\u{3c3}'));
-            continue;
-        }
-        match uni::lower_mapping(ch) {
-            Some(mapped) => out.push_str(mapped),
-            None => out.push(ch),
-        }
+    #[cfg(feature = "native-network")]
+    {
+        tofu_search_native::chars::lower(text)
     }
-    out
+    #[cfg(not(feature = "native-network"))]
+    {
+        text.to_lowercase()
+    }
 }
 
 /// A `\w` character of a `re.UNICODE` pattern (`str.isalnum()` or `_`).
 pub fn py_word_char(ch: char) -> bool {
-    ch == '_' || uni::is_alnum(ch)
+    #[cfg(feature = "native-network")]
+    {
+        tofu_search_native::chars::is_word(ch)
+    }
+    #[cfg(not(feature = "native-network"))]
+    {
+        ch == '_' || ch.is_alphanumeric()
+    }
 }
 
 /// Python `int(value)` for a decoded JSON value; `None` where it raises.

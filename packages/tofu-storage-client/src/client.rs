@@ -1062,7 +1062,7 @@ impl StorageV2Client {
             (None, _) => None,
         };
         if operation == "record.put"
-            && payload.is_some_and(|payload| payload.contains_key(tofu_db::coordinator_board_contract::WRITE))
+            && payload.is_some_and(|payload| payload.contains_key(tofu_contracts::coordinator_board::WRITE))
             && payload != redacted.as_ref()
         {
             return Err(StorageError::new(
@@ -1081,7 +1081,7 @@ impl StorageV2Client {
         }
         if operation == "record.put"
             && payload.is_some_and(|payload| {
-                use tofu_db::working_facts_records::{CONSUMERS, FACTS};
+                use tofu_contracts::working_facts_records::{CONSUMERS, FACTS};
                 matches!(payload.get("namespace").and_then(Value::as_str), Some(FACTS | CONSUMERS))
             })
             && payload != redacted.as_ref()
@@ -1399,7 +1399,7 @@ impl StorageV2Client {
         deadline_unix_ms: u64,
         cancellation: &Cancellation,
     ) -> StorageResult<Value> {
-        use tofu_db::swarm_result_watch::{Scope, FORMAT, OPERATION};
+        use tofu_contracts::swarm_result_watch::{Scope, FORMAT, OPERATION};
 
         let scope = Scope::new(self.owner_id, conversation_id, run_id).ok_or_else(|| {
             StorageError::new("database_protocol_error", "Invalid native Swarm watch scope")

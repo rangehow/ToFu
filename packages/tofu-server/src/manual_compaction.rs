@@ -32,7 +32,7 @@ use tofu_core_rs::engine::{
     },
     types::{Message, ProviderOutcome, Role},
 };
-use tofu_execution_host::direct_billing::{
+use crate::execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
 use tofu_front_host::routes::execution::{CompactionBilling, TaskExecutionFailure};

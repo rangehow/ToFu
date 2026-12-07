@@ -14,7 +14,6 @@ pub mod callback;
 pub mod coerce;
 pub mod connector_guidance;
 pub mod errors;
-pub mod generated_pyunicode;
 pub mod health_probe;
 pub mod host;
 pub mod launcher;

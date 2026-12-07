@@ -7,7 +7,7 @@ use super::{
 };
 use crate::auth::PROCESS_AGENT_KEY_ID;
 use serde_json::{json, Map, Value};
-use tofu_desktop::state::AgentRegistration;
+use crate::desktop_domain::state::AgentRegistration;
 
 pub(in crate::routes) struct DevicePollReply {
     pub(in crate::routes) manifest_resync_required: bool,
@@ -45,7 +45,7 @@ async fn pending_fingerprint(
     if node.get("nodeId").and_then(Value::as_str) != Some(node_id) {
         return Ok(None);
     }
-    Ok(tofu_desktop::pending_poll_fingerprint(&node, &principal.key_id).map(ToOwned::to_owned))
+    Ok(crate::desktop_domain::pending_poll_fingerprint(&node, &principal.key_id).map(ToOwned::to_owned))
 }
 
 pub(in crate::routes) async fn poll_device(
@@ -167,7 +167,7 @@ mod tests {
     use http::{header::CONTENT_TYPE, HeaderMap, Method, StatusCode};
     use http_body_util::BodyExt;
     use std::sync::{Arc, Mutex};
-    use tofu_desktop::state::NewCommand;
+    use crate::desktop_domain::state::NewCommand;
 
     struct PollStore {
         key: Mutex<&'static str>,

@@ -1,8 +1,8 @@
 //! Owner admission for the existing tofu.trading plugin manifest on SQLite.
 
 use serde_json::{Map, Value};
-use tofu_db::trading_market_coverage_contract::{self, Dataset};
-use tofu_db::trading_replay_read::{Projection, PERFORMANCE_STEPS};
+use tofu_contracts::trading_market_coverage::{self, Dataset};
+use tofu_contracts::trading_replay_read::{Projection, PERFORMANCE_STEPS};
 
 use crate::contract::{
     trading_key_in_owner_scope, trading_market_archive, trading_owner_prefix,
@@ -16,7 +16,7 @@ pub(super) fn operation_kind(
     operation: &str,
     payload: &Map<String, Value>,
 ) -> Result<Option<&'static str>, ()> {
-    if payload.contains_key(trading_market_coverage_contract::projection()) {
+    if payload.contains_key(trading_market_coverage::projection()) {
         if operation != TRADING_LIST {
             return Err(());
         }

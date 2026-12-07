@@ -54,7 +54,7 @@ jobs:
       - name: Run HTTP front-host, push and composed server suites
         run: >-
           RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast
-          -p tofu-front-host -p tofu-front-push -p tofu-server
+          -p tofu-front-host -p tofu-server
 
   rust-engine:
     runs-on: ubuntu-latest

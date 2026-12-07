@@ -111,8 +111,8 @@ mod generated_model_context_projection;
 mod generated_paper_build;
 mod generated_project_dispatch_storage;
 mod generated_request_inspector_projection;
-pub mod generated_storage_operations;
-mod generated_storage_v2;
+pub use tofu_contracts::generated_storage_operations;
+pub use tofu_contracts::generated_storage_v2;
 mod generated_system_note_vocabulary;
 mod generated_task_event_delivery;
 pub mod generated_tofudb_ir;
@@ -168,7 +168,7 @@ mod portable_import;
 pub mod prefetch;
 mod project_brain;
 mod project_brain_migration;
-pub mod protocol;
+pub use tofu_contracts::storage_protocol as protocol;
 pub use tofu_contracts::swarm_result_watch;
 mod provider;
 mod queue;
@@ -331,6 +331,17 @@ mod build_info_tests {
 }
 mod authority_admission;
 pub use generated_tofudb_ir::{ACTIVE_LOG_CHECKPOINT_BYTES, ACTIVE_LOG_ROTATE_BYTES};
+
+const _: () = {
+    assert!(
+        generated_tofudb_ir::EVENT_FORMAT_VERSION
+            == tofu_contracts::storage_protocol::EVENT_FORMAT_VERSION
+    );
+    assert!(
+        generated_tofudb_ir::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
+            == tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
+    );
+};
 
 #[cfg(feature = "native-runtime-checkpoints")]
 mod checkpoint_runtime;

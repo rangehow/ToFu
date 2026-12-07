@@ -121,7 +121,7 @@ impl ClientTool {
         provider_tools: &mut [Value],
         builtins: &std::collections::HashSet<String>,
     ) -> Result<std::collections::HashMap<String, Self>, String> {
-        use tofu_tools::process_and_restart::{validate_custom_tool_specs, CUSTOM_TOOL_PREFIX};
+        use crate::tools_catalog::process_and_restart::{validate_custom_tool_specs, CUSTOM_TOOL_PREFIX};
 
         let mut positions = Vec::new();
         let mut definitions = Vec::new();

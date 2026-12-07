@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tofu_core_lib::network_auth::route_health::ProbeMethod;
-use tofu_core_lib::network_auth::route_service::{
+use tofu_core_utils::network_auth::route_health::ProbeMethod;
+use tofu_core_utils::network_auth::route_service::{
     OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe,
 };
-use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
+use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
 use tofu_storage_client::CredentialFiles;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;

@@ -7,7 +7,7 @@ use super::{
 use crate::routes::RouteStore;
 use serde_json::{json, Value};
 use std::{fmt, io, time::Duration};
-use tofu_desktop::{
+use crate::desktop_domain::{
     state::{NewCommand, PendingPickup},
     DesktopEngine,
 };
@@ -118,7 +118,7 @@ impl DesktopCommands {
                 target_agent_id: Some(binding.agent_key),
                 user_id: binding.owner_scope,
                 cmd_id: format!("{command_type}:{nonce}"),
-                ttl: Some(tofu_desktop::config::command_ttl_s()),
+                ttl: Some(crate::desktop_domain::config::command_ttl_s()),
                 stream_limits: None,
                 fire_and_forget: false,
                 now: now_seconds(),
@@ -133,7 +133,7 @@ impl DesktopCommands {
         owner: i64,
         tenant: &str,
         command_id: &str,
-    ) -> Result<Value, tofu_desktop::DesktopError> {
+    ) -> Result<Value, crate::desktop_domain::DesktopError> {
         self.engine.owned_command_stream(
             command_id,
             &CommandBinding::owner_scope(owner, tenant),
@@ -251,7 +251,7 @@ impl DesktopCommands {
         if !self.workspace_feature_available(&binding, command) {
             return Err(CommandFailure::Undelivered);
         }
-        let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+        let ttl = Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
         self.dispatch_command(
             NewCommand {
                 cmd_type: command.into(),
@@ -307,7 +307,7 @@ impl DesktopCommands {
             return Ok(None);
         }
         let feature = scope.feature();
-        let ttl = tofu_desktop::config::command_ttl_s();
+        let ttl = crate::desktop_domain::config::command_ttl_s();
         let mut params = json!({"target": feature, "method": "GET", "url": page.target()});
         if delegated {
             params["delegated"] = true.into();
@@ -351,7 +351,7 @@ impl DesktopCommands {
         if !self.web_feature_available(&binding, DELEGATION_FEATURE) {
             return None;
         }
-        let ttl = tofu_desktop::config::command_ttl_s();
+        let ttl = crate::desktop_domain::config::command_ttl_s();
         let result = self.run_command(
             NewCommand {
                 cmd_type: PROBE_COMMAND.into(),
@@ -408,7 +408,7 @@ impl DesktopCommands {
                         return Err(CommandFailure::Undelivered);
                     }
                     PendingPickup::WaitUntil(expiry) => {
-                        let remaining = (expiry - wall_now).min(tofu_desktop::config::connected_window_s());
+                        let remaining = (expiry - wall_now).min(crate::desktop_domain::config::connected_window_s());
                         Some(now + Duration::from_secs_f64(remaining))
                     }
                     PendingPickup::ObserveCompletion => None,
@@ -424,7 +424,7 @@ impl DesktopCommands {
                     .ok_or(CommandFailure::Unavailable);
             }
             let wait_until = if completion_owned && command["delivery_acknowledged"] == true {
-                let window = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+                let window = Duration::from_secs_f64(crate::desktop_domain::config::connected_window_s());
                 if self.engine.command_active_by_id(&pending.id, now_seconds()) {
                     inactive_since = None;
                     now + window

@@ -337,7 +337,7 @@ fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Val
             .unwrap_or(false);
     let hint = secret
         .as_deref()
-        .map(tofu_core_lib::vault_api_utils::vault_hint)
+        .map(tofu_core_utils::vault_api_utils::vault_hint)
         .unwrap_or_default();
     view.insert("has_key".to_owned(), Value::Bool(has_key));
     view.insert("key_hint".to_owned(), Value::String(hint));
@@ -572,7 +572,7 @@ async fn handle_post_server_config(
     // config write, exactly as the retired Python owner did.
     let mut pool_prep: Option<Value> = None;
     if let Some(raw_pool) = data.get("proxy_pool") {
-        let sanitized = tofu_core_lib::network_auth::sanitize_proxy_pool(raw_pool);
+        let sanitized = tofu_core_utils::network_auth::sanitize_proxy_pool(raw_pool);
         let error = sanitized
             .get("error")
             .and_then(Value::as_str)
@@ -618,7 +618,7 @@ async fn handle_post_server_config(
 
     let mut bypass_prep: Option<Value> = None;
     if let Some(raw_bypass) = data.get("proxy_bypass_domains") {
-        let sanitized = tofu_core_lib::network_auth::sanitize_bypass_domains(raw_bypass);
+        let sanitized = tofu_core_utils::network_auth::sanitize_bypass_domains(raw_bypass);
         let error = sanitized
             .get("error")
             .and_then(Value::as_str)

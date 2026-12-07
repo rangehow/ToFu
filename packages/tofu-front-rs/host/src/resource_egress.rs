@@ -144,7 +144,7 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
 }
 
 async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<NativeRoutes>) {
-    let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+    let ttl = Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
     let Ok(Ok(request)) = tokio::time::timeout(ttl, receive(&mut stream, owner)).await else {
         return;
     };

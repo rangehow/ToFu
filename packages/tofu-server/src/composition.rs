@@ -24,7 +24,7 @@ use tofu_front_host::conversation_sse::ConversationSse;
 use tofu_front_host::routes::NativeRoutes;
 use tofu_front_host::storage_auth::{default_owner_id, AuthGate};
 use tofu_front_host::{Config as FrontConfig, FrontHost};
-use tofu_front_push::hub::PushHub;
+use tofu_front_host::push::hub::PushHub;
 
 use crate::config::ServerConfig;
 use crate::engine::{EngineCapability, EnginePort, UnavailableEngine};
@@ -34,7 +34,7 @@ use crate::manager::{ExternalSupervisor, ManagerPort, ManagerStatus};
 use crate::native_execution::NativeExecution;
 use crate::storage::{self, OpenedStorage, StorageMode, UnconfiguredStorage};
 use crate::ServerError;
-use tofu_execution_host::{
+use crate::execution_host::{
     CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory, NativeExecutionHost,
     NullEventSink, SessionLauncher,
 };
@@ -149,7 +149,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
         std::env::var_os("TOFU_PROJECT_PATH").filter(|path| !path.is_empty())
             .map(|project| PathBuf::from(project).join("data"))
             .unwrap_or_else(|| config.data_dir.clone())
-            .join(tofu_execution_host::engine::EXECUTION_SERVICE_STATE_NAME)
+            .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME)
     });
     compose_with_resident(config, resident_control)
 }

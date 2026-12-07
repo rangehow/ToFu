@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
-use tofu_execution_host::{
+use crate::execution_host::{
     CoreSessionLauncher, EnginePortsFactory, EventSink, NativeEngineConfig,
     NativeEnginePortsFactory,
 };

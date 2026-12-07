@@ -239,7 +239,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::Duration;
-    use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
+    use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
     use tofu_core_rs::engine::ports::ProviderRequest;
     use tofu_core_rs::engine::provider_wire::{
         ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,

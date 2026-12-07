@@ -15,6 +15,7 @@ crate-type = ["rlib"]
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
 hex = "0.4"
 percent-encoding = "2"
 regex = "1"
@@ -24,6 +25,13 @@ sha2 = "0.10"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
 url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

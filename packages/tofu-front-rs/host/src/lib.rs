@@ -2,7 +2,7 @@
 //!
 //! Responsibility: bind the listener, answer health and static requests,
 //! enforce the auth gate, serve the native `/api/v4` routes and conversation
-//! SSE, and own the optional `/api/push` upgrade through `tofu-front-push`.
+//! SSE, and own the optional `/api/push` upgrade through [`crate::push`].
 //! `packages/tofu-server` composes this host as the production entrypoint;
 //! without a storage connection the storage routes fail closed rather than
 //! inventing an upstream. Entry points: [`Config`], [`FrontHost`], [`serve`],
@@ -19,9 +19,12 @@ pub mod authz;
 pub mod conversation_sse;
 mod control_rpc;
 pub mod credential;
+pub mod desktop_domain;
+pub mod licensing;
 pub mod llm_wire;
 pub mod project_dispatch_service;
 pub mod proxy_identity;
+pub mod push;
 pub mod routes;
 #[cfg(target_os = "linux")]
 pub mod resource_egress;
@@ -51,7 +54,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tofu_front_push::PushFrontDoor;
+use crate::push::PushFrontDoor;
 use tokio::net::TcpListener;
 
 const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
@@ -215,19 +218,12 @@ impl FrontHost {
         if config.upstream.authority().is_none() {
             return Err("TOFU_FRONT_UPSTREAM must name an authority".to_string());
         }
-        let push = config.push_secret.as_deref().map(|secret| {
-            let bridge = config
-                .push_bridge
-                .clone()
-                .unwrap_or_else(|| config.upstream.to_string());
-            Arc::new(PushFrontDoor::new(&bridge, secret))
-        });
         Ok(Arc::new(Self {
             upstream: config.upstream,
             static_root: config.static_root,
             index_file: config.index_file,
             client: Client::builder(TokioExecutor::new()).build_http(),
-            push,
+            push: None,
             proxy_secret: config.proxy_secret,
             auth: None,
             conversation_sse: None,
@@ -296,7 +292,7 @@ impl FrontHost {
     /// Install an authenticated standalone socket on the shared wake hub.
     pub fn with_native_push(
         mut self: Arc<Self>,
-        hub: Arc<tofu_front_push::hub::PushHub>,
+        hub: Arc<crate::push::hub::PushHub>,
     ) -> Arc<Self> {
         Arc::get_mut(&mut self)
             .expect("push attaches before the host is shared")
@@ -310,12 +306,6 @@ impl FrontHost {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<BoxBody> {
-        if !push.is_native() {
-            return push
-                .handle(request, peer)
-                .await
-                .map(|body| body.map_err(BoxError::from).boxed());
-        }
         let Some(auth) = &self.auth else {
             return text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -336,7 +326,7 @@ impl FrontHost {
                         .as_ref()
                         .and_then(|routes| routes.task_execution())
                         .cloned()
-                        .map(|execution| -> tofu_front_push::socket::AbortTask {
+                        .map(|execution| -> crate::push::socket::AbortTask {
                             Box::new(move |task_id| {
                                 let _ = execution.abort_task(owner_id, task_id);
                             })
@@ -362,7 +352,7 @@ impl FrontHost {
     }
 
     /// Access the shared hub for a configured `/api/push` socket.
-    pub fn push_hub(&self) -> Option<Arc<tofu_front_push::hub::PushHub>> {
+    pub fn push_hub(&self) -> Option<Arc<crate::push::hub::PushHub>> {
         self.push.as_ref().map(|door| Arc::clone(door.hub()))
     }
 

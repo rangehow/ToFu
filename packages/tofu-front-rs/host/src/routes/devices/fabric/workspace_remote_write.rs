@@ -356,7 +356,7 @@ impl Binding<'_> {
                             outcome = &mut confirmed_stop => outcome,
                         }
                     };
-                    let ttl = std::time::Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+                    let ttl = std::time::Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
                     match tokio::time::timeout(ttl, wait).await {
                         Ok(result) => Ok(result),
                         _ => routes.workspace_bridge.seal_mutation(routes, &link, &ticket).await
@@ -586,7 +586,7 @@ async fn run_ssh(command: Command, body: Option<impl tokio::io::AsyncRead + Unpi
     let mut child = command.kill_on_drop(true).spawn()?;
     let stdout = child.stdout.take().expect("piped SSH workspace receipt");
     let mut stdin = child.stdin.take();
-    let deadline = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+    let deadline = Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
     let exchange = async {
         let send = async {
             if let (Some(mut stdin), Some(body)) = (stdin.take(), body) {

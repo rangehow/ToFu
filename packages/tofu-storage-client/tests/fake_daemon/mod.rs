@@ -10,7 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use tofu_db::protocol::{read_frame, write_frame, Message, Request, Response, ResponseChunk};
+use tofu_contracts::storage_protocol::{
+    read_frame, write_frame, Message, Request, Response, ResponseChunk,
+};
 
 #[derive(Clone, Debug)]
 pub struct Seen {

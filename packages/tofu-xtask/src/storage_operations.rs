@@ -1,5 +1,5 @@
 //! `contracts/storage_operations_v1.json` (authored) -> the storage.v1
-//! semantic-operation registry `packages/tofu-db/src/generated_storage_operations.rs`.
+//! semantic-operation registry `packages/tofu-contracts/src/generated_storage_operations.rs`.
 //!
 //! Output bytes, including the `@generated` header, are part of `tofu-db`'s
 //! source digest, so header text is preserved for stability.
@@ -11,7 +11,7 @@ use crate::json::{array, boolean, field, integer, object, string};
 use crate::python::python_json_compact_sorted;
 
 pub const CONTRACT: &str = "contracts/storage_operations_v1.json";
-pub const RUST_OUTPUT: &str = "packages/tofu-db/src/generated_storage_operations.rs";
+pub const RUST_OUTPUT: &str = "packages/tofu-contracts/src/generated_storage_operations.rs";
 
 pub fn load(text: &str) -> Result<Value, String> {
     let document: Value =

@@ -329,11 +329,6 @@ pub fn contract() -> &'static Contract {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../tofu-db/src/generated_storage_v2.rs"]
-mod native_wire;
-
-#[cfg(test)]
 #[path = "../../tofu-db/src/generated_worker_control.rs"]
 mod native_worker_control;
 
@@ -344,9 +339,10 @@ mod native_checkpoint;
 #[cfg(test)]
 mod contract_tests {
     use super::*;
-    use tofu_db::generated_storage_operations::{
+    use tofu_contracts::generated_storage_operations::{
         StorageOperationKind, STORAGE_OPERATIONS as NATIVE_OPERATIONS, STORAGE_SCHEMA_VERSION,
     };
+    use tofu_contracts::generated_storage_v2 as native_wire;
 
     #[test]
     fn storage_wire_derivations_match_the_native_authority() {
@@ -440,7 +436,7 @@ mod contract_tests {
 }
 
 /// Owner-scoped native paper build task records.
-pub use tofu_db::paper_build_viewer::TASK_NAMESPACE as PAPER_BUILD_TASK_NAMESPACE;
+pub use tofu_contracts::paper_build_viewer::TASK_NAMESPACE as PAPER_BUILD_TASK_NAMESPACE;
 
 pub const ENVIRONMENT_GET: &str = "plugin.tofu.environments.get";
 pub const ENVIRONMENT_PUT: &str = "plugin.tofu.environments.put";
@@ -531,7 +527,7 @@ impl TradingMarketArchive {
 
 /// The legacy coverage datasets use signed SQLite row IDs.
 pub fn trading_coverage_key(
-    dataset: &tofu_db::trading_market_coverage_contract::Dataset,
+    dataset: &tofu_contracts::trading_market_coverage::Dataset,
     id: i64,
 ) -> Option<String> {
     pack_trading_row_key(&dataset.prefix(), &serde_json::to_vec(&[id]).ok()?)
@@ -596,7 +592,7 @@ pub fn trading_replay_step_prefix(owner: u64, run: &str) -> Option<String> {
     if canonical_trading_run_id(run)?.as_str() != run {
         return None;
     }
-    let scope = trading_owner_prefix(owner, tofu_db::trading_replay_read::STEP_TABLE)?;
+    let scope = trading_owner_prefix(owner, tofu_contracts::trading_replay_read::STEP_TABLE)?;
     let tuple_prefix = format!("[\"{run}\"");
     debug_assert_eq!(tuple_prefix.len() % 3, 0);
     pack_trading_row_key(&scope, tuple_prefix.as_bytes())

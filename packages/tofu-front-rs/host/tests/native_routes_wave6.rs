@@ -1449,7 +1449,7 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hub = Arc::new(tofu_front_push::hub::PushHub::new());
+        let hub = Arc::new(tofu_front_host::push::hub::PushHub::new());
         let aborts = Arc::new(AbortRecorder::default());
         let host = FrontHost::new(Config {
             listen: addr,

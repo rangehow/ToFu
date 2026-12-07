@@ -19,10 +19,10 @@ use http::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::Digest as _;
 use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
-use tofu_execution_host::engine::{
+use crate::execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
-use tofu_execution_host::{
+use crate::execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
@@ -906,7 +906,7 @@ impl TaskExecutionPort for NativeExecution {
         } else {
             request.engine.as_str()
         };
-        let result = match tofu_paper_build::build_project_explicit(
+        let result = match tofu_paper::build_runner::build_project_explicit(
             std::path::Path::new(&request.project_root),
             &request.main_file,
             request.owner_user_id,
@@ -2059,7 +2059,7 @@ mod headless_test;
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tofu_execution_host::{
+    use crate::execution_host::{
         CancelToken, EventSink, HostError, NativeExecutionHost, SessionLauncher, SessionReport,
         StartRequest, TaskControl,
     };
@@ -2203,7 +2203,7 @@ mod tests {
         assert_eq!(delete(8, "admin").await, StatusCode::NOT_FOUND);
         assert_eq!(delete(7, "tasks").await, StatusCode::FORBIDDEN);
         assert_eq!(delete(7, "admin").await, StatusCode::CONFLICT);
-        let report = tofu_execution_host::wait_for_terminal(
+        let report = crate::execution_host::wait_for_terminal(
             host.as_ref(), 7, "remove-me", Duration::from_secs(5),
         ).unwrap().unwrap();
         assert_eq!(report.terminal, "aborted");
@@ -2325,7 +2325,7 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::mpsc;
         use std::time::Duration;
-        use tofu_execution_host::{CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
+        use crate::execution_host::{CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
         use tofu_front_host::{auth::AuthContext, routes::NativeRoutes};
 
         struct Capture(mpsc::Sender<Value>);

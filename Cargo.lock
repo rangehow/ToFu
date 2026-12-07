@@ -3280,8 +3280,13 @@ dependencies = [
 name = "tofu-contracts"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
+ "memmap2",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -3295,32 +3300,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-core-lib"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "crc32fast",
- "flate2",
- "hex",
- "hmac",
- "indexmap",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "url",
-]
-
-[[package]]
 name = "tofu-core-rs"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "hex",
  "libc",
+ "regex",
  "ring",
  "rustls",
  "serde",
@@ -3334,7 +3321,6 @@ dependencies = [
  "tofu-compaction",
  "tofu-contracts",
  "tofu-conversation-sync",
- "tofu-core-lib",
  "tofu-core-utils",
  "tofu-db",
  "tofu-front-host",
@@ -3354,9 +3340,9 @@ dependencies = [
  "tofu-sql-authority",
  "tofu-storage-client",
  "tofu-tasks",
- "tofu-tools",
  "tofu-turn-lifecycle",
  "tokio",
+ "unicode-general-category",
  "url",
  "webpki-roots 1.0.12",
 ]
@@ -3366,16 +3352,22 @@ name = "tofu-core-utils"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "crc32fast",
  "flate2",
  "gif",
  "hex",
+ "hmac",
+ "indexmap",
+ "percent-encoding",
  "png",
  "regex",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
+ "url",
  "uuid",
  "zune-jpeg",
 ]
@@ -3413,30 +3405,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-desktop"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "tofu-runtime-ops",
-]
-
-[[package]]
-name = "tofu-execution-host"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tofu-browser",
- "tofu-business-domains",
- "tofu-core-rs",
- "tofu-db",
- "tofu-project",
- "tofu-storage-client",
- "uuid",
-]
-
-[[package]]
 name = "tofu-front-host"
 version = "0.1.0"
 dependencies = [
@@ -3445,6 +3413,7 @@ dependencies = [
  "bytes",
  "chrono",
  "fs2",
+ "futures-util",
  "hex",
  "hmac",
  "http",
@@ -3461,18 +3430,15 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tofu-agent-runtime",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-channels-router",
  "tofu-contracts",
  "tofu-conversation-sync",
- "tofu-core-lib",
  "tofu-core-utils",
- "tofu-desktop",
- "tofu-front-push",
  "tofu-knowledge-studio",
- "tofu-licensing",
  "tofu-memory",
  "tofu-model-routing",
  "tofu-oauth",
@@ -3481,31 +3447,14 @@ dependencies = [
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",
+ "tofu-runtime-ops",
  "tofu-scheduler",
  "tofu-storage-client",
  "tofu-tasks",
  "tofu-turn-lifecycle",
  "tokio",
- "url",
-]
-
-[[package]]
-name = "tofu-front-push"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "hex",
- "hmac",
- "http-body-util",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tofu-contracts",
- "tokio",
  "tokio-tungstenite",
+ "url",
 ]
 
 [[package]]
@@ -3546,18 +3495,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-licensing"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror",
-]
-
-[[package]]
 name = "tofu-manager"
 version = "0.1.0"
 dependencies = [
@@ -3589,7 +3526,6 @@ dependencies = [
  "sse-stream",
  "tempfile",
  "tofu-channels-router",
- "tofu-core-lib",
  "tofu-core-rs",
  "tofu-core-utils",
  "tofu-db",
@@ -3668,7 +3604,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
- "tofu-paper-build",
+ "tofu-paper",
  "tofu-resource-fabric",
  "tofu-runtime-ops",
  "toml 0.9.12+spec-1.1.0",
@@ -3732,28 +3668,18 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "hex",
  "percent-encoding",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "unicode-general-category",
  "unicode-normalization",
  "url",
-]
-
-[[package]]
-name = "tofu-paper-build"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "libc",
- "regex",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
  "uuid",
 ]
 
@@ -3864,6 +3790,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "unicode-normalization",
 ]
@@ -3890,20 +3817,16 @@ dependencies = [
  "tofu-business-domains",
  "tofu-compaction",
  "tofu-contracts",
- "tofu-core-lib",
  "tofu-core-rs",
  "tofu-core-utils",
  "tofu-db",
- "tofu-execution-host",
  "tofu-front-host",
- "tofu-front-push",
  "tofu-knowledge-studio",
  "tofu-mcp",
  "tofu-media-studio",
  "tofu-model-routing",
  "tofu-oauth",
  "tofu-paper",
- "tofu-paper-build",
  "tofu-project",
  "tofu-research",
  "tofu-sql-authority",
@@ -3948,7 +3871,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "tofu-db",
+ "tofu-contracts",
  "tofu-sql-authority",
  "uuid",
 ]
@@ -3960,18 +3883,6 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "tofu-tools"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "regex",
- "serde_json",
- "sha2 0.10.9",
- "unicode-general-category",
 ]
 
 [[package]]

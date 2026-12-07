@@ -48,7 +48,7 @@ errors, $0.
 Tofu mean **3,017 ms**, Pi mean **2,709 ms**. On the v1 subset Tofu is
 **3,063 ms** versus Pi **2,714 ms**; both 12/12 facts and 6/6 authority hosts.
 
-Ten of twelve cases are at or below Pi's time. The two slow outliers (EU Data
+Nine of twelve cases are at or below Pi's time. The two slow outliers (EU Data
 Act and WHO malaria) are the free-tier limit showing: when the content lane is
 rate-limited, the self-hosted free wave and official chain remain in control.
 WHO and SEC also lose the authority-host hint when the content lane wins; the

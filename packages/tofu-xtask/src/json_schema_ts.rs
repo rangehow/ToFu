@@ -1,11 +1,11 @@
-//! Shared local JSON Schema to TypeScript projection (mirrors `scripts/json_schema_types.py`).
+//! Shared local JSON Schema to TypeScript projection.
 
 use serde_json::Value;
 
 use crate::json;
-use crate::python::python_json_ascii;
+use crate::yaml_json::python_json_ascii;
 
-/// Mirror of `scripts/json_schema_types.py::ts_type`.
+/// Project a local JSON Schema rule into a TypeScript type expression.
 pub fn ts_type(rule: &Value) -> Result<String, String> {
     let map = json::object(rule, "json schema rule")?;
     if let Some(reference) = map.get("$ref") {

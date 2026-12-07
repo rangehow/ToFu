@@ -3723,7 +3723,14 @@ async fn publish_definition(
                     .into_response(method, path, request_id),
                 );
             }
-            None => return None,
+            None => {
+                return Some(crate::routes::v4_native_runtime_unavailable(
+                    method,
+                    "Automation action argument validator is unavailable.",
+                    path,
+                    request_id,
+                ));
+            }
         }
         let mut arg_sources = Vec::new();
         if let Err(err) = collect_sources(&Value::Object(args.clone()), &mut arg_sources) {

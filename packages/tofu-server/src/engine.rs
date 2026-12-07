@@ -18,15 +18,12 @@ pub enum EngineOwner {
     /// The `tofu-core-rs` engine. The resident multi-round host composes its
     /// session loop directly; this single-round port is not used by it.
     TofuCoreRsPrototype,
-    /// The retained resident Python agent loop.
-    ResidentPythonAgent,
 }
 
 impl EngineOwner {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::TofuCoreRsPrototype => "tofu-core-rs",
-            Self::ResidentPythonAgent => "resident-python-agent",
         }
     }
 }

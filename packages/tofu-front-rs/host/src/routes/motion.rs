@@ -280,12 +280,6 @@ fn check_disk_revision_parent(
     owner_id: i64,
     tenant: &str,
 ) -> RevisionParentCheck {
-    if routes.motion_subtitle_tasks.is_some()
-        && !(task_id.starts_with(INITIAL_TASK_PREFIX) || task_id.starts_with(FILM_TASK_PREFIX))
-        && routes.has_recent_motion_start()
-    {
-        return RevisionParentCheck::ReadyFallthrough;
-    }
     let Some((_, manifest)) = owned_motion_job(routes, task_id, owner_id, tenant) else {
         return RevisionParentCheck::NotFound;
     };

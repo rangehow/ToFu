@@ -5204,7 +5204,6 @@ impl ComposedHttp {
                 connection_file: storage.into(),
                 owner_id,
             }),
-            proxy_secret: None,
             log_level: tofu_server::LogLevel::Error,
         }, state.map(Path::to_path_buf))
         .unwrap();

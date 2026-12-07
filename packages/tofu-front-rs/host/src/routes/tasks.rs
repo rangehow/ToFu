@@ -32,7 +32,8 @@ use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
 use crate::routes::{
     parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
+    v4_native_runtime_unavailable, v4_not_found,
     v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
@@ -419,7 +420,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_runtime_unavailable(
+                method,
+                "Resident task execution host is unavailable.",
+                path,
+                request_id,
+            ))
         }
         TasksRoute::ListTasks => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -1625,7 +1631,12 @@ async fn handle_get_task(
     }
 
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
-        return None;
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Live task state is unavailable without an attached execution host.",
+            path,
+            request_id,
+        ));
     }
 
     let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
@@ -1918,7 +1929,12 @@ async fn handle_task_events(
     }
 
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
-        return None;
+        return Some(v4_native_runtime_unavailable(
+            method,
+            "Live task state is unavailable without an attached execution host.",
+            path,
+            request_id,
+        ));
     }
 
     let owned = match owned_task_replay_record(routes, task_id, owner, false, false).await {
@@ -4044,7 +4060,12 @@ async fn handle_task_raw_archive(
     let task_id = inspector_task_path(raw_task_id);
     if !request_inspector_task_accessible(routes, &task_id, owner).await {
         if has_active_worker_for_task(routes, owner, &task_id).await {
-            return None;
+            return Some(v4_native_runtime_unavailable(
+                method,
+                "Live task archive is unavailable without an attached execution host.",
+                path,
+                request_id,
+            ));
         }
         return Some(v4_not_found(method, "Task not found", path, request_id));
     }

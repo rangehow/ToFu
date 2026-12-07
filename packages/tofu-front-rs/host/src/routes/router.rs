@@ -2042,8 +2042,12 @@ async fn handle_watchdog_ensure(
         }
     };
     if binding.availability != "available" {
-        // Creating the Watchdog workspace/conversation requires Python git-home provisioning.
-        return None;
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "Watchdog workspace provisioning is unavailable in the native host.",
+            path,
+            request_id,
+        ));
     }
     let state = match read_watchdog_state_value(routes, owner_id, &binding).await {
         Ok(s) => s,
@@ -3087,8 +3091,12 @@ async fn handle_set_session_model(
 
     if let Some(ref target_model) = requested_model {
         if target_model != &previous {
-            // New non-null model requires full owner model-catalog route admission in Python.
-            return None;
+            return Some(crate::routes::v4_native_route_unavailable(
+                method,
+                "Setting a new router session model override is not implemented in the native host.",
+                path,
+                request_id,
+            ));
         }
     } else if !previous.is_empty() {
         // Clear `modelOverride` via settings CAS.
@@ -3837,15 +3845,30 @@ async fn handle_router_ensure(
         }
     };
     if binding.availability != "available" {
-        return None;
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "Router workspace provisioning is unavailable in the native host.",
+            path,
+            request_id,
+        ));
     }
     let wd_loc = watchdog_location(routes, owner_id);
     let wd_binding = match read_coordination_binding(routes, owner_id, &wd_loc).await {
         Ok(b) => b,
-        Err(_) => return None,
+        Err(BindingError::BadRequest(msg)) => {
+            return Some(v4_bad_request(method, &msg, path, request_id));
+        }
+        Err(BindingError::Storage(err)) => {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
     };
     if wd_binding.availability != "available" {
-        return None;
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "Watchdog workspace provisioning is unavailable in the native host.",
+            path,
+            request_id,
+        ));
     }
     Some(handle_router_state(routes, &Method::GET, path, headers, principal, request_id).await)
 }

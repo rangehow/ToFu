@@ -15,7 +15,7 @@ use serde_json::{json, Map, Number, Value};
 
 use crate::json::{array, field, object, string, Object};
 use crate::output::Output;
-use crate::python::{load_yaml_unique, python_json_ascii_pretty};
+use crate::yaml_json::{load_yaml_unique, python_json_ascii_pretty};
 
 pub const EVENTS_CONTRACT: &str = "contracts/events_v1.json";
 pub const SYNC_CONTRACT: &str = "contracts/conversation_sync_v3.yaml";

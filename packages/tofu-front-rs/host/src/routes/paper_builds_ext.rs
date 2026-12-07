@@ -18,8 +18,9 @@ use crate::auth::AuthContext;
 use crate::routes::execution::{PaperBuildControl, PaperBuildExecutionRequest};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, ApiStoragePort, NativeRoutes, RouteStorageError,
+    v4_bad_request, v4_forbidden, v4_json_response, v4_native_route_unavailable, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, ApiStoragePort, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,17 +38,6 @@ enum PaperBuildExtRoute {
     BuildStatus(String),
     BuildDetach(String),
     BuildRenew(String),
-}
-
-fn paper_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
-    v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "paper_runtime_unavailable",
-        "This paper build action needs the resident paper runtime",
-        path,
-        request_id,
-    )
 }
 
 fn match_route(method: &Method, path: &str) -> Option<PaperBuildExtRoute> {
@@ -424,9 +414,6 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            if routes.has_execution_activity() {
-                return Some(paper_runtime_unavailable(method, path, request_id));
-            }
             Some(v4_problem_with_code(
                 method,
                 StatusCode::NOT_FOUND,
@@ -519,7 +506,12 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 )),
-                Ok(_) => None,
+                Ok(_) => Some(v4_native_route_unavailable(
+                    method,
+                    "Paper document source editing is not implemented in the native host.",
+                    path,
+                    request_id,
+                )),
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
@@ -546,7 +538,12 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Overleaf project selection is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         PaperBuildExtRoute::ArxivImport => {
             let parsed = match parse_json_body(
@@ -571,7 +568,12 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "arXiv paper import is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         PaperBuildExtRoute::BuildStatus(task_id) => {
             let record = match routes

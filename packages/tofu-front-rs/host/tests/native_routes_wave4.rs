@@ -1231,7 +1231,6 @@ impl CredentialValidator for MockValidator {
 
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _base_dir: PathBuf,
 }
@@ -1262,23 +1261,6 @@ impl tofu_browser::bridge::BridgePort for Wave4BrowserPresence {
 }
 
 async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf, PathBuf) {
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&upstream_hits);
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = upstream_listener.accept().await {
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"data\":{\"proxied\":1}}";
-                let _ = stream.write_all(resp).await;
-            });
-        }
-    });
-
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let base_dir = std::env::temp_dir().join(format!("tofu-wave4-test-{}-{n}", std::process::id()));
@@ -1308,12 +1290,8 @@ async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf,
     let addr = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(auth_gate)
@@ -1327,7 +1305,6 @@ async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf,
     (
         TestServer {
             addr,
-            upstream_hits,
             shutdown: Some(tx),
             _base_dir: base_dir.clone(),
         },
@@ -1519,7 +1496,6 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     .await;
     assert_eq!(oa_clear.status, 200);
     assert_eq!(oa_clear.json()["data"]["pinned"], "");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     let grant_request = br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"test-profile"}}"#;
     let foreign = send_req(
@@ -1558,7 +1534,6 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     assert_eq!(persisted.json()["data"]["write_grants"][0], *grant);
     let isolated = send_req(server.addr, "GET", "/api/v4/browser/access", auth2, b"").await;
     assert_eq!(isolated.json()["data"]["write_grants"], json!([]));
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 2: Slides, Motion, Media Attachments & Videos + Range 206 ───
@@ -1696,7 +1671,6 @@ async fn slides_motion_media_and_videos_serve_conditional_and_range_natively() {
     assert_eq!(m_del.json()["data"]["attachmentId"], "att_1");
     assert!(!media_file.exists());
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 3: Mobile & Config Surface Routes ──────────────────────────
@@ -1787,7 +1761,6 @@ async fn mobile_and_config_surface_routes_handle_natively() {
     .await;
     assert_eq!(missing_app.status, 404);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 4: Research (11 reads), Logs (5 routes), Skills (8 routes) + Memory Clear ──
@@ -1924,7 +1897,6 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     .await;
     assert_eq!(mem_clear.status, 200);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 5: Billing Writes + Admin Pricing Gate + Knowledge + Devices + Channels + Optimizer + MyDay ──
@@ -2113,7 +2085,6 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     .await;
     assert_eq!(opt_non_admin.status, 403);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     let enable_vision = send_req(
         server.addr,
@@ -2125,7 +2096,6 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     .await;
     assert_eq!(enable_vision.status, 501);
     assert_eq!(enable_vision.json()["code"], "visual_enrichment_unavailable");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 6: Orchestrations, Paper, Router & Conversations Wave 4 ─────
@@ -2337,7 +2307,6 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     assert_eq!(cancel_q.status, 200);
     assert_eq!(cancel_q.json()["cancelled"], true);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Non-null workerModel is validated against owner catalog and persisted natively (zero Python fallthrough).
     let wm_set = send_req(
@@ -2356,7 +2325,6 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     .await;
     assert_eq!(wm_set.status, 200);
     assert_eq!(wm_set.json()["data"]["workerModel"], "claude-sonnet-4-5");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Unknown model is rejected cleanly with 400 natively.
     let wm_bad = send_req(
@@ -2374,7 +2342,6 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     )
     .await;
     assert_eq!(wm_bad.status, 400);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 7: Projects (11 writes), Automations (4 writes) & Tasks (2 reads) ──
@@ -2803,5 +2770,4 @@ async fn projects_automations_and_tasks_wave4_expansions() {
         .get_record("automation.definitions.v1", &format!("{prefix}auto_1"))
         .is_some());
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

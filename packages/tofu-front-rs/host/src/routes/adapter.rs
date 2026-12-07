@@ -705,7 +705,7 @@ pub(crate) async fn handle(
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }
-            None
+            Some(adapter_runtime_unavailable(method, path, request_id))
         }
         _ => None,
     }

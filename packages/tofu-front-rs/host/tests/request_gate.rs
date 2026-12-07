@@ -26,16 +26,11 @@ impl RequestGate for RefuseExecution {
 async fn host(static_root: PathBuf) -> std::net::SocketAddr {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: static_root.clone(),
         index_file: static_root.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(config)
         .unwrap()
-        .with_standalone(true)
         .with_request_gate(Arc::new(RefuseExecution));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

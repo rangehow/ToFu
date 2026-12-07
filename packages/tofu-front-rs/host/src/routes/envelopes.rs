@@ -428,6 +428,40 @@ pub(crate) fn v4_service_unavailable(
     )
 }
 
+pub(crate) fn v4_native_route_unavailable(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::NOT_IMPLEMENTED,
+        "native_route_unavailable",
+        "Not implemented",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
+pub(crate) fn v4_native_runtime_unavailable(
+    method: &Method,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem(
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "native_runtime_unavailable",
+        "Service unavailable",
+        detail,
+        instance,
+        request_id,
+    )
+}
+
 pub(crate) fn v4_payload_too_large(
     method: &Method,
     max_bytes: usize,

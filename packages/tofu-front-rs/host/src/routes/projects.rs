@@ -51,7 +51,8 @@ use crate::routes::{
     is_strict_int, now_millis, now_seconds, parse_json_body, parse_query_pairs, query_param,
     random_hex, require_owner_id, require_principal, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_native_runtime_unavailable, v4_not_found, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
     RouteStorageError,
 };
 use crate::BoxBody;
@@ -4952,7 +4953,12 @@ async fn handle_coordination_conversations(
         let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(prev_ts) = timestamp {
             if (last_ts, last_id) >= (prev_ts, identity.as_str()) {
-                return None;
+                return Some(v4_native_runtime_unavailable(
+                    method,
+                    "Project coordination conversation cursor did not advance.",
+                    path,
+                    request_id,
+                ));
             }
         }
         Value::String(project_conv_encode_cursor(&scope, last_ts, last_id))
@@ -5361,7 +5367,14 @@ async fn handle_coordination_progress_history(
 
     let loaded = match load_committed_history_entries(routes, owner, &project, None).await {
         Ok(Some(tuple)) => tuple,
-        Ok(None) => return None,
+        Ok(None) => {
+            return Some(v4_native_runtime_unavailable(
+                method,
+                "Project coordination history is unavailable.",
+                path,
+                request_id,
+            ));
+        }
         Err(err) => return Some(project_error_response(method, path, request_id, err)),
     };
     let (binding, head_opt, entries) = loaded;

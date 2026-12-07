@@ -294,17 +294,18 @@ mod tests {
         assert_eq!(parse_simple_posix_tz_offset("EST+5"), Some(-18_000));
         assert_eq!(parse_simple_posix_tz_offset("IST-5:30"), Some(19_800));
     }
-}
-#[test]
-fn parses_explicit_and_legacy_timer_clocks() {
-    let utc = parse_with_offset("2026-12-04T01:02:03Z", |_| 0).unwrap();
-    assert_eq!(
-        parse_with_offset("2026-12-04T09:02:03.000001+08:00", |_| 0),
-        Some(utc + 1)
-    );
-    assert_eq!(
-        parse_with_offset("2026-12-04T09:02:03", |_| 28_800),
-        Some(utc)
-    );
-    assert!(parse_with_offset("2026-02-29T00:00:00Z", |_| 0).is_none());
+
+    #[test]
+    fn parses_explicit_and_legacy_timer_clocks() {
+        let utc = parse_with_offset("2026-12-04T01:02:03Z", |_| 0).unwrap();
+        assert_eq!(
+            parse_with_offset("2026-12-04T09:02:03.000001+08:00", |_| 0),
+            Some(utc + 1)
+        );
+        assert_eq!(
+            parse_with_offset("2026-12-04T09:02:03", |_| 28_800),
+            Some(utc)
+        );
+        assert!(parse_with_offset("2026-02-29T00:00:00Z", |_| 0).is_none());
+    }
 }

@@ -603,7 +603,11 @@ pub(super) async fn handle_autopilot_kick(
     conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
-        Err(_) => return None,
+        Err(error) => {
+            return Some(crate::routes::v4_storage_problem(
+                method, &error, path, request_id, false,
+            ));
+        }
     };
     let Some(conv_obj) = conv_val.as_object() else {
         return Some(v4_conflict(
@@ -621,8 +625,12 @@ pub(super) async fn handle_autopilot_kick(
     if messages.is_empty() {
         return Some(v4_conflict(method, "conversation_empty", path, request_id));
     }
-    // Populated idle conversation creates a durable continuation turn and launches Flow/LLM.
-    None
+    Some(crate::routes::v4_native_route_unavailable(
+        method,
+        "Autopilot kick execution is not implemented in the native host.",
+        path,
+        request_id,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

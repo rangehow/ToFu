@@ -172,7 +172,6 @@ mod tests {
             data_dir: std::env::temp_dir().join("tofu-server-test-data"),
             index_file: "index.html".into(),
             storage: None,
-            proxy_secret: None,
             log_level: crate::logging::LogLevel::Info,
         };
         let opened = open(&config).unwrap();
@@ -191,7 +190,6 @@ mod tests {
                 connection_file: std::env::temp_dir().join("tofu-server-missing-connection.json"),
                 owner_id: 1,
             }),
-            proxy_secret: None,
             log_level: crate::logging::LogLevel::Info,
         };
         assert!(matches!(open(&config), Err(StorageError::Connection(_))));

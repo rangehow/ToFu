@@ -613,27 +613,6 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn spawn_spy_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_bg = Arc::clone(&hits);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut s, _)) = listener.accept().await else {
-                break;
-            };
-            hits_bg.fetch_add(1, Ordering::SeqCst);
-            let mut tmp = [0u8; 512];
-            let _ = s.read(&mut tmp).await;
-            let _ = s
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUPSTREAM_HIT")
-                .await;
-        }
-    });
-    (addr, hits)
-}
-
 /// Minimal valid 1x1 PNG bytes for mock image generation & upload tests.
 const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -870,7 +849,6 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         .with_uploads_dir(tmp.0.join("uploads"))
         .with_project_root(isolated_project_root);
 
-    let (upstream, upstream_hits) = spawn_spy_upstream().await;
     let bridge_secret = "workspace-bridge-fixture";
     let gate = Arc::new(AuthGate::with_policy(
         Arc::new(MapValidator {
@@ -886,12 +864,8 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     let front = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: front,
-        upstream: format!("http://{upstream}").parse().unwrap(),
         static_root: repo_root.clone(),
         index_file: repo_root.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(gate)
@@ -949,7 +923,6 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
             .await;
             assert_eq!(status, 404, "the bridge credential has no active transfer offer");
             assert!(body.is_empty());
-            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
             *response_statuses.entry(status).or_insert(0usize) += 1;
             native_non_v4 += 1;
             continue;
@@ -1038,7 +1011,6 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
 #[tokio::test]
 async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
     let tmp = new_temp_dir("vidstream");
-    let (spy_addr, upstream_hits) = spawn_spy_upstream().await;
     let store = Wave8MockStore::new();
     let data_dir = tmp.0.join("data");
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
@@ -1056,12 +1028,8 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
 
     let host = FrontHost::new(Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: format!("http://{spy_addr}").parse().unwrap(),
         static_root: tmp.0.join("static"),
         index_file: tmp.0.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(gate)
@@ -1176,7 +1144,6 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
         );
     }
 
-    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     let _ = shutdown_tx.send(());
     srv.abort();
 }
@@ -2109,18 +2076,12 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         false,
     ));
 
-    // Point upstream to an invalid/dead port — standalone mode MUST NEVER attempt proxy!
     let host = FrontHost::new(Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root,
         index_file: project_root.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
-    .with_standalone(true)
     .with_auth(gate)
     .with_native_routes(routes);
 
@@ -2383,7 +2344,6 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
     )
     .await;
     let task_id = started["task_id"].as_str().unwrap();
-    routes.note_paper_report_start();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         exchange.started.notified(),

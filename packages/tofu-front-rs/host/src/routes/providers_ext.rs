@@ -21,8 +21,8 @@ use crate::routes::providers::{
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, random_hex, require_owner_id,
     tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_forbidden,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes,
+    v4_json_response, v4_native_route_unavailable, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1295,7 +1295,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "Model-routing migration is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
         ProvidersExtRoute::ProvidersCreate => {
             let parsed = match parse_json_body(body, headers, false, false, None) {
@@ -1648,7 +1653,12 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 )),
-                Ok(true) => None,
+                Ok(true) => Some(v4_native_route_unavailable(
+                    method,
+                    "Provider model import and cell probing are not implemented in the native host.",
+                    path,
+                    request_id,
+                )),
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
@@ -1715,7 +1725,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_native_route_unavailable(
+                method,
+                "CatPaw local import is not implemented in the native host.",
+                path,
+                request_id,
+            ))
         }
     }
 }

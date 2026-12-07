@@ -7,7 +7,7 @@ Cargo workspace (`packages/tofu-xtask`).
 
 - `tofu-xtask contracts [--check] [--root DIR]` (`make contracts` /
   `make contracts-check`): validates the canonical machine-readable contracts in
-  `contracts/` and renders all 153 retained non-Python outputs (Rust,
+  `contracts/` and renders all 149 retained non-Python outputs (Rust,
   TypeScript, Kotlin, Swift, C headers, embedded JSON mirrors, and golden wire
   fixtures). Fails on any stale output or orphan file under
   `contracts/fixtures/`. Python emitters were retired with the Python tree; no
@@ -38,8 +38,8 @@ See `contracts/AGENTS.md` for the full contract -> consumer table.
   - `src/api_v1.rs`: `contracts/api_v1.yaml` -> `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json`
   - `src/events.rs`: `contracts/events_v1.json` -> `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts`
   - `src/wire_fixtures.rs`: `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` -> `contracts/fixtures/{events,push,sync_v3}/*.json`
-  - `src/storage_operations.rs`: `contracts/storage_operations_v1.json` (validates `operationCount`, sorted uniqueness, and `operationsSha256`) -> `packages/tofu-db/src/generated_storage_operations.rs`
-  - `src/storage_v2.rs`: `contracts/storage_v2.json` -> `packages/tofu-db/src/generated_storage_v2.rs`
+  - `src/storage_operations.rs`: `contracts/storage_operations_v1.json` (validates `operationCount`, sorted uniqueness, and `operationsSha256`) -> `packages/tofu-contracts/src/generated_storage_operations.rs`
+  - `src/storage_v2.rs`: `contracts/storage_v2.json` -> `packages/tofu-contracts/src/generated_storage_v2.rs`
   - `src/tofudb_ir.rs`: `contracts/tofudb_ir_v1.json` (+ search, worker, paper, automation contracts) -> `packages/tofu-db/src/generated_{paper_build,tofudb_ir,conversation_search}.rs`, `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h`
   - `src/tofusql_catalog.rs`: `contracts/tofusql_catalog_v1.json` -> `packages/tofu-db/src/generated_tofusql_catalog.rs`
   - `src/api_v4.rs`: `contracts/api_v4.yaml` -> `clients/typescript/src/api-v4.generated.ts`, `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`, `ios/Sources/TofuClientCore/ApiV4Generated.swift`
@@ -50,8 +50,8 @@ See `contracts/AGENTS.md` for the full contract -> consumer table.
   - `src/project_contracts.rs`: `contracts/project_*` + `contracts/router_v1.schema.json` -> `frontend/src/api/{project-dispatch,project-continuity,project-coordination,router}.generated.ts`, `packages/tofu-db/src/generated_project_dispatch_storage.rs`
   - `src/schema_ts.rs` (+ `src/json_schema_ts.rs`): `contracts/{channels,artifact_review,working_facts,paper_build,project_file_receipts,research_progress}_v1.schema.json` -> `frontend/src/api/*.generated.ts`, `contracts/generated/{paper_build_v1,file_receipts_v1}.json`
   - `src/storage_and_replay.rs`: model context, task event delivery, worker control, request inspector, and checkpoint control contracts -> `packages/tofu-db/src/generated_*.rs`, `contracts/native_commit_watch_abi_v1.h`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
-  - `src/policy_and_abi.rs`: tool result surfaces and native token-count / flow / checkpoint-storage / HTML-projection / usage-aggregate ABIs -> `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`, `packages/tofu-runtime/src/generated_*.rs`, `contracts/native_checkpoint_storage_abi_v1.h`
-- **Shared infrastructure**: `src/names.rs` (identifier spelling), `src/json.rs` (contract JSON accessors), `src/python.rs` (duplicate-key-rejecting YAML loader and deterministic JSON formatters), `src/output.rs` (`rustfmt` invocation and atomic publication).
+  - `src/policy_and_abi.rs`: tool result surfaces and native checkpoint-storage ABI -> `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`, `contracts/native_checkpoint_storage_abi_v1.h`
+- **Shared infrastructure**: `src/names.rs` (identifier spelling), `src/json.rs` (contract JSON accessors), `src/yaml_json.rs` (duplicate-key-rejecting YAML loader and deterministic JSON formatters), `src/output.rs` (`rustfmt` invocation and atomic publication).
 - **Repo gates**: `src/retired_tests.rs`, `src/package_map.rs`, `src/docs_paths.rs`, `src/native_proof.rs`.
 
 ## Invariants

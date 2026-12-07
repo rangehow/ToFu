@@ -431,9 +431,6 @@ pub async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            if routes.has_recent_mcp_activity() {
-                return None;
-            }
             let mut payload = tools_static_doc().as_object()?.clone();
             payload.insert("generated_at".to_owned(), json!(now_seconds()));
             let saved_feats =

@@ -176,12 +176,8 @@ async fn exercise_native_workspace_migration(register_on_move: bool, execution_o
     ).unwrap();
     let host = FrontHost::new(Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: scratch.path().into(),
         index_file: scratch.path().join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(gate)

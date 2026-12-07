@@ -1123,7 +1123,6 @@ impl CredentialValidator for MockValidator {
 
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _data_dir: PathBuf,
     _base_dir: PathBuf,
@@ -1166,29 +1165,6 @@ async fn start_wave3_server_parts(
     execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
     wechat: Option<Arc<dyn tofu_front_host::routes::channels::wechat::WeChatNetwork>>,
 ) -> (TestServer, PathBuf, PathBuf) {
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream_listener.local_addr().unwrap();
-    let hits_clone = Arc::clone(&upstream_hits);
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = upstream_listener.accept().await {
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let _ = socket.read(&mut buf).await;
-                hits.fetch_add(1, Ordering::SeqCst);
-                let body =
-                    r#"{"data":{"proxied":true},"meta":{"requestId":"up","serverTimeMs":1}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let base_dir = std::env::temp_dir().join(format!("tofu-wave3-test-{}-{n}", std::process::id()));
@@ -1228,12 +1204,8 @@ async fn start_wave3_server_parts(
     let addr = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(auth_gate)
@@ -1247,7 +1219,6 @@ async fn start_wave3_server_parts(
     (
         TestServer {
             addr,
-            upstream_hits,
             shutdown: Some(tx),
             _data_dir: data_dir.clone(),
             _base_dir: base_dir.clone(),
@@ -1436,7 +1407,6 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
     )
     .await;
     assert_eq!(del.status, 200);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Project-root create is native.
     let fall = send_req(
@@ -1449,7 +1419,6 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
     .await;
     assert!(matches!(fall.status, 200 | 201));
     assert_eq!(fall.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 2: Conversations CRUD, Preview, Activity, Compactions, Queue, Wake
@@ -1690,7 +1659,6 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
     .await;
     assert_eq!(rest.status, 200);
     assert_eq!(rest.json()["data"]["restored"], true);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Active worker job triggers dynamic fallthrough on DELETE /conversations/c1.
     store
@@ -1708,7 +1676,6 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
     .await;
     assert_eq!(del_live.status, 200);
     assert_eq!(del_live.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 3: Working Facts Mutations/Consumers & Admin User Key Minting
@@ -1863,7 +1830,6 @@ async fn working_facts_revalidate_sealed_files_and_keep_historical_tool_quotes()
     std::fs::create_dir(&root).unwrap();
     std::fs::write(&file, original).unwrap();
     assert_eq!(find_fact(&read().await.json(), "file_fact")["status"], "unavailable");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2082,7 +2048,6 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
         minted.json()["data"]["key"]["scopes"],
         json!(["conversations"])
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // A raw path supplies no file witness.
     let ext = send_req(
@@ -2108,7 +2073,6 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     )
     .await;
     assert_eq!(ext.status, 409);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(ext.headers.get("x-proxied-by"), None);
 }
 
@@ -2237,7 +2201,6 @@ async fn channels_accounts_threads_outbox_audit_and_wechat_qr_fallthrough() {
     .await;
     assert_eq!(audit.status, 200);
     assert_eq!(audit.json()["data"]["items"][0]["id"], "ob123456abcdef");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // A waiting WeChat login renders its QR payload natively as a PNG data URI.
     let wechat = send_req(server.addr, "GET", "/api/v4/channels/wechat", auth1, b"").await;
@@ -2687,7 +2650,6 @@ async fn automations_all_nine_read_endpoints_and_scope_enforcement() {
     .await;
     assert_eq!(pres.status, 200);
     assert_eq!(pres.json()["data"]["items"][0]["output"]["text"], "12:00");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Paused Runs)
@@ -2867,7 +2829,6 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_paused_reads() {
     .await;
     assert_eq!(del_done.status, 200);
     assert_eq!(del_done.json()["data"]["mutation"]["reason"], "accepted");
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // A paused run with no expiry evidence remains paused in native detail.
     let paused = send_req(
@@ -2883,7 +2844,6 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_paused_reads() {
     assert_eq!(paused_run["id"], "run_paused");
     assert_eq!(paused_run["status"], "paused");
     assert_eq!(paused_run["terminal"], false);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 7: Router State, Instructions CRUD, Watchdog, Portfolio, Delegation
@@ -3062,7 +3022,6 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     )
     .await;
     assert_eq!(del_hist.status, 200);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // A restarting action is settled by this process generation's boot identity.
     std::fs::write(
@@ -3139,7 +3098,6 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     assert_eq!(alist.headers.get("x-proxied-by"), None);
     assert_eq!(alist.json()["data"]["count"], 1);
     assert_eq!(alist.json()["data"]["artifacts"][0]["id"], "art1");
-    let hits_before = server.upstream_hits.load(Ordering::SeqCst);
 
     let aget = send_req(server.addr, "GET", "/api/v4/artifacts/art1", auth1, b"").await;
     assert_eq!(aget.status, 200);
@@ -3313,7 +3271,6 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     )
     .await;
     assert_eq!(pn_del.status, 200);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
 
     // A small <2048-byte PDF stub is classified as a ghost natively.
     let _ = send_req(
@@ -3452,7 +3409,6 @@ async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
     let list = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
     assert_eq!(list.status, 200);
     assert_eq!(list.json()["data"]["goals"].as_array().unwrap().len(), 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // A legacy incomplete link keeps the goal visible without claiming evidence.
     let (mut linked_goal, ver2) = store
@@ -3468,7 +3424,6 @@ async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
     assert_eq!(linked["id"], gid);
     assert_eq!(linked["request"]["available"], false);
     assert!(linked["progress"]["percent"].is_null());
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     let unlinked = send_req(
         server.addr,
@@ -3599,7 +3554,6 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     )
     .await;
     assert_eq!(dr_404.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Missing report with inherited yesterday todos -> falls through to Python.
     std::fs::write(
@@ -3696,7 +3650,6 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
     assert_eq!(store.get_record(ns, new).unwrap().0["itemId"], "ob123");
     assert!(store.get_record(ns, old).is_none());
     assert_eq!(wake.0.load(Ordering::SeqCst), 2);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3845,5 +3798,4 @@ async fn github_settings_verifies_before_rotation_and_preserves_active_token_on_
     assert!(disabled.json()["data"]["identity"].is_null());
     assert!(vault(&vault_path)["entries"][new_name].is_null());
     assert_eq!(execution.requests.load(Ordering::SeqCst), 4);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

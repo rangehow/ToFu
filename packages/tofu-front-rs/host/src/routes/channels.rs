@@ -26,8 +26,9 @@ use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
     random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
-    v4_problem_with_headers, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_native_route_unavailable,
+    v4_problem_with_code, v4_problem_with_headers, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
     RouteStore,
 };
 use crate::{full_body, BoxBody};
@@ -216,7 +217,12 @@ pub(crate) async fn handle(
                     ));
                 }
                 if dx_overlay_installed(routes) {
-                    return None;
+                    return Some(v4_native_route_unavailable(
+                        method,
+                        "The dx channel overlay is not implemented in the native host.",
+                        path,
+                        request_id,
+                    ));
                 }
                 Some(v4_problem_with_code(
                     method,
@@ -252,7 +258,12 @@ pub(crate) async fn handle(
                     return Some(v4_bad_request(method, &detail, path, request_id));
                 }
                 if dx_overlay_installed(routes) {
-                    return None;
+                    return Some(v4_native_route_unavailable(
+                        method,
+                        "The dx channel overlay is not implemented in the native host.",
+                        path,
+                        request_id,
+                    ));
                 }
                 Some(v4_problem_with_code(
                     method,
@@ -287,7 +298,12 @@ pub(crate) async fn handle(
                 return Some(v4_bad_request(method, &detail, path, request_id));
             }
             if dx_overlay_installed(routes) {
-                return None;
+                return Some(v4_native_route_unavailable(
+                    method,
+                    "The dx channel overlay is not implemented in the native host.",
+                    path,
+                    request_id,
+                ));
             }
             Some(v4_problem_with_code(
                 method,

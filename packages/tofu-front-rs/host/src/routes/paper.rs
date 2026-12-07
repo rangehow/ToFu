@@ -593,7 +593,6 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
-                routes.has_recent_paper_podcast_start(),
                 false,
                 "Task not found",
                 method,
@@ -632,7 +631,6 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
-                routes.has_recent_paper_translate_start(),
                 true,
                 "task not found (expired?)",
                 method,
@@ -646,20 +644,13 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_translate_lookup(routes, method, path, headers, body, principal, request_id)
+            handle_translate_lookup(method, path, headers, body, principal, request_id)
         }
         PaperRoute::TranslateAbort => {
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(
-                routes.has_recent_paper_translate_start(),
-                false,
-                method,
-                path,
-                principal,
-                request_id,
-            )
+            handle_paper_abort_idle(method, path, principal, request_id)
         }
         PaperRoute::TranslateCache => {
             if *method != Method::POST {
@@ -675,7 +666,6 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
-                routes.has_recent_paper_report_start(),
                 true,
                 "task not found (may have expired)",
                 method,
@@ -714,7 +704,6 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
-                routes.has_recent_paper_qa_start(),
                 true,
                 "task not found (may have expired)",
                 method,
@@ -728,21 +717,13 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(
-                routes.has_recent_paper_qa_start(),
-                true,
-                method,
-                path,
-                principal,
-                request_id,
-            )
+            handle_paper_abort_idle(method, path, principal, request_id)
         }
         PaperRoute::RecommendPoll => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
             handle_paper_poll_idle(
-                routes.has_recent_paper_recommend_start(),
                 true,
                 "task not found (may have expired)",
                 method,
@@ -782,14 +763,7 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(
-                routes.has_recent_paper_deepen_start(),
-                true,
-                method,
-                path,
-                principal,
-                request_id,
-            )
+            handle_paper_abort_idle(method, path, principal, request_id)
         }
         PaperRoute::BuildLocation {
             document_id,

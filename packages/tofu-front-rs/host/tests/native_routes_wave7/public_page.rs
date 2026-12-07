@@ -320,12 +320,8 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         let address = listener.local_addr().unwrap();
         let host = FrontHost::new(Config {
             listen: address,
-            upstream: "http://127.0.0.1:1".parse().unwrap(),
             static_root: directory.0.clone(),
             index_file: directory.0.join("index.html"),
-            push_secret: None,
-            push_bridge: None,
-            proxy_secret: None,
         })
         .unwrap()
         .with_auth(Arc::new(AuthGate::with_policy(
@@ -756,10 +752,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }).unwrap();
     let host = FrontHost::new(Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: directory.0.clone(),
         index_file: directory.0.join("index.html"),
-        push_secret: None, push_bridge: None, proxy_secret: None,
     }).unwrap().with_auth(Arc::new(AuthGate::with_policy(
         Arc::new(TestValidator { tokens: HashMap::from([
             ("owner-token".into(), principal("owner", &["admin"])),

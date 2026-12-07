@@ -327,19 +327,14 @@ pub fn compose_with_resident(
     }
     let front_config = FrontConfig {
         listen: config.listen,
-        upstream: config.placeholder_upstream(),
         static_root: config.static_root.clone(),
         index_file: config.index_file.clone(),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: config.proxy_secret.clone(),
     };
     let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
     // The capability is resolved once and never inherited by tool children.
     std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host
-        .with_standalone(true)
         .with_native_push(Arc::clone(&push_hub))
         .with_auth(Arc::new(
             AuthGate::new(storage::auth_owner(&storage, owner_id))
@@ -547,7 +542,6 @@ mod tests {
             data_dir: std::env::temp_dir().join("tofu-server-composition-data"),
             index_file: std::env::temp_dir().join("tofu-server-composition-index.html"),
             storage: None,
-            proxy_secret: None,
             log_level: LogLevel::Info,
         }
     }
@@ -571,14 +565,5 @@ mod tests {
         assert_eq!(json["manager"]["kind"], "external-supervisor");
         assert_eq!(json["manager"]["restartSupported"], false);
         assert_eq!(json["lifecycle"], "starting");
-    }
-
-    #[test]
-    fn upstream_placeholder_is_never_a_configured_python_origin() {
-        let config = test_config();
-        assert_eq!(
-            config.placeholder_upstream().to_string(),
-            "http://127.0.0.1:1/"
-        );
     }
 }

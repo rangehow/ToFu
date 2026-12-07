@@ -2,7 +2,7 @@
 
 ## Scope
 
-`packages/tofu-front-rs/host/` (binary `tofu-front-host`) owns Tofu's native
+`packages/tofu-front-rs/host/` (library `tofu-front-host`) owns Tofu's native
 Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/`
 (zero Python backend or proxy):
 
@@ -10,8 +10,7 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
   `GET`/`HEAD`, `tokio::fs`, Adler-32 strong `ETag`, `If-None-Match` /
   `If-Modified-Since` → `304`, single byte-range `206`/`416`).
 - Single default-deny auth/authz gate (`src/auth.rs`, `src/auth_mode.rs`,
-  `src/authz.rs`, `src/storage_auth.rs`, `src/credential.rs`,
-  `src/proxy_identity.rs`).
+  `src/authz.rs`, `src/storage_auth.rs`, `src/credential.rs`).
 - Zero-buffered storage-backed conversation SSE (`src/conversation_sse.rs`) and
   control-RPC bridge (`src/control_rpc.rs`, `contracts/control_rpc_v1.yaml`).
 - Full `/api/v4/*` domain route surface via an **O(1) first-segment prefix
@@ -47,7 +46,6 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
 - **Explicit owner identity**: `src/storage_auth.rs` validates via `credential.validate` (`credential.touch` is best-effort). Every route passes the validated `AuthContext.owner_user_id` explicitly into `RouteStore`; never coerce `account_user_id` into an owner ID or fall back to a global owner.
 - **Capability gate (`RequestGate`)**: Runs after authentication and before SSE/routes so `tofu-server` returns typed capability errors (e.g. `501`/`503`) rather than `404`.
 - **Streaming & bounded bodies**: Never buffer SSE streams, large static files, or uploads in memory; JSON mutation bodies enforce explicit byte limits (`413` on overflow).
-- **Proxy claim hygiene (`src/proxy_identity.rs`)**: Always strip client-supplied `x-tofu-proxy-*` headers on ingress; accept signed peer/principal claims only when trusted-proxy verification is explicitly configured and passes domain-separated HMAC-SHA256 verification.
 - **Project-dispatch DAG (`src/project_dispatch_service.rs`)**: Plural `/api/v4/projects/*` DAG routes (`topology-board`, `decisions/*/resolve`, `memos/*/rework`, `directives/*/revoke`) run bounded head-CAS transactions (`MAX_HEAD_CAS_RETRIES = 8`), a 15 s `spawn_sweeper` for stale redline/worker recovery, and post-CAS `DispatchEffectPort` (`docs/PROJECT_DISPATCH_DAG.md`). Native 微信 QR login lives in `src/routes/channels/wechat.rs` and local OAuth token lookup in `src/routes/oauth_local_tokens.rs`.
 
 ## Verification

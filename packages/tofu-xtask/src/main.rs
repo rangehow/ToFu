@@ -7,8 +7,8 @@
 //!   and `contracts/api_endpoint_index_v1.json`
 //! - `contracts/events_v1.json` -> `packages/tofu-contracts/src/generated_events_v1.rs`
 //!   and `frontend/src/api/event-contract.generated.ts`
-//! - `contracts/storage_operations_v1.json` -> `packages/tofu-db/src/generated_storage_operations.rs`
-//! - `contracts/storage_v2.json` -> `packages/tofu-db/src/generated_storage_v2.rs`
+//! - `contracts/storage_operations_v1.json` -> `packages/tofu-contracts/src/generated_storage_operations.rs`
+//! - `contracts/storage_v2.json` -> `packages/tofu-contracts/src/generated_storage_v2.rs`
 //! - `contracts/api_v4.yaml` -> `clients/typescript/src/api-v4.generated.ts`,
 //!   `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`,
 //!   `ios/Sources/TofuClientCore/ApiV4Generated.swift`
@@ -32,9 +32,9 @@
 //! - `contracts/{model_context,task_event_delivery,worker_control,conversation_control,request_inspector_projection,native_checkpoint_control}*` ->
 //!   `packages/tofu-db/src/generated_{model_context_projection,task_event_delivery,worker_control,request_inspector_projection,checkpoint_transport}.rs`,
 //!   `contracts/native_commit_watch_abi_v1.h`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
-//! - `contracts/{tool_result_surfaces,native_token_count_abi,native_flow_abi,native_checkpoint_storage_abi,native_html_projection_abi,native_agent_stdio}*` ->
+//! - `contracts/{tool_result_surfaces_v1,native_checkpoint_storage_abi_v1}.json` ->
 //!   `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`,
-//!   `packages/tofu-runtime/src/generated_{token_count_abi,flow_abi,checkpoint_storage_abi,html_projection_abi,usage_aggregate}.rs`,
+//!   `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`,
 //!   `contracts/native_checkpoint_storage_abi_v1.h`
 //! - `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` -> golden wire fixtures.
 //!
@@ -70,7 +70,6 @@ mod output;
 mod package_map;
 mod policy_and_abi;
 mod project_contracts;
-mod python;
 mod retired_tests;
 mod schema_ts;
 mod storage_and_replay;
@@ -79,6 +78,7 @@ mod storage_v2;
 mod tofudb_ir;
 mod tofusql_catalog;
 mod wire_fixtures;
+mod yaml_json;
 
 use std::collections::HashSet;
 use std::fs;

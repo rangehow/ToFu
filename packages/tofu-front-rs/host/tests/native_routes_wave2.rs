@@ -720,39 +720,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-async fn start_upstream() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&hits);
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let counter = Arc::clone(&counter);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let first_line = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                counter.fetch_add(1, Ordering::SeqCst);
-                let body = json!({"proxied": true, "requestLine": first_line}).to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Proxied-By: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    (addr, hits, handle)
-}
-
 struct RawHttpReply {
     status: u16,
     headers: HashMap<String, String>,
@@ -827,9 +794,7 @@ async fn send_http(
 
 struct RunningHost {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-    upstream_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for RunningHost {
@@ -837,7 +802,6 @@ impl Drop for RunningHost {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        self.upstream_task.abort();
     }
 }
 
@@ -874,7 +838,6 @@ async fn spawn_host(
     data_dir: Option<PathBuf>,
     logs_dir: Option<PathBuf>,
 ) -> RunningHost {
-    let (upstream_addr, upstream_hits, upstream_task) = start_upstream().await;
     let mode_provider = Arc::new(move || AuthModeState {
         mode,
         since: 0.0,
@@ -904,12 +867,8 @@ async fn spawn_host(
     let addr = listener.local_addr().unwrap();
     let config = Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     };
     let host = FrontHost::new(config)
         .unwrap()
@@ -921,9 +880,7 @@ async fn spawn_host(
     });
     RunningHost {
         addr,
-        upstream_hits,
         shutdown: Some(tx),
-        upstream_task,
     }
 }
 
@@ -1170,20 +1127,18 @@ async fn tasks_routes_enforce_parity_isolation_validation_and_fallthrough() {
     );
 
     // Zero upstream hits so far
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Live active worker triggers clean proxy fallthrough on view=current
+    // Live active worker without an execution host returns honest 503 on view=current
     store.active_workers.lock().unwrap().push(json!({
         "taskId": "task-1",
         "conversationId": "conv-1",
         "userId": 1,
         "status": "running",
     }));
-    let live_proxy = send_http(host.addr, "GET", "/api/v4/tasks/task-1", &h1, &[]).await;
-    assert_eq!(live_proxy.status, 200);
-    assert_eq!(live_proxy.json()["proxied"], true);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
-    // Durable view STILL serves natively without touching upstream!
+    let live_resp = send_http(host.addr, "GET", "/api/v4/tasks/task-1", &h1, &[]).await;
+    assert_eq!(live_resp.status, 503);
+    assert_eq!(live_resp.json()["code"], "native_runtime_unavailable");
+    // Durable view STILL serves natively!
     let durable_still_native = send_http(
         host.addr,
         "GET",
@@ -1194,7 +1149,6 @@ async fn tasks_routes_enforce_parity_isolation_validation_and_fallthrough() {
     .await;
     assert_eq!(durable_still_native.status, 200);
     assert_eq!(durable_still_native.json()["data"]["status"], "done");
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
 }
 
 // ── 2. Projects domain (12 endpoints) ────────────────────────────────
@@ -1536,7 +1490,6 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
     assert_eq!(r_bud.status, 200);
     assert_eq!(r_bud.json()["data"]["request"]["id"], "bud-1");
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 3. Swarm domain (3 endpoints) ────────────────────────────────────
@@ -1674,7 +1627,6 @@ async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
     .await;
     assert_eq!(ag_403.status, 403);
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
     // An active conversation Worker does not prove a live Swarm session.
     store.active_workers.lock().unwrap().push(json!({
@@ -1687,7 +1639,6 @@ async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
     assert_eq!(live.status, 200);
     assert_eq!(live.json()["data"]["known"], false);
     assert!(live.json()["data"].get("agents").is_none());
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 4. Knowledge domain (4 endpoints) ────────────────────────────────
@@ -1868,7 +1819,6 @@ async fn knowledge_routes_cover_catalog_activity_content_and_native_previews() {
     .await;
     assert_eq!(raw_o2.status, 404);
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
     // The native preview URL serves the same original bytes.
     let thumb = send_http(
@@ -1884,7 +1834,6 @@ async fn knowledge_routes_cover_catalog_activity_content_and_native_previews() {
     assert_eq!(thumb.header("content-type"), Some("image/png"));
     assert_eq!(thumb.header("cache-control"), Some("private, no-store"));
     assert_eq!(thumb.header("x-proxied-by"), None);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 5. Billing domain (4 endpoints) ──────────────────────────────────
@@ -2078,13 +2027,11 @@ async fn billing_routes_cover_wallet_ledger_redeem_codes_payments_and_ascii_etag
         403
     );
 
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
     // `/billing/pricing` is native in Wave 7 (zero upstream hops); `/usage` and
     // `/usage/summary` were promoted in Wave 6 (proxy only on missing storage/fallback).
     let bp = send_http(host.addr, "GET", "/api/v4/billing/pricing", &h_admin, &[]).await;
     assert_eq!(bp.status, 200);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 6. Devices domain (6 endpoints) ──────────────────────────────────
@@ -2323,7 +2270,6 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     );
 
     // Zero upstream hits before live poll
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Verify every single storage query across owner 1 carried an explicit owner field!
     let queries = store.recorded_queries();
@@ -2367,5 +2313,4 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
             .json()["data"]["defaults"]["computer"],
         "node-1"
     );
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }

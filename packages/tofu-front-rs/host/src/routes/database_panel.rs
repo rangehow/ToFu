@@ -14,8 +14,8 @@ use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::routes::{
     is_personal_deployment, now_seconds, parse_json_body, random_hex, raw_json_response,
     require_owner_id, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
-    v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_native_route_unavailable,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -358,7 +358,12 @@ fn handle_database_paths_post(
                 request_id,
             ));
         }
-        return None;
+        return Some(v4_native_route_unavailable(
+            method,
+            "Database path configuration mutation is not implemented in the native host.",
+            path,
+            request_id,
+        ));
     }
     if let Some(fp) = parsed.get("fastPath") {
         let Some(obj) = fp.as_object() else {
@@ -406,9 +411,19 @@ fn handle_database_paths_post(
                 ));
             }
         }
-        return None;
+        return Some(v4_native_route_unavailable(
+            method,
+            "Database path configuration mutation is not implemented in the native host.",
+            path,
+            request_id,
+        ));
     }
-    None
+    Some(v4_native_route_unavailable(
+        method,
+        "Database path configuration mutation is not implemented in the native host.",
+        path,
+        request_id,
+    ))
 }
 
 async fn handle_database_backup(
@@ -514,16 +529,6 @@ fn handle_database_backend(
             StatusCode::CONFLICT,
             "already_active",
             &format!("{target} is already active"),
-            path,
-            request_id,
-        ));
-    }
-    if routes.has_database_migration_mutation() {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "database_migration_in_progress",
-            "A database migration is already in progress",
             path,
             request_id,
         ));

@@ -7,14 +7,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
-const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
-const PAPER_TASK_LIVENESS_WINDOW_MS: u64 = 3_600_000;
-const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 
 impl NativeRoutes {
-    /// Record that a desktop bridge long-poll (`POST /api/desktop/poll`) was
-    /// proxied to Python, activating the live-presence proxy window for
-    /// `/devices/permissions`, `/desktop/nodes`, and `/desktop/devices`.
+    /// Record that a native desktop bridge poll (`POST /api/desktop/poll` or
+    /// `POST /api/v4/desktop/poll`) succeeded, activating the live-presence
+    /// window for in-process desktop nodes without a registry row.
     pub fn note_desktop_poll(&self) {
         self.last_desktop_poll_ms
             .store(now_millis().max(0) as u64, Ordering::Relaxed);
@@ -27,152 +24,6 @@ impl NativeRoutes {
         }
         let now = now_millis().max(0) as u64;
         now.saturating_sub(last) <= DESKTOP_POLL_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_mcp_bridge_activity(&self) {
-        self.last_mcp_activity_ms
-            .store(now_millis().max(0) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_mcp_activity(&self) -> bool {
-        let last = self.last_mcp_activity_ms.load(Ordering::Relaxed);
-        if last == 0 {
-            return false;
-        }
-        let now = now_millis().max(0) as u64;
-        now.saturating_sub(last) <= MCP_ACTIVITY_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_daily_report_generate(&self) {
-        self.last_daily_report_generate_ms
-            .store(now_millis().max(0) as u64, Ordering::Relaxed);
-    }
-
-    pub fn note_probe_cells_start(&self) {
-        self.last_probe_cells_start_ms
-            .store(now_millis().max(0) as u64, Ordering::Relaxed);
-    }
-
-    pub fn note_vlm_parse_start(&self) {
-        self.last_vlm_parse_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub fn note_oauth_accounts_command(&self) {
-        self.last_oauth_accounts_cmd_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub fn note_database_migration_mutation(&self) {
-        self.last_db_migration_mutation_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_database_migration_mutation(&self) -> bool {
-        self.last_db_migration_mutation_ms.load(Ordering::Relaxed) != 0
-    }
-
-    pub fn note_paper_translate_start(&self) {
-        self.last_paper_translate_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_paper_translate_start(&self) -> bool {
-        let last = self.last_paper_translate_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_paper_report_start(&self) {
-        self.last_paper_report_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_paper_report_start(&self) -> bool {
-        let last = self.last_paper_report_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_paper_podcast_start(&self) {
-        self.last_paper_podcast_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_paper_podcast_start(&self) -> bool {
-        let last = self.last_paper_podcast_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_paper_qa_start(&self) {
-        self.last_paper_qa_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_paper_qa_start(&self) -> bool {
-        let last = self.last_paper_qa_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_paper_recommend_start(&self) {
-        self.last_paper_recommend_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_paper_recommend_start(&self) -> bool {
-        let last = self.last_paper_recommend_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last)
-                <= PAPER_RECOMMEND_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_paper_deepen_start(&self) {
-        self.last_paper_deepen_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_paper_deepen_start(&self) -> bool {
-        let last = self.last_paper_deepen_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_motion_start(&self) {
-        self.last_motion_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_motion_start(&self) -> bool {
-        let last = self.last_motion_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_orch_run_start(&self) {
-        self.last_orch_run_start_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_orch_run_start(&self) -> bool {
-        let last = self.last_orch_run_start_ms.load(Ordering::Relaxed);
-        last != 0
-            && (now_millis().max(0) as u64).saturating_sub(last) <= PAPER_TASK_LIVENESS_WINDOW_MS
-    }
-
-    pub fn note_execution_activity(&self) {
-        self.last_execution_activity_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_execution_activity(&self) -> bool {
-        self.last_execution_activity_ms.load(Ordering::Relaxed) != 0
-    }
-
-    pub fn note_proxied_api_traffic(&self) {
-        self.last_proxied_api_traffic_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn notify_devices_changed(&self, owner_user_id: i64) {

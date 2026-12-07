@@ -74,15 +74,10 @@ fn assert_check_receipt_after_background_delivery(
     listener.set_nonblocking(true).unwrap();
     let host = FrontHost::new(Config {
         listen: address,
-        upstream: "http://127.0.0.1:1".parse().unwrap(),
         static_root: root.join("static"),
         index_file: root.join("index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
-    .with_standalone(true)
     .with_auth(Arc::new(AuthGate::with_policy(
         Arc::new(StorageAuth::from_client(storage.clone(), 1)),
         AuthMode::Open,

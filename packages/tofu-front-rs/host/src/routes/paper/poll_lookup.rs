@@ -6,7 +6,6 @@ use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_paper_poll_idle(
-    _has_recent_start: bool,
     require_task_id: bool,
     not_found_msg: &str,
     method: &Method,
@@ -71,8 +70,6 @@ pub(super) async fn handle_paper_task_stop(
 }
 
 pub(super) fn handle_paper_abort_idle(
-    _has_recent_start: bool,
-    _personal_only_404: bool,
     method: &Method,
     path: &str,
     principal: Option<&AuthContext>,
@@ -127,7 +124,12 @@ pub(super) async fn handle_translate_pdf_status(
         },
     };
     if has_providers {
-        return None;
+        return Some(crate::routes::v4_native_runtime_unavailable(
+            method,
+            "PDF translation transport status probe is not implemented in the native host.",
+            path,
+            request_id,
+        ));
     }
     Some(v4_conditional_read_response(
         method,
@@ -141,7 +143,6 @@ pub(super) async fn handle_translate_pdf_status(
 }
 
 pub(super) fn handle_translate_lookup(
-    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -173,9 +174,6 @@ pub(super) fn handle_translate_lookup(
             path,
             request_id,
         ));
-    }
-    if routes.has_recent_paper_translate_start() {
-        return None;
     }
     Some(v4_json_response(
         method,

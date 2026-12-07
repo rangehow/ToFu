@@ -1114,7 +1114,6 @@ impl CredentialValidator for MockValidator {
 
 struct TestServer {
     addr: SocketAddr,
-    upstream_hits: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _base_dir: PathBuf,
 }
@@ -1144,23 +1143,6 @@ async fn start_wave5_server_with_execution(
     mode: AuthMode,
     execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
 ) -> (TestServer, PathBuf, PathBuf) {
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&upstream_hits);
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = upstream_listener.accept().await {
-            let hits = Arc::clone(&hits_clone);
-            tokio::spawn(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"data\":{\"proxied\":1}}";
-                let _ = stream.write_all(resp).await;
-            });
-        }
-    });
-
     static SEQ: AtomicUsize = AtomicUsize::new(1);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let base_dir = std::env::temp_dir().join(format!("tofu-wave5-test-{}-{n}", std::process::id()));
@@ -1192,12 +1174,8 @@ async fn start_wave5_server_with_execution(
     let addr = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: addr,
-        upstream: format!("http://{upstream_addr}").parse().unwrap(),
         static_root: PathBuf::from("/nonexistent-static"),
         index_file: PathBuf::from("/nonexistent-index.html"),
-        push_secret: None,
-        push_bridge: None,
-        proxy_secret: None,
     })
     .unwrap()
     .with_auth(auth_gate)
@@ -1211,7 +1189,6 @@ async fn start_wave5_server_with_execution(
     (
         TestServer {
             addr,
-            upstream_hits,
             shutdown: Some(tx),
             _base_dir: base_dir,
         },
@@ -1402,7 +1379,6 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     let logout = send_body(server.addr, "POST", "/api/oauth/logout", &post_headers, body).await;
     assert_eq!(logout.status, 200, "{}", logout.text());
     assert!(!path.exists());
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(unix)]
@@ -1608,7 +1584,6 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     .await
     .json();
     assert_eq!(foreign_inventory["data"]["accounts"], json!([]));
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1640,7 +1615,6 @@ async fn oauth_tier_preferences_write_only_the_current_owned_revision() {
         saved[&1]["document"]["subscription_tiers"].get("opencode_go"),
         Some(&Value::Null),
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1682,7 +1656,6 @@ async fn oauth_plan_quotas_name_missing_readings_for_owned_accounts() {
     .await;
     assert_eq!(foreign.status, 200, "{}", foreign.text());
     assert_eq!(foreign.json()["data"]["planQuotas"], json!({}));
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1727,7 +1700,6 @@ async fn oauth_usage_deduplicates_owned_native_conversation_receipts() {
     assert_eq!(foreign.status, 200, "{}", foreign.text());
     assert_eq!(foreign.json()["data"]["conversationsScanned"], 0);
     assert_eq!(foreign.json()["data"]["providers"], json!({}));
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1787,7 +1759,6 @@ async fn oauth_host_configuration_does_not_change_other_admins_directory_reads()
         .await;
         assert_eq!(reset.status, 401, "{mode:?}: {}", reset.text());
         assert_eq!(reset.json()["error"], "not_authenticated");
-        assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
     }
 }
 const LIMITED: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
@@ -1920,7 +1891,6 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
     assert_eq!(r.status, 200);
 
     // Zero upstream hits for all native calls above!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // An active worker conversation still answers the preview read natively.
     store.active_workers.lock().unwrap().push(json!({
@@ -1937,7 +1907,6 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
     .await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["data"]["previews"], json!([]));
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2207,7 +2176,6 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
     }
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // With no resident settings owner, Overleaf saves must stay in Rust.
     let r = send_body(
@@ -2221,7 +2189,6 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
     assert_eq!(r.status, 409, "{}", r.text());
     assert_eq!(r.json()["code"], "mcp_live_state_unavailable");
     assert_eq!(r.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2485,7 +2452,6 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_co
     .await;
     assert!(r.status == 200 || r.status == 400);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2543,7 +2509,6 @@ async fn wave5_oauth_account_rename_commits_natively() {
         stored["document"]["subscription_accounts"][0]["alias"],
         "Work"
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2607,7 +2572,6 @@ async fn wave5_provider_template_compile_returns_a_creatable_bundle() {
         "openai"
     );
     assert_eq!(created.json()["data"]["revision"], 2);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2711,7 +2675,6 @@ async fn wave5_provider_create_patch_delete_commit_natively() {
     assert_eq!(deleted.status, 200, "{}", deleted.text());
     assert_eq!(deleted.json()["data"]["deleted"], "testprov");
     assert_eq!(deleted.json()["data"]["revision"], 6);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2881,7 +2844,6 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
     let ok = send(server.addr, "GET", "/api/v4/logs/diagnostics", &[ADMIN]).await;
     assert_eq!(ok.status, 200);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2981,7 +2943,6 @@ async fn logs_diagnostics_replays_legacy_error_rotations_for_admins() {
     assert_eq!(bounded["summary"]["bytes_scanned"], 8 * 1024 * 1024);
     assert_eq!(bounded["summary"]["scan_truncated"], true);
     assert_eq!(bounded["incidents"], json!([]));
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3168,7 +3129,6 @@ async fn memory_toggle_persists_only_the_enabled_field_of_visible_skill_packages
         std::fs::read(malformed_dir.join("SKILL.md")).unwrap(),
         malformed.as_bytes()
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3244,7 +3204,6 @@ async fn memory_toggle_preserves_nested_skill_metadata_and_openai_sidecars() {
             assert_eq!(std::fs::read(policy).unwrap(), text.as_bytes());
         }
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3391,7 +3350,6 @@ async fn memory_merge_lists_all_missing_sources_before_writing() {
     assert_eq!(legacy.json()["code"], "memory_merge_source_unavailable");
     assert_eq!(std::fs::read(legacy_file).unwrap(), legacy_bytes);
     assert!(!legacy_project.join(".tofu/memories").exists());
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3585,7 +3543,6 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert_eq!(om_miss.status, 404);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // ?conversation_id= is served from the stored item (or a clean 404).
     let om_ft = send(
@@ -3597,7 +3554,6 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert!(matches!(om_ft.status, 200 | 404));
     assert_eq!(om_ft.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3853,7 +3809,6 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
     .await;
     assert_eq!(r2.status, 404);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Text references and refs-segment snapshots both reach the native front host.
     let ft1 = send(
@@ -3874,7 +3829,6 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
     .await;
     assert_eq!(ft2.status, 200);
     assert_eq!(ft2.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -4194,7 +4148,6 @@ async fn wave5_paper_documents_retained_builds_podcast_status_and_report_export(
     let a_foreign = send(server.addr, "GET", &art_path, &[AUTH2]).await;
     assert_eq!(a_foreign.status, 404);
 
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // HTML report export is native.
     let html_ft = send(
@@ -4207,7 +4160,6 @@ async fn wave5_paper_documents_retained_builds_podcast_status_and_report_export(
     assert_eq!(html_ft.status, 200);
     assert!(html_ft.text().contains("<!doctype html>"));
     assert_eq!(html_ft.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -4317,7 +4269,6 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
     assert!(coord_conv_id.starts_with("coordinator-"));
 
     // 3. GET /api/v4/project/coordination/conversations (empty matching project -> complete)
-    let hits_before_convs = server.upstream_hits.load(Ordering::SeqCst);
     let convs = send(
         server.addr,
         "GET",
@@ -4331,15 +4282,10 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
     // and the office retried forever (2026-12-04).
     assert_eq!(convs.status, 200);
     assert!(convs.json()["data"]["conversations"].is_array());
-    assert_eq!(
-        server.upstream_hits.load(Ordering::SeqCst),
-        hits_before_convs
-    );
 
     // Test clean empty project on conversations (zero matching rows -> 100% native!)
     let empty_proj = "/tmp/wave5_empty_coord_proj";
     let enc_empty = empty_proj.replace('/', "%2F");
-    let hits_before = server.upstream_hits.load(Ordering::SeqCst);
     let convs_empty = send(
         server.addr,
         "GET",
@@ -4484,7 +4430,6 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
     assert_eq!(batches.json()["data"]["batch"], Value::Null);
 
     // Zero additional upstream hits across ALL coordination reads & writes!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
 }
 
 #[tokio::test]
@@ -4546,7 +4491,6 @@ async fn wave5_model_routing_put_commits_natively_with_revision_cas() {
         committed.json()["data"]["model_routing"]["contract_version"],
         "tofu.model-routing/v2"
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -4593,7 +4537,6 @@ async fn project_assignment_history_keeps_legacy_cursors_and_exact_views() {
     assert_eq!(lookup.json()["data"]["assignments"][0]["request"]["budget"]["maxTokens"], 32);
     let foreign = send(server.addr, "GET", &format!("{root}&cursor={older}"), &[AUTH2]).await;
     assert_eq!(foreign.status, 400, "{}", foreign.text());
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 
@@ -4643,5 +4586,4 @@ async fn turn_review_follows_the_current_owned_continuation_source() {
     seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&bound));
     seed_turn("origin", "replacement-attempt");
     assert_eq!(send(server.addr, "GET", &continuation, &[AUTH1]).await.status, 404);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

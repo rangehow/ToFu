@@ -141,7 +141,7 @@ they are historical evidence, not the current entry point or an available
 remote service.
 
 1. The queue is checked against the owner's Hope queue policy
-   (`packages/tofu-tools/`, the file named by
+   (`packages/tofu-core-rs/src/tools_catalog/`, the file named by
    `TOFU_HOPE_QUEUE_POLICY`, project = the repository root) before anything is
    written. The `hope` CLI it calls is also the policy-guarded shim on PATH.
 2. On DolphinFS, under the repository's Git common directory
@@ -232,7 +232,7 @@ about 680.
 
 ## Verification (2026-11-19): a reused seed compiles nothing
 
-`python3 scripts/ -C packages/tofu-channel-stdio test --offline`,
+`cargo test --locked --offline -p tofu-channels-router` (historically run against the retired `tofu-channel-stdio` crate),
 the same command twice against the real queue.
 
 | run | snapshot and packs | queue and container | unpack | cargo | total |

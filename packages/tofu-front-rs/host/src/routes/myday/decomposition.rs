@@ -39,7 +39,7 @@ impl Flights {
     ) -> std::collections::HashSet<String> {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .filter(|(goal_owner, goal_tenant, _)| *goal_owner == owner && goal_tenant == tenant)
             .map(|(_, _, goal)| goal.clone())
@@ -73,7 +73,11 @@ pub(super) async fn handle(
     };
     let key = (owner, tenant_id_str(principal), goal_id);
     let mut result = {
-        let mut flights = routes.myday_decompositions.0.lock().unwrap();
+        let mut flights = routes
+            .myday_decompositions
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         flights
             .entry(key.clone())
             .or_insert_with(|| {
@@ -91,7 +95,7 @@ pub(super) async fn handle(
                     })
                     .await
                     .unwrap_or(Err(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR)));
-                    let mut flights = active.0.lock().unwrap();
+                    let mut flights = active.0.lock().unwrap_or_else(|e| e.into_inner());
                     send.send_replace(Some(outcome));
                     flights.remove(&key);
                 });

@@ -18,7 +18,7 @@ the same thing; the tool field keeps the name `device`.
 | Node protocol: pairing links, permission tiers, node listing, attachment migration | `packages/tofu-runtime-ops/`, `contracts/desktop_node_v1.schema.json` |
 | Bridge credential resolution | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` |
 | Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `packages/tofu-front-rs/host/src/routes/` |
-| Live command queue, claims, streams and TTLs | `packages/tofu-desktop/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
+| Live command queue, claims, streams and TTLs | `packages/tofu-front-rs/host/src/desktop_domain/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
 | Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server/` |
 | Node ID and attachments per host (shared home directories) | `packages/tofu-node/`, `packages/tofu-node/::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `packages/tofu-front-rs/host/src/routes/` |
@@ -305,8 +305,8 @@ is checked with the production unauthenticated probe. Route round-trip recovery
 is separately exercised through the production walker with injected reachability
 and command-free waiting workers, not a sustained real-network outage.
 
-The separate [pre-start qualification gate](../../tests/support/desktop_node_qualification.md)
-remains **blocked**: no supported, already-approved fixture confines the complete
+The former Python-era pre-start qualification gate (`desktop_node_qualification.md`,
+archived in Git history) remained **blocked**: no supported, already-approved fixture confines the complete
 interpreter initialization chain and local I/O before startup. The retained
 namespace probe is not that isolation mechanism and must not be used as its
 acceptance. The gate records exact facility-owner blockers and later requirements
@@ -550,7 +550,7 @@ the prior entry.
 
 The installer mirror protocol uses github.com for release discovery. The
 `/releases/latest` redirect names the tag, and that release's `SHA256SUMS`
-lists every asset with its digest (`packages/tofu-runtime-ops/src/desktop_dist/platforms.rs`). Problem:
+lists every asset with its digest (`packages/tofu-runtime-ops/src/desktop/`). Problem:
 the unauthenticated API allows 60 requests/hour per egress IP; a shared egress
 exhausted it (HTTP 403) and the mirror kept serving a superseded installer.
 Decision: two unmetered github.com reads per probe. Alternatives: an
@@ -651,7 +651,7 @@ selection.
 | Change | Start here | Verify |
 |---|---|---|
 | Poll/auth/identity | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` | credential and missing-frame tests |
-| Routing/stream settlement | `packages/tofu-desktop/` state authority; `packages/tofu-runtime-ops/` RPC facade | crate unit tests, cross-owner/device, TTL, async wake |
+| Routing/stream settlement | `packages/tofu-front-rs/host/src/desktop_domain/` state authority; `packages/tofu-runtime-ops/` RPC facade | crate unit tests, cross-owner/device, TTL, async wake |
 | Device command | agent `_dispatch.py` + focused implementation | permission and wire parity |
 | Remote project operation | server project handler + agent `_project.py` | root, freshness, streaming |
 | Egress host/route | both server and agent egress owners | allow-list, failover, redaction |
@@ -718,7 +718,7 @@ Problem: healthy desktop commands were killed by implicit 30/300-second worker t
 
 ## Independent desktop process supervision
 
-Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper-build/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
+Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper/src/build_runner/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
 
 
 ## Windows command shells
@@ -933,7 +933,7 @@ Decision:
   attended Turn resolves `desktopEnabled` true server-side (the composer toggle
   is removed until the Devices page lands, lib/conv_config/_resolve.py) and
   the family is offered only while one of the owner's devices is online
-  (`packages/tofu-tools/::_build_desktop`). Scheduled, delegated and
+  (`packages/tofu-core-rs/src/tools_catalog/`). Scheduled, delegated and
   Worker turns keep their explicit `desktopEnabled=false`.
 
 Alternatives considered:

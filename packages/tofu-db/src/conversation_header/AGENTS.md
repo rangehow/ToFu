@@ -23,4 +23,4 @@
 - Start verification with `cargo test --locked --offline -p tofu-db --lib
   trash_migration` and `cargo test --locked --offline -p tofu-db --lib recency`;
   neighboring tests are header migration, Turn migration, frozen transcripts,
-  and `packages/tofu-db/tests/migration_source_binding_process.rs`.
+  and the process-level suites in `packages/tofu-db/tests/`.

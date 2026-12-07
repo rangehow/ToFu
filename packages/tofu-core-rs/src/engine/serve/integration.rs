@@ -115,7 +115,12 @@ impl IntegrationWorker<'_> {
         let candidate = self.candidate();
         if row["state"] == "merged" {
             if let (Ok(candidate), Some(target)) = (candidate, row["candidate_sha"].as_str()) {
-                let _ = candidate.release_intent(&self.execution.job_id, target);
+                if let Err(err) = candidate.release_intent(&self.execution.job_id, target) {
+                    eprintln!(
+                        "tofu-engine serve: failed releasing integration intent {} ({target}): {err}",
+                        self.execution.job_id
+                    );
+                }
             }
             return Ok("succeeded");
         }
@@ -180,7 +185,12 @@ impl IntegrationWorker<'_> {
         if done["state"] != "merged" || done["candidate_sha"] != intent.target {
             return Err("Storage did not acknowledge the published candidate".into());
         }
-        let _ = candidate.release_intent(&self.execution.job_id, &intent.target);
+        if let Err(err) = candidate.release_intent(&self.execution.job_id, &intent.target) {
+            eprintln!(
+                "tofu-engine serve: failed releasing integration intent {} ({}): {err}",
+                self.execution.job_id, intent.target
+            );
+        }
         Ok("succeeded")
     }
 

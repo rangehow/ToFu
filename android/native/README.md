@@ -165,8 +165,7 @@ The build runs the Rust verifier with the pinned NDK's `llvm-readelf`.
 To check an existing build from the repository root, use the same CLI.
 
 ```sh
-cargo run --locked --offline --manifest-path packages/tofu-ops-tools/Cargo.toml \
-  --bin tofu-ops-tools-cli -- android-check-proot android/native
+cargo run --locked --offline -p tofu-xtask -- android-check-proot android/native
 ```
 
 Pass an optional build directory after `android/native` to override the default
@@ -184,7 +183,7 @@ Pass an optional build directory after `android/native` to override the default
   `PT_DYNAMIC`;
 - `licenses/GPL-3.0.txt` matches its pin.
 
-The `tofu-ops-tools` Cargo tests verify the ELF rules with synthetic
+The `tofu-xtask` (`android_proot`) Cargo tests verify the ELF rules with synthetic
 `llvm-readelf` output.
 
 Result on 2026-11-05 (NDK r27d on x86_64 Linux): four builds in different

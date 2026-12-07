@@ -3232,7 +3232,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
- "url",
 ]
 
 [[package]]
@@ -3260,9 +3259,11 @@ dependencies = [
  "getrandom 0.2.17",
  "libc",
  "rustix",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tofu-manager",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3489,7 +3490,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
- "url",
  "uuid",
 ]
 

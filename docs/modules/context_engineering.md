@@ -19,7 +19,7 @@ limits into bounded model messages. Durable transcript authority remains
 | Request Inspector projection | `packages/tofu-core-rs/src/engine/`, `packages/tofu-tasks/src/wire_inspector.rs` |
 | Compaction budgets, L1/L2 transforms, summaries and receipts | `packages/tofu-compaction/src/` |
 | Automatic compaction admission and handoff | `packages/tofu-core-rs/src/engine/compaction.rs`, `session.rs` |
-| Token counting | `packages/tofu-runtime/src/token_rank_counter.rs`, `token_ranks/` |
+| Token estimation & budgeting | `packages/tofu-compaction/src/` |
 | Message sanitization and lineage | `packages/tofu-core-utils/src/llm_sanitize/` |
 | Working facts and long-term memory | `packages/tofu-memory/src/`, `docs/contracts/WORKING_FACTS.md` |
 | Conversation message construction | `packages/tofu-tasks/src/message_builder.rs` |

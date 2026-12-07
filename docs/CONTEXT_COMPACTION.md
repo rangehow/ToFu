@@ -63,7 +63,7 @@ path for the native engine and the SQL/native authorities.
   `cache_control` count at four. The retired `ArtifactOffloadPort` and
   `read_tool_artifact` public tool are gone; only the hidden compatibility
   shim remains.
-- **Host:** `packages/tofu-execution-host/src/compaction_worker.rs` owns the
+- **Host:** `packages/tofu-server/src/execution_host/compaction_worker.rs` owns the
   two-thread single-flight worker: it seals the server's `actual_seq_end`
   right edge, retries a validated `ProviderCompactionSummarizer` summary twice,
   then seals deterministically; a stale CAS is dropped. The production

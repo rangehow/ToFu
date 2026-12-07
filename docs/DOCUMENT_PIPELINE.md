@@ -1,6 +1,6 @@
 # Document writing pipeline
 
-Authority record for the staged writing pipeline: `packages/tofu-research/src/longform/`
+Authority record for the staged writing pipeline: `packages/tofu-research/src/research/`
 (stages, gates, rules, venue kits, render QA, review calibration),
 `packages/tofu-media-studio/` (shared candidate critic and blind A/B),
 `scripts/` (CLI), `.agents/skills/document-pipeline/`
@@ -114,7 +114,7 @@ confirmation are listed in `02-dossier.md` and `manifest.json`
 (`awaiting_owner`) and cannot be written.
 
 **End-to-end research, figures, simulated CCF-A PC review, and conference slides.**
-Thin bridges inside `packages/tofu-research/src/longform/` and `scripts/`
+Thin bridges inside `packages/tofu-research/src/research/` and `scripts/`
 connect the full CCF-A research lifecycle without duplicating engines (see
 [MECHANISM_ARCHITECTURE.md](MECHANISM_ARCHITECTURE.md)):
 
@@ -286,7 +286,7 @@ sends the same style-blind prompt followed by the images in candidate order.
 The rule-A/B study's own area-chair prompt was removed. A second judge with
 its own prompt measures something the delivery judge does not.
 the owning crate's test suite refuses any other pairwise or
-pick-a-version prompt in `packages/tofu-research/src/longform/`, the CLI and those evaluations, and
+pick-a-version prompt in `packages/tofu-research/src/research/`, the CLI and those evaluations, and
 any `blind_pairwise` whose judge does not come from `_judge_pair`.
 Per-render rubric scores may be kept as diagnostics, never in a verdict.
 
@@ -297,7 +297,7 @@ decisions (OpenReview data mirrored on Hugging Face; the OpenReview API itself
 returns a bot challenge from this host), picks the threshold maximizing
 Youden's J on a calibration half and reports held-out AUC, accuracy and
 balanced accuracy. Its summary is committed at
-`packages/tofu-research/src/longform/` with the judge model
+`packages/tofu-research/src/research/` with the judge model
 and the prompt digest. The critique verdict applies that threshold only when
 both match; otherwise it reports `calibrated: false` and why. The verdict is a
 reported prediction recorded in the manifest, not a delivery gate: a paper
@@ -352,7 +352,7 @@ exists, and a conformance check of every rendered PDF.
 
 ### Registry
 
-`packages/tofu-research/src/longform/` (format
+`packages/tofu-research/src/research/` (format
 `tofu.venue-templates/1`, owned by `venue_registry.py`) holds one **edition**
 per venue, year and kit. A `pinned` edition records:
 
@@ -473,7 +473,7 @@ pass. Tests cover their composition and CLI policy propagation.
 pipeline, not every paper compiler. Ordinary browser preview constructs
 `PaperBuildRequestV1` in `frontend/src/features/paper/preview-controller.ts`;
 `packages/tofu-front-rs/host/src/routes/` delegates it to
-`packages/tofu-paper-build/::start_preview`. Its optional `venue_year` field
+`packages/tofu-paper/src/build_runner/::start_preview`. Its optional `venue_year` field
 enforces the conference year for a **local** ordinary preview: the handler
 reads template references (`\usepackage`, including a comma-separated package
 list, `\RequirePackage`, and included preambles via `\input`/`\include`)
@@ -880,7 +880,7 @@ with `--writer-model` resumes from the failed stage.
 ## CLI
 
 `scripts/` is the only command-line entry point; it is a
-thin wrapper over `packages/tofu-research/src/longform/` and holds no stage or gate logic.
+thin wrapper over `packages/tofu-research/src/research/` and holds no stage or gate logic.
 `run` also uses the shared `packages/tofu-media-studio/` preflight and
 outcome taxonomy; `tex-check` uses `packages/tofu-paper/`. Run it from the Tofu
 checkout with `.venv/bin/python3`; the script puts the checkout first on
@@ -1095,7 +1095,7 @@ so the critique verdict is uncalibrated until that rerun.
 
 **Data rules.** Rules found by evidence (the corpus analysis of award-winning
 and highly cited papers against matched controls) plug in through
-`packages/tofu-research/src/longform/` (`rules.py::DATA_RULES_PATH`):
+`packages/tofu-research/src/research/` (`rules.py::DATA_RULES_PATH`):
 `lint` rules (phrases, or a `metric` checked by `style_metrics.check`) and
 `checklist` items with exemplars, each with `origin` and `evidence`. Gate
 rules need code and are refused from data. A new checklist item requires the

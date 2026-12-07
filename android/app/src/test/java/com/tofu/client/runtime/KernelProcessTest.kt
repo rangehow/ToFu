@@ -86,7 +86,7 @@ class KernelProcessTest {
         assertEquals(KernelExit.CRASH, LaunchProtocol.classifyExit(1, stopRequested = false))
         assertEquals(KernelExit.CRASH, LaunchProtocol.classifyExit(134, stopRequested = false))
         assertEquals(KernelExit.CRASH, LaunchProtocol.classifyExit(255, stopRequested = false))
-        assertEquals("TOFU_SHUTDOWN_HARD_SECS default + server_manager margin", 35_000L, LaunchProtocol.STOP_ESCALATION_MS)
+        assertEquals("TOFU_SHUTDOWN_HARD_SECS default + tofu-manager margin", 35_000L, LaunchProtocol.STOP_ESCALATION_MS)
     }
 
     @Test

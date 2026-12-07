@@ -66,7 +66,11 @@ struct Active<'a> {
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.bridge.streams.lock().unwrap().remove(&self.id);
+        self.bridge
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -254,16 +258,19 @@ impl WorkspaceBridge {
                 STREAM_COMMAND => (Method::PUT, "egress"),
                 _ => return Err(unavailable()),
             };
-            self.streams.lock().unwrap().insert(
-                active.id.clone(),
-                StreamOffer {
-                    link: link.clone(),
-                    method,
-                    tier,
-                    stream,
-                    tunnel: None,
-                },
-            );
+            self.streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    active.id.clone(),
+                    StreamOffer {
+                        link: link.clone(),
+                        method,
+                        tier,
+                        stream,
+                        tunnel: None,
+                    },
+                );
         }
         commands
             .workspace_command(link, command, active.id.clone(), params)
@@ -275,7 +282,7 @@ impl WorkspaceBridge {
         if !valid_transfer_id(id) || !principal.scopes.contains("agents:bridge") {
             return None;
         }
-        let mut offers = self.streams.lock().unwrap();
+        let mut offers = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         let offer = offers.get(id).filter(|offer| {
             principal.owner_user_id == Some(offer.link.owner)
                 && super::tenant_id_str(Some(principal)) == offer.link.tenant

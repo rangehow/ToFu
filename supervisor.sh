@@ -35,15 +35,13 @@
 #    TOFU_SUPERVISOR_PROJECTS  ':'-separated ABSOLUTE project paths to allow.
 #    TOFU_SUPERVISOR_PORT      default 15001
 #    TOFU_SUPERVISOR_HOST      default 127.0.0.1
-#    TOFU_SUPERVISOR_PYTHON    interpreter for resident storage/execution
-#                              services (the HTTP worker is tofu-server)
 #    TOFU_SUPERVISOR_OWNER_PID optional ephemeral owner; unset for durable use
 #    TOFU_MANAGER_BINARY       Optional explicit path to a compiled Rust
 #                              tofu-manager binary. Unset auto-discovers the
 #                              published data/releases/manager-current,
 #                              target/release/tofu-manager, crate-local
 #                              release output, or PATH and fails closed when
-#                              absent (Phase 2 retirement of Python supervisor).
+#                              absent.
 #    TOFU_SERVER_BINARY        Optional serving binary pin. Unset defaults to
 #                              data/releases/current/tofu-server when a release
 #                              is published, then manager discovery.
@@ -69,10 +67,7 @@ MANAGER_ARGV=()
 MANAGER_LABEL="tofu-manager"
 _resolve_manager() {
     local manager_bin=""
-    if [[ "${TOFU_MANAGER_BINARY:-}" == "python" ]]; then
-        echo "TOFU_MANAGER_BINARY=python is no longer supported: the Python supervisor daemon was retired in Phase 2. Build the Rust manager with: cargo build --release -p tofu-manager" >&2
-        exit 1
-    elif [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
+    if [[ -n "${TOFU_MANAGER_BINARY:-}" ]]; then
         if [[ ! -f "$TOFU_MANAGER_BINARY" || ! -x "$TOFU_MANAGER_BINARY" ]]; then
             echo "TOFU_MANAGER_BINARY='$TOFU_MANAGER_BINARY' is not an executable file. Build the Rust manager with: cargo build --release -p tofu-manager" >&2
             exit 1
@@ -367,7 +362,6 @@ cmd_install() {
         [[ -n "${TOFU_SUPERVISOR_PROJECTS:-}" ]] && echo "Environment=TOFU_SUPERVISOR_PROJECTS=$TOFU_SUPERVISOR_PROJECTS"
         [[ -n "${TOFU_SUPERVISOR_PORT:-}" ]] && echo "Environment=TOFU_SUPERVISOR_PORT=$TOFU_SUPERVISOR_PORT"
         [[ -n "${TOFU_SUPERVISOR_HOST:-}" ]] && echo "Environment=TOFU_SUPERVISOR_HOST=$TOFU_SUPERVISOR_HOST"
-        [[ -n "${TOFU_SUPERVISOR_PYTHON:-}" ]] && echo "Environment=TOFU_SUPERVISOR_PYTHON=$TOFU_SUPERVISOR_PYTHON"
         echo ""
         echo "[Install]"
         echo "WantedBy=default.target"

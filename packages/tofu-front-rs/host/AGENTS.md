@@ -18,7 +18,7 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
 - Native outbound HTTP/HTTPS & SSE client (`src/routes/http_client.rs`) and
   LLM wire protocol codecs (`src/llm_wire/`).
 
-`packages/tofu-front-rs/push/` owns the companion WebSocket `PushHub` library.
+`packages/tofu-front-rs/host/src/push/` owns the in-crate WebSocket `PushHub` module.
 
 ## Module map (1-hop entry)
 

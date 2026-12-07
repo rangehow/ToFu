@@ -13,9 +13,9 @@ separate owners; the wire contracts decide what reaches the model.
 
 | Concern | Owner |
 |---|---|
-| Tool registry, schema normalization, lifecycle and catalog | `packages/tofu-tools/src/registry_core.rs`, `tool_catalog.rs`, `tool_lifecycle.rs`, `wire_schema.rs` |
-| Tool Search gateway and progressive disclosure | `packages/tofu-tools/src/gateway_schema.rs`, `gateway_search.rs`; `docs/contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md` |
-| Result envelope, surfaces and UI metadata | `packages/tofu-tools/src/result_envelope.rs`, `result_surfaces.rs`, `result_projections.rs` |
+| Tool registry, schema normalization, lifecycle and catalog | `packages/tofu-core-rs/src/tools_catalog/` (`tool_catalog.rs`, `wire_schema.rs`, `contracts.rs`) and `packages/tofu-core-rs/src/engine/tools/registry.rs` |
+| Tool Search gateway and progressive disclosure | `packages/tofu-core-rs/src/tools_catalog/gateway_schema.rs`, `gateway_search.rs`; `docs/contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md` |
+| Result envelope, surfaces and UI metadata | `packages/tofu-core-rs/src/tools_catalog/contracts.rs`, `packages/tofu-conversation-sync/src/tool_results.rs` |
 | Native built-in tool adapters and dispatch | `packages/tofu-core-rs/src/engine/tools/` |
 | Tool rounds, effect intents and settlement | `packages/tofu-core-rs/src/engine/session.rs`, `tool_effect.rs`, `settlement.rs` |
 | Tool dispatch/context composition | `packages/tofu-core-rs/src/engine/tools/`, `context_composer/` |
@@ -113,7 +113,7 @@ result to satisfy a display budget.
 ## Test map
 
 - Registry, schema, search-gateway, result and contract tests are co-located
-  with their modules under `packages/tofu-tools/src/`.
+  with their modules under `packages/tofu-core-rs/src/tools_catalog/`.
 - `packages/tofu-core-rs/tests/` — engine tool rounds, effects, settlement and
   provider/tool wire.
 - `packages/tofu-mcp/tests/` — rmcp transports, stdio sessions and MCP

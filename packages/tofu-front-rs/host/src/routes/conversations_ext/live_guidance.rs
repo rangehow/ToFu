@@ -85,12 +85,12 @@ pub(super) async fn answer(
     let Some(expected_revision) = parsed["expectedProjectionRevision"].as_u64() else {
         return bad_request("Invalid expectedProjectionRevision");
     };
-    let response = normalized["humanResponse"]
-        .as_str()
-        .expect("validated live answer");
-    let command_id = normalized["commandId"]
-        .as_str()
-        .expect("validated command name");
+    let Some(response) = normalized["humanResponse"].as_str() else {
+        return bad_request("Invalid live guidance answer");
+    };
+    let Some(command_id) = normalized["commandId"].as_str() else {
+        return bad_request("Invalid commandId");
+    };
     if parsed["config"].get(coordinator_report::ATTEMPT_SCOPE).is_some() {
         return v4_forbidden(method, "Coordinator scope is assigned by the server", path, request_id);
     }
@@ -102,8 +102,10 @@ pub(super) async fn answer(
         Ok(None) => None,
         Err(error) => return error.response(method, path, request_id),
     };
-    let turn_query = json!({"conversation_id":conversation_id,"turn_id":turn_id,"user_id":owner});
-    let turn_query = turn_query.as_object().expect("guidance Turn lookup");
+    let turn_query = match json!({"conversation_id":conversation_id,"turn_id":turn_id,"user_id":owner}) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     let turn = match routes.query("turn.get", turn_query.clone()).await {
         Ok(turn) if turn["conversationId"] == conversation_id && turn["turnId"] == turn_id => turn,
         Ok(_) => return missing(),
@@ -147,15 +149,11 @@ pub(super) async fn answer(
         }
     }
 
-    let attempt_query =
-        json!({"attempt_id":attempt_id,"user_id":owner,"include_execution_config":tenant.is_none()});
-    let mut attempt = match routes
-        .query(
-            "turn.attempt.get",
-            attempt_query.as_object().unwrap().clone(),
-        )
-        .await
-    {
+    let attempt_query = match json!({"attempt_id":attempt_id,"user_id":owner,"include_execution_config":tenant.is_none()}) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let mut attempt = match routes.query("turn.attempt.get", attempt_query).await {
         Ok(attempt)
             if attempt["conversationId"] == conversation_id
                 && attempt["turnId"] == turn_id

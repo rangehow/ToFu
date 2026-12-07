@@ -307,7 +307,6 @@ pub fn next_after(
     Ok(fields.nearest(clock, zone, true).and_then(parts))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn latest_between(
     expression: &str,
     timezone: &str,
@@ -334,7 +333,6 @@ pub fn latest_between(
         .and_then(parts))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn due_slot(
     expression: &str,
     timezone: &str,

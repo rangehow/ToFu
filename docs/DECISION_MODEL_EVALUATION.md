@@ -186,7 +186,7 @@ Ranking rule: daily impact × leverage ÷ regression risk. A candidate is only c
 
 ### 3.2 Rank 2 — duplicate delegation detection
 
-**Current:** there is no semantic duplicate detector. `packages/tofu-project/` only rejects a duplicate *identity* in the dispatch assignment index. The Coordinator prompt asks the lead to “prefer follow_up to a new Worker for the same goal” and to use `review decision=rework` when the same Worker should fix its result (`packages/tofu-tools/`), but that is prompt guidance, not a check. The board forbids two open commitments with the same title (`packages/tofu-turn-lifecycle/`), which is a post-hoc title rule, not intent similarity. The integration radar (`packages/tofu-project/`) detects overlapping *files*, not duplicate requests. [Verified]
+**Current:** there is no semantic duplicate detector. `packages/tofu-project/` only rejects a duplicate *identity* in the dispatch assignment index. The Coordinator prompt asks the lead to “prefer follow_up to a new Worker for the same goal” and to use `review decision=rework` when the same Worker should fix its result (`packages/tofu-core-rs/src/tools_catalog/`), but that is prompt guidance, not a check. The board forbids two open commitments with the same title (`packages/tofu-turn-lifecycle/`), which is a post-hoc title rule, not intent similarity. The integration radar (`packages/tofu-project/`) detects overlapping *files*, not duplicate requests. [Verified]
 
 **What it would improve:** a new delegation that repeats an open one wastes a Worker, money and owner attention. A classifier could flag it before dispatch.
 
@@ -198,7 +198,7 @@ Ranking rule: daily impact × leverage ÷ regression risk. A candidate is only c
 
 ### 3.3 Rank 3 — tool discovery reranking
 
-**Current:** `search_executable_catalog` (`packages/tofu-tools/`) scores tools with a BM25-like lexical model plus concept aliases (`:2411-2445`). MCP selection uses a bounded lexical index and freezes the wire for prefix-cache stability (`packages/tofu-mcp/`). [Verified]
+**Current:** `search_executable_catalog` (`packages/tofu-core-rs/src/tools_catalog/`) scores tools with a BM25-like lexical model plus concept aliases (`:2411-2445`). MCP selection uses a bounded lexical index and freezes the wire for prefix-cache stability (`packages/tofu-mcp/`). [Verified]
 
 **What it would improve:** in a large MCP catalog, the correct tool should appear in the first page. A cross-encoder could rank “what the model means” above literal token overlap.
 
@@ -210,7 +210,7 @@ Ranking rule: daily impact × leverage ÷ regression risk. A candidate is only c
 
 ### 3.4 Rank 4 — task-board staleness annotation
 
-**Current:** board statuses are `pending` / `in_progress` / `completed` / `cancelled`, written by the Coordinator through `update_task_progress` (`packages/tofu-tools/`; status vocabulary at `packages/tofu-turn-lifecycle/`). Due commitments are deterministic: a task carrying `due` is a promise, and the scheduler wakes on the earliest open due time (`packages/tofu-turn-lifecycle/`). There is **no** stale classifier. `packages/tofu-project/` is about disposable Git residue, not board rows. [Verified]
+**Current:** board statuses are `pending` / `in_progress` / `completed` / `cancelled`, written by the Coordinator through `update_task_progress` (`packages/tofu-core-rs/src/tools_catalog/`; status vocabulary at `packages/tofu-turn-lifecycle/`). Due commitments are deterministic: a task carrying `due` is a promise, and the scheduler wakes on the earliest open due time (`packages/tofu-turn-lifecycle/`). There is **no** stale classifier. `packages/tofu-project/` is about disposable Git residue, not board rows. [Verified]
 
 **What it would improve:** the owner wants to know which rows are really stale. A model could flag “in_progress but no evidence event for N hours” or “claimed progress contradicts the last Worker state.”
 

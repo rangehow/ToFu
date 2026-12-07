@@ -269,29 +269,38 @@ impl PaperBuildControl {
     }
 
     pub fn cancelled(&self) -> bool {
-        self.state.lock().unwrap().cancelled()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled()
     }
 
     /// Wait for detachment or the current expiry, waking when the lease renews.
     pub fn wait_for_cancellation(&self) -> bool {
-        let mut lease = self.state.lock().unwrap();
+        let mut lease = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !lease.finished && !lease.cancelled() {
             let remaining = lease.expires_at_ms.saturating_sub(super::now_millis()).max(0);
             let wait = std::time::Duration::from_millis(remaining as u64);
-            (lease, _) = self.changed.wait_timeout(lease, wait).unwrap();
+            (lease, _) = self
+                .changed
+                .wait_timeout(lease, wait)
+                .unwrap_or_else(|e| e.into_inner());
         }
         lease.cancelled()
     }
 
     /// Wake the waiter after the resident replies, including on transport error.
     pub fn close_wait(&self) {
-        self.state.lock().unwrap().finished = true;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished = true;
         self.changed.notify_all();
     }
 
     /// Serialize only final publication with an accepted detach or renewal.
     pub fn finish<T, E>(&self, publish: impl FnOnce() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
-        let mut lease = self.state.lock().unwrap();
+        let mut lease = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if lease.cancelled() || lease.finished {
             return Ok(None);
         }

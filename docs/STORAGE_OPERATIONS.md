@@ -631,7 +631,7 @@ answers.
 Fault injection: `scripts/` drives one isolated
 authority (own data root, lease, port and pinned engine; nice 10 inside a small
 CPU island) through scripted Turns with real `run_command` tool calls while an
-`LD_PRELOAD` shim (`tests/fixtures/load_resilience/stallshim.c`) freezes the
+`LD_PRELOAD` shim (formerly `stallshim.c`, retired with the Python load-resilience harness) froze the
 engine, delays its socket receives, stalls its data-directory file calls or
 forks a signal-ignoring lease holder, and CPU-bound competitors run through
 the `run_command` boundary. It never loads the host: never point it at a live
@@ -2203,8 +2203,8 @@ restore, prune) and `backup_copy.rs` (graph copy).
   the owning crate's test suite covers both framings, missing/conflicting
   evidence and shell refusal; `test_exact_backup_restore.py` follows both receipt
   paths on a synthetic older cut and retains default/latest and prune refusal.
-  The standalone [offline handoff consistency fixture](../tests/fixtures/offline_handoff/README.md)
-  uses generated metadata to reject cross-identity substitutions and missing graph,
+  The retired standalone offline handoff consistency fixture (archived in Git history)
+  used generated metadata to reject cross-identity substitutions and missing graph,
   attachment, full restore/verify or restored-ACK evidence. It authenticates no
   observations, opens no store, and is neither a supported receipt schema nor a
   release gate; its positive case cannot establish backup availability or rollback.

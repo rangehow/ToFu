@@ -1,6 +1,6 @@
 # Native WorkspaceService and Git exchange
 
-`packages/tofu-workspace/src/service.rs` adds a semantic `WorkspaceService`
+The retired `tofu-workspace` service prototype (superseded by `packages/tofu-project/`) defined a semantic `WorkspaceService`
 boundary around the native revision engine. It is an **exchange-only** slice:
 no task admission, lane replacement, publication, global Git interception, or
 second repository authority is enabled.

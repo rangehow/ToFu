@@ -27,13 +27,12 @@ owner (`docs/RUST_REWRITE_EVIDENCE.md`).
   the compiled Rust binary inventory.
 - **Native bootstrap & installer (`src/bootstrap.rs`, `src/bootstrap_status.rs`,
   `src/bootstrap_providers.rs`, `src/bootstrap_install.rs`, `src/bounded_exec.rs`,
-  `src/install_tx.rs`, `src/runtime_repair.rs`, `src/python_wheels.rs`)**:
-  `tofu bootstrap`, `tofu status-page`, and `tofu install <source|exec|tx>`
+  `src/runtime_repair.rs`, `src/python_wheels.rs`)**:
+  `tofu bootstrap`, `tofu status-page`, and `tofu install <source|exec>`
   own foreground native server supervision, loopback SSE status server + API
   config form, provider template/discovery/staging, native Rust source
-  installation, bounded subprocess watchdog/redaction, and transactional
-  environment marker commit/cleanup. Legacy Python subcommands
-  (`tofu install <pip|conda-deps|requirements|mypyc|wheels|artifacts|deps-json>`
+  installation, and bounded subprocess watchdog/redaction. Legacy Python
+  subcommands (`tofu install <pip|conda-deps|requirements|mypyc|wheels|artifacts|deps-json|tx|validate-pkgs>`
   and `tofu repair`) are retired and fail closed pointing to
   `tofu install source` or `install.sh`.
 - **Subcommand binary dispatch (`src/dispatch.rs`)**: `serve`, `engine`, `db`,

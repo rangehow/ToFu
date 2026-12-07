@@ -133,7 +133,7 @@ impl NodeLinks {
         label: &str,
         mut options: LinkOptions,
         remote: Option<String>,
-    ) -> Running {
+    ) -> std::io::Result<Running> {
         let stop = Stop::new();
         let state = Arc::new(LinkState::default());
         state.enabled.store(true, Ordering::SeqCst);
@@ -173,23 +173,28 @@ impl NodeLinks {
         let link_stop = stop.clone();
         let done_state = state.clone();
         let done = self.on_change.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("tofu-node-link-{id}"))
             .spawn(move || {
                 run_link(&agent_id, permissions, options, link_stop);
                 done_state.enabled.store(false, Ordering::SeqCst);
                 done();
             })
-            .expect("spawn link thread");
-        Running {
+        {
+            if let Some(r) = &relay {
+                r.close();
+            }
+            return Err(err);
+        }
+        Ok(Running {
             label: label.to_string(),
             stop,
             relay,
             state,
-        }
+        })
     }
 
-    fn start_attachment(&self, inner: &mut Inner, record: &Map<String, Value>) {
+    fn start_attachment(&self, inner: &mut Inner, record: &Map<String, Value>) -> std::io::Result<()> {
         let id = text(record, "id");
         let url = text(record, "url");
         let label = Some(text(record, "label"))
@@ -215,8 +220,9 @@ impl NodeLinks {
             })),
             relay: BrowserRelay::start(&origins).map(Arc::new),
         };
-        let running = self.spawn(&id, &label, options, Some(id.clone()));
+        let running = self.spawn(&id, &label, options, Some(id.clone()))?;
         inner.links.insert(id, running);
+        Ok(())
     }
 
     /// Start the local link (`(url, capability)`) and every active attachment.
@@ -236,7 +242,9 @@ impl NodeLinks {
                     persist_route: None,
                     relay: None,
                 };
-                let running = self.spawn(LOCAL_LINK, &url, options, None);
+                let running = self
+                    .spawn(LOCAL_LINK, &url, options, None)
+                    .map_err(|err| format!("failed to spawn local link thread: {err}"))?;
                 inner.links.insert(LOCAL_LINK.to_string(), running);
             }
         }
@@ -247,7 +255,8 @@ impl NodeLinks {
                 .unwrap_or("active")
                 == "active";
             if active && !inner.links.contains_key(&text(record, "id")) {
-                self.start_attachment(&mut inner, record);
+                self.start_attachment(&mut inner, record)
+                    .map_err(|err| format!("failed to spawn attachment link thread: {err}"))?;
             }
         }
         drop(inner);
@@ -294,7 +303,13 @@ impl NodeLinks {
             old.stop();
         }
         if inner.running {
-            self.start_attachment(&mut inner, &record);
+            if let Err(err) = self.start_attachment(&mut inner, &record) {
+                drop(inner);
+                (self.on_change)();
+                return Err(JoinError(format!(
+                    "failed to spawn attachment link thread: {err}"
+                )));
+            }
         }
         drop(inner);
         (self.on_change)();

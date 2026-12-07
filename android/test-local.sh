@@ -4,10 +4,9 @@
 # Full ladder requires LIFECYCLE_LIBS (official AndroidX2.8.6/annotation1.8/coroutines-android1.8.1)
 # and SSH_CLASSPATH (cached MINA sshd-core/common2.20.1, eddsa0.3.0, slf4j-api jars).
 # No real tier is replaced with a stub or silently skipped. No downloads are performed.
-# --updates / --pure / --robolectric / --lifecycle / --ssh / --sql select a focused tier.
+# --updates / --pure / --robolectric / --lifecycle / --ssh select a focused tier.
 # Bare class arguments select pure-JVM regressions only. After a tier selector they
 # select that tier's classes. TEST_OUTPUT retains classes/logs/input manifests.
-# The actual-DAO SQL tier uses the locked Rust ops-tools workspace.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT/app/src"
@@ -17,10 +16,10 @@ SESSION="$MAIN/session"
 MODE=all
 if (( $# > 0 )); then
   case "$1" in
-    --updates|--pure|--robolectric|--lifecycle|--ssh|--sql) MODE="${1#--}"; shift ;;
+    --updates|--pure|--robolectric|--lifecycle|--ssh) MODE="${1#--}"; shift ;;
     --help)
-      echo 'Usage: test-local.sh [--updates|--pure|--robolectric|--lifecycle|--ssh|--sql] [JUnit classes...]'
-      echo 'No arguments runs all genuine tiers plus the actual-DAO SQL scope gate.'
+      echo 'Usage: test-local.sh [--updates|--pure|--robolectric|--lifecycle|--ssh] [JUnit classes...]'
+      echo 'No arguments runs all genuine JDK/Robolectric/lifecycle/SSH tiers.'
       exit 0 ;;
     --*) echo "Unknown test tier: $1" >&2; exit 2 ;;
     *) MODE=pure ;;
@@ -46,25 +45,6 @@ finish() {
 }
 trap finish EXIT
 require_file() { [[ -f "$1" ]] || { echo "Missing genuine test input: $1" >&2; exit 1; }; }
-
-run_sql() {
-  local ops="$ROOT/../packages/tofu-ops-tools"
-  sha256sum "$MAIN/data/Profile.kt" "$ops/tests/android_profile_save_query.rs" "$ops/Cargo.lock" \
-    "$ROOT/app/schemas/com.tofu.client.data.ProfileDatabase/3.json" > "$OUT/sql-sources.sha256"
-  MANIFESTS+=("$OUT/sql-sources.sha256")
-  echo '== SQL: production Room query against in-memory SQLite =='
-  cargo test --locked --offline --manifest-path "$ops/Cargo.toml" \
-    --test android_profile_save_query 2>&1 | tee "$OUT/sql-tests.log"
-}
-
-if [[ "$MODE" == sql ]]; then
-  if (( ${#SELECTED_CLASSES[@]} > 0 )); then
-    echo 'The SQL tier does not take JUnit classes.' >&2
-    exit 2
-  fi
-  run_sql
-  exit 0
-fi
 
 : "${JAVA_HOME:?set JAVA_HOME to a JDK 17}"
 : "${KOTLINC:?set KOTLINC to the kotlinc launcher}"
@@ -246,5 +226,5 @@ case "$MODE" in
   robolectric) run_robolectric ;;
   lifecycle) run_lifecycle ;;
   ssh) run_ssh ;;
-  all) run_pure; run_robolectric; run_lifecycle; run_ssh; run_sql ;;
+  all) run_pure; run_robolectric; run_lifecycle; run_ssh ;;
 esac

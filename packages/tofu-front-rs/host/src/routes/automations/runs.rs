@@ -83,16 +83,18 @@ pub(super) async fn handle_definition_runs(
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0);
         let ptr_id = pointer.get("id").and_then(Value::as_str);
+        let (Some(ptr_created_val), Some(ptr_id_str)) = (ptr_created, ptr_id) else {
+            return AutoErr::integrity("Invalid owned history pointer")
+                .into_response(method, path, request_id);
+        };
         if pointer.get("definitionId").and_then(Value::as_str) != Some(definition_id)
             || pointer.get("ownerId").and_then(is_strict_int) != Some(scope.owner_id)
             || ptr_tenant != scope.tenant_opt.as_deref()
-            || ptr_created.is_none()
-            || ptr_id.is_none()
         {
             return AutoErr::integrity("Invalid owned history pointer")
                 .into_response(method, path, request_id);
         }
-        let run_entity = match repo_get(routes, &scope, NS_RUN, ptr_id.unwrap()).await {
+        let run_entity = match repo_get(routes, &scope, NS_RUN, ptr_id_str).await {
             Ok(Some(r)) => r,
             Ok(None) => {
                 return AutoErr::integrity("History has no matching run")
@@ -102,14 +104,14 @@ pub(super) async fn handle_definition_runs(
         };
         let run_created = run_entity.value.get("createdAt").and_then(Value::as_f64);
         if run_entity.value.get("definitionId").and_then(Value::as_str) != Some(definition_id)
-            || run_created != ptr_created
+            || run_created != Some(ptr_created_val)
         {
             return AutoErr::integrity("History has no matching run")
                 .into_response(method, path, request_id);
         }
         let cursor = format!(
             "{:016}:{}",
-            (run_created.unwrap() * 1000.0) as i64,
+            (ptr_created_val * 1000.0) as i64,
             run_entity.id
         );
         if row.get("key").and_then(Value::as_str) != Some(format!("{hist_prefix}{cursor}").as_str())
@@ -408,11 +410,15 @@ pub(super) fn validate_builtin_action_args(action_id: &str, args: &Map<String, V
                             if obj.len() != 2 {
                                 return false;
                             }
-                            let kind = obj.get("kind").and_then(Value::as_str);
-                            let id = obj.get("id").and_then(Value::as_str);
-                            matches!(kind, Some("project_check" | "artifact" | "mcp_contract"))
-                                && id.is_some_and(|s| (1..=200).contains(&s.chars().count()))
-                                && seen.insert((kind.unwrap(), id.unwrap()))
+                            let (Some(kind), Some(id)) = (
+                                obj.get("kind").and_then(Value::as_str),
+                                obj.get("id").and_then(Value::as_str),
+                            ) else {
+                                return false;
+                            };
+                            matches!(kind, "project_check" | "artifact" | "mcp_contract")
+                                && (1..=200).contains(&id.chars().count())
+                                && seen.insert((kind, id))
                         })
                 });
             Some(ref_ok && checks_ok)

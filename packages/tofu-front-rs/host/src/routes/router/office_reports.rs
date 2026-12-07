@@ -63,7 +63,7 @@ impl OfficeReports {
     }
 
     fn schedule(&self, routes: &Arc<NativeRoutes>, scopes: Option<&[(i64, String)]>) {
-        let mut feed = self.feed.lock().expect("Office reports feed");
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         match scopes {
             Some(scopes) => {
                 for (owner, conv_id) in scopes {
@@ -107,27 +107,22 @@ impl OfficeReports {
         let routes = routes.clone();
         tokio::spawn(async move {
             loop {
-                let work = {
+                let (owner, entry, triggered_convs) = {
                     let mut feed = routes
                         .office_reports
                         .feed
                         .lock()
-                        .expect("Office reports feed");
+                        .unwrap_or_else(|e| e.into_inner());
                     let Some(owner) = feed.pending.pop_first() else {
                         feed.running = false;
                         return;
                     };
                     let triggered_convs = feed.pending_convs.remove(&owner).unwrap_or_default();
-                    (
-                        owner,
-                        feed.owners
-                            .get(&owner)
-                            .cloned()
-                            .expect("queued Office owner"),
-                        triggered_convs,
-                    )
+                    let Some(entry) = feed.owners.get(&owner).cloned() else {
+                        continue;
+                    };
+                    (owner, entry, triggered_convs)
                 };
-                let (owner, entry, triggered_convs) = work;
                 let mut baseline = entry.lock().await;
                 if let Some(baseline) = baseline
                     .as_mut()
@@ -139,7 +134,7 @@ impl OfficeReports {
                                 .office_reports
                                 .feed
                                 .lock()
-                                .expect("Office reports feed");
+                                .unwrap_or_else(|e| e.into_inner());
                             let ignored = feed.non_coordinator_convs.entry(owner).or_default();
                             for conv_id in &projection.coordinator_convs {
                                 ignored.remove(conv_id);
@@ -167,7 +162,7 @@ impl OfficeReports {
         let entry = self
             .feed
             .lock()
-            .expect("Office reports feed")
+            .unwrap_or_else(|e| e.into_inner())
             .owners
             .entry(owner)
             .or_default()
@@ -178,7 +173,7 @@ impl OfficeReports {
         }
         let projection = read_office_facts(routes, owner).await?;
         {
-            let mut feed = self.feed.lock().expect("Office reports feed");
+            let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ignored) = feed.non_coordinator_convs.get_mut(&owner) {
                 for conv_id in &projection.coordinator_convs {
                     ignored.remove(conv_id);

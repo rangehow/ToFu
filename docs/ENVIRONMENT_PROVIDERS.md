@@ -1,6 +1,6 @@
 # Environment providers
 
-`packages/tofu-environments/` is the optional Rust SDK for image and workspace
+The retired `tofu-environments` crate defined the optional Rust SDK for image and workspace
 provisioning and batch compute. The provider-neutral API v1 JSON schemas live
 under `tofu_environments/`. The package starts no provider, authentication or
 allocation at initialization.
@@ -236,7 +236,7 @@ my_platform = "my_package:provider_factory"
 
 `provider_factory(actor, context)` returns an API-v1 provider. The host resolves it
 only when requested. Use the reference implementation and lifecycle fault tests
-in `packages/tofu-environments/tests/` as executable examples. Implement catalog,
+in `packages/tofu-runtime-ops/` as executable examples. Implement catalog,
 stable admission evidence, image create/build/status, workspace create/activate/
 status and read-only reconciliation. Build receives the sealed `admission` evidence.
 Do not include volatile queue availability in it; recheck availability before

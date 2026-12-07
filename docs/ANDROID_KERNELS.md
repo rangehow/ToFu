@@ -271,7 +271,7 @@ the cap.
 ## Capability snapshot (direction)
 
 - **Problem.** `ToolSpec.gate` and `exposure_gate` exist
-  (`packages/tofu-tools/`), but each tool builder decides environment
+  (`packages/tofu-core-rs/src/tools_catalog/`), but each tool builder decides environment
   availability itself. On a phone or a minimal remote, tools fail only when
   called.
 - **Decision: one choke point on the server**, an environment-capability
@@ -300,7 +300,7 @@ the cap.
 
 ## Capability snapshot
 
-The server half is built: `packages/tofu-tools/`, decision
+The server half is built: `packages/tofu-core-rs/src/tools_catalog/`, decision
 record in [modules/tools_execution.md](modules/tools_execution.md#environment-capabilities).
 - **What the app reads.** `GET /api/v4/capabilities` (public) carries
   `environment: {revision, local_kernel, capabilities}`. Each of `shell`,

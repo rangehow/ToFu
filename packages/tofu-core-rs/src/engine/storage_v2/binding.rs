@@ -1314,11 +1314,20 @@ impl DurableStore for StorageV2DurableStore {
         if !skipped_create {
             ensure_created()?;
         }
-        let mut receipt = checkpoint.as_object().unwrap().clone();
-        let post = receipt.remove("postMessages").unwrap();
+        let mut receipt = checkpoint
+            .as_object()
+            .ok_or_else(|| refused("Checkpoint must be a JSON object"))?
+            .clone();
+        let post = receipt
+            .remove("postMessages")
+            .ok_or_else(|| refused("Checkpoint missing postMessages"))?;
+        let msgs_after = post
+            .as_array()
+            .ok_or_else(|| refused("Checkpoint postMessages must be a JSON array"))?
+            .len();
         let update = json!({
             "archive_id": self.archive.archive_id, "archive_scope": "", "user_id": self.identity.owner_user_id,
-            "summary": "", "tokens_after": 0, "msgs_after": post.as_array().unwrap().len(),
+            "summary": "", "tokens_after": 0, "msgs_after": msgs_after,
             "receipt": receipt, "post_messages": post,
         });
         let id = self.command_id("compaction_archive.update_summary", &update);

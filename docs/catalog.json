@@ -15,12 +15,11 @@
       "path": "contracts/conversation_portable_import_v1.schema.json"
     },
     {
-      "path": "contracts/native_workspace_v1.schema.json",
-      "guard": "packages/tofu-workspace/tests/workspace.rs"
+      "path": "contracts/native_workspace_v1.schema.json"
     },
     {
       "path": "contracts/commercial_entitlements_v1.schema.json",
-      "guard": "packages/tofu-licensing/src/lib.rs"
+      "guard": "packages/tofu-front-rs/host/src/licensing/mod.rs"
     },
     {
       "path": "contracts/context_lineage_v1.schema.json"
@@ -56,8 +55,7 @@
       "path": "contracts/native_runtime_artifact_v1.json"
     },
     {
-      "path": "contracts/native_agent_stdio_v1.schema.json",
-      "guard": "packages/tofu-runtime/tests/agent_stdio.rs"
+      "path": "contracts/native_agent_stdio_v1.schema.json"
     },
     {
       "path": "contracts/workspace_acceptance_v1.schema.json"
@@ -333,7 +331,7 @@
     },
     {
       "path": "contracts/native_agent_checkpoint_v1.schema.json",
-      "guard": "packages/tofu-runtime/tests/agent.rs"
+      "guard": "packages/tofu-runtime/src/agent_checkpoint.rs"
     },
     {
       "path": "contracts/native_agent_journal_v1.schema.json",
@@ -345,7 +343,7 @@
     },
     {
       "path": "contracts/native_checkpoint_control_v1.schema.json",
-      "guard": "packages/tofu-db/src/embedded_checkpoint_control_tests.rs"
+      "guard": "packages/tofu-db/src/daemon_checkpoint_tests.rs"
     },
     {
       "path": "contracts/native_html_projection_abi_v1.json"

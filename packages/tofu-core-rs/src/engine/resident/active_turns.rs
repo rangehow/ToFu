@@ -278,16 +278,23 @@ impl ActiveTurnRegistry {
         if !client_tool_handoff::valid_callback(task, params) {
             return false;
         }
+        let (Some(call_id), Some(content), Some(is_error)) = (
+            params.get("call_id").and_then(Value::as_str),
+            params.get("content").and_then(Value::as_str),
+            params.get("is_error").and_then(Value::as_bool),
+        ) else {
+            return false;
+        };
         let active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let Some(turn) = active.get(task).filter(|turn| turn.owner_user_id == owner) else {
             return false;
         };
-        let Some(pending) = turn.client_tool_calls.get(params["call_id"].as_str().unwrap()) else {
+        let Some(pending) = turn.client_tool_calls.get(call_id) else {
             return false;
         };
         pending.deliver(&turn.cancel, ClientToolReply {
-            content: params["content"].as_str().unwrap().to_owned(),
-            is_error: params["is_error"].as_bool().unwrap(),
+            content: content.to_owned(),
+            is_error,
         })
     }
 

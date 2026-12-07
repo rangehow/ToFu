@@ -149,7 +149,7 @@ class KernelCheck(
     companion object {
         /**
          * The cheapest read behind the local kernel's default deny: `@require_auth`
-         * over a static role registry (routes/api_v1/swarm.py; mounted per
+         * over a static role registry (`packages/tofu-front-rs/host/src/routes/swarm.rs`; mounted per
          * contracts/api_endpoint_index_v1.json). `keys/whoami`, `users/me` and
          * `auth/mode` answer without a credential, so they prove nothing.
          */

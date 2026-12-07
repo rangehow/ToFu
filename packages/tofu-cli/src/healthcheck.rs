@@ -249,31 +249,10 @@ fn fetch_page(scheme: &str, port: u16, path: &str, timeout_secs: f64) -> Option<
     if scheme == "http" {
         return http_client::get_raw("127.0.0.1", port, path, timeout_secs).ok();
     }
-    // Loopback self-signed HTTPS fallback using curl if available.
-    let timeout_str = format!("{:.1}", timeout_secs.clamp(0.5, 30.0));
-    let out = Command::new("curl")
-        .args([
-            "-skS",
-            "--noproxy",
-            "*",
-            "--max-time",
-            &timeout_str,
-            "-w",
-            "\n%{http_code}",
-            &format!("https://127.0.0.1:{port}{path}"),
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let split = out.stdout.iter().rposition(|&b| b == b'\n')?;
-    let code = std::str::from_utf8(&out.stdout[split + 1..])
-        .ok()?
-        .trim()
-        .parse::<u16>()
-        .ok()?;
-    Some((code, out.stdout[..split].to_vec()))
+    // Loopback self-signed HTTPS via tofu_manager's native rustls probe.
+    probe::get_text_over(port, path, timeout_secs, scheme)
+        .ok()
+        .map(|(code, body)| (code, body.into_bytes()))
 }
 
 fn serves_html(body: &[u8]) -> bool {

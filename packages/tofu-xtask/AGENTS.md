@@ -41,7 +41,6 @@ See `contracts/AGENTS.md` for the full contract -> consumer table.
   - `src/storage_operations.rs`: `contracts/storage_operations_v1.json` (validates `operationCount`, sorted uniqueness, and `operationsSha256`) -> `packages/tofu-contracts/src/generated_storage_operations.rs`
   - `src/storage_v2.rs`: `contracts/storage_v2.json` -> `packages/tofu-contracts/src/generated_storage_v2.rs`
   - `src/tofudb_ir.rs`: `contracts/tofudb_ir_v1.json` (+ search, worker, paper, automation contracts) -> `packages/tofu-db/src/generated_{paper_build,tofudb_ir,conversation_search}.rs`, `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h`
-  - `src/tofusql_catalog.rs`: `contracts/tofusql_catalog_v1.json` -> `packages/tofu-db/src/generated_tofusql_catalog.rs`
   - `src/api_v4.rs`: `contracts/api_v4.yaml` -> `clients/typescript/src/api-v4.generated.ts`, `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`, `ios/Sources/TofuClientCore/ApiV4Generated.swift`
   - `src/api_v1_model_routing.rs`: `contracts/api_v1_model_routing.yaml` (+ model-routing & recipe schemas) -> `frontend/src/api/api-v1-model-routing.generated.ts`
   - `src/conversation_sync.rs`: `contracts/conversation_sync_v3.yaml` -> `packages/tofu-db/src/generated_{system_note_vocabulary,conversation_change_page}.rs`, `frontend/src/api/conversation-sync.generated.ts`

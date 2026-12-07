@@ -430,7 +430,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }));
         let mcp_bg = Arc::clone(mcp);
         handler.set_mcp_reconcile_hook(Arc::new(move |owner, server, action| {
-            let _ = mcp_bg.reconcile_server(owner, &server, &action);
+            if let Err(err) = mcp_bg.reconcile_server(owner, &server, &action) {
+                eprintln!(
+                    "tofu-engine serve: MCP reconcile ({action}) for server {server} (owner {owner}) failed: {err}"
+                );
+            }
         }));
     }
 
@@ -442,15 +446,26 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let wake = Arc::new(move || {
             let mcp = Arc::clone(&mcp);
             let stop = stop.clone();
-            let _ = thread::Builder::new()
+            if let Err(err) = thread::Builder::new()
                 .name("tofu-channel-wake".into())
                 .spawn(move || {
-                    let _ = mcp.request(
+                    if let Err(err) = mcp.request(
                         "channel_outbox_wake",
                         json!({"owner_user_id": owner}),
                         Some(&stop),
-                    );
-                });
+                    ) {
+                        if !stop.is_cancelled() {
+                            eprintln!(
+                                "tofu-engine serve: channel_outbox_wake for owner {owner} failed: {err}"
+                            );
+                        }
+                    }
+                })
+            {
+                eprintln!(
+                    "tofu-engine serve: failed spawning channel wake thread for owner {owner}: {err}"
+                );
+            }
         });
         handler.register_channel_executor(owner, "github", wake.clone());
         wake
@@ -850,7 +865,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                         "error": "",
                     }),
                 );
-                let _ = write_control_file_atomic(state_path, &Value::Object(rec.clone()));
+                if let Err(err) = write_control_file_atomic(state_path, &Value::Object(rec.clone()))
+                {
+                    eprintln!(
+                        "tofu-engine serve: failed writing shutdown state file {}: {err}",
+                        state_path.display()
+                    );
+                }
             }
         } else {
             // Manager-fd pipe EOF or standalone shutdown: remove state file cleanly.

@@ -361,7 +361,7 @@ Surface block.
 Problem: retirement left a dispatched file call without model-visible feedback; Continue/checkpoint retention
 then dropped the occurrence and its inspection ID. Decision: `turn.recover` records a canonical non-retryable
 `tool_effect_unknown` observation inside its existing retirement transaction, before deriving resume options.
-SQL calls `packages/tofu-tools/`; native storage implements the same boundary in
+SQL calls `packages/tofu-core-rs/src/tools_catalog/`; native storage implements the same boundary in
 `turn_effect_interruption.rs`. Selected-authority tests compare the persisted receipt and subsequent ordinary
 Continue behavior.
 
@@ -388,7 +388,7 @@ not the two-hour demo.
 
 The same declarations decide whether a Turn whose execution process died needs review before it resumes.
 Durable worker recovery classifies every occurrence whose committed `entered`/`unknown` intent has no result
-(`packages/tofu-tools/`) and names only those of class `unknown` (`unknownEffects` in the Turn
+(`packages/tofu-core-rs/src/tools_catalog/`) and names only those of class `unknown` (`unknownEffects` in the Turn
 settlement error); read-only, idempotent and verifiable occurrences (a `run_command` that only reads, or one
 confined to the Worker's isolated worktree without network effect), and calls with no committed intent,
 leave the Turn resumable by itself ([Run continuity](../RUN_CONTINUITY.md), "A restart-cut call is

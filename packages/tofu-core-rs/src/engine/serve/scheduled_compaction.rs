@@ -186,7 +186,12 @@ impl Marker {
         let id = command_id("retire", &payload);
         // The exact value/version protects a request recreated at version one.
         // A storage failure leaves the same witness available to the next Turn.
-        let _ = client.command("record.delete", payload.as_object(), Some(&id), None);
+        if let Err(err) = client.command("record.delete", payload.as_object(), Some(&id), None) {
+            eprintln!(
+                "tofu-engine serve: failed retiring scheduled compaction marker {}: {err}",
+                self.request_id
+            );
+        }
     }
 
     fn witness(&self) -> Value {

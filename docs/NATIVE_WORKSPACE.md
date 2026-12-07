@@ -1,6 +1,6 @@
 # Native workspace prototype
 
-`packages/tofu-workspace/` owns the standalone Rust workspace/revision prototype. Its public boundary is [`contracts/native_workspace_v1.schema.json`](../contracts/native_workspace_v1.schema.json). It has no Git, Python, application-storage, network, or production integration dependency.
+The retired `tofu-workspace` prototype crate defined the standalone Rust workspace/revision prototype (workspace guards now live in `packages/tofu-project/`). Its public boundary is [`contracts/native_workspace_v1.schema.json`](../contracts/native_workspace_v1.schema.json). It has no Git, Python, application-storage, network, or production integration dependency.
 
 ## Problem
 

@@ -96,7 +96,7 @@ class LocalKernelLifecycle(
 /**
  * [LocalKernelActivity] over the kernel's existing HTTP surface, as native
  * calls with `Authorization: Bearer <install secret>` (launch contract §6):
- * - `GET /health/quiescence` (`routes/common.py`): the process-wide running-
+ * - `GET /health/quiescence` (`packages/tofu-front-rs/host/src/routes/non_v4.rs`): the process-wide running-
  *   task count, the same judge as the update-restart guard; a registry failure
  *   already answers busy (`quiet: false`);
  * - `GET /api/v4/scheduler/tasks`: enabled scheduled tasks only (v4

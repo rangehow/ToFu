@@ -33,9 +33,9 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 
 | Change | Primary owner | Contract / authority | Verify |
 |---|---|---|---|
-| HTTP, auth gate, v4 routes, SSE and push | `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/push/` | [`API_CONTRACT.md`](contracts/API_CONTRACT.md), `contracts/api_v1.yaml` | `make test-api-core` |
+| HTTP, auth gate, v4 routes, SSE and push | `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/host/src/push/` | [`API_CONTRACT.md`](contracts/API_CONTRACT.md), `contracts/api_v1.yaml` | `make test-api-core` |
 | Server composition, boot, shutdown | `packages/tofu-server/` | [`ARCHITECTURE.md`](ARCHITECTURE.md) | `make test-server` |
-| Resident task execution, steer, abort, recovery | `packages/tofu-execution-host/`, `packages/tofu-core-rs/src/engine/` | [`task_engine.md`](modules/task_engine.md) | `make test-execution-host`, `make test-engine` |
+| Resident task execution, steer, abort, recovery | `packages/tofu-server/src/execution_host/`, `packages/tofu-core-rs/src/engine/` | [`task_engine.md`](modules/task_engine.md) | `make test-server`, `make test-engine` |
 | Pure task helpers (segments, replay, wire inspector) | `packages/tofu-tasks/` | [`task_engine.md`](modules/task_engine.md) | `cargo test --locked --offline -p tofu-tasks` |
 | Model rounds, provider wire, tools, settlement | `packages/tofu-core-rs/src/engine/`, `packages/tofu-runtime/` | [`llm_io.md`](modules/llm_io.md), [`tools_execution.md`](modules/tools_execution.md) | `make test-engine` |
 | Native storage authority (personal default) | `packages/tofu-db/` | [`STORAGE_TOFUDB.md`](STORAGE_TOFUDB.md), `contracts/storage_v2.json` | `make test-tofudb` |
@@ -43,19 +43,19 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 | Storage transport and request policy | `packages/tofu-storage-client/` | [`STORAGE.md`](STORAGE.md) | `cargo test --locked --offline -p tofu-storage-client` |
 | Lifecycle manager and operator CLI | `packages/tofu-manager/`, `packages/tofu-cli/` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`RUST_BUILDS.md`](RUST_BUILDS.md) | `cargo test --locked --offline -p tofu-manager -p tofu-cli` |
 | Models, routing, providers, OAuth | `packages/tofu-model-routing/`, `packages/tofu-oauth/` | [`MODEL_REGISTRATION.md`](MODEL_REGISTRATION.md), `contracts/model_routing_v2.schema.json` | `cargo test --locked --offline -p tofu-model-routing` |
-| Tools, MCP and Tool Search | `packages/tofu-tools/`, `packages/tofu-mcp/`, `packages/tofu-core-rs/src/engine/tools/` | [`TOOL_EXECUTION_POLICY.md`](contracts/TOOL_EXECUTION_POLICY.md) | `make test-mcp` |
+| Tools, MCP and Tool Search | `packages/tofu-core-rs/src/tools_catalog/`, `packages/tofu-mcp/`, `packages/tofu-core-rs/src/engine/tools/` | [`TOOL_EXECUTION_POLICY.md`](contracts/TOOL_EXECUTION_POLICY.md) | `make test-mcp` |
 | Conversations, Turns and sync | `packages/tofu-turn-lifecycle/`, `packages/tofu-conversation-sync/`, `frontend/src/core/conversation-sync.ts` | [`CONVERSATION_SYNC_V3.md`](contracts/CONVERSATION_SYNC_V3.md), `contracts/conversation_sync_v3.yaml` | `cargo test --locked --offline -p tofu-conversation-sync` |
 | Compaction and context budget | `packages/tofu-compaction/`, `packages/tofu-core-rs/src/engine/compaction.rs` | [`CONTEXT_COMPACTION.md`](CONTEXT_COMPACTION.md), [`CONTEXT_BUDGET_POLICY.md`](CONTEXT_BUDGET_POLICY.md) | `cargo test --locked --offline -p tofu-compaction` |
-| Project coordination, Git landing, workspaces | `packages/tofu-project/`, `packages/tofu-workspace/` | [`project_integration.md`](modules/project_integration.md), [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) | `make test-project` |
+| Project coordination, Git landing, workspaces | `packages/tofu-project/` | [`project_integration.md`](modules/project_integration.md), [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) | `make test-project` |
 | Project-dispatch DAG and autonomy routing | `packages/tofu-channels-router/src/router/`, `packages/tofu-project/src/`, `packages/tofu-front-rs/host/src/project_dispatch_service.rs`, `packages/tofu-core-rs/src/engine/tools/tool_role_policy.rs` | [`PROJECT_DISPATCH_DAG.md`](PROJECT_DISPATCH_DAG.md), `contracts/project_dispatch_storage_v2.json`, `contracts/api_v4.yaml` | `make test-project`, `make test-server` |
-| Global/Project Router and channels | `packages/tofu-channels-router/`, `packages/tofu-channel-stdio/` | [`ROUTER.md`](ROUTER.md), [`CHANNELS.md`](CHANNELS.md) | `make test-channel-stdio` |
+| Global/Project Router and channels | `packages/tofu-channels-router/` | [`ROUTER.md`](ROUTER.md), [`CHANNELS.md`](CHANNELS.md) | `cargo test --locked --offline -p tofu-channels-router` |
 | Native search and COW-KV hybrid BM25+HNSW index | `packages/tofu-search/rust/`, `packages/tofu-harness-index/`, `packages/tofu-db/src/turn_search_projection.rs` | [`TOFUDB_SEARCH_POSTINGS.md`](TOFUDB_SEARCH_POSTINGS.md) | `make test-harness-index` |
-| Paper, research and document pipeline | `packages/tofu-paper/`, `packages/tofu-research/`, `packages/tofu-paper-build/` | [`DOCUMENT_PIPELINE.md`](DOCUMENT_PIPELINE.md), [`PAPER_QUALITY.md`](PAPER_QUALITY.md) | `cargo test --locked --offline -p tofu-research -p tofu-paper` |
+| Paper, research and document pipeline | `packages/tofu-paper/`, `packages/tofu-paper/src/build_runner/`, `packages/tofu-research/` | [`DOCUMENT_PIPELINE.md`](DOCUMENT_PIPELINE.md), [`PAPER_QUALITY.md`](PAPER_QUALITY.md) | `cargo test --locked --offline -p tofu-research -p tofu-paper` |
 | Slides, motion and media | `packages/tofu-media-studio/` | [`production.md`](modules/production.md), [`SLIDE_MOTION.md`](SLIDE_MOTION.md) | `cargo test --locked --offline -p tofu-media-studio` |
 | Browser UI and generated assets | `frontend/src/`, `frontend/scripts/` | [`FRONTEND_ARCHITECTURE.md`](FRONTEND_ARCHITECTURE.md), [`RENDER_CONTRACT.md`](RENDER_CONTRACT.md) | `make test-frontend` |
-| Wire contracts and 153-file codegen | `contracts/`, `packages/tofu-contracts/`, `packages/tofu-xtask/` | `contracts/api_v1.yaml`, `contracts/events_v1.json` | `make contracts-check` |
-| Environments, devices and Resource Fabric | `packages/tofu-environments/`, `packages/tofu-node/`, `packages/tofu-desktop/`, `packages/tofu-resource-fabric/` | [`remote_execution.md`](modules/remote_execution.md), [`resource_fabric.md`](modules/resource_fabric.md) | `make test-environment-runner` |
-| Packaging, release and licensing | `packages/tofu-ops-tools/`, `packages/tofu-runtime-ops/`, `packages/tofu-licensing/` | [`MONOREPO.md`](MONOREPO.md), [`COMMERCIALIZATION.md`](COMMERCIALIZATION.md) | `make test-ops-tools`, `make test-runtime-ops` |
+| Wire contracts and contract codegen | `contracts/`, `packages/tofu-contracts/`, `packages/tofu-xtask/` | `contracts/api_v1.yaml`, `contracts/events_v1.json` | `make contracts-check` |
+| Devices, desktop domain and Resource Fabric | `packages/tofu-node/`, `packages/tofu-front-rs/host/src/desktop_domain/`, `packages/tofu-resource-fabric/` | [`remote_execution.md`](modules/remote_execution.md), [`resource_fabric.md`](modules/resource_fabric.md) | `cargo test --locked --offline -p tofu-resource-fabric -p tofu-node` |
+| Packaging, runtime ops and licensing | `packages/tofu-runtime-ops/`, `packages/tofu-front-rs/host/src/licensing/`, `packages/tofu-xtask/` | [`MONOREPO.md`](MONOREPO.md), [`COMMERCIALIZATION.md`](COMMERCIALIZATION.md) | `make test-runtime-ops` |
 
 [`PACKAGE_MAP.md`](PACKAGE_MAP.md) lists every first-party crate under `packages/` with its manifest path, binaries, workspace mode, owner guide, and copy-paste verification command. Use it instead of enumerating `packages/` by hand.
 

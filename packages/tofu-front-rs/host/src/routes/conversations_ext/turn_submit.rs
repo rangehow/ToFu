@@ -715,7 +715,9 @@ pub(super) async fn submit(
         };
         match coordinator_turn_scope(routes, owner, project, conversation_id).await {
             Ok(Some(scope)) => {
-                let canonical = scope["projectPath"].as_str().expect("binding project path");
+                let Some(canonical) = scope["projectPath"].as_str() else {
+                    return unsupported("This conversation requires its declared execution owner");
+                };
                 if !coordinator_workspace_matches(config, canonical, false)
                     || raw_settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, false))
                     || stored_settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, true))
@@ -826,7 +828,11 @@ pub(super) async fn submit(
         "expected_conversation_revision":expected_revision,"raw_defaults":defaults,"raw_message":{"text":text},
         "private_setting_keys":private.iter().collect::<BTreeSet<_>>(),
     });
-    let plan = match plan_create_turn_phase2(planning.as_object().expect("turn plan object")) {
+    let planning_obj = match planning {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let plan = match plan_create_turn_phase2(&planning_obj) {
         Ok(plan) => plan,
         Err(error) => return bad_request(&error),
     };

@@ -85,16 +85,16 @@ class SupervisorUrlTest {
     @Test
     fun explain_5xx_points_at_supervisor_not_running() {
         // The reported "HTTP 500 on Start" case: a 5xx is the code-server proxy
-        // saying nothing listens on /proxy/15001 — i.e. supervisor.py is down.
+        // saying nothing listens on /proxy/15001 — i.e. tofu-manager is down.
         // NEUTER CHECK: make the `code in 500..599` branch fall through to
         // `else -> rawMessage` and this fails — the user would see a bare
         // "HTTP 500" with no remedy instead of the install instruction.
         val msg = SupervisorUrl.explainFailure(500, "HTTP 500")
-        assertTrue("must name the daemon: $msg", msg.contains("supervisor.py"))
+        assertTrue("must name the daemon: $msg", msg.contains("tofu-manager"))
         assertTrue("must give the fix: $msg", msg.contains("supervisor.sh install"))
         assertTrue("must cite the port: $msg", msg.contains(SupervisorUrl.SUPERVISOR_PORT))
         // A different 5xx (502/503 from the proxy) maps the same way.
-        assertTrue(SupervisorUrl.explainFailure(503, "x").contains("supervisor.py"))
+        assertTrue(SupervisorUrl.explainFailure(503, "x").contains("tofu-manager"))
     }
 
     @Test

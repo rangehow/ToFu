@@ -850,22 +850,6 @@ fn source_head(root: &Path) -> Option<String> {
     }
 }
 
-/// Compatibility stub for retired `libtofu_db.so` cdylib probing (retained for
-/// `tofu-cli` until the `probe-library` CLI subcommand is removed).
-pub fn probe_library_attestation(_library: &Path) -> Result<String, String> {
-    Err("libtofu_db.so cdylib probing was retired; tofu-db is certified as a binary".into())
-}
-
-/// Compatibility stub for the retired `probe-library` CLI subcommand.
-pub fn run_library_probe(args: &[String]) -> i32 {
-    if args.len() != 1 {
-        eprintln!("usage: probe-library PATH");
-        return 2;
-    }
-    eprintln!("libtofu_db.so cdylib probing was retired; tofu-db is certified as a binary");
-    1
-}
-
 /// Smoke-check a candidate engine binary with a no-arg run (any exit code is
 /// accepted as long as stdout+stderr identifies it as `tofu-db` within 10s).
 fn smoke_check_candidate(candidate: &Path) -> Result<(), String> {

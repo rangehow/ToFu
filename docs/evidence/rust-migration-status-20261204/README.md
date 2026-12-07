@@ -32,7 +32,7 @@ tooling. It is an evidence record, not a production-readiness claim.
 - `scripts/` — standalone harness release dry-run whose
   steps shell out to Python and build the PyO3 wheel.
 - Python-era `AGENTS.md` maps under `lib/`, `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-cli/`,
-  `packages/tofu-manager/`, `packages/tofu-db/`, `packages/tofu-execution-host/`, `packages/tofu-agent-runtime/` and `scripts/`,
+  `packages/tofu-manager/`, `packages/tofu-db/`, `packages/tofu-server/src/execution_host/` (formerly `tofu-execution-host`), `packages/tofu-agent-runtime/` and `scripts/`,
   plus the retired `packages/tofu-agent-runtime/` assets.
 - packages/tofu-overleaf-mcp/ Python package; its two generated JSON schemas
   moved to `contracts/generated/` and are embedded by `tofu-ops-tools`.
@@ -41,11 +41,11 @@ tooling. It is an evidence record, not a production-readiness claim.
 
 - `cargo test --workspace --locked --offline`: 76 test suites, exit 0.
 - `packages/tofu-server`: 30 + 6 + 1 tests pass.
-- `packages/tofu-execution-host`: 7 + 1 tests pass.
+- `packages/tofu-server/src/execution_host/` (formerly `tofu-execution-host`): 7 + 1 tests pass.
 - `packages/tofu-cli`: 18 integration tests pass; `tofu xtask` dispatch removed
   and the fail-closed dispatch test now covers `tofu-fabric` with an isolated
   binary copy.
-- `packages/tofu-project` and `packages/tofu-ops-tools` pass after removing the
+- `packages/tofu-project` (and the then-present `tofu-ops-tools` crate, later retired in Wave 6) pass after removing the
   retired generator families and moving the embedded Overleaf schemas.
 - `git ls-files '*.py' '*.pyi' '*.pyc' | wc -l` = 0.
 

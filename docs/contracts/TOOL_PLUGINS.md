@@ -24,7 +24,7 @@ behavioral parity; MCP adds unnecessary transport for host-owned deliverables,
 but is the appropriate boundary for separately configured company platforms.
 
 The host ships dormant `papers`, `production`, `image_generation` and
-`local_models` descriptors in `packages/tofu-tools/`. They register
+`local_models` descriptors in `packages/tofu-core-rs/src/tools_catalog/`. They register
 through the same ToolSpec/plugin gate as installed entry points; no domain
 service is imported by descriptor registration. Enable only the needed names
 with `config.plugins`. An explicit list, including `[]`, takes precedence over
@@ -40,7 +40,7 @@ allow-list removed a bundled tool from the executable catalog silently, so a
 deployment without `production` returned zero Tool Search hits for
 `produce_slides` / PPT and the model could not tell a hallucinated name from a
 disabled capability (nor which gate to enable). Decision:
-`bundled_plugin_search_availability` in `packages/tofu-tools/` projects
+`bundled_plugin_search_availability` in `packages/tofu-core-rs/src/tools_catalog/` projects
 the same `resolve_enabled_plugins` decision into the existing read-only
 `capability_availability` evidence, aggregated once per plugin, when the
 namespace equals the plugin or the query contains a distinctive tool/product
@@ -56,7 +56,7 @@ or starts a bridge. Verify with the owning crate's test suite.
 ## 1. The problem
 
 A third-party package contributes native tools by declaring a `tofu.tools`
-entry point (see `packages/tofu-tools/::discover_plugin_specs`):
+entry point (see `packages/tofu-core-rs/src/tools_catalog/::discover_plugin_specs`):
 
 ```toml
 [project.entry-points."tofu.tools"]
@@ -115,7 +115,7 @@ A plugin spec is still loaded once, process-global. What changes is **whether
 **Cache-stable load order.** `importlib.metadata` entry-point enumeration
 follows installation/metadata order, which is not a contract and differs
 between hosts. Plugin specs append to the same ordered list the provider tool
-array is projected from (`packages/tofu-tools/`), so loading in that
+array is projected from (`packages/tofu-core-rs/src/tools_catalog/`), so loading in that
 order would give identical conversation history a different cached prefix
 after a restart. `discover_plugin_specs` therefore orders entry points by
 `(name, value)` before loading; within one plugin, its own registration order
@@ -147,7 +147,7 @@ The three states of `enabled_plugins`:
 
 ## 3. Resolving the allow-list per request
 
-`resolve_enabled_plugins(cfg)` (`packages/tofu-tools/`) is the single
+`resolve_enabled_plugins(cfg)` (`packages/tofu-core-rs/src/tools_catalog/`) is the single
 resolution point, called from `packages/tofu-tasks/::_assemble_tool_list`
 when it builds the `ToolContext`. Resolution order — **first present wins**:
 
@@ -235,7 +235,7 @@ request.
 
 ### 5.3 Discovering what's installed
 
-`available_plugins()` (`packages/tofu-tools/`) maps each loaded plugin name →
+`available_plugins()` (`packages/tofu-core-rs/src/tools_catalog/`) maps each loaded plugin name →
 the spec keys it registered (built-ins excluded). Surface it from ops tooling
 or a `/api/v1/capabilities`-style endpoint so a caller knows what names are
 valid in `config.plugins`.
@@ -258,7 +258,7 @@ valid in `config.plugins`.
 
 * `ToolSpec.plugin_api_version` (default `1`) declares the plugin API the spec
   was authored against. The host's `PLUGIN_API_VERSION`
-  (`packages/tofu-tools/`) is the ceiling: a spec requiring a newer
+  (`packages/tofu-core-rs/src/tools_catalog/`) is the ceiling: a spec requiring a newer
   version is **refused fail-visibly** at load (warning names the plugin and
   the versions) instead of half-executing against a surface it never
   targeted. Bump the host constant only for a deliberate breaking change to
@@ -292,8 +292,8 @@ valid in `config.plugins`.
 
 | File | Change |
 |---|---|
-| `packages/tofu-tools/` | `ToolSpec.source` / `.plugin_name` fields; `ToolContext.enabled_plugins` + `plugin_allowed()`; `assemble_tool_list` visibility gate; auto-stamping wrapper in `discover_plugin_specs`; `resolve_enabled_plugins()`, `_parse_plugin_spec()`, `available_plugins()`; package "Plugin isolation" note |
-| `packages/tofu-tools/` | export `resolve_enabled_plugins`, `available_plugins` |
+| `packages/tofu-core-rs/src/tools_catalog/` | `ToolSpec.source` / `.plugin_name` fields; `ToolContext.enabled_plugins` + `plugin_allowed()`; `assemble_tool_list` visibility gate; auto-stamping wrapper in `discover_plugin_specs`; `resolve_enabled_plugins()`, `_parse_plugin_spec()`, `available_plugins()`; package "Plugin isolation" note |
+| `packages/tofu-core-rs/src/tools_catalog/` | export `resolve_enabled_plugins`, `available_plugins` |
 | `packages/tofu-tasks/` | resolve `enabled_plugins` from cfg and pass into `ToolContext` |
 | `packages/tofu-front-rs/host/src/routes/` | `config.plugins` alias → `cfg['plugins']`; docstring + OpenAPI note |
 | the owning crate's test suite | **new** — resolution order, three-state gate, fail-closed empty name, auto-stamping, `available_plugins` |

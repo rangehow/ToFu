@@ -99,7 +99,11 @@ struct RegisteredPaperBuild {
 
 impl Drop for RegisteredPaperBuild {
     fn drop(&mut self) {
-        self.registry.0.lock().unwrap().remove(&self.key);
+        self.registry
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -107,12 +111,19 @@ impl ActivePaperBuilds {
     fn register(&self, owner: i64, task_id: &str, expiry: i64) -> RegisteredPaperBuild {
         let key = (owner, task_id.to_owned());
         let control = Arc::new(PaperBuildControl::new(task_id.to_owned(), expiry));
-        self.0.lock().unwrap().insert(key.clone(), Arc::clone(&control));
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&control));
         RegisteredPaperBuild { registry: self.clone(), key, control }
     }
 
     fn control(&self, owner: i64, task_id: &str) -> Option<Arc<PaperBuildControl>> {
-        self.0.lock().unwrap().get(&(owner, task_id.to_owned())).cloned()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner, task_id.to_owned()))
+            .cloned()
     }
 }
 
@@ -937,7 +948,9 @@ pub(crate) async fn handle(
             let result = tokio::task::spawn_blocking(move || {
                 // Hold the local lease only across this subscriber edit. A
                 // final publication already in progress commits before it.
-                let mut lease = control.as_ref().map(|control| control.state.lock().unwrap());
+                let mut lease = control
+                    .as_ref()
+                    .map(|control| control.state.lock().unwrap_or_else(|e| e.into_inner()));
                 let result = revise_task(store.as_ref(), owner, &updated_task, |value| {
                     if value["subscriber_id"] != subscriber || value["detached"] == true {
                         return false;

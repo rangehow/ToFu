@@ -2098,7 +2098,7 @@ async function _cdpRun(tabId, fn, purpose = 'command') {
 // ── Actionability taxonomy (v5.7.0, mirrors 1024-browser TARGET_*) ─────
 // Every interaction failure is classified so the model can tell WHY an
 // action could not be applied and choose a real next step instead of a
-// blind retry. Codes are stable strings; Python surfaces them verbatim.
+// blind retry. Codes are stable strings; tofu-server surfaces them verbatim.
 // All dependencies travel with the function serialized by Chrome.
 // This page-local owner needs no worker globals, persistent injection or eval.
 function _pageInteraction(operation, args) {
@@ -3272,7 +3272,7 @@ async function cmdRemoveCookie(params) {
 }
 
 // Which cookies equal credentials the user's own Tofu server already stores
-// (lib/mcp/browser_credentials.py)? The server sends a one-time HMAC key and
+// (packages/tofu-mcp/src/browser_credentials.rs)? The server sends a one-time HMAC key and
 // keyed digests; the comparison runs here, so neither cookie values nor the
 // stored credentials cross the bridge. Only matching cookies' identity
 // returns. Candidates name a cookie when they come from a Cookie header.
@@ -6157,7 +6157,7 @@ function _textForDiagnostic(value) {
 
 // Binary assets that Chrome downloads (instead of rendering) when a tab
 // navigates to them, and which yield no scrapable text. Mirrors the
-// server-side _BROWSER_UNRENDERABLE_EXTS list in lib/search/search_bridge.py.
+// server-side BROWSER_UNRENDERABLE_EXTS list in packages/tofu-search/rust/src/host_search.rs.
 // `.svg` is intentionally excluded (it renders as text/markup).
 function isBinaryAssetUrl(url) {
   let path;

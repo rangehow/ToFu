@@ -162,7 +162,7 @@ checks checksum-correct malformed PDFs and preservation of the previous build.
 ## PDF fidelity gate: reproduction and translation
 
 Structural validation proves a PDF is readable, not that our output kept its
-layout. `packages/tofu-paper-build/` is the measurable gate behind the
+layout. `packages/tofu-paper/src/build_runner/` is the measurable gate behind the
 "100% format guarantee" for born-digital (not scanned) PDFs. The report
 (`tofu.pdf-fidelity/v1`) names its `mode` and lists every check's inputs and
 failures as `{page, check, detail}`.
@@ -867,7 +867,7 @@ transition per file — and returns the updated proposal plus per-hunk
 `results`; `POST /api/v1/paper/proposals/reject` only marks. Proposal status
 folds hunk states into `pending | applied | partial | rejected`.
 
-The proposal store (`packages/tofu-paper-build/`) is process-local and
+The proposal store (`packages/tofu-paper/src/build_runner/`) is process-local and
 bounded: 3600s TTL refreshed on each decision, at most 64 proposals per owner
 and 4096 globally, oldest evicted first, one module-level lock. Restart loses
 pending proposals — the user simply re-asks. TODO(enterprise): a durable

@@ -455,9 +455,15 @@ impl EventSink for ConversationWakeSink {
             },
         });
         let cmd_id = format!("conv-wake:{}:{seq}", self.attempt_id);
-        let _ = self
+        if let Err(err) = self
             .client
-            .command("record.put", payload.as_object(), Some(&cmd_id), None);
+            .command("record.put", payload.as_object(), Some(&cmd_id), None)
+        {
+            eprintln!(
+                "tofu-engine serve: failed publishing conversation wake ({ev_type}) for {}: {err}",
+                self.conversation_id
+            );
+        }
     }
 }
 

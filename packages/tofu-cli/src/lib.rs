@@ -12,7 +12,7 @@
 //! - `tofu doctor ...` — native Rust replacement for `serverctl.py doctor`
 //! - `tofu healthcheck ...` — native Rust replacement for `healthcheck.py` (default & `--runtime`)
 //! - `tofu bootstrap ...` — native Rust foreground server launcher
-//! - `tofu install <source|exec|tx> ...` — native Rust source installer & bounded command tooling
+//! - `tofu install <source|exec> ...` — native Rust source installer & bounded command tooling
 //! - `tofu status-page ...` — loopback-only bootstrap SSE status page and API configuration form
 //! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
 //! - `tofu <serve|engine|db|sql-authority|node|mcp-host|project|fabric> ...`
@@ -31,7 +31,6 @@ pub mod doctor;
 pub mod frontend_artifact;
 pub mod healthcheck;
 pub mod http_client;
-pub mod install_tx;
 pub mod login_url;
 pub mod manager_cmd;
 pub mod prepare;
@@ -221,7 +220,7 @@ Core commands:
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
   healthcheck          Project checkout audit or live `--runtime` health probe
   bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
-  install <ACTION>     Native source installer & bounded execution tooling (source|exec|tx)
+  install <ACTION>     Native source installer & bounded execution tooling (source|exec)
   status-page          Loopback-only bootstrap SSE status page and API configuration form
   version              Print Tofu version and compiled Rust binary inventory
 
@@ -267,7 +266,6 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "-V" | "--version" | "version" => cmd_version(rest),
-        "probe-library" => tofu_manager::native_engine::run_library_probe(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
         "inspect-conversation" => ctl::run(&args[1..]),

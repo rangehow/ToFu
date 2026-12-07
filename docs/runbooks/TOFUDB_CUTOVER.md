@@ -14,10 +14,8 @@ native import and cross-authority content verification. The database settings
 backend switch does not perform a storage migration. Retain the
 configured authority and the backups associated with it.
 
-`bash cutover_tofudb.sh --status` reads an existing legacy receipt, if present.
-The script rejects the former launch and internal run operations before
-touching the lifecycle manager, data, or previous receipt.
-The legacy migration planning and import-command operations return
+The legacy `cutover_tofudb.sh` wrapper has been retired.
+Legacy migration planning and import-command operations return
 `migration_import_unavailable` before replacing a checkpoint or progress file.
 
 ## Native verification on isolated copies

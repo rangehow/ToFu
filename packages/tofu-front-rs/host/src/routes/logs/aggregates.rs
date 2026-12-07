@@ -1128,7 +1128,9 @@ fn shorten_long_paths(line: &str) -> String {
                 }
             }
         }
-        let ch = line[i..].chars().next().unwrap();
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1271,7 +1273,9 @@ fn log_clean_fingerprint(line: &str) -> String {
             }
             s.push('⊕');
         } else {
-            let ch = line[i..].chars().next().unwrap();
+            let Some(ch) = line[i..].chars().next() else {
+                break;
+            };
             s.push(ch);
             i += ch.len_utf8();
         }
@@ -1295,7 +1299,9 @@ fn log_clean_fingerprint(line: &str) -> String {
                 out.push('⊕');
                 idx += 36;
             } else {
-                let ch = s[idx..].chars().next().unwrap();
+                let Some(ch) = s[idx..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 idx += ch.len_utf8();
             }
@@ -1320,7 +1326,9 @@ fn log_clean_fingerprint(line: &str) -> String {
                     continue;
                 }
             }
-            let ch = s1[idx..].chars().next().unwrap();
+            let Some(ch) = s1[idx..].chars().next() else {
+                break;
+            };
             out.push(ch);
             idx += ch.len_utf8();
         }
@@ -1359,7 +1367,9 @@ fn log_clean_fingerprint(line: &str) -> String {
                 out.push('⊗');
                 idx = end;
             } else {
-                let ch = s2[idx..].chars().next().unwrap();
+                let Some(ch) = s2[idx..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 idx += ch.len_utf8();
             }
@@ -1384,7 +1394,9 @@ fn log_clean_fingerprint(line: &str) -> String {
                 continue;
             }
         }
-        let ch = s3[idx..].chars().next().unwrap();
+        let Some(ch) = s3[idx..].chars().next() else {
+            break;
+        };
         out.push(ch);
         idx += ch.len_utf8();
     }
@@ -1405,10 +1417,10 @@ fn deduplicate_worker_blocks(lines: Vec<String>) -> (Vec<String>, usize, usize) 
     for l in &lines {
         let wid = match_worker_tag(l).map(|e| l[..e].to_owned());
         if let Some(w) = wid {
-            if blocks.last().is_none_or(|(last_w, _)| last_w != &w) {
-                blocks.push((w, vec![l.clone()]));
+            if let Some((_, blines)) = blocks.last_mut().filter(|(last_w, _)| last_w == &w) {
+                blines.push(l.clone());
             } else {
-                blocks.last_mut().unwrap().1.push(l.clone());
+                blocks.push((w, vec![l.clone()]));
             }
         } else if let Some((_, blines)) = blocks.last_mut() {
             blines.push(l.clone());

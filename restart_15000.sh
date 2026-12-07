@@ -19,8 +19,7 @@ case "$#:${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 
-if [[ -n "${PYTEST_CURRENT_TEST:-}" || "${TOFU_TESTING:-}" == 1 ||
-      "${TOFU_ALLOW_LIFECYCLE_TEST:-}" == 1 ]]; then
+if [[ "${TOFU_TESTING:-}" == 1 || "${TOFU_ALLOW_LIFECYCLE_TEST:-}" == 1 ]]; then
   echo "restart_15000.sh: refusing production lifecycle control from a test process" >&2
   exit 3
 fi

@@ -39,8 +39,6 @@ pub const WARM_SECONDS: u64 = 300;
 const PREWARM_NEGATIVE_CACHE_HOURS_DEFAULT: f64 = 6.0;
 /// `lib/project_mod/process_group.retire_process_group` `grace_seconds` default.
 const RETIRE_GRACE_SECONDS: Duration = Duration::from_secs(3);
-/// `_run_vendor_script`'s `subprocess.run(..., timeout=120)`.
-const RUN_VENDOR_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// `lib/mcp/types.py` `MCP_COLD_INSTALL_TIMEOUT` default (`TOFU_MCP_COLD_INSTALL_TIMEOUT`).
 pub const MCP_COLD_INSTALL_TIMEOUT_DEFAULT: u64 = 300;
 /// `lib/mcp/vendored.py` `MCP_LAUNCHERS_CONTRACT`.
@@ -655,42 +653,9 @@ pub fn snapshot_stale_reason(sibling: &str, snapshot: &str) -> String {
     }
 }
 
-fn auto_vendor_enabled(ctx: &LauncherContext) -> bool {
-    let value = ctx
-        .process_env
-        .get("TOFU_MCP_AUTO_VENDOR")
-        .map(|v| pyjson::py_strip(v).to_lowercase())
-        .unwrap_or_default();
-    matches!(value.as_str(), "1" | "true" | "yes" | "on")
-}
-
-/// `_run_vendor_script`: `bash scripts/vendor_mcp.sh <command>` for one server.
-async fn run_vendor_script(ctx: &LauncherContext, command: &str, root: &str) -> bool {
-    let script = pyos::join(&pyos::join(root, "scripts"), "vendor_mcp.sh");
-    if !is_file(&script) {
-        return false;
-    }
-    let mut env = stdio_env::inherited_child_environment(&ctx.process_env);
-    env.insert("TOFU_PYTHON".into(), ctx.interpreter.clone());
-    propagate_proxy_env(ctx, &mut env).await;
-    ctx.ensure_writable_caches(&mut env);
-    let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg(&script)
-        .arg(command)
-        .current_dir(root)
-        .env_clear()
-        .envs(&env)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    match tokio::time::timeout(RUN_VENDOR_SCRIPT_TIMEOUT, cmd.output()).await {
-        Ok(Ok(output)) => output.status.success(),
-        _ => false,
-    }
-}
-
-/// `_check_snapshot_staleness`: returns the warning the oracle logs, when it logs one.
+/// `_check_snapshot_staleness`: returns the staleness warning when a vendored
+/// snapshot lags behind its sibling checkout. Auto-vendoring via the retired
+/// `scripts/vendor_mcp.sh` / `TOFU_PYTHON` shell script is no longer invoked.
 pub async fn check_snapshot_staleness(ctx: &LauncherContext, command: &str) -> Option<String> {
     let spec = ctx.row(command)?;
     let sibling_rel = spec.sources.iter().find(|s| s.starts_with(".."))?;
@@ -714,18 +679,10 @@ pub async fn check_snapshot_staleness(ctx: &LauncherContext, command: &str) -> O
     if reason.is_empty() {
         return None;
     }
-    let warning = format!(
+    Some(format!(
         "[MCP] vendored snapshot tools/{command} is STALE vs sibling {sibling}: {reason}. \
-         Run `make vendor-mcp {command}` before committing/deploying."
-    );
-    if auto_vendor_enabled(ctx) && run_vendor_script(ctx, command, &root).await {
-        let fresh = snapshot_stale_reason(&sibling, &snapshot);
-        snapshot_reported()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(command.into(), fresh);
-    }
-    Some(warning)
+         Refresh the vendored snapshot before committing/deploying."
+    ))
 }
 
 // ── proxy propagation and egress identity ─────────────────────────────
@@ -929,10 +886,10 @@ pub async fn note_unreachable(ctx: &LauncherContext, reason: &str) {
     marker.insert("ts".into(), json!(now()));
     marker.insert("reason".into(), json!(pyjson::py_prefix(reason, 300)));
     marker.insert("egress".into(), json!(egress_identity(ctx).await));
-    let _ = write_text(
-        &unreachable_marker_path(ctx),
-        &json_dump(&Value::Object(marker)),
-    );
+    let path = unreachable_marker_path(ctx);
+    if let Err(err) = write_text(&path, &json_dump(&Value::Object(marker))) {
+        eprintln!("[MCP] warning: failed to write prewarm unreachable marker {path}: {err}");
+    }
 }
 
 /// `_prewarm_warm_marker_path`.
@@ -987,10 +944,10 @@ pub fn note_warm(ctx: &LauncherContext, command: &str) -> Result<(), String> {
     marker.insert("ts".into(), json!(now()));
     marker.insert("command".into(), json!(command));
     marker.insert("launch".into(), json!(launch_fingerprint(ctx, command)?));
-    let _ = write_text(
-        &warm_marker_path(ctx, command),
-        &json_dump(&Value::Object(marker)),
-    );
+    let path = warm_marker_path(ctx, command);
+    if let Err(err) = write_text(&path, &json_dump(&Value::Object(marker))) {
+        eprintln!("[MCP] warning: failed to write prewarm warm marker {path}: {err}");
+    }
     Ok(())
 }
 

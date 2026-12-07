@@ -131,8 +131,9 @@ sends `X-Tofu-Proxy-Peer`, `X-Tofu-Proxy-Peer-Ts` and
 loopback/open-mode decisions and returns an empty peer for a missing, stale
 (±60 s), forged or non-loopback-signed claim; it never falls back to the
 loopback socket peer. The front door strips any client-supplied claim headers
-before signing its own. The Rust signer is
-`packages/tofu-front-rs/host/src/proxy_identity.rs`.
+before signing its own. The legacy Python reverse-proxy signer was removed
+with the Python backend; native auth lives in `packages/tofu-front-rs/host/src/auth.rs`
+and `packages/tofu-front-rs/host/src/authz.rs`.
 
 Alternatives considered: trusting `X-Forwarded-For` (spoofable), installing a
 generic ProxyFix (same problem), or hardcoding the front door's address (breaks

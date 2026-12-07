@@ -14,7 +14,7 @@ cancellation or crash.
 | Concern | Owner |
 |---|---|
 | HTTP start/steer/abort and task reads | `packages/tofu-front-rs/host/src/routes/tasks.rs` |
-| Resident task admission, live control and shutdown | `packages/tofu-execution-host/src/host.rs`, `ops.rs` |
+| Resident task admission, live control and shutdown | `packages/tofu-server/src/execution_host/host.rs`, `ops.rs` |
 | One model/tool round, tool effects, settlement, checkpoints | `packages/tofu-core-rs/src/engine/session.rs`, `tools/`, `settlement.rs`, `checkpoint.rs` |
 | Production engine composition over storage and providers | `packages/tofu-core-rs/src/engine/serve.rs` |
 | Composed server execution port and command registry | `packages/tofu-server/src/execution.rs`, `native_execution.rs` |

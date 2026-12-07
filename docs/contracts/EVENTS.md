@@ -1032,7 +1032,7 @@ the owning crate's test suite names only emitters that reach the seam
 through a callback or sink without importing it.
 
 Problem: the scan read a hand-kept file list that missed
-`packages/tofu-tools/` and `packages/tofu-tasks/`, so an unregistered
+`packages/tofu-core-rs/src/tools_catalog/` and `packages/tofu-tasks/`, so an unregistered
 `custom_tool_call` was emitted while the guard stayed green. Decision: derive
 the directly emitting modules from their imports of the seam; a seam name that
 stops resolving fails `test_scan_targets_all_resolve`. Alternatives

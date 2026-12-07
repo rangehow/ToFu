@@ -140,7 +140,7 @@ checkpoint, exactly as the owner's Continue would, once.
   manual retry policy and waited for its Coordinator's `checkpoint_resume`.
   Decision: durable worker recovery
   (`worker_recovery.classify_cut_calls`) classifies every call still
-  `entered`/`unknown` with no result through `packages/tofu-tools/`:
+  `entered`/`unknown` with no result through `packages/tofu-core-rs/src/tools_catalog/`:
   `read_only` and `idempotent` by the tool's own declaration; for
   `run_command`, `read_only` when every segment provably only reads (the Git
   guard's read-only verdict, the read-only utility set), and `verifiable` when
@@ -248,7 +248,7 @@ generation in a private project).
 
 ### A restart-cut batch the model simply issues again
 
-*(running contract; owners `packages/tofu-tools/`
+*(running contract; owners `packages/tofu-core-rs/src/tools_catalog/`
 `repeatable_restart_cut_batch`, `packages/tofu-conversation-sync/`
 `_without_repeatable_restart_cut`, `packages/tofu-compaction/`)*
 

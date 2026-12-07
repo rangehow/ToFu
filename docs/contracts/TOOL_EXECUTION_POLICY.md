@@ -667,7 +667,7 @@ never holds back a later write.
 ## Native application rounds (owner decision 2026-10-28)
 
 **Problem:** the native application path kept the serial lane the Python
-dispatch removed. The Rust scheduler (`packages/tofu-runtime/src/tool_scheduler.rs`)
+dispatch removed. The Rust scheduler (`packages/tofu-core-rs/src/engine/`)
 started only explicitly qualified reads on their own workers and ran every
 write, `run_command` and `todo_write` one at a time on its dispatcher thread,
 and `NativeGateway.execute` serialized the same callbacks again behind one
@@ -1126,7 +1126,7 @@ omits an internal `execute_calls` or `execute_program` child only when an
 accepted adapter container of the same attempt/task/LLM round lists it. The
 child must carry result evidence, its `toolCallId` must match the listed
 `call_id`, and a listed `resultId` must match `toolResultEvidence.resultId`.
-`gateway_result_children` (`packages/tofu-tools/`) reads the
+`gateway_result_children` (`packages/tofu-core-rs/src/tools_catalog/`) reads the
 container's canonical JSON and model-only length-framed result; an untruncated
 artifact `summary` can also prove coverage. Unknown scopes, unproven receipts
 and independent model calls are not suppressed. A missing parent result is
@@ -1231,7 +1231,7 @@ PATH is its search boundary. Missing tools fail visibly rather than triggering
 installation. Built-in commands execute the platform shell from `lib.compat`,
 not the shell named in the launcher's ambient SHELL variable. Native pipelines
 remain supported; approval, authenticated-download and workspace guards remain.
-`packages/tofu-tools/` owns mapping validation, installed CLI discovery,
+`packages/tofu-core-rs/src/tools_catalog/` owns mapping validation, installed CLI discovery,
 persistent cache defaults and resolution against the final child PATH.
 `packages/tofu-mcp/` assembles the configured MCP mapping before
 launcher readiness checks; `packages/tofu-project/` keeps command
@@ -1426,7 +1426,7 @@ label to tell a token from an ordinary header value).
 Verification: the owning crate's test suite.
 
 **Children Tofu starts never inherit the running server's storage handles.**
-`inherited_child_environment()` in `packages/tofu-tools/` is the
+`inherited_child_environment()` in `packages/tofu-core-rs/src/tools_catalog/` is the
 one place a child's environment starts from the server's own. It withholds
 `_SERVER_PRIVATE_STORAGE_ENV`: `TOFU_STORAGE_CONNECTION_FILE`,
 `TOFU_STORAGE_TOKEN`, `TOFU_STORAGE_PARENT_PID`, `TOFU_STORAGE_SERVICE_ID`,
@@ -1514,7 +1514,7 @@ create `.venv` once at the root; use `uv tool install PACKAGE` for persistent,
 isolated CLI environments. Ordinary pipelines retain native shell semantics.
 `export` lasts for one invocation; configuration and persistent installations
 are the cross-call mechanism. The read-only diagnostic is
-the retained tool-environment check (see `packages/tofu-tools/`)
+the retained tool-environment check (see `packages/tofu-core-rs/src/tools_catalog/`)
 --launcher TOOL`; add `--kind mcp --mcp-config SERVER_JSON` for one configured
 MCP server. Reports contain only path selection and executable resolution.
 
@@ -1858,7 +1858,7 @@ different arguments, ran between other tools and were not shell commands.
 
 Decision: the task engine honors the error's own contract.
 
-- `packages/tofu-tools/` is the only reader of the declaration. It reads a
+- `packages/tofu-core-rs/src/tools_catalog/` is the only reader of the declaration. It reads a
   failed MCP result's `structuredContent`: `user_action_required: true`, or a
   `model_action` that asks the user (`ask_user_then_request_login`,
   `ask_user_to_approve_then_retry`). These come from the adapter's vocabulary
@@ -2027,7 +2027,7 @@ and its own spec.
 
 ## Unified result surfaces and format policy
 
-**Problem:** canonical capture, model delivery and frontend metadata existed, but debugging required separate source searches. Reports were often JSON strings containing escaped newlines; a field mismatch in async completion cards could hide the report while the model received it. **Decision:** `contracts/tool_result_surfaces_v1.json` owns result source precedence, model/frontend format policy, notification report tags, and bounded audit limits. `scripts/` derives the Python and TypeScript policy; `npm run check:tool-result-surfaces` gates drift. Unknown built-in, custom and MCP tools retain their producer output by default. `packages/tofu-tools/` exposes `inspect_tool_round`, `inspect_swarm_notification`, and `inspect_result_document` over existing Turn projections. No parallel result log, result table, transport, or replay owner is introduced. Frontend source resolution uses the same generated contract and honors explicit empty/null results; secondary `results` metadata never becomes proof of model delivery. The observer reports renderer inputs, not mounted HTML or proof of provider consumption. Repeated call IDs retain their Turn indices; unread history, missing evidence, deferred previews and diagnostic truncation remain explicit. Artifact reads use existing owner-scoped continuation APIs.
+**Problem:** canonical capture, model delivery and frontend metadata existed, but debugging required separate source searches. Reports were often JSON strings containing escaped newlines; a field mismatch in async completion cards could hide the report while the model received it. **Decision:** `contracts/tool_result_surfaces_v1.json` owns result source precedence, model/frontend format policy, notification report tags, and bounded audit limits. `scripts/` derives the Python and TypeScript policy; `npm run check:tool-result-surfaces` gates drift. Unknown built-in, custom and MCP tools retain their producer output by default. `packages/tofu-core-rs/src/tools_catalog/` exposes `inspect_tool_round`, `inspect_swarm_notification`, and `inspect_result_document` over existing Turn projections. No parallel result log, result table, transport, or replay owner is introduced. Frontend source resolution uses the same generated contract and honors explicit empty/null results; secondary `results` metadata never becomes proof of model delivery. The observer reports renderer inputs, not mounted HTML or proof of provider consumption. Repeated call IDs retain their Turn indices; unread history, missing evidence, deferred previews and diagnostic truncation remain explicit. Artifact reads use existing owner-scoped continuation APIs.
 
 `get_agent_result` and only recognized agent-report portions of `poll` use an
 opt-in text view before ordinary budgeting. All identities, outer and agent
@@ -2180,7 +2180,7 @@ no project is attached. A command moves only by its own `cd`, which never
 carries over to the next call. There is no `working_dir` argument and no
 sticky directory. Input repair refuses `working_dir`, `workdir` and `cwd` with
 the `cd` that expresses them instead of dropping them
-(`run_command_directory_error` in `packages/tofu-tools/`).
+(`run_command_directory_error` in `packages/tofu-core-rs/src/tools_catalog/`).
 
 Judges of where a command runs follow literal `cd`: Git presence
 (`git_command_scopes`), the delete and workspace-isolation guards, scoped

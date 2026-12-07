@@ -6,8 +6,7 @@ import com.tofu.client.data.ProfileDao
 
 /**
  * Scoped-save ports for DAO fixtures. Their update/cookie/recency fault hooks
- * remain live; production uses atomic Room SQL, executed separately by
- * tests/mobile/test_android_profile_save_sql.py. Race fixtures override these
+ * remain live; production uses atomic Room SQL. Race fixtures override these
  * ports to inject immediately before/after the atomic query decision.
  */
 interface ProfileDaoFixture : ProfileDao {

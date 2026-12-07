@@ -40,7 +40,7 @@ interface KernelRuntime {
 
 /**
  * Launch contract §9: safe mode after 5 crashes within 120 s. These are the
- * desktop lifecycle manager's liveness constants (`server_manager.py`
+ * desktop lifecycle manager's liveness constants (`tofu-manager`
  * `DEFAULT_MAX_FAILURES`, `DEFAULT_FAILURE_WINDOW`); a requested stop never
  * spends the budget, and an explicit start resets it.
  */

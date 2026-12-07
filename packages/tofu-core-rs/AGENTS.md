@@ -4,7 +4,7 @@
 
 `src/engine/` owns model rounds, tool effects, settlement, fallback,
 checkpoints and compaction admission. The production execution host
-(`packages/tofu-execution-host`) invokes the engine for a storage-owned
+(`packages/tofu-server/src/execution_host/`) invokes the engine for a storage-owned
 attempt. `src/engine/serve.rs` composes the worker, provider transport,
 active Turn registry and private command-control interface. Personal
 Antigravity execution (`src/engine/serve/antigravity.rs`) uses

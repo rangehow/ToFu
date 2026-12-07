@@ -211,7 +211,7 @@ object ServerLifecycle {
     }
 
     /**
-     * How long to wait for `server.py` to bind its port after `/start`. The
+     * How long to wait for `tofu-server` to bind its port after `/start`. The
      * supervisor returns immediately by design, so the caller polls. Cold
      * starts (imports, model warmup) routinely exceed a few seconds, so the
      * window is deliberately generous — and, critically, EXPIRING IT IS NOT AN

@@ -665,7 +665,7 @@
                 <li><span class="en">Full local chat, search, MCP &amp; browser extension</span><span class="zh">完整本地对话、搜索、MCP 与浏览器扩展</span></li>
                 <li><span class="en">Standard 2D Virtual Office view</span><span class="zh">标准单房间 2D 虚拟办公室体验</span></li>
                 <li><span class="en">Paper audit summary &amp; 3-page PDF/PPTX/video preview</span><span class="zh">论文体检摘要 &amp; 前 3 页精译 / 预览导出</span></li>
-                <li><span class="en">`tofu-agent` Python/TS SDK &amp; eval harness</span><span class="zh">`tofu-agent` 开发者运行时与评测套件</span></li>
+                <li><span class="en">Native Rust runtime, TypeScript SDK &amp; eval harness</span><span class="zh">原生 Rust 运行时、TypeScript SDK 与评测套件</span></li>
               </ul>
             </div>
             <a class="btn btn-ghost" href="#quickstart"><span class="en">Start Free</span><span class="zh">免费开始</span></a>
@@ -789,11 +789,11 @@
             </p>
           </div>
           <div class="card">
-            <h3><span class="en">2. Embedded Developer Runtime (MIT)</span><span class="zh">2. 开发者嵌入式运行时（MIT 开源）</span></h3>
-            <div class="code-box">pip install tofu-agent &amp;&amp; tofu-agent serve</div>
+            <h3><span class="en">2. Native Rust Runtime &amp; TypeScript SDK (MIT)</span><span class="zh">2. 原生 Rust 运行时与 TypeScript SDK（MIT 开源）</span></h3>
+            <div class="code-box">npm install @rangehow/tofu-sdk</div>
             <p style="margin-top: 12px; margin-bottom: 0;">
-              <span class="en">Use the exact same production agent kernel as a Python library, TypeScript SDK, or language-neutral sidecar.</span>
-              <span class="zh">把同一套生产级 Agent 内核直接嵌入 Python / TypeScript 产品，或以无数据库 Sidecar 方式部署。</span>
+              <span class="en">Use the exact same production Rust agent kernel via the official TypeScript SDK or the v4 HTTP/SSE API.</span>
+              <span class="zh">通过官方 TypeScript SDK 或 v4 HTTP/SSE API，直接调用同一套生产级原生 Rust Agent 内核。</span>
             </p>
           </div>
         </div>
@@ -812,7 +812,7 @@
           </div>
           <div class="faq-item">
             <h4><span class="en">Does Pro work offline or on air-gapped university clusters?</span><span class="zh">Pro 和课题组版在断网或校园内网环境能用吗？</span></h4>
-            <p><span class="en">Yes. Licenses are verified offline via Ed25519 signatures (`tofu-licensing` in Rust) with an explicit 7-day grace window — never locking you out before a deadline.</span><span class="zh">完全支持。授权采用 Rust 实现的离线 Ed25519 签名校验，并内置 7 天到期宽限期，绝不在截稿前锁死你的工作。</span></p>
+            <p><span class="en">Yes. Licenses are verified offline via Ed25519 signatures (in Rust under `tofu-front-rs/host`) with an explicit 7-day grace window — never locking you out before a deadline.</span><span class="zh">完全支持。授权采用 Rust 实现的离线 Ed25519 签名校验，并内置 7 天到期宽限期，绝不在截稿前锁死你的工作。</span></p>
           </div>
           <div class="faq-item">
             <h4><span class="en">Why pay for Pro if I bring my own API keys or subscriptions?</span><span class="zh">我自己带 API Key 或订阅，为什么还要买 Pro？</span></h4>

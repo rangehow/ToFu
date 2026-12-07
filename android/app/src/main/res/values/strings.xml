@@ -100,7 +100,7 @@
     <string name="cd_show_password">Show password</string>
     <string name="cd_hide_password">Hide password</string>
     <string name="toggle_manage_title">Start and stop from the app</string>
-    <string name="toggle_manage_subtitle">Needs supervisor.py running on the host.</string>
+    <string name="toggle_manage_subtitle">Needs tofu-manager running on the host.</string>
     <string name="field_project_path">Project path on the host</string>
     <string name="field_project_path_placeholder">/home/dev/tofu</string>
     <string name="field_project_path_helper">Absolute path, and allow-listed in TOFU_SUPERVISOR_PROJECTS on the host.</string>

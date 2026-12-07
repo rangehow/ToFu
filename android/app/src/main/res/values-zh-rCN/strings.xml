@@ -98,7 +98,7 @@
     <string name="cd_show_password">显示密码</string>
     <string name="cd_hide_password">隐藏密码</string>
     <string name="toggle_manage_title">在 App 内启动 / 停止</string>
-    <string name="toggle_manage_subtitle">需要在主机上运行 supervisor.py。</string>
+    <string name="toggle_manage_subtitle">需要在主机上运行 tofu-manager。</string>
     <string name="field_project_path">主机上的项目路径</string>
     <string name="field_project_path_placeholder">/home/dev/tofu</string>
     <string name="field_project_path_helper">绝对路径，并已在主机的 TOFU_SUPERVISOR_PROJECTS 中允许。</string>

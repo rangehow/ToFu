@@ -730,17 +730,19 @@ pub(super) async fn handle_presentations(
                     .and_then(Value::as_str)
                     .is_some_and(|ek| sha256_hex(ek.as_bytes()) == ptr_id)
         });
-        let evidence_ok = evidence.is_some_and(|ev| {
+        let Some(ev) = evidence.filter(|ev| {
             ["attemptId", "turnId", "conversationId"]
                 .iter()
                 .all(|k| ev.get(*k) == pointer.get(*k))
-        });
-        if !step_ok || !evidence_ok {
+        }) else {
+            return AutoErr::integrity("Presentation has no matching run output")
+                .into_response(method, path, request_id);
+        };
+        if !step_ok {
             return AutoErr::integrity("Presentation has no matching run output")
                 .into_response(method, path, request_id);
         }
         // Validate target against attempt (mirrors presentation_index.validate_target).
-        let ev = evidence.unwrap();
         let target_ok = ev.get("conversationId") == attempt.get("conversationId")
             && ev.get("attemptId") == attempt.get("attemptId")
             && ev.get("turnId") == attempt.get("turnId");

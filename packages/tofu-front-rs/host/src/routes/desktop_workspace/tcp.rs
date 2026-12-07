@@ -104,7 +104,7 @@ impl WorkspaceBridge {
             Some((end, offers)) => (Some(end), Some(offers)),
             None => (None, None),
         };
-        self.tcp.lock().unwrap().insert(
+        self.tcp.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id.clone(),
             TunnelState {
                 grant,
@@ -114,7 +114,7 @@ impl WorkspaceBridge {
                 cancel: cancel.clone(),
             },
         );
-        self.streams.lock().unwrap().extend(
+        self.streams.lock().unwrap_or_else(|e| e.into_inner()).extend(
             provider_offers
                 .into_iter()
                 .chain(consumer_offers.into_iter().flatten()),
@@ -141,7 +141,7 @@ impl WorkspaceBridge {
         for tunnel in self
             .tcp
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|tunnel| tunnel.provider.owner == owner && tunnel.revision < revision)
         {
@@ -158,7 +158,7 @@ impl WorkspaceBridge {
         for tunnel in self
             .tcp
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|tunnel| tunnel.provider.owner == owner)
         {
@@ -181,7 +181,7 @@ impl WorkspaceBridge {
         for tunnel in self
             .tcp
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|tunnel| tunnel.provider.owner == owner)
         {
@@ -324,11 +324,11 @@ async fn expired(deadline: Option<tokio::time::Instant>) {
 
 impl Drop for TcpAdmission {
     fn drop(&mut self) {
-        self.bridge.tcp.lock().unwrap().remove(&self.id);
+        self.bridge.tcp.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         if !self.settled {
             self.cancel.send_replace(true);
         }
-        let mut offers = self.bridge.streams.lock().unwrap();
+        let mut offers = self.bridge.streams.lock().unwrap_or_else(|e| e.into_inner());
         for end in std::iter::once(&self.provider).chain(&self.consumer) {
             offers.remove(&end.streams.download);
             offers.remove(&end.streams.upload);

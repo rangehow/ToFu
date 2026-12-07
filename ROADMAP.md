@@ -18,9 +18,12 @@ transport, repository, or error taxonomy.
    typed modules by domain and delete the composed runtime once no retained
    section remains. Runtime and stylesheet composition stay deterministic
    while that inventory shrinks.
-2. **Thin orchestration modules.** Reduce `server.py` to composition and
-   lifecycle wiring; split `lib/turn_lifecycle.py` and other remaining large
-   modules by state owner, with explicit inputs and failure semantics.
+2. **Keep Rust workspace composition thin.** Keep `tofu-server` and
+   `tofu-front-rs/host` focused on composition, HTTP/SSE/WebSocket dispatch,
+   and lifecycle wiring across the unified 39-crate Cargo workspace; keep large
+   domain owners (`tofu-turn-lifecycle`, `tofu-core-rs`, `tofu-db`,
+   `tofu-tasks`, and studio crates) modular by state owner, with explicit
+   inputs and failure semantics.
 3. **Externalize distributed runtime state.** Make task events, aborts,
    scheduler leases, human-input waits, quotas, and invalidation safe across
    replicas before enabling enterprise deployment.

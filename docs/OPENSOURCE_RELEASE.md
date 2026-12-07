@@ -46,7 +46,7 @@ zero manual packaging:
 ### 3. Commercial separation boundary
 
 - **In public MIT repo (`github.com/rangehow/ToFu`):** core runtime, Studio UI,
-  pure-Rust offline verifier (`packages/tofu-licensing/`), `/admin` local issuer
+  pure-Rust offline verifier (`packages/tofu-front-rs/host/src/licensing/`), `/admin` local issuer
   UI, and marketing site (`site/`). Only the **public** Ed25519 key
   (`TOFU_LICENSE_PUBLIC_KEYS`) ever ships in release environments.
 - **Strictly local / never committed:** the operator's Ed25519 signing private

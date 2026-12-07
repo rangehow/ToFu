@@ -7,6 +7,7 @@
 use crate::config;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -223,25 +224,47 @@ pub fn status_json(data_dir: &Path, include_system: bool) -> Value {
     })
 }
 
-/// Install Playwright Chromium (`--only-shell`), returning `(success, machine_token)`.
+const INSTALL_OUTPUT_CAP: usize = 256 * 1024;
+
+fn drain_bounded(mut reader: impl Read, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Run an explicit bundled Chromium installer binary when provided, returning
+/// `(success, machine_token)`.
+///
+/// Legacy `python3 -m playwright install` subprocess spawning was retired; when
+/// no explicit `frozen_exe` installer is supplied, return pure-Rust guidance.
 pub fn install_chromium(
-    python_exe: Option<&str>,
+    _python_exe: Option<&str>,
     frozen_exe: Option<&str>,
     timeout_secs: u64,
 ) -> (bool, String) {
-    let mut cmd = if let Some(frozen) = frozen_exe.filter(|s| !s.is_empty()) {
-        let mut c = Command::new(frozen);
-        c.env("TOFU_PLAYWRIGHT_INSTALL", "1");
-        c
-    } else {
-        let py = python_exe
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if cfg!(windows) { "python" } else { "python3" });
-        let mut c = Command::new(py);
-        c.args(["-m", "playwright", "install", "--only-shell", "chromium"]);
-        c
+    let Some(frozen) = frozen_exe.filter(|s| !s.is_empty()) else {
+        return (
+            false,
+            "detail:Automatic Python Playwright installation was retired; install Chromium or Google Chrome via your system package manager or set HYPERFRAMES_BROWSER_PATH.".into(),
+        );
     };
-    cmd.stdin(Stdio::null())
+
+    let mut cmd = Command::new(frozen);
+    cmd.env("TOFU_PLAYWRIGHT_INSTALL", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -253,31 +276,53 @@ pub fn install_chromium(
         Err(err) => return (false, format!("detail:{err}")),
     };
 
+    // Drain stdout and stderr concurrently so a verbose installer can never
+    // fill an OS pipe buffer and deadlock while waiting for completion.
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, INSTALL_OUTPUT_CAP)));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_bounded(pipe, INSTALL_OUTPUT_CAP)));
+
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (false, "chromium_timeout".into());
+                    break Err("chromium_timeout".to_owned());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(err) => return (false, format!("detail:{err}")),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("detail:{err}"));
+            }
         }
-    }
+    };
 
-    match child.wait_with_output() {
-        Ok(out) if out.status.success() => (true, "chromium_ok".into()),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout_bytes = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    match status {
+        Ok(st) if st.success() => (true, "chromium_ok".into()),
+        Ok(_) => {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             (false, format!("detail:{detail}"))
         }
-        Err(err) => (false, format!("detail:{err}")),
+        Err(token) => (false, token),
     }
 }
 
@@ -341,5 +386,35 @@ mod tests {
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let ordered: Vec<PathBuf> = ranked.into_iter().map(|(_, _, p)| p).collect();
         assert_eq!(ordered, vec![full_new, shell_new, shell_old]);
+    }
+
+    #[test]
+    fn install_chromium_without_frozen_exe_returns_guidance_without_spawning_python() {
+        let (ok, token) = install_chromium(Some("python3"), None, 5);
+        assert!(!ok);
+        assert!(token.contains("retired"), "{token}");
+        assert!(token.contains("HYPERFRAMES_BROWSER_PATH"), "{token}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_chromium_drains_large_piped_output_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-installer.sh");
+        // Write >128 KiB to both stdout and stderr to exceed Linux's 64 KiB pipe buffer.
+        fs::write(
+            &script,
+            "#!/bin/sh\nline='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n\
+             block=\"$line$line$line$line$line$line$line$line$line$line$line$line$line$line$line$line\"\n\
+             i=0\nwhile [ \"$i\" -lt 160 ]; do\n  printf '%s\\n' \"$block\"\n  printf '%s\\n' \"$block\" >&2\n  i=$((i + 1))\ndone\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ok, token) = install_chromium(None, Some(script.to_str().unwrap()), 10);
+        assert!(ok, "expected success, got {token}");
+        assert_eq!(token, "chromium_ok");
     }
 }

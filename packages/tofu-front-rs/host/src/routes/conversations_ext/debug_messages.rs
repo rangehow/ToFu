@@ -13,7 +13,10 @@ pub(super) fn reconstruct(raw: &[Value], owner: i64, system_prompt: &str) -> Val
         "config": {"systemPrompt": system_prompt},
         "user_id": owner,
     }));
-    let mut prepared = plan["initial_messages"].as_array().unwrap().clone();
+    let mut prepared = plan["initial_messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if let (Some(rows), Some(skips)) = (plan["src"].as_array(), plan["skip_flags"].as_array()) {
         for (row, skip) in rows.iter().zip(skips) {
             if skip == true {

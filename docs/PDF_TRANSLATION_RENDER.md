@@ -99,7 +99,7 @@ source line breaks.
 
 ## End-to-end entry point
 
-`packages/tofu-paper-build/` composes the whole path and is the only
+`packages/tofu-paper/src/build_runner/` composes the whole path and is the only
 caller that owns the sequence:
 
 ```python
@@ -139,7 +139,7 @@ names the page and check), and 2 for unusable input.
 `translate_pdf`. The browser entry is `frontend/src/features/paper/fulltext.ts`.
 
 * `GET /api/v4/paper/translate/pdf/status` answers
-  `{configured, reason}` from `packages/tofu-paper-build/`.
+  `{configured, reason}` from `packages/tofu-paper/src/build_runner/`.
   `configured` is the durable existence of a text route (`has_capable_slots`),
   not transient cooldown. No provider is called.
 * `POST /api/v4/paper/translate/pdf` accepts `{paper_id, paper_hash?,

@@ -222,7 +222,6 @@ pub fn next_cron_run_naive(
 
 pub type CronDateTimeParts = (i32, u32, u32, u32, u32);
 
-#[allow(clippy::too_many_arguments)]
 pub fn next_cron_run_parts(
     expression: &str,
     year: i32,
@@ -272,7 +271,6 @@ pub fn previous_cron_run_naive(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn previous_cron_run_parts(
     expression: &str,
     year: i32,

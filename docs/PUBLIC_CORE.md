@@ -115,7 +115,7 @@ wins). Groups:
   (`packages/tofu-server/`);
 - `tofu.storage` (`packages/tofu-storage-client/`);
 - `tofu.flags` (lib/feature_registry.py) and `tofu.tools`
-  (`packages/tofu-tools/`, `docs/contracts/TOOL_PLUGINS.md`);
+  (`packages/tofu-core-rs/src/tools_catalog/`, `docs/contracts/TOOL_PLUGINS.md`);
 - `tofu.providers` (`packages/tofu-model-routing/`);
 - `tofu.experiments`;
 - `tofu.environment_providers` and `tofu.compute_providers`
@@ -290,7 +290,7 @@ the already-public sanitized mirror, becomes public. Choosing MIT vs Apache-2.0
 | 6b | The `bundles/yourprovider/skills` row of `lib/skills/` becomes the bundle kind `skills/`; its export-visibility contract test moves with it | public-core Worker with the skills owner | removes the last company path from a core table |
 | 9b | Core tests still naming company hosts or products as fixture data (`git grep -l -i example-corp -- tests` lists ~100 files, mostly provider-face, cache and visual fixtures) switch to `*.example.test` or move to the overlay; run the core suite in CI with the overlay absent | public-core Worker | public CI passes on the bare core |
 | 10 | Plugin settings slot in the frontend plugin host; the 大象 panels (`frontend/src/features/settings/*.ts`) and the CatPaw card move to the overlay | frontend owner | removes company UI from the core bundle |
-| 11 | Remaining company integrations named by the audit: Hope queue policy (`packages/tofu-tools/`, its contract), `scripts/`, internal eval infrastructure (evaluations/{swebench/yourprovider_sandbox,terminal_bench,owner_memory} (retired to git history)), MLP host recognition (Android `ServerUrl.kt`), lib/private_hosts.py defaults, model-brand and canvas-link tables, the browser extension's Credit-Hub telemetry | their domain owners, through the same registries | extends the boundary test's scanned roots to evaluations/ (retired to git history), `scripts/`, `browser_extension/`, `android/` |
+| 11 | Remaining company integrations named by the audit: Hope queue policy (`packages/tofu-core-rs/src/tools_catalog/`, its contract), `scripts/`, internal eval infrastructure (evaluations/{swebench/yourprovider_sandbox,terminal_bench,owner_memory} (retired to git history)), MLP host recognition (Android `ServerUrl.kt`), lib/private_hosts.py defaults, model-brand and canvas-link tables, the browser extension's Credit-Hub telemetry | their domain owners, through the same registries | extends the boundary test's scanned roots to evaluations/ (retired to git history), `scripts/`, `browser_extension/`, `android/` |
 | 7 | Physical split: move `bundles/yourprovider/` and packages/tofu-mtsso-auth/ to the `tofu-yourprovider` repo and install it (`pip install -e`); its `pyproject.toml` already declares the entry points | owner approves; public-core Worker executes | `OVERLAY_PATHS` leave the tree |
 | 8 | Publication becomes verification (D6); delete the rewrite patterns once the ledgers are empty; publish a fresh-history export after the audit's rotation and ref clean-up | owner (visibility, license review, audit §7); export owner | removes `export_pkg` rewriting |
 

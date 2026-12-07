@@ -2238,7 +2238,7 @@ forwarded message quoting the owner, a prompt in an attached file or voice
 transcript); the owning crate's test suite covers the reply-flow
 table, steered batches, approval codes in the owner's own words, owner notes,
 subscriptions as owner decisions, the audit and its HTTP surface (C11).
-`packages/tofu-channel-stdio/` covers dedup under replay, every mode and default, echo
+`packages/tofu-channels-router/src/channels/` covers dedup under replay, every mode and default, echo
 suppression (including a forged marker), subscription passthrough with the
 router observation, steer/queue/start delivery and failure replay (per
 target after a partial failure), outbox

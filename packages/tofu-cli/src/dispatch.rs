@@ -3,9 +3,8 @@
 //!
 //! Search order (fail-closed if no executable is found):
 //! 1. Sibling binary next to `std::env::current_exe()`
-//! 2. Repository `target/release/<binary>`, then `target/debug/<binary>`
-//! 3. Standalone package `target/release/<binary>`, then `target/debug/<binary>`
-//! 4. `PATH` entries
+//! 2. Unified workspace `target/release/<binary>`, then `target/debug/<binary>`
+//! 3. `PATH` entries
 
 use serde_json::{json, Value};
 use std::ffi::OsStr;
@@ -19,7 +18,6 @@ pub struct BinarySpec {
     pub binary: &'static str,
     pub subcommand: Option<&'static str>,
     pub package: &'static str,
-    pub package_dirs: &'static [&'static str],
     pub build_hint: &'static str,
     pub description: &'static str,
     pub in_process_via_tofu: bool,
@@ -31,7 +29,6 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-manager",
         subcommand: Some("manager"),
         package: "packages/tofu-manager",
-        package_dirs: &[],
         build_hint: "cargo build --release -p tofu-manager",
         description: "Lifecycle supervisor & manager HTTP door (runs in-process via `tofu manager`)",
         in_process_via_tofu: true,
@@ -40,8 +37,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-server",
         subcommand: Some("serve"),
         package: "packages/tofu-server",
-        package_dirs: &["packages/tofu-server"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-server/Cargo.toml",
+        build_hint: "cargo build --release -p tofu-server",
         description: "Rust HTTP/API server composition (front host, storage-backed routes, native execution)",
         in_process_via_tofu: false,
     },
@@ -49,8 +45,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-engine",
         subcommand: Some("engine"),
         package: "packages/tofu-core-rs",
-        package_dirs: &["packages/tofu-core-rs"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-core-rs/Cargo.toml --bin tofu-engine",
+        build_hint: "cargo build --release -p tofu-core-rs --bin tofu-engine",
         description: "Rust agent round execution engine",
         in_process_via_tofu: false,
     },
@@ -58,8 +53,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-db",
         subcommand: Some("db"),
         package: "packages/tofu-db",
-        package_dirs: &["packages/tofu-db"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-db/Cargo.toml",
+        build_hint: "cargo build --release -p tofu-db --bin tofu-db",
         description: "Native TofuDB storage engine",
         in_process_via_tofu: false,
     },
@@ -67,8 +61,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-sql-authority",
         subcommand: Some("sql-authority"),
         package: "packages/tofu-sql-authority",
-        package_dirs: &["packages/tofu-sql-authority"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-sql-authority/Cargo.toml",
+        build_hint: "cargo build --release -p tofu-sql-authority",
         description: "Rust SQLite/PostgreSQL storage authority sidecar",
         in_process_via_tofu: false,
     },
@@ -76,8 +69,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-node",
         subcommand: Some("node"),
         package: "packages/tofu-node",
-        package_dirs: &["packages/tofu-node"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-node/Cargo.toml --bin tofu-node",
+        build_hint: "cargo build --release -p tofu-node --bin tofu-node",
         description: "Peer node daemon & pairing runtime",
         in_process_via_tofu: false,
     },
@@ -85,8 +77,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-mcp-host",
         subcommand: Some("mcp-host"),
         package: "packages/tofu-mcp",
-        package_dirs: &["packages/tofu-mcp"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host",
+        build_hint: "cargo build --release -p tofu-mcp --bin tofu-mcp-host",
         description: "Rust MCP client host",
         in_process_via_tofu: false,
     },
@@ -94,8 +85,7 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-project-cli",
         subcommand: Some("project"),
         package: "packages/tofu-project",
-        package_dirs: &["packages/tofu-project"],
-        build_hint: "cargo build --locked --release --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli",
+        build_hint: "cargo build --release -p tofu-project --bin tofu-project-cli",
         description: "Native project folder preparation and Git workspace operations",
         in_process_via_tofu: false,
     },
@@ -103,7 +93,6 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         binary: "tofu-fabric",
         subcommand: Some("fabric"),
         package: "packages/tofu-resource-fabric",
-        package_dirs: &[],
         build_hint: "cargo build --release -p tofu-resource-fabric",
         description: "Resource Fabric 2.0 placement & node graph CLI",
         in_process_via_tofu: false,
@@ -205,20 +194,6 @@ pub fn resolve_binary_with(
         if let Some(found) = check(root.join("target/debug").join(spec.binary), "repo-debug") {
             return Ok(found);
         }
-        for pkg_dir in spec.package_dirs {
-            if let Some(found) = check(
-                root.join(pkg_dir).join("target/release").join(spec.binary),
-                "package-release",
-            ) {
-                return Ok(found);
-            }
-            if let Some(found) = check(
-                root.join(pkg_dir).join("target/debug").join(spec.binary),
-                "package-debug",
-            ) {
-                return Ok(found);
-            }
-        }
     }
 
     if let Some(paths) = path_env {
@@ -257,7 +232,7 @@ pub fn resolve_binary(
     let path_env = std::env::var_os("PATH");
     let manager_override = if spec.binary == "tofu-manager" {
         std::env::var_os("TOFU_MANAGER_BINARY")
-            .filter(|val| !val.is_empty() && val != "python")
+            .filter(|val| !val.is_empty())
             .map(PathBuf::from)
     } else {
         None
@@ -373,8 +348,8 @@ mod tests {
         assert_eq!(r1.source, "path");
         assert_eq!(r1.path, path_bin);
 
-        let pkg_bin = root.join("packages/tofu-server/target/release/tofu-server");
-        make_exec(&pkg_bin);
+        let debug_bin = root.join("target/debug/tofu-server");
+        make_exec(&debug_bin);
         let r2 = resolve_binary_with(
             spec,
             Some(&exe_dir),
@@ -383,8 +358,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(r2.source, "package-release");
-        assert_eq!(r2.path, pkg_bin);
+        assert_eq!(r2.source, "repo-debug");
+        assert_eq!(r2.path, debug_bin);
 
         let release_bin = root.join("target/release/tofu-server");
         make_exec(&release_bin);

@@ -9,7 +9,7 @@ bounded paper-build artifact leases.
 ## Boundaries
 
 - The server is a thin MCP/lease boundary; paper build logic lives in
-  `packages/tofu-paper-build/`.
+  `packages/tofu-paper/src/build_runner/`.
 - A forwarded tool preserves the caller's identity and project scope.
 - A build artifact lease is bounded and owner-scoped; an expired/released lease
   cannot be reused.

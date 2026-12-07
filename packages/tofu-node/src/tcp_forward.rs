@@ -331,14 +331,14 @@ impl RelaySockets {
     }
 
     fn track(&self, leg: Leg) -> Result<TrackedSocket<'_>, String> {
-        if self.0.lock().unwrap().is_none() {
+        if self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             return Err("The paired TCP relay closed.".into());
         }
         Ok(TrackedSocket { relay: self, leg })
     }
 
     fn close(&self) {
-        if let Some(sockets) = self.0.lock().unwrap().take() {
+        if let Some(sockets) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
             for socket in sockets.into_iter().flatten() {
                 let _ = socket.shutdown(Shutdown::Both);
             }
@@ -353,7 +353,7 @@ struct TrackedSocket<'a> {
 
 impl TrackedSocket<'_> {
     fn register(&self, socket: &TcpStream) {
-        let mut sockets = self.relay.0.lock().unwrap();
+        let mut sockets = self.relay.0.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(sockets), Ok(clone)) = (sockets.as_mut(), socket.try_clone()) {
             sockets[self.leg as usize] = Some(clone);
         } else {
@@ -362,7 +362,7 @@ impl TrackedSocket<'_> {
     }
 
     fn remove_read_timeout(&self) -> Result<(), String> {
-        let sockets = self.relay.0.lock().unwrap();
+        let sockets = self.relay.0.lock().unwrap_or_else(|e| e.into_inner());
         let socket = sockets
             .as_ref()
             .and_then(|current| current[self.leg as usize].as_ref())
@@ -375,7 +375,13 @@ impl TrackedSocket<'_> {
 
 impl Drop for TrackedSocket<'_> {
     fn drop(&mut self) {
-        if let Some(sockets) = self.relay.0.lock().unwrap().as_mut() {
+        if let Some(sockets) = self
+            .relay
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
             sockets[self.leg as usize] = None;
         }
     }

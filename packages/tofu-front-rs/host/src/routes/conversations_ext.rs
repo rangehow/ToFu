@@ -604,9 +604,12 @@ pub(super) async fn abort_attempt(
     request_id: &str,
     view: AttemptAbortView<'_>,
 ) -> Response<BoxBody> {
-    let query =
-        json!({"attempt_id": attempt_id, "user_id": owner, "include_execution_config": false});
-    let query = query.as_object().unwrap();
+    let query = match json!({
+        "attempt_id": attempt_id, "user_id": owner, "include_execution_config": false
+    }) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     let expected_task = |attempt: &Value| match view {
         AttemptAbortView::Attempt => true,
         AttemptAbortView::Task(task_id) => {

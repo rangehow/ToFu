@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::os::unix::io::FromRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use tofu_manager::http::{Config, Server};
@@ -54,7 +54,7 @@ fn install_signal_pipe(server: Arc<Server>) {
 }
 
 fn print_usage() {
-    eprintln!("usage: tofu manager [--source-root PATH] [--stop-source-on-exit]\n       tofu manager probe-library PATH");
+    eprintln!("usage: tofu manager [--source-root PATH] [--stop-source-on-exit]");
 }
 
 /// Run `tofu manager` in-process.
@@ -69,27 +69,6 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     ) {
         print_usage();
         return 0;
-    }
-
-    if sub_args.first().map(String::as_str) == Some("probe-library") {
-        let Some(path) = sub_args.get(1) else {
-            eprintln!("usage: tofu manager probe-library PATH");
-            return 2;
-        };
-        if sub_args.len() > 2 {
-            eprintln!("usage: tofu manager probe-library PATH");
-            return 2;
-        }
-        return match tofu_manager::native_engine::probe_library_attestation(Path::new(path)) {
-            Ok(text) => {
-                println!("{text}");
-                0
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                1
-            }
-        };
     }
 
     // Accept an optional redundant `manager` verb for callers migrating from

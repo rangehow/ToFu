@@ -103,6 +103,25 @@ fn record_engine_failure(name: &str) {
         .insert(name.to_string(), Instant::now());
 }
 
+fn defer_pending_engines(
+    pending_probe: &HashMap<usize, bool>,
+    names_by_id: &HashMap<usize, String>,
+    deferred: &mut Vec<(String, &'static str)>,
+) {
+    for (index, probe) in pending_probe {
+        if let Some(name) = names_by_id.get(index) {
+            deferred.push((
+                name.clone(),
+                if *probe {
+                    "recovery_pending"
+                } else {
+                    "wave_deadline"
+                },
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 fn reset_engine_health() {
     if let Some(health) = ENGINE_HEALTH.get() {
@@ -174,7 +193,7 @@ impl Default for RuntimeConfig {
             // Discovery is a bounded wave. The resident tool reads pages under
             // its own evidence budget, so waiting 45 s for a dead engine here
             // only delays the answer.
-            search_deadline_secs: 4,
+            search_deadline_secs: 5,
             max_bytes: 10 * 1024 * 1024,
             max_chars: 200_000,
             user_agent: DEFAULT_BROWSER_UA.to_string(),
@@ -367,6 +386,24 @@ pub trait SearchHttpTransport: Send + Sync {
     ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>>;
 }
 
+/// A loopback HTTP proxy is the local network authority: it resolves the
+/// destination hostname inside the tunnel. Resolving it first on this host is
+/// both redundant and wrong when the system resolver is poisoned (for example
+/// `en.wikipedia.org` returns NXDOMAIN while the proxy reaches it). Remote
+/// proxies keep the local preflight so a proxy cannot be used to reach a
+/// private address chosen by the model.
+fn loopback_proxy_resolves_dns(proxy_url: Option<&str>) -> bool {
+    proxy_url
+        .and_then(|value| reqwest::Url::parse(value).ok())
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            matches!(
+                host.trim_matches(['[', ']']),
+                "127.0.0.1" | "localhost" | "::1"
+            )
+        })
+}
+
 pub struct SearchRuntime {
     pub config: RuntimeConfig,
     client: Client,
@@ -393,6 +430,11 @@ impl SearchRuntime {
     ) -> Result<Self, String> {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            // The managed HTTP proxy tunnels some hosts (notably Wikipedia)
+            // into a route where the HTTP/2 preface never settles. Plain
+            // HTTP/1.1 works through the same CONNECT tunnel, and every
+            // supported search host speaks it.
+            .http1_only()
             .connect_timeout(Duration::from_secs(config.timeout_secs.clamp(2, 15)))
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
             .danger_accept_invalid_certs(config.allow_insecure_ssl);
@@ -505,7 +547,13 @@ impl SearchRuntime {
         for hop in 0..=MAX_REDIRECTS {
             // Validate every hop against blocklist + SSRF guard BEFORE connecting!
             if enforce_fetch_skip {
-                if let Err(refusal) = check_url_fetchable_async(&current_url, &policy).await {
+                if let Err(refusal) = check_url_fetchable_async(
+                    &current_url,
+                    &policy,
+                    loopback_proxy_resolves_dns(self.config.proxy_url.as_deref()),
+                )
+                .await
+                {
                     return Err((refusal.reason, refusal.detail));
                 }
             } else {
@@ -542,7 +590,10 @@ impl SearchRuntime {
                         .is_some_and(|(configured, requested)| {
                             configured.origin() == requested.origin()
                         });
-                if api_policy.block_private_addresses && !same_configured_metasearch {
+                if api_policy.block_private_addresses
+                    && !same_configured_metasearch
+                    && !loopback_proxy_resolves_dns(self.config.proxy_url.as_deref())
+                {
                     let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
                     if !crate::safety::check_host_safe_async(&host, &api_policy.allow_private_hosts)
                         .await
@@ -706,7 +757,12 @@ impl SearchRuntime {
         };
 
         // Preflight URL admission (before cache so newly blocked domains never hit cache).
-        if let Err(refusal) = check_url_fetchable_async(&normalized_url, &self.config.safety).await
+        if let Err(refusal) = check_url_fetchable_async(
+            &normalized_url,
+            &self.config.safety,
+            loopback_proxy_resolves_dns(self.config.proxy_url.as_deref()),
+        )
+        .await
         {
             return FetchPageResult {
                 ok: false,
@@ -1166,7 +1222,11 @@ impl SearchRuntime {
         parse_marginalia_json(&text, max_results)
     }
 
-    async fn search_mwmbl(&self, query: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
+    async fn search_mwmbl(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EngineRow>, String> {
         let base = self
             .config
             .endpoints
@@ -1264,6 +1324,10 @@ impl SearchRuntime {
             ("mkt".to_string(), mkt.to_string()),
             ("setlang".to_string(), setlang.to_string()),
         ];
+        // The mainland market uses the domestic index, which truncates
+        // multi-token queries unless `ensearch=1` selects the international
+        // index. Never send it for zh-HK/zh-TW: there it forces an English
+        // search for Traditional Chinese and returns query-unrelated SERPs.
         if mkt == "zh-CN" {
             params.push(("ensearch".to_string(), "1".to_string()));
         }
@@ -2180,16 +2244,22 @@ impl SearchRuntime {
         let Some(record) = self.fetch_vertical(kind, query, &[]).await? else {
             return Ok(Vec::new());
         };
+        let content = record.content;
         Ok(record
             .items
             .into_iter()
             .take(limit)
-            .map(|item| EngineRow {
+            .enumerate()
+            .map(|(index, item)| EngineRow {
                 title: item.title,
                 snippet: item.snippet,
                 url: item.url,
                 source: source.to_string(),
-                full_content: String::new(),
+                full_content: if index == 0 {
+                    content.clone()
+                } else {
+                    String::new()
+                },
                 published_date: item.year,
                 upstream_engines: vec![source.to_string()],
                 engine_count: 1,
@@ -2495,6 +2565,12 @@ impl SearchRuntime {
         let max_results = req.max_results.clamp(1, 20);
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(self.config.search_deadline_secs.max(1));
+        // The wave deadline is a soft cap: once an established row exists the
+        // wave stops waiting. While nothing established has arrived, a slow
+        // engine may still be the only usable source, so it gets the request
+        // timeout instead of being cancelled with the wave.
+        let hard_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.timeout_secs.max(1));
 
         if plan.exceeds_max_chars {
             let diag = SearchDiagnostics {
@@ -2569,9 +2645,11 @@ impl SearchRuntime {
         engine_names.retain(|name| selected.insert(name.clone()));
 
         let run_engine = |name: String| async move {
-            let outcome =
-                tokio::time::timeout_at(deadline, self.search_engine(&name, req, max_results * 2))
-                    .await;
+            let outcome = tokio::time::timeout_at(
+                hard_deadline,
+                self.search_engine(&name, req, max_results * 2),
+            )
+            .await;
             (name, outcome)
         };
 
@@ -2622,25 +2700,41 @@ impl SearchRuntime {
             let mut outputs = Vec::new();
             let mut deferred_engines = Vec::new();
             let mut got_usable = false;
-            while let Some((index, (name, outcome))) = pending.next().await {
+            loop {
+                let wait_until = if got_usable { deadline } else { hard_deadline };
+                let next = tokio::time::timeout_at(wait_until, pending.next()).await;
+                let Some((index, (name, outcome))) = (match next {
+                    Ok(next) => next,
+                    Err(_) => {
+                        defer_pending_engines(&pending_probe, &names_by_id, &mut deferred_engines);
+                        break;
+                    }
+                }) else {
+                    break;
+                };
                 pending_probe.remove(&index);
                 names_by_id.remove(&index);
                 match &outcome {
                     Ok(Ok((rows, _))) => {
                         record_engine_success(&name);
-                        got_usable |= !rows.is_empty();
+                        // A row that the relevance gate will not establish is
+                        // not a reason to stop waiting for a real source.
+                        got_usable |= rows.iter().any(|row| {
+                            self.established_engine_row(row, &req.query, &plan.site_scopes)
+                        });
                     }
-                    _ => record_engine_failure(&name),
+                    Ok(Err(_)) => record_engine_failure(&name),
+                    // The wave deadline is not evidence that the engine is
+                    // unhealthy. Treating a slow engine as failed demotes it
+                    // to a probe for two minutes, and deferred probes are
+                    // dropped without ever running; one cold start then hides
+                    // the engine from every following query. Only a real
+                    // engine error records a failure.
+                    Err(_) => {}
                 }
                 outputs.push((name, outcome));
                 if got_usable && pending_probe.values().all(|probe| *probe) {
-                    for (index, probe) in &pending_probe {
-                        if *probe {
-                            if let Some(name) = names_by_id.get(index) {
-                                deferred_engines.push(name.clone());
-                            }
-                        }
-                    }
+                    defer_pending_engines(&pending_probe, &names_by_id, &mut deferred_engines);
                     break;
                 }
             }
@@ -2648,10 +2742,11 @@ impl SearchRuntime {
         };
 
         let mut diag = SearchDiagnostics::default();
-        for name in deferred_engines {
+        diag.deadline_hit |= !deferred_engines.is_empty();
+        for (name, reason) in deferred_engines {
             diag.engine_unavailable
                 .entry(name)
-                .or_insert_with(|| "recovery_pending".into());
+                .or_insert_with(|| reason.to_string());
         }
         let mut acc = CandidateAccumulator::new(
             &req.query,
@@ -3245,6 +3340,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wave_timeout_does_not_demote_the_engine_for_later_queries() {
+        reset_engine_health();
+        let brave = spawn_delayed_http(Duration::from_millis(1_500), |_| {
+            let body = r#"<div data-pos="1"><a href="https://docs.rs/tokio-slow"><div class="search-snippet-title">Rust async runtime</div></a><div class="snippet-content">Rust async runtime guide</div></div>"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        })
+        .await;
+        let searx = spawn_mock_http(|_| {
+            let body = r#"{"results":[{"title":"Rust async","url":"https://docs.rs/tokio","content":"Rust async runtime guide"}]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        })
+        .await;
+        let request = SearchRequest {
+            query: "rust async runtime".into(),
+            engines: vec!["Brave".into(), "SearXNG".into()],
+            fetch_pages: false,
+            ..SearchRequest::default()
+        };
+
+        // The first wave expires while Brave is still in flight.
+        let mut short = RuntimeConfig::default();
+        short.safety.block_private_addresses = false;
+        short.searxng_url = Some(searx.clone());
+        short.endpoints.brave_url = Some(brave.clone());
+        short.search_deadline_secs = 1;
+        let first = SearchRuntime::new(short)
+            .unwrap()
+            .web_search(&request)
+            .await;
+        assert!(!first.results.is_empty());
+        assert_eq!(
+            first.diagnostics.engine_unavailable.get("Brave"),
+            Some(&"wave_deadline".to_string()),
+            "a wave cutoff is not an engine failure"
+        );
+
+        // A later query with enough room must still wait for the engine and
+        // receive its rows; the timeout above is not a two-minute demotion.
+        let mut long = RuntimeConfig::default();
+        long.safety.block_private_addresses = false;
+        long.searxng_url = Some(searx);
+        long.endpoints.brave_url = Some(brave);
+        long.search_deadline_secs = 3;
+        let started = Instant::now();
+        let second = SearchRuntime::new(long).unwrap().web_search(&request).await;
+        assert!(started.elapsed() >= Duration::from_millis(1_200));
+        assert!(
+            second
+                .diagnostics
+                .engine_ok
+                .iter()
+                .any(|engine| engine == "Brave"),
+            "slow engine did not run on the later query: {:?}",
+            second.diagnostics
+        );
+        reset_engine_health();
+    }
+
+    #[tokio::test]
     async fn raw_fetch_deadline_covers_a_stalled_managed_route() {
         struct PendingRoute;
         impl SearchHttpTransport for PendingRoute {
@@ -3636,10 +3798,10 @@ mod tests {
         assert_eq!(result.results[0].url, "https://grid.example/storage");
         assert_eq!(result.diagnostics.engine_ok, ["SearXNG"]);
         assert_eq!(
-            result.diagnostics.engine_error_facts["Brave"],
-            EngineErrorFact::Timeout
+            result.diagnostics.engine_unavailable.get("Brave"),
+            Some(&"wave_deadline".to_string())
         );
-        assert!(result.diagnostics.deadline_hit);
+        assert!(!result.diagnostics.engine_error_facts.contains_key("Brave"));
         assert!(result.formatted.contains("PARTIAL"));
     }
 
@@ -3654,17 +3816,22 @@ mod tests {
         config.safety.block_private_addresses = false;
         config.endpoints.mwmbl_url = Some(format!("{server}/search"));
         let runtime = SearchRuntime::new(config).unwrap();
-        let result = runtime.web_search(&SearchRequest {
-            query: "urban water quality site:utility.example".into(),
-            freshness: "week".into(),
-            engines: vec!["Mwmbl".into()],
-            fetch_pages: false,
-            ..SearchRequest::default()
-        }).await;
+        let result = runtime
+            .web_search(&SearchRequest {
+                query: "urban water quality site:utility.example".into(),
+                freshness: "week".into(),
+                engines: vec!["Mwmbl".into()],
+                fetch_pages: false,
+                ..SearchRequest::default()
+            })
+            .await;
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].source, "Mwmbl");
         assert_eq!(result.results[0].url, "https://utility.example/report");
         assert_eq!(result.diagnostics.constraint_rejected, 1);
-        assert_eq!(result.diagnostics.engine_warnings["Mwmbl"], ["freshness_unsupported"]);
+        assert_eq!(
+            result.diagnostics.engine_warnings["Mwmbl"],
+            ["freshness_unsupported"]
+        );
     }
 }

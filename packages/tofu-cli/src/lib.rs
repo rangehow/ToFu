@@ -254,6 +254,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "-V" | "--version" | "version" => cmd_version(rest),
+        "probe-library" => tofu_manager::native_engine::run_library_probe(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
         "inspect-conversation" => ctl::run(&args[1..]),

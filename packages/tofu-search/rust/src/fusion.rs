@@ -159,14 +159,12 @@ impl CandidateAccumulator {
             row.similar_snippets.clear();
             row.similar_snippets_omitted = 0;
 
-            if !row.full_content.is_empty() {
-                if self.fetch_pages {
-                    if row.full_content.chars().count() > self.max_chars {
-                        row.full_content = row.full_content.chars().take(self.max_chars).collect();
-                    }
-                } else {
-                    row.full_content.clear();
-                }
+            // `fetch_pages` gates the separate page-fetch pass. It must not
+            // discard content the provider already returned (a Wikipedia lead
+            // or a structured API record): that text is evidence the tool can
+            // read without another request. It is still bounded here.
+            if row.full_content.chars().count() > self.max_chars {
+                row.full_content = row.full_content.chars().take(self.max_chars).collect();
             }
 
             if !matches_site_constraints(&row.url, &self.constraint_scopes) {

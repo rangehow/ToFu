@@ -120,6 +120,7 @@ pub struct ProductionToolPort {
     pub conversation_id: String,
     /// Context-ledger execution frame of this tool host.
     pub frame_id: u64,
+    pending_subframe_folds: Mutex<Vec<(u64, String)>>,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
@@ -184,6 +185,7 @@ impl ProductionToolPort {
             task_id: task_id.into(),
             conversation_id: String::new(),
             frame_id: 0,
+            pending_subframe_folds: Mutex::new(Vec::new()),
             registry,
             human_gates: None,
             native_swarm: None,
@@ -420,6 +422,7 @@ impl ProductionToolPort {
             task_id: &self.task_id,
             call_id: "",
             frame_id: 0,
+            pending_subframe_folds: None,
         })
     }
 
@@ -440,6 +443,7 @@ impl ProductionToolPort {
             task_id: &self.task_id,
             call_id: &call.id,
             frame_id: self.frame_id,
+            pending_subframe_folds: Some(&self.pending_subframe_folds),
         };
         f(&ctx)
     }
@@ -739,6 +743,14 @@ impl ToolPort for ProductionToolPort {
         let run = self.run_inner(call, cancel);
         self.pulse_tool_completion(call, &run);
         run
+    }
+
+    fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
+        let mut guard = self
+            .pending_subframe_folds
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *guard)
     }
 }
 
@@ -1389,6 +1401,7 @@ mod tests {
             task_id: "task",
             call_id: "call",
             frame_id: 3,
+            pending_subframe_folds: None,
         };
         let recall =
             storage_tools::recall_span_request(&ctx, 1, 2, ctx.frame_id, ctx.frame_id, 0, None);

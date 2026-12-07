@@ -64,7 +64,7 @@ pub struct WireToolCall {
     pub arguments_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireMessage {
     System {
@@ -73,6 +73,10 @@ pub enum WireMessage {
     },
     User {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        videos: Vec<serde_json::Value>,
         is_meta: bool,
         cache_breakpoint: bool,
     },
@@ -91,7 +95,7 @@ pub enum WireMessage {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledContextView {
     pub messages: Vec<WireMessage>,
 }
@@ -211,6 +215,8 @@ pub fn compile_view_readonly(
 
         messages.push(WireMessage::User {
             content: archive_buf,
+            images: Vec::new(),
+            videos: Vec::new(),
             is_meta: true,
             cache_breakpoint: true,
         });
@@ -233,6 +239,8 @@ pub fn compile_view_readonly(
         }
         messages.push(WireMessage::User {
             content: format!("<long_term_rules>\n{rules_buf}</long_term_rules>"),
+            images: Vec::new(),
+            videos: Vec::new(),
             is_meta: true,
             cache_breakpoint: false,
         });
@@ -279,7 +287,9 @@ pub fn compile_view_readonly(
             SpanRenderMode::MicroReceipt => format!(
                 "[MicroReceipt seq={} bytes={} -- call recall_span(seq_start={}, seq_end={})]",
                 span.seq_no,
-                span.content_text.len(),
+                span.content_bytes
+                    .map(|bytes| bytes as usize)
+                    .unwrap_or_else(|| span.content_text.len()),
                 span.seq_no,
                 span.seq_no
             ),
@@ -290,6 +300,16 @@ pub fn compile_view_readonly(
         match &span.role {
             SpanRole::User => messages.push(WireMessage::User {
                 content: rendered_body,
+                images: if is_verbatim {
+                    span.images.clone()
+                } else {
+                    Vec::new()
+                },
+                videos: if is_verbatim {
+                    span.videos.clone()
+                } else {
+                    Vec::new()
+                },
                 is_meta: false,
                 cache_breakpoint: is_l1_end,
             }),
@@ -298,6 +318,8 @@ pub fn compile_view_readonly(
                     "[SubFrameReceipt child_frame={}] {rendered_body}",
                     child_frame.0
                 ),
+                images: Vec::new(),
+                videos: Vec::new(),
                 is_meta: true,
                 cache_breakpoint: is_l1_end,
             }),

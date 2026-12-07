@@ -149,6 +149,11 @@ impl SessionLauncher for CoreSessionLauncher {
             resumed_accepted_model: None,
             auto_turn_retry_max: task.auto_turn_retry_max,
         };
+        let resumed = task
+            .context
+            .get("resumed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let ledger = ports.ledger.as_ref().map(|port| LedgerBinding {
             port: port.as_ref(),
             worker: ports.compaction.as_deref(),
@@ -159,11 +164,8 @@ impl SessionLauncher for CoreSessionLauncher {
                 .or_else(|| task.context.get("frame_id"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
-            append_initial: !task
-                .context
-                .get("resumed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            append_initial: !resumed,
+            cold_resume: resumed,
         });
         let require_action_on_open_work = matches!(
             task.context.get("sessionRole").and_then(Value::as_str),

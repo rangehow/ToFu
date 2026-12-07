@@ -668,7 +668,9 @@ pub fn reconcile_watermarks_on_commit(
     let soft_limit = ((b_l1_cap as f64) * (policy.soft_seal_trigger_ratio as f64)) as u32;
 
     if !unsealed_l1.is_empty()
-        && (unsealed_tokens >= soft_limit || unsealed_l1.len() >= SOFT_SEAL_MIN_GROUPS)
+        && (unsealed_tokens >= soft_limit
+            || (unsealed_l1.len() >= SOFT_SEAL_MIN_GROUPS
+                && unsealed_tokens >= FALLBACK_EPISODE_ESTIMATE_TOKENS))
     {
         let start_seq = unsealed_l1[0].first_seq;
         let mut end_seq = unsealed_l1[0].last_seq;

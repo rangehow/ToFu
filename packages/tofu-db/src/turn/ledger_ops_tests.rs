@@ -22,6 +22,8 @@ fn user(text: &str) -> IncomingSpan {
     IncomingSpan {
         role: SpanRole::User,
         content_text: text.to_owned(),
+        images: Vec::new(),
+        videos: Vec::new(),
         reasoning_blocks: Vec::new(),
         tool_calls: Vec::new(),
         tool_arguments_json: None,
@@ -33,6 +35,8 @@ fn assistant(text: &str) -> IncomingSpan {
     IncomingSpan {
         role: SpanRole::Assistant,
         content_text: text.to_owned(),
+        images: Vec::new(),
+        videos: Vec::new(),
         reasoning_blocks: Vec::new(),
         tool_calls: Vec::new(),
         tool_arguments_json: None,
@@ -48,6 +52,8 @@ fn tool_result(tool_name: &str, arguments: &str, content: &str, is_error: bool) 
             is_error,
         },
         content_text: content.to_owned(),
+        images: Vec::new(),
+        videos: Vec::new(),
         reasoning_blocks: Vec::new(),
         tool_calls: Vec::new(),
         tool_arguments_json: Some(arguments.to_owned()),
@@ -308,17 +314,39 @@ fn seal_episode_is_cas_fenced_and_fallback_is_deterministic() {
     let sealed = execute(&mut database, &seal).unwrap();
     assert_eq!(sealed["episode_id"], 1);
     assert_eq!(sealed["sealed_seq"], 2);
+    assert_eq!(sealed["projected_sealed_seq"], 0);
     assert_eq!(sealed["origin"], "deterministic_fallback");
     let error = execute(&mut database, &seal).unwrap_err();
     assert_eq!(error.to_string(), "StaleCasRejected");
 
+    // Prefix cache stays intact: Normal still projects the live spans until a
+    // high-water sweep or cold-resume settlement adopts `latest_sealed_seq`.
+    let normal_before = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert!(
+        !all_text(&normal_before).contains("[Episode #1"),
+        "async seal must stage in latest_* without breaking Normal prefix cache"
+    );
+    let cold_view = read(&mut database, &compile(0, CompileMode::ColdHandoff)).unwrap();
+    assert!(all_text(&cold_view).contains("[Episode #1"));
+
+    execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::SettleColdResume,
+            created_at_ms: 3,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
     let view = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
     let text = all_text(&view);
     assert!(text.contains("[Episode #1"));
     assert_eq!(
         messages(&view).len(),
         2,
-        "only the system prompt and the archive layer remain"
+        "only the system prompt and the archive layer remain after settlement"
     );
 }
 
@@ -373,6 +401,26 @@ fn seal_era_rolls_sixteen_episodes_into_one_logarithmic_block() {
     });
     let sealed = execute(&mut database, &era).unwrap();
     assert_eq!(sealed["era_id"], 1);
+    assert_eq!(sealed["projected_era_id_upto"], 0);
+    let normal_before = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert!(
+        !all_text(&normal_before).contains("[Era #1"),
+        "async era seal stays staged until sweep or cold-resume"
+    );
+    let cold_view = read(&mut database, &compile(0, CompileMode::ColdHandoff)).unwrap();
+    assert!(all_text(&cold_view).contains("[Era #1"));
+
+    execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::SettleColdResume,
+            created_at_ms: 5,
+            b_hist_tokens: 10_000_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
     let view = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
     assert!(all_text(&view).contains("[Era #1"));
 }
@@ -849,4 +897,191 @@ fn cold_resume_imports_legacy_working_facts_into_the_rule_board_once() {
 
     let view = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
     assert!(all_text(&view).contains("wf-f1 = Use 4096-byte sectors"));
+}
+
+#[test]
+fn conversation_purge_ranges_retire_all_ledger_namespaces() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    execute(
+        &mut database,
+        &append(0, vec![user("ledger purge alpha"), assistant("ok")], 100_000),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
+            owner: owner(0),
+            op: "set".to_owned(),
+            key: "rule".to_owned(),
+            value: Some("pinned".to_owned()),
+            updated_by_seq: 1,
+        }),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::SealEpisode(SealEpisodeRequest {
+            owner: owner(0),
+            expected_prev_sealed_seq: 0,
+            covered_seq_range: (1, 2),
+            fallback_deterministic: true,
+            episode_payload: None,
+            created_at_ms: 2,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+    let entered = execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::Enter {
+                parent_frame_id: FrameId(0),
+                child_frame_id: None,
+            },
+            created_at_ms: 3,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+    let child = entered["frame_id"].as_u64().unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::Fold {
+                child_frame_id: FrameId(child),
+                receipt_text: Some("done".to_owned()),
+            },
+            created_at_ms: 4,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+
+    // Retire every range returned by conversation_recoverable_ranges.
+    let mut transaction = database.begin(TENANT, OWNER).unwrap();
+    let ranges = crate::turn::conversation_recoverable_ranges(&transaction, "conv-ledger").unwrap();
+    for (start, end) in ranges {
+        let rows = database
+            .entity_scan(
+                &mut transaction,
+                &start,
+                &end,
+                crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS,
+            )
+            .unwrap();
+        for (key, _) in rows {
+            database.entity_delete(&mut transaction, key).unwrap();
+        }
+    }
+    database.commit(transaction).unwrap();
+
+    // Verify zero rows remain in any ledger namespace for this conversation.
+    let mut transaction = database.begin(TENANT, OWNER).unwrap();
+    let prefix = conversation_prefix("conv-ledger").unwrap();
+    for namespace in CONVERSATION_SCOPED_NAMESPACES {
+        let (start, end) = record_prefix_range(&transaction, namespace, &prefix).unwrap();
+        let remaining = database.entity_scan(&mut transaction, &start, &end, 16).unwrap();
+        assert!(
+            remaining.is_empty(),
+            "ledger namespace {namespace} leaked {} rows after conversation purge",
+            remaining.len()
+        );
+    }
+}
+
+#[test]
+fn tokenize_preserves_cjk_bigrams_under_heavy_ascii_and_filters_stopwords() {
+    let text = "the and for with from alpha01 alpha02 alpha03 alpha04 alpha05 alpha06 \
+                alpha07 alpha08 alpha09 alpha10 alpha11 alpha12 alpha13 alpha14 alpha15 \
+                alpha16 alpha17 alpha18 alpha19 alpha20 alpha21 alpha22 alpha23 alpha24 \
+                数据库压缩优化策略";
+    let terms = tokenize(text);
+    assert!(!terms.iter().any(|t| t == "the" || t == "and" || t == "for"));
+    assert!(
+        terms.iter().any(|t| t == "数据" || t == "压缩"),
+        "CJK bigrams must not be starved by 24 ASCII identifiers: {terms:?}"
+    );
+}
+
+#[test]
+fn passive_recall_surfaces_recent_match_past_200_older_hits() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    // Write 210 spans sharing the same term "checkpoint", with a unique detail
+    // only on the 205th span so ascending scan(200) would have missed it.
+    for index in 1..=204 {
+        execute(
+            &mut database,
+            &append(
+                0,
+                vec![user(&format!("checkpoint generic filler {index} {}", "z".repeat(1200)))],
+                8_000,
+            ),
+        )
+        .unwrap();
+    }
+    execute(
+        &mut database,
+        &append(
+            0,
+            vec![user("checkpoint latest_marker_7788 confirmed")],
+            8_000,
+        ),
+    )
+    .unwrap();
+    for index in 0..8 {
+        execute(
+            &mut database,
+            &append(
+                0,
+                vec![user(&format!("recent tail {index} {}", "q".repeat(2500)))],
+                8_000,
+            ),
+        )
+        .unwrap();
+    }
+    let appended = execute(
+        &mut database,
+        &append(0, vec![user("status of checkpoint")], 8_000),
+    )
+    .unwrap();
+    assert!(appended["saved_l0_start_group"].as_u64().unwrap() > 205);
+    let view = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    let text = all_text(&view);
+    assert!(
+        text.contains("latest_marker_7788"),
+        "reverse scan must recall recent archived matches past 200 older hits: {text}"
+    );
+}
+
+#[test]
+fn user_multimodal_attachments_survive_l0_and_drop_on_l1() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let mut msg = user("inspect this diagram");
+    msg.images = vec![json!({"url": "data:image/png;base64,AAAA"})];
+    msg.videos = vec![json!({"url": "https://example.invalid/clip.mp4"})];
+    execute(&mut database, &append(0, vec![msg], 100_000)).unwrap();
+
+    let normal = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    let user_msg = &messages(&normal)[1];
+    assert_eq!(user_msg["images"].as_array().unwrap().len(), 1);
+    assert_eq!(user_msg["videos"].as_array().unwrap().len(), 1);
+
+    let cold = read(&mut database, &compile(0, CompileMode::ColdHandoff)).unwrap();
+    let cold_user = &messages(&cold)[1];
+    assert!(
+        cold_user.get("images").is_none(),
+        "L1 degradation drops multimodal attachments"
+    );
+    assert!(
+        cold_user.get("videos").is_none(),
+        "L1 degradation drops video attachments"
+    );
 }

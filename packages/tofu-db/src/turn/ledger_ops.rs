@@ -37,8 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::{
-    CONVERSATION_SEARCH_DIRTY_NAMESPACE, MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES,
-    RECORD_DOCUMENT_NAMESPACE,
+    MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES, MAX_ENTITY_INLINE_VALUE_BYTES, RECORD_DOCUMENT_NAMESPACE,
 };
 use crate::versioned_document::{self, PutRequest};
 
@@ -51,8 +50,9 @@ use super::l1_skeleton::{
 };
 use super::reconcile_watermarks::{
     compute_history_budget, evict_excess_eras, reconcile_watermarks_on_commit,
-    settle_cold_resume_meta, ArchiveTokenBreakdown, LoopProjectionPolicy, ReconcileOutcome,
-    SpanHeader, SpanRoleKind, TurnGroupSummary, POLICY_AUTOPILOT_WORKFLOW, POLICY_CODING_REACT,
+    resolve_span_render_mode, settle_cold_resume_meta, ArchiveTokenBreakdown, EraRollupTicket,
+    LoopProjectionPolicy, ReconcileOutcome, SpanHeader, SpanRenderMode, SpanRoleKind,
+    TurnGroupSummary, ERA_ROLLUP_BATCH_SIZE, POLICY_AUTOPILOT_WORKFLOW, POLICY_CODING_REACT,
     POLICY_ORDINARY_CHAT, POLICY_SUBAGENT_SWARM,
 };
 use super::span_ledger::{
@@ -70,7 +70,11 @@ pub(crate) const META_NAMESPACE: &str = "turn.ledger.frame_meta.v1";
 pub(crate) const HEAD_NAMESPACE: &str = "turn.ledger.frame_head.v1";
 pub(crate) const RULE_BOARD_NAMESPACE: &str = "turn.ledger.rule_board.v1";
 pub(crate) const SPAN_TERM_NAMESPACE: &str = "turn.ledger.span_term.v1";
+/// Retained in `CONVERSATION_SCOPED_NAMESPACES` so legacy rows are purged on
+/// conversation deletion; no new rows are written.
 pub(crate) const EPISODE_TERM_NAMESPACE: &str = "turn.ledger.episode_term.v1";
+/// O(1) point index of folded child frames in a parent frame.
+pub(crate) const SUBFRAME_RECEIPT_NAMESPACE: &str = "turn.ledger.subframe_receipt.v1";
 
 /// Every ledger key starts with the conversation, then the frame, so a
 /// conversation delete retires all of it through one prefix range.
@@ -84,6 +88,7 @@ pub(crate) const CONVERSATION_SCOPED_NAMESPACES: &[&str] = &[
     RULE_BOARD_NAMESPACE,
     SPAN_TERM_NAMESPACE,
     EPISODE_TERM_NAMESPACE,
+    SUBFRAME_RECEIPT_NAMESPACE,
 ];
 
 const MAX_SPANS_PER_GROUP: usize = 512;
@@ -91,6 +96,10 @@ const MAX_SPAN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SYSTEM_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_RECALL_SPANS: u64 = 20;
 const LOAD_SLICE_MAX_BYTES: usize = 512 * 1024;
+const SPAN_META_MAX_BYTES: usize = MAX_ENTITY_INLINE_VALUE_BYTES;
+/// Keep inline L1 preview payloads comfortably under `MAX_ENTITY_INLINE_VALUE_BYTES`
+/// so `SPAN_META_NAMESPACE` rows never spill to blob storage.
+const MAX_INLINE_L1_PREVIEW_BYTES: usize = MAX_ENTITY_INLINE_VALUE_BYTES / 2;
 const MAX_TERM_BYTES: usize = 64;
 const MAX_TERMS_PER_TEXT: usize = 24;
 const MAX_PASSIVE_CANDIDATES: usize = 200;
@@ -182,7 +191,7 @@ fn record_entity(
     )
 }
 
-fn record_prefix_range(
+pub(crate) fn record_prefix_range(
     transaction: &AuthorityTransaction,
     namespace: &str,
     logical_prefix: &str,
@@ -314,8 +323,24 @@ fn scan_doc_range(
 // Records
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ToolCallL1Meta {
+    id: String,
+    name: String,
+    arguments_l1_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SpanL1Preview {
+    l1_stub_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<ToolCallL1Meta>,
+}
+
 /// Inline metadata row of one span. It is the only row every append reads
-/// back, so it stays well under the inline bound and never references a blob.
+/// back and also carries the compact L1 preview when it fits within the
+/// inline bound, so `compile_view`, `load_slice`, and `mirror_episode_archive`
+/// avoid loading full `SPAN_NAMESPACE` blobs for L1/Tombstone/MicroReceipt spans.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SpanMeta {
     seq_no: SeqNo,
@@ -325,10 +350,32 @@ struct SpanMeta {
     raw_token_cost: u32,
     l1_token_cost: u32,
     content_bytes: u32,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    l1_preview: Option<SpanL1Preview>,
 }
 
 impl SpanMeta {
     fn from_span(span: &SpanRecord) -> Self {
+        let preview_bytes = span.l1_stub_text.len()
+            + span
+                .tool_calls
+                .iter()
+                .map(|call| call.id.len() + call.name.len() + call.arguments_l1_json.len())
+                .sum::<usize>();
+        let l1_preview = (preview_bytes <= MAX_INLINE_L1_PREVIEW_BYTES).then(|| SpanL1Preview {
+            l1_stub_text: span.l1_stub_text.clone(),
+            tool_calls: span
+                .tool_calls
+                .iter()
+                .map(|call| ToolCallL1Meta {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments_l1_json: call.arguments_l1_json.clone(),
+                })
+                .collect(),
+        });
         Self {
             seq_no: span.seq_no,
             turn_group_id: span.turn_group_id,
@@ -337,6 +384,8 @@ impl SpanMeta {
             raw_token_cost: span.raw_token_cost,
             l1_token_cost: span.l1_token_cost,
             content_bytes: u32::try_from(span.content_text.len()).unwrap_or(u32::MAX),
+            created_at_ms: span.created_at_ms,
+            l1_preview,
         }
     }
 
@@ -353,6 +402,48 @@ impl SpanMeta {
             lineage_key: self.lineage_key.clone(),
             raw_token_cost: self.raw_token_cost,
             l1_token_cost: self.l1_token_cost,
+        }
+    }
+
+    /// Materializes a `SpanRecord` from inline metadata alone. Callers that
+    /// render `L1Stub` require `self.l1_preview.is_some()`, while `Tombstone`
+    /// and `MicroReceipt` need only `seq_no`, `role`, and `content_bytes`.
+    fn to_inline_span_record(&self, owner: &LedgerOwner) -> SpanRecord {
+        let (l1_stub_text, tool_calls) = match &self.l1_preview {
+            Some(preview) => (
+                preview.l1_stub_text.clone(),
+                preview
+                    .tool_calls
+                    .iter()
+                    .map(|call| ToolCallSpec {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments_json: String::new(),
+                        arguments_l1_json: call.arguments_l1_json.clone(),
+                    })
+                    .collect(),
+            ),
+            None => (String::new(), Vec::new()),
+        };
+        SpanRecord {
+            owner_user_id: owner.owner_user_id,
+            seq_no: self.seq_no,
+            frame_id: owner.frame_id,
+            turn_group_id: self.turn_group_id,
+            role: self.role.clone(),
+            reasoning_blocks: Vec::new(),
+            content_text: String::new(),
+            content_bytes: Some(self.content_bytes),
+            images: Vec::new(),
+            videos: Vec::new(),
+            l0_recalled_attachment: None,
+            content_sha256: [0u8; 32],
+            tool_calls,
+            lineage_key: self.lineage_key.clone(),
+            raw_token_cost: self.raw_token_cost,
+            l1_stub_text,
+            l1_token_cost: self.l1_token_cost,
+            created_at_ms: self.created_at_ms,
         }
     }
 }
@@ -399,6 +490,8 @@ pub(crate) struct LedgerOwner {
 pub(crate) struct IncomingSpan {
     pub role: SpanRole,
     pub content_text: String,
+    pub images: Vec<Value>,
+    pub videos: Vec<Value>,
     pub reasoning_blocks: Vec<ReasoningBlock>,
     pub tool_calls: Vec<ToolCallSpec>,
     pub tool_arguments_json: Option<String>,
@@ -753,9 +846,21 @@ pub(crate) fn parse(
                     },
                     _ => return Err(invalid_input("spans.role")),
                 };
+                let images = match object.get("images") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items.clone(),
+                    Some(_) => return Err(invalid_input("spans.images")),
+                };
+                let videos = match object.get("videos") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items.clone(),
+                    Some(_) => return Err(invalid_input("spans.videos")),
+                };
                 spans.push(IncomingSpan {
                     role,
                     content_text,
+                    images,
+                    videos,
                     reasoning_blocks: reasoning_blocks_from_value(object.get("reasoning_blocks"))?,
                     tool_calls: tool_calls_from_value(object.get("tool_calls"))?,
                     tool_arguments_json: optional_string(object, "tool_arguments_json")?,
@@ -1173,21 +1278,30 @@ fn read_spans_range(
     Ok(spans)
 }
 
-/// All span metadata of one frame at or above `seq_after`, grouped by
-/// `TurnGroupId`. It reads only inline rows, never a tool body.
-fn read_groups_after(
+fn read_span_metas_range(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     owner: &LedgerOwner,
-    seq_after: SeqNo,
-) -> io::Result<Vec<TurnGroupSummary>> {
+    seq_start: SeqNo,
+    seq_end: SeqNo,
+) -> io::Result<Vec<SpanMeta>> {
+    if seq_end < seq_start {
+        return Ok(Vec::new());
+    }
     let prefix = frame_prefix(&owner.conversation_id, owner.frame_id)?;
-    let logical_start = format!("{prefix}{:016x}", seq_after.saturating_add(1));
-    let (start, end) = record_prefix_range(transaction, SPAN_META_NAMESPACE, &prefix)?;
-    let start = if seq_after == 0 {
-        start
+    let (prefix_start, prefix_end) =
+        record_prefix_range(transaction, SPAN_META_NAMESPACE, &prefix)?;
+    let start = if seq_start <= 1 {
+        prefix_start
     } else {
+        let logical_start = format!("{prefix}{seq_start:016x}");
         record_entity(transaction, SPAN_META_NAMESPACE, &logical_start)?
+    };
+    let end = if seq_end == u64::MAX {
+        prefix_end
+    } else {
+        let logical_end = format!("{prefix}{:016x}", seq_end.saturating_add(1));
+        record_entity(transaction, SPAN_META_NAMESPACE, &logical_end)?
     };
     let mut metas = Vec::new();
     for (_, value) in scan_docs(
@@ -1196,15 +1310,33 @@ fn read_groups_after(
         SPAN_META_NAMESPACE,
         &start,
         &end,
-        4096,
+        SPAN_META_MAX_BYTES,
     )? {
         let meta: SpanMeta = serde_json::from_value(value)
             .map_err(|_| invalid_data("span metadata is malformed"))?;
-        if meta.seq_no > seq_after {
+        if meta.seq_no >= seq_start && meta.seq_no <= seq_end {
             metas.push(meta);
         }
     }
     metas.sort_by_key(|meta| meta.seq_no);
+    Ok(metas)
+}
+
+/// All span metadata of one frame at or above `seq_after`, grouped by
+/// `TurnGroupId`. It reads only inline rows, never a tool body.
+fn read_groups_after(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    owner: &LedgerOwner,
+    seq_after: SeqNo,
+) -> io::Result<Vec<TurnGroupSummary>> {
+    let metas = read_span_metas_range(
+        database,
+        transaction,
+        owner,
+        seq_after.saturating_add(1),
+        u64::MAX,
+    )?;
     let mut groups: Vec<TurnGroupSummary> = Vec::new();
     for meta in metas {
         match groups.last_mut() {
@@ -1227,41 +1359,137 @@ fn read_groups_after(
 // Search terms and passive recall
 // ---------------------------------------------------------------------------
 
-fn push_term(output: &mut BTreeSet<String>, term: String) {
-    if output.len() >= MAX_TERMS_PER_TEXT {
+fn is_stopword(term: &str) -> bool {
+    matches!(
+        term,
+        "the"
+            | "and"
+            | "for"
+            | "that"
+            | "with"
+            | "this"
+            | "from"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "have"
+            | "has"
+            | "had"
+            | "was"
+            | "were"
+            | "are"
+            | "been"
+            | "being"
+            | "will"
+            | "would"
+            | "could"
+            | "should"
+            | "into"
+            | "about"
+            | "after"
+            | "before"
+            | "under"
+            | "over"
+            | "between"
+            | "through"
+            | "there"
+            | "their"
+            | "they"
+            | "them"
+            | "then"
+            | "than"
+            | "your"
+            | "you"
+            | "our"
+            | "not"
+            | "but"
+            | "can"
+            | "all"
+            | "any"
+            | "some"
+            | "more"
+            | "most"
+            | "also"
+            | "just"
+            | "only"
+            | "very"
+            | "does"
+            | "did"
+            | "done"
+            | "make"
+            | "made"
+            | "true"
+            | "false"
+            | "null"
+            | "none"
+            | "的是"
+            | "这个"
+            | "那个"
+            | "可以"
+            | "没有"
+            | "已经"
+            | "如果"
+            | "因为"
+            | "所以"
+            | "但是"
+            | "然后"
+            | "需要"
+            | "我们"
+            | "你们"
+            | "他们"
+            | "一个"
+            | "一下"
+            | "这里"
+            | "那里"
+            | "怎么"
+            | "什么"
+    )
+}
+
+fn push_term(output: &mut Vec<String>, seen: &mut BTreeSet<String>, term: String, limit: usize) {
+    if output.len() >= limit {
         return;
     }
     let term = term.to_lowercase();
-    if term.len() >= 2 && term.len() <= MAX_TERM_BYTES {
-        output.insert(term);
+    if term.len() >= 2 && term.len() <= MAX_TERM_BYTES && !is_stopword(&term) && seen.insert(term.clone()) {
+        output.push(term);
     }
 }
 
 fn tokenize(text: &str) -> Vec<String> {
-    let mut terms = BTreeSet::new();
+    let mut ascii_terms = Vec::new();
+    let mut ascii_seen = BTreeSet::new();
     let mut run = String::new();
     for character in text.chars() {
-        if character.is_alphanumeric() || character == '_' {
+        if character.is_ascii_alphanumeric() || character == '_' {
             run.push(character);
         } else if !run.is_empty() {
             if run.chars().count() >= 3 {
-                push_term(&mut terms, run.clone());
+                push_term(&mut ascii_terms, &mut ascii_seen, run.clone(), MAX_TERMS_PER_TEXT);
             }
             run.clear();
         }
     }
     if run.chars().count() >= 3 {
-        push_term(&mut terms, run);
+        push_term(&mut ascii_terms, &mut ascii_seen, run, MAX_TERMS_PER_TEXT);
     }
-    // CJK text has no spaces: index character bigrams so a long sentence
-    // still produces searchable evidence.
+    // CJK text has no spaces: extract non-ASCII character bigrams in a
+    // dedicated bucket so long ASCII identifiers never starve CJK terms.
+    let mut cjk_terms = Vec::new();
+    let mut cjk_seen = BTreeSet::new();
     let mut wide = String::new();
     for character in text.chars() {
-        if character.is_ascii() {
+        if character.is_ascii() || !character.is_alphanumeric() {
             if wide.chars().count() >= 2 {
                 let chars: Vec<char> = wide.chars().collect();
                 for window in chars.windows(2) {
-                    push_term(&mut terms, window.iter().collect());
+                    push_term(
+                        &mut cjk_terms,
+                        &mut cjk_seen,
+                        window.iter().collect(),
+                        MAX_TERMS_PER_TEXT,
+                    );
                 }
             }
             wide.clear();
@@ -1272,23 +1500,34 @@ fn tokenize(text: &str) -> Vec<String> {
     if wide.chars().count() >= 2 {
         let chars: Vec<char> = wide.chars().collect();
         for window in chars.windows(2) {
-            push_term(&mut terms, window.iter().collect());
+            push_term(
+                &mut cjk_terms,
+                &mut cjk_seen,
+                window.iter().collect(),
+                MAX_TERMS_PER_TEXT,
+            );
         }
     }
-    terms.into_iter().collect()
+    let half = MAX_TERMS_PER_TEXT / 2;
+    let ascii_take = ascii_terms
+        .len()
+        .min(half + half.saturating_sub(cjk_terms.len()));
+    let cjk_take = cjk_terms
+        .len()
+        .min(MAX_TERMS_PER_TEXT.saturating_sub(ascii_take));
+    let mut combined = BTreeSet::new();
+    for term in ascii_terms.into_iter().take(ascii_take) {
+        combined.insert(term);
+    }
+    for term in cjk_terms.into_iter().take(cjk_take) {
+        combined.insert(term);
+    }
+    combined.into_iter().collect()
 }
 
 fn term_prefix(conversation_id: &str, frame_id: FrameId, term: &str) -> io::Result<String> {
     Ok(format!(
         "{}s{:04x}{term}",
-        frame_prefix(conversation_id, frame_id)?,
-        term.len()
-    ))
-}
-
-fn episode_term_prefix(conversation_id: &str, frame_id: FrameId, term: &str) -> io::Result<String> {
-    Ok(format!(
-        "{}e{:04x}{term}",
         frame_prefix(conversation_id, frame_id)?,
         term.len()
     ))
@@ -1319,31 +1558,6 @@ fn index_span_terms(
     Ok(())
 }
 
-fn index_episode_terms(
-    database: &AuthorityDatabase,
-    transaction: &mut AuthorityTransaction,
-    owner: &LedgerOwner,
-    episode: &EpisodeBlock,
-) -> io::Result<()> {
-    let mut terms: BTreeSet<String> = episode.anchor_terms.iter().cloned().collect();
-    for term in tokenize(&episode.objective_narrative) {
-        terms.insert(term);
-    }
-    for term in terms.into_iter().take(48) {
-        if term.is_empty() || term.len() > MAX_TERM_BYTES {
-            continue;
-        }
-        let logical = format!(
-            "{}{:016x}",
-            episode_term_prefix(&owner.conversation_id, owner.frame_id, &term)?,
-            episode.episode_id
-        );
-        let key = record_entity(transaction, EPISODE_TERM_NAMESPACE, &logical)?;
-        database.entity_put(transaction, key, TERM_ROW_VALUE.to_vec())?;
-    }
-    Ok(())
-}
-
 /// Finds older spans whose text shares a term with the new user message. The
 /// ledger index is authoritative here: it is written in the same transaction
 /// as the span, so a hit can never name an uncommitted record.
@@ -1354,14 +1568,14 @@ fn collect_passive_candidates(
     text: &str,
     l1_start_group: TurnGroupId,
 ) -> io::Result<Vec<SpanRecord>> {
-    // Score by distinct matching terms, not by recency alone: a rare
-    // identifier in one old record must outrank 150 unrelated messages that
-    // happen to share an ordinary word.
+    // Score by distinct matching terms, scanning newest-first so high-frequency
+    // terms surface recent archived evidence instead of stalling on the first
+    // 200 oldest rows of an ultra-long conversation.
     let mut scores: BTreeMap<SeqNo, u32> = BTreeMap::new();
     for term in tokenize(text) {
         let prefix = term_prefix(&owner.conversation_id, owner.frame_id, &term)?;
         let (start, end) = record_prefix_range(transaction, SPAN_TERM_NAMESPACE, &prefix)?;
-        let rows = database.entity_scan(transaction, &start, &end, MAX_PASSIVE_CANDIDATES)?;
+        let rows = database.entity_scan_reverse(transaction, &start, &end, MAX_PASSIVE_CANDIDATES)?;
         let mut seen = BTreeSet::new();
         for (key, _) in rows {
             let raw = key.key_bytes();
@@ -1702,7 +1916,6 @@ fn store_episode(
         &value,
         at_ms,
     )?;
-    index_episode_terms(database, transaction, owner, episode)?;
     mirror_episode_archive(database, transaction, owner, episode, at_ms)
 }
 
@@ -1768,23 +1981,30 @@ fn mirror_episode_archive(
         ))
     );
     let mut messages = Vec::new();
-    let spans = read_spans_range(
+    let metas = read_span_metas_range(
         database,
         transaction,
         owner,
         episode.covered_seq_range.0,
         episode.covered_seq_range.1,
     )?;
-    for span in spans {
-        let role = match span.role {
+    for span_meta in metas {
+        let role = match span_meta.role {
             SpanRole::User => "user",
             SpanRole::Assistant => "assistant",
             SpanRole::SubFrameReceipt { .. } => "user",
             SpanRole::ToolResult { .. } => "tool",
         };
+        let stub = if let Some(preview) = &span_meta.l1_preview {
+            preview.l1_stub_text.clone()
+        } else if let Some(span) = read_span(database, transaction, owner, span_meta.seq_no)? {
+            span.l1_stub_text
+        } else {
+            continue;
+        };
         messages.push(json!({
             "role": role,
-            "content": utf8_prefix_by_bytes(&span.l1_stub_text, 4096),
+            "content": utf8_prefix_by_bytes(&stub, 4096),
         }));
         if messages.len() >= 256 {
             break;
@@ -1978,6 +2198,9 @@ fn build_span(
         role: incoming.role.clone(),
         reasoning_blocks: incoming.reasoning_blocks.clone(),
         content_text: incoming.content_text.clone(),
+        content_bytes: None,
+        images: incoming.images.clone(),
+        videos: incoming.videos.clone(),
         l0_recalled_attachment: incoming.l0_recalled_attachment.clone(),
         content_sha256,
         tool_calls,
@@ -2067,20 +2290,14 @@ fn append_spans(
     for span in &built {
         store_span(database, transaction, request_owner, span, at_ms)?;
         index_span_terms(database, transaction, request_owner, span)?;
+        if let SpanRole::SubFrameReceipt { child_frame } = span.role {
+            record_subframe_receipt_index(database, transaction, request_owner, child_frame)?;
+        }
     }
 
     head.next_seq = seq_no;
     head.next_group = head.next_group.max(group_id).saturating_add(1);
     store_head(database, transaction, request_owner, &head, at_ms)?;
-
-    // The search worker must re-read the conversation because its text
-    // surface changed; the write shares this transaction's commit.
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        &request_owner.conversation_id,
-    )?;
 
     let groups = read_groups_after(
         database,
@@ -2356,13 +2573,47 @@ impl LedgerOp {
                         episodes.push(legacy);
                     }
                 }
-                let spans = read_spans_range(
+                let metas = read_span_metas_range(
                     database,
                     transaction,
                     &request.owner,
                     bounds.active_span_seq_gt.saturating_add(1),
                     u64::MAX,
                 )?;
+                let last_user_wire_seq = metas
+                    .iter()
+                    .rfind(|span| {
+                        matches!(span.role, SpanRole::User | SpanRole::SubFrameReceipt { .. })
+                    })
+                    .map(|span| span.seq_no)
+                    .unwrap_or(0);
+                let mut spans = Vec::with_capacity(metas.len());
+                for span_meta in &metas {
+                    let base_mode =
+                        resolve_span_render_mode(&meta, span_meta.turn_group_id, span_meta.seq_no);
+                    let render_mode = match (request.mode, base_mode) {
+                        (CompileMode::ColdHandoff, SpanRenderMode::L0Verbatim) => {
+                            SpanRenderMode::L1Stub
+                        }
+                        (_, resolved) => resolved,
+                    };
+                    let needs_reasoning = matches!(span_meta.role, SpanRole::Assistant)
+                        && request.mode == CompileMode::Normal
+                        && span_meta.seq_no > last_user_wire_seq;
+                    let needs_full_span = render_mode == SpanRenderMode::L0Verbatim
+                        || needs_reasoning
+                        || (render_mode == SpanRenderMode::L1Stub
+                            && span_meta.l1_preview.is_none());
+                    if needs_full_span {
+                        if let Some(full) =
+                            read_span(database, transaction, &request.owner, span_meta.seq_no)?
+                        {
+                            spans.push(full);
+                        }
+                    } else {
+                        spans.push(span_meta.to_inline_span_record(&request.owner));
+                    }
+                }
                 let view = compile_view_readonly(
                     &request.system_prompt,
                     request.mode,
@@ -2377,13 +2628,23 @@ impl LedgerOp {
             }
             LedgerOp::LoadSlice(request) => match &request.kind {
                 LoadSliceKind::EpisodeSpans { seq_start, seq_end } => {
-                    let spans = read_spans_range(
+                    let metas = read_span_metas_range(
                         database,
                         transaction,
                         &request.owner,
                         *seq_start,
                         *seq_end,
                     )?;
+                    let mut spans = Vec::with_capacity(metas.len());
+                    for span_meta in &metas {
+                        if span_meta.l1_preview.is_some() {
+                            spans.push(span_meta.to_inline_span_record(&request.owner));
+                        } else if let Some(full) =
+                            read_span(database, transaction, &request.owner, span_meta.seq_no)?
+                        {
+                            spans.push(full);
+                        }
+                    }
                     let slice = build_episode_span_slice(&spans, LOAD_SLICE_MAX_BYTES);
                     Ok(serde_json::to_value(&slice)
                         .map_err(|_| invalid_data("episode slice cannot be encoded"))?)
@@ -2464,9 +2725,13 @@ impl LedgerOp {
                     )?
                 };
                 store_episode(database, transaction, &request.owner, &episode, at_ms)?;
+                // Stage the completed async episode in `latest_*` without
+                // moving `projected_sealed_seq`; `reconcile_watermarks_on_commit`
+                // adopts it atomically on the next high-water sweep, hard
+                // watermark, or cold-resume settlement so live prompt prefixes
+                // stay cache-hot between sweeps.
                 meta.latest_episode_id = episode_id;
                 meta.latest_sealed_seq = request.covered_seq_range.1;
-                meta.projected_sealed_seq = request.covered_seq_range.1;
                 let rules = load_rules(
                     database,
                     transaction,
@@ -2498,20 +2763,23 @@ impl LedgerOp {
                     &mut archive,
                     at_ms,
                 )?;
-                let archive_cap = ((request.b_hist_tokens as f64)
-                    * (request.policy.archive_budget_ratio as f64))
-                    as u32;
-                evict_excess_eras(
-                    &mut meta,
-                    archive_cap,
-                    0,
-                    &mut |meta| archive.breakdown(meta),
-                    &mut |era_id| archive.era_end(era_id),
-                );
+                if !outcome.sync_fallback_era_ranges.is_empty() {
+                    let archive_cap = ((request.b_hist_tokens as f64)
+                        * (request.policy.archive_budget_ratio as f64))
+                        as u32;
+                    evict_excess_eras(
+                        &mut meta,
+                        archive_cap,
+                        0,
+                        &mut |meta| archive.breakdown(meta),
+                        &mut |era_id| archive.era_end(era_id),
+                    );
+                }
                 store_meta(database, transaction, &request.owner, &meta, at_ms)?;
                 Ok(json!({
                     "episode_id": episode_id,
                     "sealed_seq": meta.latest_sealed_seq,
+                    "projected_sealed_seq": meta.projected_sealed_seq,
                     "latest_episode_id": meta.latest_episode_id,
                     "origin": match episode.origin {
                         ArchiveOrigin::AsyncModelSummary => "async_model_summary",
@@ -2577,26 +2845,31 @@ impl LedgerOp {
                     )?
                 };
                 store_era(database, transaction, &request.owner, &era, at_ms)?;
+                // Stage the completed async era in `latest_*` without mutating
+                // `projected_era_*` or `evicted_era_upto` so live prompt
+                // prefixes stay cache-hot until the next sweep or cold resume.
                 meta.latest_era_id = era_id;
                 meta.latest_era_covered_ep = request.covered_episode_range.1;
-                meta.projected_era_id_upto = era_id;
-                meta.projected_era_covered_ep = request.covered_episode_range.1;
-                let archive_cap = ((request.b_hist_tokens as f64)
-                    * (request.policy.archive_budget_ratio as f64))
-                    as u32;
-                let archive = load_archive_index(database, transaction, &request.owner, &meta)?;
-                evict_excess_eras(
-                    &mut meta,
-                    archive_cap,
-                    0,
-                    &mut |meta| archive.breakdown(meta),
-                    &mut |era_id| archive.era_end(era_id),
-                );
+                let era_rollup_ticket = if meta
+                    .latest_episode_id
+                    .saturating_sub(meta.latest_era_covered_ep)
+                    >= ERA_ROLLUP_BATCH_SIZE
+                {
+                    let start_ep = meta.latest_era_covered_ep + 1;
+                    Some(EraRollupTicket {
+                        expected_prev_era_covered_ep: meta.latest_era_covered_ep,
+                        episode_range: (start_ep, start_ep + ERA_ROLLUP_BATCH_SIZE - 1),
+                    })
+                } else {
+                    None
+                };
                 store_meta(database, transaction, &request.owner, &meta, at_ms)?;
                 Ok(json!({
                     "era_id": era_id,
                     "covered_episode_end": meta.latest_era_covered_ep,
+                    "projected_era_id_upto": meta.projected_era_id_upto,
                     "latest_era_id": meta.latest_era_id,
+                    "era_rollup_ticket": era_rollup_ticket,
                 }))
             }
             LedgerOp::MutateRuleBoard(request) => {
@@ -2750,6 +3023,8 @@ impl LedgerOp {
                             child_frame: *child_frame_id,
                         },
                         content_text: utf8_prefix_by_bytes(&text, 1600).to_owned(),
+                        images: Vec::new(),
+                        videos: Vec::new(),
                         reasoning_blocks: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_arguments_json: None,
@@ -2815,35 +3090,40 @@ impl LedgerOp {
     }
 }
 
+fn subframe_receipt_logical_key(
+    owner: &LedgerOwner,
+    child_frame: FrameId,
+) -> io::Result<String> {
+    Ok(format!(
+        "{}{:016x}",
+        frame_prefix(&owner.conversation_id, owner.frame_id)?,
+        child_frame.0
+    ))
+}
+
+fn record_subframe_receipt_index(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    owner: &LedgerOwner,
+    child_frame: FrameId,
+) -> io::Result<()> {
+    let logical = subframe_receipt_logical_key(owner, child_frame)?;
+    let key = record_entity(transaction, SUBFRAME_RECEIPT_NAMESPACE, &logical)?;
+    database.entity_put(transaction, key, TERM_ROW_VALUE.to_vec())
+}
+
 /// A completed sub-frame folds into exactly one parent receipt. A repeated
 /// different `command_id` therefore answers the existing receipt instead of
-/// appending a duplicate.
+/// appending a duplicate, verified in O(1) via `SUBFRAME_RECEIPT_NAMESPACE`.
 fn has_subframe_receipt(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     owner: &LedgerOwner,
     child_frame: FrameId,
 ) -> io::Result<bool> {
-    let prefix = frame_prefix(&owner.conversation_id, owner.frame_id)?;
-    let (start, end) = record_prefix_range(transaction, SPAN_META_NAMESPACE, &prefix)?;
-    for (_, value) in scan_docs(
-        database,
-        transaction,
-        SPAN_META_NAMESPACE,
-        &start,
-        &end,
-        4096,
-    )? {
-        let meta: SpanMeta = serde_json::from_value(value)
-            .map_err(|_| invalid_data("span metadata is malformed"))?;
-        if matches!(
-            meta.role,
-            SpanRole::SubFrameReceipt { child_frame: found } if found == child_frame
-        ) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let logical = subframe_receipt_logical_key(owner, child_frame)?;
+    let key = record_entity(transaction, SUBFRAME_RECEIPT_NAMESPACE, &logical)?;
+    Ok(database.entity_get(transaction, &key)?.is_some())
 }
 
 fn next_child_frame(

@@ -528,3 +528,241 @@ fn cancelled_entered_writes_expose_the_nonretryable_unknown_receipt() {
         .result
         .contains(&record.effect.as_ref().unwrap().operation_id));
 }
+
+#[test]
+fn ledger_session_skips_cold_resume_on_normal_turn_preserves_steers_nudges_and_deferred_folds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tofu_core_rs::engine::ports::{ContextLedgerPort, LedgerFrame, LedgerTickets};
+    use tofu_core_rs::engine::session::{run_with_runtime, LedgerBinding, RuntimeOptions};
+    use tofu_core_rs::engine::steer::SteerCommand;
+
+    struct RecordingLedger {
+        settle_calls: AtomicUsize,
+        events_log: Mutex<Vec<String>>,
+        spans: Mutex<Vec<Value>>,
+    }
+
+    impl ContextLedgerPort for RecordingLedger {
+        fn settle_cold_resume(
+            &self,
+            _frame: &LedgerFrame,
+            resume_token: &str,
+        ) -> Result<(), StoreError> {
+            self.settle_calls.fetch_add(1, Ordering::SeqCst);
+            self.events_log
+                .lock()
+                .unwrap()
+                .push(format!("settle:{resume_token}"));
+            Ok(())
+        }
+
+        fn append_round_group(
+            &self,
+            _frame: &LedgerFrame,
+            group_token: &str,
+            spans: &[Value],
+        ) -> Result<LedgerTickets, StoreError> {
+            self.events_log
+                .lock()
+                .unwrap()
+                .push(format!("append:{group_token}:{}", spans.len()));
+            self.spans.lock().unwrap().extend(spans.iter().cloned());
+            Ok(LedgerTickets::default())
+        }
+
+        fn compile_round_context(
+            &self,
+            _frame: &LedgerFrame,
+            system_prompt: &str,
+        ) -> Result<Vec<Value>, StoreError> {
+            let mut out = vec![json!({
+                "kind": "system",
+                "content": system_prompt,
+                "cache_breakpoint": true,
+            })];
+            for span in self.spans.lock().unwrap().iter() {
+                match span["role"].as_str().unwrap_or("") {
+                    "user" => out.push(json!({
+                        "kind": "user",
+                        "content": span["content_text"],
+                        "is_meta": false,
+                        "cache_breakpoint": false,
+                    })),
+                    "assistant" => out.push(json!({
+                        "kind": "assistant",
+                        "content": span["content_text"],
+                        "tool_calls": span["tool_calls"],
+                        "reasoning_blocks": [],
+                        "cache_breakpoint": false,
+                    })),
+                    "tool_result" => out.push(json!({
+                        "kind": "tool_result",
+                        "tool_call_id": span["tool_call_id"],
+                        "tool_name": span["tool_name"],
+                        "content": span["content_text"],
+                        "is_error": span["is_error"],
+                        "cache_breakpoint": false,
+                    })),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+
+        fn fold_subframe(
+            &self,
+            _frame: &LedgerFrame,
+            child_frame_id: u64,
+            receipt_text: &str,
+            _fold_token: &str,
+        ) -> Result<(), StoreError> {
+            self.events_log
+                .lock()
+                .unwrap()
+                .push(format!("fold:{child_frame_id}:{receipt_text}"));
+            Ok(())
+        }
+    }
+
+    struct FoldingTools {
+        store: Arc<MemoryStore>,
+        pending: Mutex<Vec<(u64, String)>>,
+    }
+
+    impl ToolPort for FoldingTools {
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::ReadOnly
+        }
+        fn run(&self, _call: &ToolCall, _: &CancelToken) -> ToolRun {
+            // Queue a deferred subframe fold AND inject a mid-turn human steer
+            // that the next compiled ledger request must carry and confirm.
+            self.pending.lock().unwrap().push((9, "subframe ok".into()));
+            let steer = SteerCommand {
+                conversation_id: "conv-ledger",
+                attempt_id: "a",
+                command_id: "steer-mid",
+                text: "focus on tests",
+                author: None,
+            }
+            .record()
+            .unwrap();
+            self.store.push_steer(steer);
+            ToolRun::Finished {
+                output: "agent finished".into(),
+                is_error: false,
+            }
+        }
+        fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+    }
+
+    struct CapturingScript {
+        steps: Mutex<Vec<ProviderOutcome>>,
+        seen: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl ProviderPort for CapturingScript {
+        fn stream(
+            &self,
+            request: &ProviderRequest,
+            _on_item: &mut dyn FnMut(StreamItem),
+            _cancel: &CancelToken,
+        ) -> ProviderOutcome {
+            self.seen.lock().unwrap().push(request.messages.clone());
+            self.steps.lock().unwrap().remove(0)
+        }
+    }
+
+    let ledger = RecordingLedger {
+        settle_calls: AtomicUsize::new(0),
+        events_log: Mutex::new(Vec::new()),
+        spans: Mutex::new(Vec::new()),
+    };
+    let store = Arc::new(MemoryStore::new());
+    let tools = FoldingTools {
+        store: Arc::clone(&store),
+        pending: Mutex::new(Vec::new()),
+    };
+    let provider = CapturingScript {
+        steps: Mutex::new(vec![
+            calls(&[("c1", "get_agent_result")]),
+            answer("all done"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+    };
+    let sink = Published(Mutex::new(Vec::new()));
+    let pause = |_: f64| {};
+    let redactor = ExactValueRedactor::new([]);
+    let outcome = run_with_runtime(
+        &config(),
+        vec![
+            Message::text(Role::System, "SYS"),
+            Message::text(Role::User, "first turn"),
+            Message::text(Role::Assistant, "first reply"),
+            Message::text(Role::User, "second turn"),
+        ],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: store.as_ref(),
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions {
+            ledger: Some(LedgerBinding {
+                port: &ledger,
+                worker: None,
+                conversation_id: "conv-ledger".into(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
+            ..RuntimeOptions::default()
+        },
+        &CancelToken::new(),
+    );
+    assert_eq!(outcome.content, "all done");
+    assert_eq!(
+        ledger.settle_calls.load(Ordering::SeqCst),
+        0,
+        "ordinary turn must never call settle_cold_resume"
+    );
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[0][0].cache_breakpoint,
+        "system message cache_breakpoint must be preserved"
+    );
+    assert!(
+        seen[0].iter().any(|m| m.content == "first turn")
+            && seen[0].iter().any(|m| m.content == "first reply")
+            && seen[0].iter().any(|m| m.content == "second turn"),
+        "empty ledger bootstrap must backfill all prior turns, not only the last user message"
+    );
+    assert!(
+        seen[1].iter().any(|m| m.content == "focus on tests"),
+        "mid-turn steer must be appended to ledger and compiled into the next request"
+    );
+    let log = ledger.events_log.lock().unwrap().clone();
+    let append_pos = log
+        .iter()
+        .position(|entry| entry.starts_with("append:a:1:"))
+        .expect("round 1 tool batch append");
+    let fold_pos = log
+        .iter()
+        .position(|entry| entry == "fold:9:subframe ok")
+        .expect("deferred subframe fold");
+    assert!(
+        fold_pos > append_pos,
+        "SubFrameReceipt fold must occur chronologically AFTER appending [Assistant, ToolResult]: {log:?}"
+    );
+    let snapshot = store.snapshot();
+    assert_eq!(
+        snapshot["confirmedSteers"].as_array().map_or(0, Vec::len),
+        1,
+        "mid-turn steer carried via ledger compiled view must still be confirmed consumed"
+    );
+}

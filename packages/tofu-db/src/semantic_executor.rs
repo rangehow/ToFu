@@ -12926,6 +12926,7 @@ pub(crate) fn compile_parallel_transaction(
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnProjectionUpdate { .. }
                 | TransactionIrStep::TurnSteerCommit { .. }
+                | TransactionIrStep::TurnLedger { .. }
                 | TransactionIrStep::CompactionArchiveCreate { .. }
                 | TransactionIrStep::CompactionArchiveUpdateSummary { .. }
                 | TransactionIrStep::CompactionArchivePrune { .. }

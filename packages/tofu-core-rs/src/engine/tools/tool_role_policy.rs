@@ -113,6 +113,8 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
             | "git_log"
             | "todo_write"
             | "todo_list"
+            | "recall_span"
+            | "rule_board"
     ) || (can_write
         && matches!(
             name,

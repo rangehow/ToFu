@@ -207,62 +207,98 @@ pub fn prepare(
         .messages
         .iter()
         .any(|message| message.cache_breakpoint);
-    let messages = request
+    let use_cache_markers = crate::route::honors_cache_markers(
+        &request.model,
+        options.route.inference_profile,
+        options.protocol.name(),
+    );
+    let stable_marker = if options.route.extended_cache_ttl && crate::route::is_claude(&request.model)
+    {
+        json!({"type": "ephemeral", "ttl": "1h"})
+    } else {
+        json!({"type": "ephemeral"})
+    };
+    let tail_marker = json!({"type": "ephemeral"});
+    let last_breakpoint_index = request
         .messages
         .iter()
-        .map(|message| -> canonical::Result<Value> {
-            let mut row = json!({"role": message.role.as_str(), "content": message.content});
-            if !message.images.is_empty() || !message.videos.is_empty() {
-                if message.role != super::types::Role::User {
-                    return Err(canonical::Error::Unsupported("Only user messages can have owned media".into()));
-                }
-                let mut content = Vec::with_capacity(message.images.len() + message.videos.len() + 1);
-                if !message.content.is_empty() {
-                    content.push(json!({"type":"text","text":message.content}));
-                }
-                for image in &message.images {
-                    let uri = image.data_uri().ok_or_else(|| canonical::Error::Unsupported(
+        .rposition(|message| message.cache_breakpoint);
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for (index, message) in request.messages.iter().enumerate() {
+        let mut row = json!({"role": message.role.as_str(), "content": message.content});
+        if !message.images.is_empty() || !message.videos.is_empty() {
+            if message.role != super::types::Role::User {
+                return Err(canonical::Error::Unsupported(
+                    "Only user messages can have owned media".into(),
+                ));
+            }
+            let mut content = Vec::with_capacity(message.images.len() + message.videos.len() + 1);
+            if !message.content.is_empty() {
+                content.push(json!({"type":"text","text":message.content}));
+            }
+            for image in &message.images {
+                let uri = image.data_uri().ok_or_else(|| {
+                    canonical::Error::Unsupported(
                         "An input image was not resolved under the current owner".into(),
-                    ))?;
-                    content.push(json!({"type":"image_url","image_url":{"url":uri}}));
-                }
-                for video in &message.videos {
-                    let (mime, data) = video.inline_data().ok_or_else(|| canonical::Error::Unsupported(
+                    )
+                })?;
+                content.push(json!({"type":"image_url","image_url":{"url":uri}}));
+            }
+            for video in &message.videos {
+                let (mime, data) = video.inline_data().ok_or_else(|| {
+                    canonical::Error::Unsupported(
                         "An input video was not resolved under the current owner".into(),
-                    ))?;
-                    content.push(json!({"type":"video_inline","mimeType":mime,"data":data}));
-                }
-                row["content"] = Value::Array(content);
+                    )
+                })?;
+                content.push(json!({"type":"video_inline","mimeType":mime,"data":data}));
             }
-            if !message.tool_calls.is_empty() {
-                row["tool_calls"] = Value::Array(
-                    message
-                        .tool_calls
-                        .iter()
-                        .map(|call| {
-                            json!({
-                                "id": call.id, "type": "function",
-                                "function": {"name": call.name, "arguments": call.arguments}
-                            })
+            row["content"] = Value::Array(content);
+        }
+        if !message.tool_calls.is_empty() {
+            row["tool_calls"] = Value::Array(
+                message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "id": call.id, "type": "function",
+                            "function": {"name": call.name, "arguments": call.arguments}
                         })
-                        .collect(),
-                );
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(id) = &message.tool_call_id {
+            row["tool_call_id"] = json!(id);
+        }
+        if message.is_meta {
+            row["_isMeta"] = json!(true);
+        }
+        if !message.reasoning_blocks.is_empty() {
+            apply_reasoning_blocks(&mut row, message, options.protocol);
+        }
+        if message.cache_breakpoint && use_cache_markers {
+            let marker = if Some(index) == last_breakpoint_index
+                && message.role != super::types::Role::System
+            {
+                tail_marker.clone()
+            } else {
+                stable_marker.clone()
+            };
+            if options.protocol == Protocol::Anthropic || message.role != super::types::Role::Tool {
+                mark_compiler_breakpoint(&mut row, marker);
+            } else if let Some(prev) = messages.iter_mut().rev().find(|prev: &&mut Value| {
+                prev.get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|role| role != "tool" && role != "system")
+            }) {
+                // OpenAI-compatible gateways reject `cache_control` on `role: "tool"`;
+                // hoist the breakpoint onto the nearest preceding non-tool message.
+                mark_compiler_breakpoint(prev, marker);
             }
-            if let Some(id) = &message.tool_call_id {
-                row["tool_call_id"] = json!(id);
-            }
-            if message.is_meta {
-                row["_isMeta"] = json!(true);
-            }
-            if !message.reasoning_blocks.is_empty() {
-                apply_reasoning_blocks(&mut row, message, options.protocol);
-            }
-            if message.cache_breakpoint && options.protocol == Protocol::Anthropic {
-                mark_compiler_breakpoint(&mut row);
-            }
-            Ok(row)
-        })
-        .collect::<canonical::Result<Vec<_>>>()?;
+        }
+        messages.push(row);
+    }
     let spec = BodySpec {
         model: &request.model,
         max_tokens: options.max_tokens,
@@ -271,11 +307,7 @@ pub fn prepare(
         inference_profile: options.route.inference_profile,
         reasoning: options.reasoning,
     };
-    let mut body = if has_media {
-        canonical::build_body_with_verified_media(&messages, &spec)?
-    } else {
-        canonical::build_body(&messages, &spec)?
-    };
+    let mut body = canonical::build_body_for_engine(&messages, &spec, has_media)?;
     if compiler_breakpoints {
         // The four-layer compiler already placed the exact breakpoints; the
         // automatic mid-anchor layout must not move or multiply them.
@@ -383,8 +415,7 @@ fn apply_reasoning_blocks(message: &mut Value, source: &Message, protocol: Proto
 /// Attaches one compiler breakpoint to the last content block, never to an
 /// empty `text` block. A pure tool-call assistant keeps only `tool_use`
 /// blocks, so the marker lands on the final tool call.
-fn mark_compiler_breakpoint(message: &mut Value) {
-    let marker = json!({"type": "ephemeral"});
+fn mark_compiler_breakpoint(message: &mut Value, marker: Value) {
     let content = match message.get_mut("content") {
         Some(Value::Array(blocks)) => {
             if let Some(Value::Object(last)) = blocks.last_mut() {
@@ -448,24 +479,6 @@ pub fn cap_anthropic_cache_controls(req_body: &mut serde_json::Value, max_blocks
         }
     }
 
-    let system_has_control = root
-        .get("system")
-        .and_then(Value::as_array)
-        .is_some_and(|blocks| {
-            blocks
-                .iter()
-                .any(|block| block.get("cache_control").is_some())
-        });
-    if system_has_control {
-        if let Some(tools) = root.get_mut("tools").and_then(Value::as_array_mut) {
-            for tool in tools {
-                if let Some(object) = tool.as_object_mut() {
-                    changed |= object.remove("cache_control").is_some();
-                }
-            }
-        }
-    }
-
     let count_controls = |root: &serde_json::Map<String, Value>| -> usize {
         let mut count = 0usize;
         for key in ["tools", "system"] {
@@ -490,6 +503,37 @@ pub fn cap_anthropic_cache_controls(req_body: &mut serde_json::Value, max_blocks
     };
 
     let mut total = count_controls(root);
+    if total <= max_blocks {
+        return changed;
+    }
+    // Only when over Anthropic's ceiling: if `system` already carries a
+    // cache_control marker, trim `tools` first because Anthropic caches
+    // `tools` + `system` together under `system`'s breakpoint in prefix order.
+    let system_has_control = root
+        .get("system")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("cache_control").is_some())
+        });
+    if system_has_control {
+        if let Some(tools) = root.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                if total <= max_blocks {
+                    break;
+                }
+                if tool
+                    .as_object_mut()
+                    .and_then(|object| object.remove("cache_control"))
+                    .is_some()
+                {
+                    total -= 1;
+                    changed = true;
+                }
+            }
+        }
+    }
     if total <= max_blocks {
         return changed;
     }
@@ -680,7 +724,10 @@ fn map_parsed_outcome(
             let key_allowed = |key: &str| {
                 matches!(key, "role" | "content" | "tool_calls")
                     || (allow_thinking_projection
-                        && matches!(key, "reasoning_content" | "thinking_signature"))
+                        && matches!(
+                            key,
+                            "reasoning_content" | "thinking_signature" | "redacted_thinking"
+                        ))
             };
             if !matches!(done.finish_reason(), "stop" | "tool_calls" | "length")
                 || done.message.keys().any(|key| !key_allowed(key.as_str()))
@@ -2368,12 +2415,15 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             messages: request.messages.clone(),
             round: request.round,
         };
+        let extended_cache_ttl = std::env::var("CACHE_EXTENDED_TTL")
+            .ok()
+            .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
         let route = RouteSpec {
             base_url: &target.base_url,
             api_key: &target.api_key,
             gateway_profiles: &[],
             inference_profile: target.inference_profile.as_ref(),
-            extended_cache_ttl: false,
+            extended_cache_ttl,
             lineage: &self.lineage,
             working_dir: &self.working_dir,
         };

@@ -34,6 +34,9 @@ fn span(seq: SeqNo, group: u64, role: SpanRole, content: &str, raw: u32, l1: u32
         role,
         reasoning_blocks: Vec::new(),
         content_text: content.to_owned(),
+        content_bytes: None,
+        images: Vec::new(),
+        videos: Vec::new(),
         l0_recalled_attachment: None,
         content_sha256: SHA,
         tool_calls: Vec::new(),
@@ -327,6 +330,7 @@ fn compiler_orders_four_layers_and_caps_breakpoints() {
             content,
             is_meta,
             cache_breakpoint,
+            ..
         } => {
             assert!(*is_meta);
             assert!(*cache_breakpoint);
@@ -590,6 +594,32 @@ fn soft_seal_ticket_covers_every_unsealed_l1_group() {
         .expect("12 unsealed groups trigger");
     assert_eq!(ticket.expected_prev_sealed_seq, 0);
     assert_eq!(ticket.seal_seq_range, (1, 12));
+}
+
+#[test]
+fn soft_seal_skips_tiny_unsealed_l1_below_episode_size() {
+    let groups: Vec<TurnGroupSummary> = (1..=12)
+        .map(|id| {
+            let mut h = header(id, SpanRoleKind::Assistant, LineageKey::None);
+            h.l1_token_cost = 10;
+            group(id, vec![h])
+        })
+        .collect();
+    let mut meta = FrameMeta::new(FrameId(0), None);
+    meta.saved_l0_start_group = TurnGroupId(20);
+    let outcome = reconcile_watermarks_on_commit(
+        &mut meta,
+        &RuleBoard::default(),
+        &groups,
+        |_| ArchiveTokenBreakdown::default(),
+        |_| Some(0),
+        100_000,
+        &POLICY_ORDINARY_CHAT,
+    );
+    assert!(
+        outcome.soft_seal_ticket.is_none(),
+        "120 tokens of L1 stubs must not fire an LLM seal that expands into a ~400-token episode"
+    );
 }
 
 #[test]

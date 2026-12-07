@@ -81,6 +81,91 @@ writes; an old snapshot is read as `EpisodeBlock #0` with
 `covered_seq_range = (0, 0)`. Existing Python-only policy notes below describe
 historical mechanisms and do not run in the current tree.
 
+#### Unified ledger hardening (2026-12-07)
+
+**Problem:** End-to-end audit of the unified ledger revealed structural defects
+across prefix-cache stability, read/write amplification, multi-backend safety,
+and session correctness:
+1. Async `turn.compaction.seal_episode` / `turn.compaction.seal_era` mutated
+   `projected_sealed_seq` / `projected_era_*` directly instead of staging in
+   `latest_*`, invalidating the prompt prefix cache mid-turn; `session.rs` also
+   dropped `cache_breakpoint` on `"system"` and ran `settle_cold_resume` on
+   every ordinary turn with a frame-only idempotency key (breaking both L0
+   cache continuity and second crash recoveries).
+2. `provider_wire.rs` only applied compiler breakpoints on `Protocol::Anthropic`
+   (leaving OpenAI-compatible cache-honoring routes such as GLM-5/Qwen/DeepSeek
+   with zero breakpoints), ignored `extended_cache_ttl` on stable prefix layers,
+   unconditionally stripped `tools` markers even under Anthropic's 4-block cap,
+   and triggered `canonical::build_body`'s sidecar refusal when replaying
+   OpenAI/DeepSeek `reasoning_content` or decoding `redacted_thinking`.
+3. `CompileView`, `LoadSlice(EpisodeSpans)`, and `mirror_episode_archive` read
+   full `SPAN_NAMESPACE` blobs even for L1/Tombstone/MicroReceipt spans;
+   conversation purge used the wrong physical namespace/composite key (leaking
+   all ledger rows); `has_subframe_receipt` scanned every `SpanMeta` row;
+   `EPISODE_TERM_NAMESPACE` was write-only dead state; `tokenize` starved CJK
+   bigrams under 24 ASCII words without stopword filtering; passive recall
+   scanned ascending (missing recent hits past 200 older rows); `TurnLedger`
+   was excluded from `compile_parallel_transaction`; and `append_spans` marked
+   `CONVERSATION_SEARCH_DIRTY_NAMESPACE` on every tool round even though search
+   indexes turns/archives, not raw ledger spans.
+4. `NativeEnginePortsFactory` attached the TofuDB-only ledger on SQLite (crashing
+   with `database_unsupported`), spawned two OS threads per task with a blocking
+   `Drop`, discarded follow-up `soft_seal_ticket`/`era_rollup_ticket` chains,
+   did not pass `frame_id` to `ProductionToolPort`, ignored system/tool overhead
+   and shipped policy presets, ran L2/L3 JSON sealing on the main reasoning
+   model with thinking enabled and unmetered usage, and `tofu-engine serve`
+   left `ledger: None`. Meanwhile `session.rs` dropped mid-turn steers,
+   intent-stall nudges, multimodal attachments, and historical turns on ledger
+   bootstrap, and folded `SubFrameReceipt` out of chronological order during
+   tool execution.
+
+**Decision:**
+- **Dual-pointer prefix-cache stability:** `SealEpisode` and `SealEra` advance
+  only `latest_*`; `projected_*` adopts staged archives atomically on
+  high-water sweeps, the 85% hard watermark, or genuine cold-resume recovery
+  (`cold_resume: true`, idempotency key scoped by `attempt_id`). `session.rs`
+  preserves `system` `cache_breakpoint`; `route.rs` and `provider_wire.rs` emit
+  breakpoints for all `honors_cache_markers` routes (hoisting OpenAI `role: tool`
+  markers to the preceding non-tool message), honor `extended_cache_ttl` (`ttl:
+  "1h"` on stable prefix layers, `"ephemeral"` on the rolling tail), retain
+  `tools` `cache_control` under Anthropic's 4-block limit (trimming `tools`
+  first only when `total > 4` and `system` already covers `tools + system`),
+  and route engine calls through `canonical::build_body_for_engine` with
+  `redacted_thinking` allowed in `stream_decode`.
+- **Zero-blob L1 compilation & storage hygiene:** inline `SpanMeta` embeds a
+  bounded `SpanL1Preview` (<= `MAX_ENTITY_INLINE_VALUE_BYTES / 2`, keeping
+  `SpanMeta` strictly inline); `CompileView`, `LoadSlice(EpisodeSpans)`, and
+  `mirror_episode_archive` materialize L1/Tombstone/MicroReceipt spans from
+  `SpanMeta` without reading `SPAN_NAMESPACE` blobs. Conversation purge uses
+  `ledger_ops::record_prefix_range` across all `CONVERSATION_SCOPED_NAMESPACES`
+  (including the new O(1) `SUBFRAME_RECEIPT_NAMESPACE` point index). Dead
+  `EPISODE_TERM_NAMESPACE` writes and per-append `CONVERSATION_SEARCH_DIRTY`
+  marks are removed; `tokenize` filters stopwords and splits budget fairly
+  between ASCII and CJK bigrams; `collect_passive_candidates` scans newest-first
+  via `entity_scan_reverse`; `SOFT_SEAL_MIN_GROUPS` is gated on
+  `unsealed_tokens >= FALLBACK_EPISODE_ESTIMATE_TOKENS`; and
+  `TransactionIrStep::TurnLedger` executes on the optimistic parallel lane.
+- **Single-authority runtime & process-wide pool:** `StorageLedgerPort` and
+  `ResidentCompactionWorker` live once in
+  `packages/tofu-core-rs/src/engine/ledger_runtime.rs` (re-exported by
+  `tofu-execution-host::compaction_worker`) and are wired into both
+  `NativeEnginePortsFactory` and `tofu-engine serve` strictly when
+  `client.backend() == StorageBackend::TofuDb`. One lazily initialized 2-thread
+  pool per process serves all tasks via non-blocking `ScopedCompactionHandle`s,
+  chains follow-up `soft_seal_ticket`/`era_rollup_ticket` responses, routes
+  summarization to the owner's declared `"cheap"` model tier (or fallback route)
+  with `reasoning: None` and usage metering, selects the four shipped presets
+  via `LedgerStorageConfig::select`, passes `with_frame_id`, advertises
+  `recall_span`/`rule_board` to DAG workers, preserves steers/nudges/media/history
+  across ledger compilation, and defers `SubFrameReceipt` folds until after the
+  tool batch appends.
+
+**Alternatives rejected:** adding a separate read-time cache layer or tuning
+knobs (violates write/read separation and Design Principle 5), keeping two
+independent compaction workers in `tofu-execution-host` and `tofu-core-rs`
+(violates Design Principle 4), or porting the ledger to SQLite (SQLite remains
+explicitly native-only declared in `NATIVE_ONLY_OPERATIONS`).
+
 
 **Alternatives rejected:** keep two offload thresholds (cache and diagnostic
 behavior diverge), compile from a moving summary at read time (write/read

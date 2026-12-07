@@ -51,6 +51,10 @@ pub struct StorageToolContext<'a> {
     /// Execution frame of the calling agent. Root conversations use 0; a
     /// sub-agent inherits the `FrameId(k)` returned by `turn.frame.fold`.
     pub frame_id: u64,
+    /// Optional queue of `(child_frame_id, receipt_text)` deferred until the
+    /// session finishes appending the current `[Assistant, ToolResult]` group
+    /// so `SubFrameReceipt` lands chronologically after the tool batch.
+    pub pending_subframe_folds: Option<&'a std::sync::Mutex<Vec<(u64, String)>>>,
 }
 
 impl StorageToolContext<'_> {
@@ -1240,6 +1244,9 @@ const LEDGER_TOOL_B_HIST_TOKENS: u32 = 120_000;
 /// is non-fatal for the swarm record: the agent still runs, but without a
 /// ledger frame it cannot be folded later.
 fn ledger_enter_subframe(ctx: &StorageToolContext<'_>, agent_id: &str) -> Option<u64> {
+    if ctx.client.backend() != tofu_storage_client::StorageBackend::TofuDb {
+        return None;
+    }
     let command_id = ctx.cmd_id(&format!("ledger-frame-enter-{agent_id}"));
     let payload = json!({
         "owner_user_id": ctx.owner_user_id,
@@ -1261,9 +1268,18 @@ fn ledger_enter_subframe(ctx: &StorageToolContext<'_>, agent_id: &str) -> Option
         .and_then(|reply| reply.get("frame_id").and_then(Value::as_u64))
 }
 
-/// Folds a finished sub-agent frame into one parent receipt. Idempotent: the
-/// database answers the existing receipt when one already names the child.
+/// Folds a finished sub-agent frame into one parent receipt. When invoked
+/// inside a ledger-backed session (`pending_subframe_folds.is_some()`), defers
+/// the `turn.frame.fold` command until after the current tool batch commits so
+/// `SubFrameReceipt` never precedes `[Assistant(tool_call), ToolResult]`.
 fn ledger_fold_subframe(ctx: &StorageToolContext<'_>, frame_id: u64, receipt: &str) {
+    if let Some(pending) = ctx.pending_subframe_folds {
+        let mut guard = pending.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !guard.iter().any(|(existing, _)| *existing == frame_id) {
+            guard.push((frame_id, receipt.to_owned()));
+        }
+        return;
+    }
     let command_id = ctx.cmd_id(&format!("ledger-frame-fold-{frame_id}"));
     let payload = json!({
         "owner_user_id": ctx.owner_user_id,

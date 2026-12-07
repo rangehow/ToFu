@@ -828,11 +828,10 @@ pub(crate) fn conversation_recoverable_ranges(
     .collect::<io::Result<Vec<_>>>()?;
     let ledger_prefix = ledger_ops::conversation_prefix(conversation_id)?;
     for namespace in ledger_ops::CONVERSATION_SCOPED_NAMESPACES {
-        ranges.push(EntityKey::prefix_range(
-            transaction.tenant_id(),
-            transaction.owner_user_id(),
+        ranges.push(ledger_ops::record_prefix_range(
+            transaction,
             namespace,
-            ledger_prefix.as_bytes(),
+            &ledger_prefix,
         )?);
     }
     Ok(ranges)

@@ -272,7 +272,14 @@ impl SteerLedger {
                 message.steer_blocks.iter()
                     .map(|block| pending.get(block.as_str()).copied())
                     .collect::<Option<Vec<_>>>()
-                    .is_some_and(|texts| texts.join("\n\n") == message.content)
+                    .is_some_and(|texts| {
+                        let expected = texts.join("\n\n");
+                        message.content == expected
+                            || message
+                                .content
+                                .strip_prefix(expected.as_str())
+                                .is_some_and(|rest| rest.starts_with("\n\n<recalled_archive_evidence"))
+                    })
             })
             .flat_map(|message| message.steer_blocks.iter().cloned())
             .collect()

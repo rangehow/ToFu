@@ -1479,3 +1479,98 @@ fn gemini_tool_continuation_keeps_the_thought_signature() {
     let parts = payload["contents"][1]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["functionCall"]["thoughtSignature"], "sig-gemini");
 }
+
+#[test]
+fn anthropic_compiler_breakpoints_preserve_tools_under_cap_and_honor_extended_ttl() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "read a file",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    })];
+    let mut system = Message::text(Role::System, "You are a concise engineer.");
+    system.cache_breakpoint = true;
+    let mut live = Message::text(Role::User, "hello");
+    live.cache_breakpoint = true;
+    let request = ProviderRequest {
+        allow_tools: true,
+        model: "claude-sonnet-4".into(),
+        messages: vec![system, live],
+        round: 1,
+    };
+    let mut route = RouteSpec::plain("http://127.0.0.1:1/v1", "scratch-key");
+    route.extended_cache_ttl = true;
+    let options = RequestOptions {
+        protocol: Protocol::Anthropic,
+        route,
+        max_tokens: 4096,
+        temperature: None,
+        tools: Some(&tools),
+        reasoning: None,
+    };
+    let prepared = prepare(&request, &options).unwrap();
+    let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+    assert_eq!(
+        payload["tools"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "tools keeps its stable 1h cache_control when total blocks <= 4"
+    );
+    assert_eq!(
+        payload["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "system keeps its stable 1h cache_control"
+    );
+    assert_eq!(
+        payload["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "rolling tail stays 5m ephemeral"
+    );
+}
+
+#[test]
+fn openai_compat_cache_honoring_routes_preserve_breakpoints_and_replay_reasoning_content() {
+    use tofu_core_rs::engine::types::ReasoningBlock;
+    let mut system = Message::text(Role::System, "SYS");
+    system.cache_breakpoint = true;
+    let mut assistant = Message::text(Role::Assistant, "working");
+    assistant.reasoning_blocks = vec![ReasoningBlock {
+        text: Some("chain of thought".into()),
+        signature: None,
+        redacted_data: None,
+        provider_hint: None,
+    }];
+    assistant.tool_calls = vec![ToolCall {
+        id: "call-1".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"a.rs"}"#.into(),
+    }];
+    let mut tool = Message::tool_result("call-1", "body");
+    tool.cache_breakpoint = true;
+    let request = ProviderRequest {
+        allow_tools: false,
+        model: "deepseek-v4-flash".into(),
+        messages: vec![system, Message::text(Role::User, "go"), assistant, tool],
+        round: 2,
+    };
+    let prepared = prepare(&request, &options(Protocol::OpenAi))
+        .expect("OpenAI/DeepSeek reasoning_content replay must succeed");
+    let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+    let messages = payload["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "OpenAI-compat cache-honoring routes preserve system breakpoint"
+    );
+    assert_eq!(messages[2]["reasoning_content"], "chain of thought");
+    assert_eq!(
+        messages[2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "role:tool breakpoint is hoisted to the preceding non-tool message on OpenAI"
+    );
+    assert!(
+        messages[3].get("cache_control").is_none(),
+        "role:tool never carries cache_control on OpenAI"
+    );
+}

@@ -64,7 +64,7 @@ pub enum SpanRole {
 
 /// The immutable raw ledger record. `content_text` is never edited in place;
 /// every derived rendering is stored beside it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpanRecord {
     pub owner_user_id: u64,
     pub seq_no: SeqNo,
@@ -73,6 +73,17 @@ pub struct SpanRecord {
     pub role: SpanRole,
     pub reasoning_blocks: Vec<ReasoningBlock>,
     pub content_text: String,
+    /// Optional byte length of the original `content_text`, populated when
+    /// `compile_view` materializes an L1/Tombstone/MicroReceipt span from
+    /// inline `SpanMeta` without reading its blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_bytes: Option<u32>,
+    /// Optional multimodal user attachments preserved while the span is L0
+    /// verbatim and dropped once the span degrades to L1/Tombstone/MicroReceipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub videos: Vec<serde_json::Value>,
     /// Optional passive inverted-index evidence bound to one `User` span.
     /// It is rendered only while the span is L0 verbatim and dropped on L1.
     pub l0_recalled_attachment: Option<String>,
@@ -469,6 +480,9 @@ mod compaction_slice_tests {
             role,
             reasoning_blocks: Vec::new(),
             content_text: text.to_owned(),
+            content_bytes: None,
+            images: Vec::new(),
+            videos: Vec::new(),
             l0_recalled_attachment: None,
             content_sha256: [0; 32],
             tool_calls: Vec::new(),

@@ -6,47 +6,60 @@ on:
   pull_request:
 
 jobs:
-  test:
+  root:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        manifest:
-          - Cargo.toml
-          - packages/tofu-server/Cargo.toml
-          - packages/tofu-execution-host/Cargo.toml
-          - packages/tofu-front-rs/host/Cargo.toml
-          - packages/tofu-project/Cargo.toml
-          - packages/tofu-contracts/Cargo.toml
-          - packages/tofu-channel-stdio/Cargo.toml
-          - packages/tofu-mcp/Cargo.toml
-          - packages/tofu-ops-tools/Cargo.toml
-          - packages/tofu-runtime-ops/Cargo.toml
-          - packages/tofu-harness-index/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - uses: actions/setup-node@v4
-        if: matrix.manifest == 'packages/tofu-mcp/Cargo.toml'
-        with:
-          node-version-file: .node-version
       - name: Format
-        if: matrix.manifest == 'Cargo.toml'
         run: cargo fmt --all -- --check
       - name: Check generated package map
-        if: matrix.manifest == 'Cargo.toml'
         run: |
           cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
           cargo run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --check
       - name: Check documentation paths
-        if: matrix.manifest == 'Cargo.toml'
         run: cargo run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths --check
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Run tests offline
+        run: cargo test --workspace --locked --offline
+
+  # The standalone-crate matrix is generated from the manifests, so a new
+  # first-party Cargo workspace with tests cannot remain outside CI.
+  standalone-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate the standalone matrix
+        id: matrix
+        run: |
+          cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
+          matrix="$(cargo run --locked --offline \
+            --manifest-path packages/tofu-xtask/Cargo.toml -- ci-matrix)"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  standalone:
+    needs: standalone-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.standalone-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        if: matrix.crate == 'tofu-mcp'
+        with:
+          node-version-file: .node-version
       - name: Fetch locked dependencies
         run: cargo fetch --locked --manifest-path "${{ matrix.manifest }}"
       - name: Run tests offline
-        run: cargo test --workspace --locked --offline --manifest-path "${{ matrix.manifest }}"
+        run: cargo test --locked --offline --manifest-path "${{ matrix.manifest }}"
 
   engine-lifecycle:
     runs-on: ubuntu-latest

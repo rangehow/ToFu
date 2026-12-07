@@ -46,8 +46,6 @@
 //! set of crates that still lack an `AGENTS.md`/`README.md` owner guide.
 //! `tofu-xtask docs-paths [--check|--write-baseline]` reports stale repository
 //! paths in tracked Markdown and validates `docs/catalog.json`.
-//! `tofu-xtask ci-matrix` prints the standalone-crate matrix generated from
-//! first-party manifests, replacing the hand-maintained CI list.
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
 
@@ -55,7 +53,6 @@ mod api_v1;
 mod api_v1_model_routing;
 mod api_v4;
 mod automation;
-mod ci_matrix;
 mod conversation_sync;
 mod docs_paths;
 mod events;
@@ -100,7 +97,6 @@ enum Command {
         check: bool,
         write_baseline: bool,
     },
-    CiMatrix,
 }
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
@@ -457,7 +453,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut command = None;
     for arg in args {
         match arg.as_str() {
-            "contracts" | "retired-tests" | "package-map" | "docs-paths" | "ci-matrix" => {
+            "contracts" | "retired-tests" | "package-map" | "docs-paths" => {
                 command = Some(arg.as_str())
             }
             "--check" => check = true,
@@ -479,11 +475,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             check,
             write_baseline,
         }),
-        Some("ci-matrix") if check || git || write_baseline || write_guides_baseline => {
-            Err("ci-matrix takes no flags".into())
-        }
-        Some("ci-matrix") => Ok(Command::CiMatrix),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|ci-matrix|native-proof|server-test-authority>".into()),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|native-proof|server-test-authority>".into()),
     }
 }
 
@@ -520,7 +512,6 @@ fn run() -> Result<ExitCode, String> {
             check,
             write_baseline,
         } => return docs_paths::run(&root, check, write_baseline),
-        Command::CiMatrix => return ci_matrix::run(&root),
         Command::Contracts { check } => check,
     };
     let outputs = contract_outputs(&root)?;

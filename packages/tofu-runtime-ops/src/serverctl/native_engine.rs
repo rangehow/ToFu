@@ -71,12 +71,26 @@ pub const OP_NAMES: &[&str] = &[
     "serverctl_ne_content_digest",
 ];
 
-const MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
+const MANAGED_ENGINE_ROOT: &str = "target";
+const LEGACY_MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
 const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
 const DECISION_PREFIX: &str = "TOFU_ENGINE_DECISION ";
 const CARGO_ALWAYS_INCLUDE: &[&str] = &["Cargo.toml", "Cargo.toml.orig", "Cargo.lock"];
 const BUILD_CACHE_CHECKOUT: &str = "CHECKOUT";
 const RELEASE_CODEGEN_UNITS: &str = "64";
+
+fn managed_engine_root(root: &Path) -> PathBuf {
+    let unified = root.join(MANAGED_ENGINE_ROOT);
+    let legacy = root.join(LEGACY_MANAGED_ENGINE_ROOT);
+    let built = |base: &Path| {
+        base.join("release/tofu-db").is_file() || base.join("release/tofu-db.exe").is_file()
+    };
+    if built(&unified) || !built(&legacy) {
+        unified
+    } else {
+        legacy
+    }
+}
 
 fn hex32_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1621,9 +1635,9 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
                 .get("TOFUDB_BIN")
                 .filter(|s| !s.is_empty())
                 .map(|s| expanduser(s, None))
-                .unwrap_or_else(|| root.join("packages/tofu-db/target/release/tofu-db"));
+                .unwrap_or_else(|| managed_engine_root(root).join("release/tofu-db"));
             let binary = resolve_non_strict(&bin_raw);
-            let managed_root = resolve_non_strict(root).join("packages/tofu-db/target");
+            let managed_root = resolve_non_strict(&managed_engine_root(root));
             if binary.strip_prefix(&managed_root).is_err() {
                 return Ok(json!({"changed": false}));
             }
@@ -1783,7 +1797,7 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
                 .get("TOFUDB_BIN")
                 .filter(|s| !s.is_empty())
                 .map(|s| expanduser(s, None))
-                .unwrap_or_else(|| root.join(format!("packages/tofu-db/target/release/{name}")));
+                .unwrap_or_else(|| managed_engine_root(root).join("release").join(name));
             Ok(Value::String(
                 resolve_non_strict(&target).to_string_lossy().into_owned(),
             ))
@@ -2017,6 +2031,8 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
                 entries.sort();
                 ordered.extend(entries);
             }
+            ordered.push(root.join("target/update-build/release").join(name));
+            ordered.push(root.join("target/release").join(name));
             ordered.push(
                 root.join("packages/tofu-db/target/update-build/release")
                     .join(name),

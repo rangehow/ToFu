@@ -40,10 +40,11 @@ pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
     "contracts/tofudb_ir_v1.json",
 ];
 pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
-pub const MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
-pub const ENGINE_PREPARATION_TARGET: &str = "packages/tofu-db/target/engine-preparation";
-pub const CERTIFICATION_GATE_LOCK: &str =
-    "packages/tofu-db/target/engine-certifications/.gate.lock";
+/// The unified workspace target; `tofu-db` is built here by `make build-native`.
+pub const MANAGED_ENGINE_ROOT: &str = "target";
+const LEGACY_MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
+pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
+pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
 
 const MAX_ENGINE_BYTES: u64 = 512 * 1024 * 1024;
 const SMOKE_TIMEOUT_SECS: f64 = 10.0;
@@ -545,7 +546,7 @@ pub fn retention_refusal(root: &Path, plan: &Value) -> String {
     let binary_path = Path::new(binary_raw);
     if binary_path.file_name().is_some() {
         let resolved_binary = realpath_non_strict(binary_path);
-        if resolved_binary.starts_with(root.join(MANAGED_ENGINE_ROOT)) {
+        if resolved_binary.starts_with(managed_engine_root(&root)) {
             let receipt = deployment_receipt(&resolved_binary);
             let receipt_contract = receipt.str_of("storage_contract_sha256");
             if receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(receipt_contract) {
@@ -1416,6 +1417,16 @@ pub fn restore_known_good(
 
 // ── Source-bound engine preparation ────────────────────────────────────
 
+pub fn managed_engine_root(root: &Path) -> PathBuf {
+    let unified = root.join(MANAGED_ENGINE_ROOT);
+    let legacy = root.join(LEGACY_MANAGED_ENGINE_ROOT);
+    if unified.join("release/tofu-db").is_file() || !legacy.join("release/tofu-db").is_file() {
+        unified
+    } else {
+        legacy
+    }
+}
+
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let raw = environment
         .get("TOFUDB_BIN")
@@ -1423,7 +1434,7 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
         .map(String::as_str);
     let path = match raw {
         Some(custom) => expanduser(custom),
-        None => root.join("packages/tofu-db/target/release/tofu-db"),
+        None => managed_engine_root(root).join("release/tofu-db"),
     };
     realpath_non_strict(&path)
 }
@@ -1525,7 +1536,7 @@ pub fn prepare_managed_engine(
         // Without a checkout-owned engine source there is no source identity to
         // compare; a configured external engine stays under its owner's path,
         // but its configured pin still has to match its bytes.
-        if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
+        if binary.starts_with(managed_engine_root(project)) {
             installed_engine_identity(&binary, environment, embedded)?;
             store_features_require_readable(project, &binary, "restart preparation")?;
         } else {
@@ -1576,7 +1587,7 @@ pub fn prepare_managed_engine(
     }
 
     let record = certification::passing_record(project, &source, &contract);
-    let manages_destination = binary.starts_with(project.join(MANAGED_ENGINE_ROOT))
+    let manages_destination = binary.starts_with(managed_engine_root(project))
         && !binary.starts_with(realpath_non_strict(&certification::certifications_root(
             project,
         )))
@@ -1703,7 +1714,7 @@ mod tests {
         ] {
             fs::write(root.join("contracts").join(name), "{}\n").unwrap();
         }
-        let engine = root.join("packages/tofu-db/target/release/tofu-db");
+        let engine = root.join("target/release/tofu-db");
         fs::create_dir_all(engine.parent().unwrap()).unwrap();
         fs::write(&engine, "#!/bin/sh\necho tofu-db good\n").unwrap();
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();

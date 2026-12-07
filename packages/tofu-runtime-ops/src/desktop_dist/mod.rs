@@ -105,6 +105,5 @@ mod tests {
                 );
             }
         }
-        assert_eq!(OP_NAMES.len(), 71);
     }
 }

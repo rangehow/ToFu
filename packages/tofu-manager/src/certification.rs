@@ -78,7 +78,7 @@ pub fn is_sha256(value: &str) -> bool {
 }
 
 pub fn certifications_root(root: &Path) -> PathBuf {
-    root.join("packages/tofu-db/target/engine-certifications")
+    root.join("target/engine-certifications")
 }
 
 pub fn record_directory(root: &Path, source: &str, contract: &str) -> Result<PathBuf, String> {

@@ -934,7 +934,7 @@ must not become certification inputs.
   (`scripts/`, owner `scripts/`)
   was the only writer. For one commit, in a private detached checkout, it ran
   every check in `serverctl_pkg.engine_certification.REQUIRED_CHECKS` and, only
-  when all passed, published `packages/tofu-db/target/engine-certifications/
+  when all passed, published `target/engine-certifications/
   <source_sha256>/<storage_contract_sha256>/` (`tofu-db`, its library, the
   isolated `build.json` and `certification.json` with every check's command,
   exit, duration, log digest and summary, the previous engines drilled, the
@@ -1007,7 +1007,7 @@ must not become certification inputs.
   (a stopped server), else the newest record's fixture whose `CONTROL` still
   matches. Problem: a recorded fixture can be on a different filesystem from
   the checkout, while snapshots require hard links. Decision: use
-  packages/tofu-db/target/engine-certify-work on the same device, otherwise
+  target/engine-certify-work on the same device, otherwise
   create a private work root beside the fixture (outside the authority).
   The gate retains failed work for diagnosis; empty private wrappers are
   removed. Compiler caches (release builds and Cargo tests) use the existing

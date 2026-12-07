@@ -404,7 +404,7 @@ fn ec_read_record_precheck(directory: &Path) -> OpsResult<Value> {
 }
 
 fn ec_record_directories(root: &Path, storage_contract: &str) -> Vec<PathBuf> {
-    let cert_root = root.join("packages/tofu-db/target/engine-certifications");
+    let cert_root = root.join("target/engine-certifications");
     let Ok(sources) = fs::read_dir(&cert_root) else {
         return Vec::new();
     };
@@ -922,7 +922,7 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
                 ));
             }
             let p = root
-                .join("packages/tofu-db/target/engine-certifications")
+                .join("target/engine-certifications")
                 .join(src)
                 .join(con);
             Ok(Value::String(p.to_string_lossy().into_owned()))

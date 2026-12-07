@@ -24,7 +24,8 @@ fn truthy_str(v: Option<&Value>) -> bool {
 // ============================================================================
 
 pub use tofu_contracts::project_dispatch::{
-    check_dependency_evidence as pd_dep_check_evidence, evaluate_dependency_edge as pd_dep_eval_edge,
+    check_dependency_evidence as pd_dep_check_evidence,
+    evaluate_dependency_edge as pd_dep_eval_edge,
 };
 
 // ============================================================================
@@ -2089,6 +2090,9 @@ pub fn lv_native_engine_candidates(
     }
     for ck in checkouts {
         let base = ck.trim_end_matches('/');
+        for build in ["certified", "release"] {
+            out.push(format!("{base}/target/{build}/{name}"));
+        }
         for build in ["certified", "release"] {
             out.push(format!("{base}/packages/tofu-db/target/{build}/{name}"));
         }

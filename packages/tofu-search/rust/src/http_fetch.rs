@@ -140,6 +140,7 @@ pub struct EndpointOverrides {
     pub ddg_api_url: Option<String>,
     pub marginalia_url: Option<String>,
     pub mwmbl_url: Option<String>,
+    pub exa_mcp_url: Option<String>,
     pub arxiv_url: Option<String>,
     pub github_api_url: Option<String>,
     pub wikipedia_base_url: Option<String>,
@@ -402,6 +403,139 @@ fn loopback_proxy_resolves_dns(proxy_url: Option<&str>) -> bool {
                 "127.0.0.1" | "localhost" | "::1"
             )
         })
+}
+
+/// Extract the JSON-RPC payload from the Exa MCP response. The endpoint may
+/// answer as a JSON body or as a `text/event-stream` `data:` frame.
+fn parse_exa_mcp_body(body: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
+    let mut payload: Option<serde_json::Value> = None;
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+            continue;
+        };
+        if value.get("result").is_some() || value.get("error").is_some() {
+            payload = Some(value);
+            break;
+        }
+    }
+    let payload = match payload {
+        Some(value) => value,
+        None => serde_json::from_str(body).map_err(|error| format!("Exa MCP JSON: {error}"))?,
+    };
+    if let Some(error) = payload.get("error") {
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(format!("Exa MCP error: {message}"));
+    }
+    let result = payload
+        .get("result")
+        .ok_or_else(|| "Exa MCP result missing".to_string())?;
+    if result
+        .get("_meta")
+        .and_then(|meta| meta.get("ai.exa/rateLimited"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Err("rate_limited".into());
+    }
+    if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+        let message = result
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|parts| {
+                parts.iter().find_map(|part| {
+                    (part.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                        .then(|| part.get("text").and_then(serde_json::Value::as_str))
+                        .flatten()
+                })
+            })
+            .unwrap_or("Exa MCP returned an error");
+        return Err(message.to_string());
+    }
+    let text = result
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|parts| {
+            parts.iter().find_map(|part| {
+                (part.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                    .then(|| part.get("text").and_then(serde_json::Value::as_str))
+                    .flatten()
+            })
+        })
+        .ok_or_else(|| "Exa MCP content missing".to_string())?;
+    let rows = parse_exa_blocks(text, max_results);
+    if rows.is_empty() {
+        return Err("Exa MCP returned no rows".into());
+    }
+    Ok(rows)
+}
+
+fn parse_exa_blocks(text: &str, max_results: usize) -> Vec<EngineRow> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.starts_with("Title: ") && !current.is_empty() {
+            blocks.push(std::mem::take(&mut current));
+        }
+        current.push_str(line);
+        current.push('\n');
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for block in blocks {
+        let title = block
+            .lines()
+            .find_map(|line| line.strip_prefix("Title: "))
+            .unwrap_or("")
+            .trim();
+        let url = block
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: "))
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() || !url.starts_with("http") || !seen.insert(url.to_string()) {
+            continue;
+        }
+        let content = if let Some(pos) = block.find("\nText: ") {
+            block[pos + "\nText: ".len()..].trim()
+        } else if let Some(pos) = block.find("\nHighlights:\n") {
+            block[pos + "\nHighlights:\n".len()..].trim()
+        } else {
+            ""
+        };
+        let content = content.trim_end_matches("\n---").trim().to_string();
+        let published = block
+            .lines()
+            .find_map(|line| line.strip_prefix("Published: "))
+            .unwrap_or("")
+            .trim();
+        rows.push(EngineRow {
+            title: title.to_string(),
+            snippet: content.replace('\n', " ").chars().take(240).collect(),
+            url: url.to_string(),
+            source: "Exa MCP".into(),
+            full_content: content,
+            published_date: if published == "N/A" {
+                String::new()
+            } else {
+                published.to_string()
+            },
+            upstream_engines: vec!["Exa MCP".into()],
+            engine_count: 1,
+        });
+        if rows.len() >= max_results {
+            break;
+        }
+    }
+    rows
 }
 
 pub struct SearchRuntime {
@@ -1347,6 +1481,59 @@ impl SearchRuntime {
         }
         let (html, _) = decode_html_bytes(&resp.body, resp.charset_hint.as_deref());
         Ok(parse_bing_html(&html, max_results, "Bing"))
+    }
+
+    /// Keyless Exa MCP search. This is the fallback lane for the free stack:
+    /// it returns result text without a separate page read, so a free wave
+    /// that found no established source can still supply exact evidence. The
+    /// free tier is rate-limited; callers must treat `rate_limited` as a
+    /// normal unavailable result.
+    pub async fn search_exa_mcp(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let limit = max_results.clamp(1, 20);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search_exa",
+                "arguments": {
+                    "query": query,
+                    "type": "auto",
+                    "numResults": limit,
+                }
+            }
+        })
+        .to_string();
+        let headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            (
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            ),
+            ("x-exa-source".into(), "tofu-search".into()),
+        ];
+        let base = self
+            .config
+            .endpoints
+            .exa_mcp_url
+            .as_deref()
+            .unwrap_or("https://mcp.exa.ai/mcp");
+        let url = format!("{base}?tools=web_search_exa");
+        let response = self
+            .fetch_raw(Method::POST, &url, &headers, &[], Some(&body), None, false)
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status == 429 {
+            return Err("rate_limited".into());
+        }
+        if response.status >= 400 {
+            return Err(format!("Exa MCP HTTP {}", response.status));
+        }
+        parse_exa_mcp_body(&String::from_utf8_lossy(&response.body), limit)
     }
 
     pub async fn search_brave(
@@ -2663,7 +2850,7 @@ impl SearchRuntime {
             })
             .flatten()
             .map(|index| engine_names.remove(index));
-        let (engine_outputs, deferred_engines) = if let Some(journal) = journal {
+        let (mut engine_outputs, mut deferred_engines) = if let Some(journal) = journal {
             let general = join_all(engine_names.into_iter().map(run_engine));
             let exact = run_engine(journal);
             tokio::pin!(exact, general);
@@ -2740,6 +2927,35 @@ impl SearchRuntime {
             }
             (outputs, deferred_engines)
         };
+
+        // The self-hosted engines are the default. If none produced an
+        // established row, use the keyless Exa MCP lane before accepting an
+        // empty/weak result. Explicit engine selections stay exact.
+        let has_established = engine_outputs.iter().any(|(_, outcome)| {
+            matches!(
+                outcome,
+                Ok(Ok((rows, _)))
+                    if rows.iter().any(|row| self.established_engine_row(
+                        row,
+                        &req.query,
+                        &plan.site_scopes,
+                    ))
+            )
+        });
+        if !has_established && req.engines.is_empty() && tokio::time::Instant::now() < hard_deadline
+        {
+            let exa = tokio::time::timeout_at(
+                hard_deadline,
+                self.search_exa_mcp(&req.query, max_results),
+            )
+            .await;
+            if let Ok(Ok(rows)) = exa {
+                if !rows.is_empty() {
+                    engine_outputs.push(("Exa MCP".into(), Ok(Ok((rows, Vec::new())))));
+                    deferred_engines.clear();
+                }
+            }
+        }
 
         let mut diag = SearchDiagnostics::default();
         diag.deadline_hit |= !deferred_engines.is_empty();
@@ -3234,6 +3450,49 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_exa_mcp_sse_results_and_rate_limit() {
+        let body = r#"event: message
+data: {"result":{"content":[{"type":"text","text":"Title: Understanding Success Criterion 2.5.8: Target Size (Minimum)\nURL: https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum\nPublished: N/A\nHighlights:\nThe size of the target is at least 24 by 24 CSS pixels.\n---\n"}]}}"#;
+        let rows = parse_exa_mcp_body(body, 3).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "Exa MCP");
+        assert_eq!(
+            rows[0].url,
+            "https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum"
+        );
+        assert!(rows[0].full_content.contains("24 by 24 CSS pixels"));
+
+        let limited = r#"{"result":{"_meta":{"ai.exa/rateLimited":true}}}"#;
+        assert_eq!(parse_exa_mcp_body(limited, 3).unwrap_err(), "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn exa_mcp_search_parses_sse_rows_from_the_endpoint() {
+        let base = spawn_mock_http(|request| {
+            assert!(request.starts_with("POST /?tools=web_search_exa "), "{request}");
+            let body = r#"event: message
+data: {"result":{"content":[{"type":"text","text":"Title: Understanding Success Criterion 2.5.8\nURL: https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum\nPublished: N/A\nHighlights:\nThe size of the target is at least 24 by 24 CSS pixels.\n---\n"}]}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        })
+        .await;
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        config.endpoints.exa_mcp_url = Some(base);
+        let runtime = SearchRuntime::new(config).unwrap();
+        let rows = runtime
+            .search_exa_mcp("WCAG 2.5.8 target size", 3)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "Exa MCP");
+        assert!(rows[0].full_content.contains("24 by 24 CSS pixels"));
+    }
 
     async fn spawn_mock_http(handler: impl Fn(String) -> String + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

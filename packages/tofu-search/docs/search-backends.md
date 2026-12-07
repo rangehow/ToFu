@@ -85,20 +85,22 @@ claim passages with exact offsets. Sources:
 no API keys answered all six frozen free-depth cases through Exa MCP. A single
 `web_search` per case with `numResults=6` and `includeContent=true` returned
 12/12 literal facts, 1/1 authority host per case, 0 errors, declared cost $0 and
-a mean tool time of 2,714 ms. Tofu's self-hosted arm returned 11/12 facts with 0
-errors and $0, at 9,867 ms mean; its one gap was WCAG 2.5.8, where the free
-engines were unavailable or irrelevant and Mwmbl had no shared-network route.
-The hosted arm is faster and more available on this cohort; the self-hosted arm
-carries exact-passage coverage and official-source routing that this manifest
-does not score. The free tier is a third-party dependency and can change. Raw
-records: `evaluations/search_quality/runs/2026-12-07-free-depth-paired/`.
+a mean tool time of 2,714 ms. Tofu's self-hosted arm also returned 12/12 facts
+with 0 errors and $0, at 9,748 ms mean, after adding a direct-client retry for
+Mwmbl and a keyless Exa MCP fallback when no self-hosted engine produced an
+established row. The hosted arm is still much faster: Pi returns content in one
+hosted call, while Tofu reads several pages for exact passages. The self-hosted
+arm carries coverage and official-source routing that this manifest does not
+score. The free tier is a third-party dependency and can change. Raw records:
+`evaluations/search_quality/runs/2026-12-07-free-depth-paired-exa-fallback/`.
 
-**Decision candidate, not yet implemented.** Add a latency-first hosted lane for
-deployments that configure a BYOK/gateway provider: request excerpts in the
-search call, return them as evidence immediately, and run free engines only as
-fallback/probes. Independently port the already-documented probe/early-settle
-policy into the native search wave so a long-running host stops waiting for
-engines that recently failed. Keep the free/no-key path as the default. Do not
+**Partially implemented (2026-12-07).** Keyless Exa MCP (`web_search_exa`) is a
+fallback when no self-hosted engine produced an established row; it returns
+result text that the evidence pass can use without another read. It is not the
+default and explicit engine selections never use it. A latency-first hosted
+lane that becomes the primary path for deployments with a BYOK/gateway
+provider is still a decision candidate. The native wave already has the
+probe/early-settle policy. Keep the free/no-key path as the default. Do not
 adopt provider-generated answer summaries as evidence; they do not preserve
 source offsets. A section-map fetch mode is a separate cost optimization and
 must not replace exact passages in the dossier.

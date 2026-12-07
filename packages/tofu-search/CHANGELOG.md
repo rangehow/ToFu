@@ -23,22 +23,23 @@
   Chinese queries route to Bing `zh-HK` instead of `zh-CN`, and CJK batches with
   no subject bigram are rejected as `unrelated_serp`. A loopback HTTP proxy now
   resolves destination names inside its tunnel, so poisoned system DNS no
-  longer turns a reachable Wikipedia page into a timeout. Five of the six live
-  cases return 2/2 facts; HKO returns 2/2 with 7 sources and 15/19 coverage at
-  9.4 s. WCAG 2.5.8 remains a free-engine availability gap (Bing unrelated,
-  Brave/Marginalia 429, DuckDuckGo 202, Mwmbl no shared route), and the dossier
-  reports that gap instead of promoting the Wikipedia overview. Wikipedia is a
-  default keyless engine; Hacker News and Stack Overflow remain explicit
-  choices. The zero-cost deployment options are recorded in
-  `docs/search-backends.md`.
+  longer turns a reachable Wikipedia page into a timeout. The managed search
+  also retries a keyless engine through the ordinary HTTP client when the
+  shared route authority has no route (Mwmbl returned `RoutesExhausted`), and
+  calls keyless Exa MCP only when no self-hosted engine produced an established
+  row. All six live cases now return 2/2 facts: 12/12, 0 errors, 9.7 s mean.
+  HKO is 2/2 with 6 sources and 15/19 coverage at 9.2 s; WCAG is 2/2 with 8
+  sources and 10/10 coverage. Wikipedia is a default keyless engine; Hacker News
+  and Stack Overflow remain explicit choices. The zero-cost deployment options
+  are recorded in `docs/search-backends.md`.
 - The frozen free-depth comparison now has a paired Pi arm. `pi-web-access`
   0.48.0 with no keys (Exa MCP) and `includeContent` returned 12/12 literal
   facts, 0 errors and $0 declared cost at a 2.7 s mean; the Tofu self-hosted
-  arm returned 11/12 at a 9.9 s mean. The WCAG gap was an engine-availability
-  failure, not a passage-selection difference. The result is a latency and
-  availability advantage for the hosted free index on this cohort, not a
-  leadership claim. Raw records and configuration are under
-  `evaluations/search_quality/runs/2026-12-07-free-depth-paired/`.
+  arm also returned 12/12 at a 9.7 s mean after the Mwmbl/Exa fallbacks.
+  Accuracy is matched on this cohort, but the hosted content path is still much
+  faster: Pi returns content in one hosted call, while Tofu reads several pages
+  for exact passages. Raw records and configuration are under
+  `evaluations/search_quality/runs/2026-12-07-free-depth-paired-exa-fallback/`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section

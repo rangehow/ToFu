@@ -1414,7 +1414,7 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
     assert_eq!(del.status, 200);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Project-root create dynamically falls through to Python.
+    // Project-root create is native.
     let fall = send_req(
         server.addr,
         "POST",
@@ -1423,12 +1423,9 @@ async fn folders_crud_revision_cas_owner_isolation_and_project_fallthrough() {
         br#"{"name":"Repo","projectPath":"/tmp/my-repo"}"#,
     )
     .await;
-    assert_eq!(fall.status, 200);
-    assert_eq!(
-        fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert!(matches!(fall.status, 200 | 201));
+    assert_eq!(fall.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 2: Conversations CRUD, Preview, Activity, Compactions, Queue, Wake
@@ -1686,11 +1683,8 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
     )
     .await;
     assert_eq!(del_live.status, 200);
-    assert_eq!(
-        del_live.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(del_live.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 3: Working Facts Mutations/Consumers & Admin User Key Minting
@@ -2091,6 +2085,7 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     .await;
     assert_eq!(ext.status, 409);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(ext.headers.get("x-proxied-by"), None);
 }
 
 // ── Test 4: Channels Reads & Thread Configuration Writes
@@ -2220,13 +2215,14 @@ async fn channels_accounts_threads_outbox_audit_and_wechat_qr_fallthrough() {
     assert_eq!(audit.json()["data"]["items"][0]["id"], "ob123456abcdef");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // WeChat with `login.state == "waiting"` falls through to Python for QR PNG.
+    // A waiting WeChat login renders its QR payload natively as a PNG data URI.
     let wechat = send_req(server.addr, "GET", "/api/v4/channels/wechat", auth1, b"").await;
     assert_eq!(wechat.status, 200);
-    assert_eq!(
-        wechat.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(wechat.headers.get("x-proxied-by"), None);
+    assert!(wechat.json()["data"]["login"]["qrDataUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
 }
 
 #[tokio::test]
@@ -2860,7 +2856,7 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     assert_eq!(del_hist.status, 200);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Restarting action with acceptedAt falls through to Python `boot_identity`.
+    // A restarting action is settled by this process generation's boot identity.
     std::fs::write(
         data_dir.join("lifecycle_approvals.json"),
         r#"{"records":[],"delegatedActions":[{"id":"da1","owner":1,"status":"restarting","acceptedAt":1700000000.0}]}"#,
@@ -2875,10 +2871,8 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     )
     .await;
     assert_eq!(restart_fall.status, 200);
-    assert_eq!(
-        restart_fall.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(restart_fall.headers.get("x-proxied-by"), None);
+    assert_eq!(restart_fall.json()["data"]["actions"][0]["status"], "completed");
 }
 
 // ── Test 8: Artifacts + Paper (Folders, Library, Notes)
@@ -3261,6 +3255,7 @@ async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
 
     let list_linked = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
     assert_eq!(list_linked.status, 200);
+    assert_eq!(list_linked.headers.get("x-proxied-by"), None);
     let linked = &list_linked.json()["data"]["goals"][0];
     assert_eq!(linked["id"], gid);
     assert_eq!(linked["request"]["available"], false);

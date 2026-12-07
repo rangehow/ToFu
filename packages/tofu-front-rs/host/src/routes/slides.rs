@@ -115,7 +115,6 @@ fn valid_task_id(task_id: &str) -> bool {
 
 enum WorkdirCheck {
     NotFound,
-    Fallthrough,
     Owned(PathBuf),
 }
 
@@ -129,16 +128,13 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64)
     }
     let manifest_path = workdir.join("job.json");
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
-        return WorkdirCheck::Fallthrough;
+        return WorkdirCheck::NotFound;
     };
     let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
         return WorkdirCheck::NotFound;
     };
     if job_owner(manifest.get("user_id")) != owner_id {
         return WorkdirCheck::NotFound;
-    }
-    if manifest.get("state").and_then(Value::as_str) == Some("running") {
-        return WorkdirCheck::Fallthrough;
     }
     WorkdirCheck::Owned(workdir)
 }
@@ -426,7 +422,6 @@ pub(crate) async fn handle(
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
-                WorkdirCheck::Fallthrough => return None,
                 WorkdirCheck::Owned(dir) => dir,
             };
             let deck_dir = workdir.join("deck");
@@ -465,7 +460,6 @@ pub(crate) async fn handle(
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
-                WorkdirCheck::Fallthrough => return None,
                 WorkdirCheck::Owned(dir) => dir,
             };
             let file = workdir

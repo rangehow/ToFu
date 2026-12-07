@@ -25,6 +25,7 @@
 //!   settled receipts;
 //! - no `std::process` or Python fallback exists in this crate.
 
+pub mod compaction_worker;
 pub mod dag_pulse;
 pub mod direct_billing;
 pub mod engine;
@@ -34,6 +35,11 @@ pub mod ops;
 pub mod storage;
 pub mod task;
 
+pub use compaction_worker::{
+    ClientCompactionStorage, CompactionEventHook, CompactionStorage, CompactionSummarizer,
+    LedgerStorageConfig, NoModelSummarizer, ProviderCompactionSummarizer, ResidentCompactionWorker,
+    StorageLedgerPort, COMPACTION_WORKER_THREADS,
+};
 pub use engine::{
     ControlEventSink, CoreSessionLauncher, EnginePorts, EnginePortsFactory, NullEventSink,
     SessionLauncher, TeeSink,
@@ -49,4 +55,4 @@ pub use storage::{FnEnginePortsFactory, NativeEngineConfig, NativeEnginePortsFac
 pub use task::{SessionReport, TaskControl, TaskStatus, ToolCallReport};
 pub use tofu_core_rs::engine::cancel::CancelToken;
 pub use tofu_core_rs::engine::ports::EventSink;
-pub use tofu_core_rs::engine::types::{Message, Role, ToolCall};
+pub use tofu_core_rs::engine::types::{Message, ReasoningBlock, Role, ToolCall};

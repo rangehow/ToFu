@@ -160,6 +160,22 @@ fn anthropic_content_blocks(content: Option<&Value>, owned_images: bool) -> Resu
                         }
                         out.push(converted);
                     }
+                    Some("thinking") => {
+                        let mut converted = json!({
+                            "type": "thinking",
+                            "thinking": block.get("thinking").cloned().unwrap_or(json!("")),
+                        });
+                        if let Some(signature) = block.get("signature") {
+                            converted["signature"] = signature.clone();
+                        }
+                        out.push(converted);
+                    }
+                    Some("redacted_thinking") => {
+                        out.push(json!({
+                            "type": "redacted_thinking",
+                            "data": block.get("data").cloned().unwrap_or(json!("")),
+                        }));
+                    }
                     Some("image_url") if owned_images => {
                         let (mime, data) = inline_image_data(block.get("image_url"))?;
                         let mut converted = json!({
@@ -380,7 +396,8 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
                 }
             }
             "assistant" => {
-                let marker = block_cache_control(content);
+                let marker =
+                    block_cache_control(content).or_else(|| message.get("cache_control").cloned());
                 let text = match content {
                     Some(value) if truthy(Some(value)) => value.clone(),
                     _ => json!(""),
@@ -780,6 +797,13 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
                         let mut fc = json!({"name": name, "args": args});
                         if !id.is_empty() {
                             fc["id"] = json!(id);
+                        }
+                        if let Some(signature) = call
+                            .get("extra_content")
+                            .and_then(|extra| extra.get("google"))
+                            .and_then(|google| google.get("thought_signature"))
+                        {
+                            fc["thoughtSignature"] = signature.clone();
                         }
                         parts.push(json!({"functionCall": fc}));
                     }

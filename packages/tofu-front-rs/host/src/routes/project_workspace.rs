@@ -98,6 +98,17 @@ struct WorkspaceSnapshot {
     gitignore_suggestions: HashMap<PathBuf, Vec<String>>,
 }
 
+fn project_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "project_runtime_unavailable",
+        "This project action needs the resident project runtime",
+        path,
+        request_id,
+    )
+}
+
 fn workspace_state() -> &'static Mutex<WorkspaceSnapshot> {
     static STATE: OnceLock<Mutex<WorkspaceSnapshot>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WorkspaceSnapshot::default()))
@@ -483,7 +494,7 @@ async fn handle_project_status(
         let mut payload = Map::new();
         payload.insert("conv_id".to_owned(), Value::String(conv_id));
         payload.insert("user_id".to_owned(), Value::from(owner_id));
-        payload.insert("include_messages".to_owned(), Value::Bool(false));
+        payload.insert("derive_messages".to_owned(), Value::Bool(false));
         let conv = match routes.query("conversation.get", payload).await {
             Ok(v) => v,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -1042,7 +1053,7 @@ fn handle_write_approval(
         ));
     }
     if routes.has_execution_activity() {
-        return None;
+        return Some(project_runtime_unavailable(method, path, request_id));
     }
     Some(v4_not_found(
         method,

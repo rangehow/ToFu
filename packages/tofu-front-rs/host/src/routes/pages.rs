@@ -4,6 +4,7 @@
 //! (`/api/v1/*`, `/api/v3/*`), matching `routes/common.py` and `lib/api_v4.py`
 //! byte-for-byte.
 
+use crate::auth_mode::AuthMode;
 use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -48,36 +49,70 @@ const EMBEDDED_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" v
 <ellipse cx="8" cy="18.4" rx="1" ry=".7" fill="#ffaaa2" opacity=".5"/><ellipse cx="15" cy="21.3" rx="1.1" ry=".7" fill="#feaca5" opacity=".5"/>
 </svg>"##;
 
-const PRIVATE_INDEX_401_HTML: &str = "<!doctype html><meta charset=\"utf-8\">\
+fn private_index_unauthorized_html(
+    login_token: Option<&str>,
+    auth_mode: AuthMode,
+    loopback: bool,
+) -> String {
+    let local_login = match login_token {
+        Some(token) => format!(
+            "<p><a class=\"login\" href=\"/?token={}\">Open Tofu on this device</a></p>",
+            html_escape_attr(token)
+        ),
+        None => String::new(),
+    };
+    let explanation = if auth_mode == AuthMode::Open && !loopback {
+        "<p>This Tofu instance is in <strong>open</strong> mode, but open-mode \
+         access is limited to this machine.</p>\
+         <p>Open <code>http://localhost:{port}</code> on the machine running \
+         Tofu, or use an SSH/port forward so the request arrives from loopback.</p>\
+         <p>If other machines must connect without a token, the host operator can \
+         set <code>TOFU_OPEN_MODE_ALLOW_REMOTE=1</code> and restart. Prefer a \
+         private login link on an untrusted network.</p>"
+            .replace("{port}", "15000")
+    } else {
+        "<p>This Tofu instance requires a credential.</p>\
+         <p>On another device, ask the host operator for the private login link. \
+         Operators can print one with <code>tofu ctl login-url</code>.</p>"
+            .to_owned()
+    };
+    format!(
+        "<!doctype html><meta charset=\"utf-8\">\
 <title>Sign in required \u{2014} Tofu</title>\
-<style>body{font:14px/1.5 system-ui,sans-serif;margin:6em auto;\
-max-width:36em;padding:0 1.5em;color:#222}h2{margin:0 0 .5em}\
-code{background:#f3f3f3;padding:.1em .4em;border-radius:3px}</style>\
+<style>body{{font:14px/1.5 system-ui,sans-serif;margin:6em auto;\
+max-width:36em;padding:0 1.5em;color:#222}}h2{{margin:0 0 .5em}}\
+code{{background:#f3f3f3;padding:.1em .4em;border-radius:3px}}\
+a.login{{display:inline-block;background:#1a1520;color:#fff;text-decoration:none;\
+padding:.7em 1.2em;border-radius:8px;font-weight:600}}</style>\
 <h2>\u{1f512} Sign in required</h2>\
-<p>This Tofu instance is private. Open this URL with \
-<code>?token=YOUR_TOKEN</code> appended, or send \
-<code>Authorization: Bearer YOUR_TOKEN</code>.</p>\
-<p>The token is printed on first server boot and saved to \
-<code>data/config/.first_run_token</code>.</p>\
-<p>If you copied a token from that file but still get \
-<em>Invalid or expired API key</em>, the key was rotated \u{2014} \
-restart the server to mint a fresh one.</p>";
+{local_login}\
+{explanation}"
+    )
+}
 
-pub(crate) fn private_index_unauthorized_response(method: &Method) -> Response<BoxBody> {
-    let bytes = PRIVATE_INDEX_401_HTML.as_bytes();
+pub(crate) fn private_index_unauthorized_response(
+    method: &Method,
+    login_token: Option<&str>,
+    auth_mode: AuthMode,
+    loopback: bool,
+) -> Response<BoxBody> {
+    let html = private_index_unauthorized_html(login_token, auth_mode, loopback);
+    let length = html.len();
     let body = if *method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        full_body(Bytes::from_static(bytes))
+        full_body(Bytes::from(html))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::UNAUTHORIZED;
     resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        .insert(CONTENT_LENGTH, HeaderValue::from(length));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -849,6 +884,38 @@ pub(crate) async fn handle(
             Some(resp)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_page_offers_a_local_login_instead_of_file_instructions() {
+        let html =
+            private_index_unauthorized_html(Some("tofu_admin_abc123"), AuthMode::Private, true);
+        assert!(html.contains("Open Tofu on this device"));
+        assert!(html.contains("/?token=tofu_admin_abc123"));
+        assert!(!html.contains(".first_run_token"));
+        assert!(!html.contains("data/config"));
+    }
+
+    #[test]
+    fn remote_private_page_never_embeds_a_token() {
+        let html = private_index_unauthorized_html(None, AuthMode::Private, false);
+        assert!(!html.contains("?token="));
+        assert!(html.contains("tofu ctl login-url"));
+    }
+
+    #[test]
+    fn remote_open_mode_explains_the_loopback_boundary_without_a_token() {
+        let html = private_index_unauthorized_html(None, AuthMode::Open, false);
+        assert!(html.contains("open"));
+        assert!(html.contains("limited to this machine"));
+        assert!(html.contains("TOFU_OPEN_MODE_ALLOW_REMOTE=1"));
+        assert!(!html.contains("?token="));
+        assert!(!html.contains("tofu ctl login-url"));
     }
 }
 

@@ -3784,6 +3784,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
+        ledger: None,
         require_action_on_open_work,
     };
 

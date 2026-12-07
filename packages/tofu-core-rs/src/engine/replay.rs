@@ -187,6 +187,8 @@ impl ProviderPort for ScriptedProvider {
                         tool_calls,
                         finish_reason: finish_reason.into(),
                         usage: json!({}),
+
+                        reasoning_blocks: Vec::new(),
                     };
                 }
                 "content_filter" => {
@@ -437,7 +439,7 @@ fn resume_messages(store: &MemoryStore) -> Option<Vec<Message>> {
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                steer_blocks: Vec::new(),
+                ..Message::default()
             })
         })
         .collect()

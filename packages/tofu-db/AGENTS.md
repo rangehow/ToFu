@@ -119,6 +119,18 @@ The per-capability mutex adds metadata only; no journal, receipt log or worker.
 turn_effect_interruption.rs records exact unresolved file-call observations inside
 Turn retirement; verify selected-store crash/Continue/query parity and recovery guards.
 
+`src/turn/ledger_ops.rs` owns the eight owner-scoped unified context-ledger
+operations (`turn.ledger.append_group` / `compile_view` / `recall_span`,
+`turn.compaction.load_slice` / `seal_episode` / `seal_era`,
+`turn.rule_board.mutate`, `turn.frame.fold`). Full span bodies are versioned
+documents; the inline `SpanMeta` row is the write-time reconciliation
+projection. An append writes its own search terms, passive recall, watermarks
+and any synchronous deterministic archive in one transaction. Compilation must
+stay a pure read with `select_query_bounds` (never `latest_*` in `Normal`), and
+`seal_*` must keep the `StaleCasRejected` conflict. Verify
+`turn::ledger_ops`, `turn::context_ledger_tests`, and the semantic dispatch test
+before changing the key layout or the transaction boundaries.
+
 ## Boundaries
 
 - `src/wal_publication.rs` shares captured-prefix coverage across rotation,

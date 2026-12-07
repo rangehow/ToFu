@@ -22,6 +22,7 @@ external-inputs = [
     "contracts/native_goal_actor_handoff_outbox_v1.schema.json",
     "contracts/execution_account_frontier_v1.schema.json",
     "contracts/storage_operations_v1.json",
+    "contracts/project_dispatch_storage_v2.json",
     "contracts/tool_result_query_v1.json",
     "contracts/native_agent_stdio_v1.schema.json",
     "contracts/native_runtime_artifact_v1.json",

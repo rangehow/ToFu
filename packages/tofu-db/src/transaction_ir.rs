@@ -920,6 +920,15 @@ pub enum TransactionIrStep {
         continue_plan: Option<crate::turn::model_context::ContinuePlanRequest>,
         slot: usize,
     },
+    /// The eight unified-context-ledger operations. Their payload validation
+    /// happened in `semantic_executor`; execution stays inside the one
+    /// authority transaction so the append and its archive effects (or the
+    /// seal and its projection) commit atomically.
+    TurnLedger {
+        operation: String,
+        payload: serde_json::Map<String, serde_json::Value>,
+        slot: usize,
+    },
     TurnList {
         conversation_id: String,
         lane_id: Option<String>,
@@ -2110,6 +2119,13 @@ impl TransactionIr {
                 ));
             }
             match step {
+                TransactionIrStep::TurnLedger { slot, .. } => {
+                    let initialized = initialized_slots.get_or_insert(*slot);
+                    if *initialized {
+                        return Err(invalid_input("Transaction IR initializes a slot twice"));
+                    }
+                    *initialized = true;
+                }
                 TransactionIrStep::BillingLedgerAppend { slot, .. }
                 | TransactionIrStep::BillingLedgerFind { slot, .. }
                 | TransactionIrStep::BillingLedgerList { slot, .. }
@@ -7017,6 +7033,22 @@ fn prepare_transaction_ir_mode(
         }
         let carried_after_previous_step = carried_after_turn_event.take();
         match step {
+            TransactionIrStep::TurnLedger {
+                operation,
+                payload,
+                slot,
+            } => {
+                let request = crate::turn::ledger_ops::parse(
+                    operation,
+                    payload,
+                    transaction.owner_user_id(),
+                )?
+                .ok_or_else(|| invalid_input("unknown ledger operation"))?;
+                let value = request.execute(database, &mut transaction)?;
+                let encoded = serde_json::to_vec(&value)
+                    .map_err(|_| invalid_input("ledger response cannot be encoded"))?;
+                slots[*slot] = Some(Some(encoded));
+            }
             TransactionIrStep::Queue { request, slot } => {
                 slots[*slot] = Some(crate::queue::execute(database, &mut transaction, request)?);
             }

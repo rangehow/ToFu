@@ -143,6 +143,7 @@ fn completion_preserves_tool_arguments_finish_and_usage() {
             tool_calls,
             finish_reason,
             usage: actual,
+            ..
         } => {
             assert_eq!(text, "checking");
             assert_eq!(finish_reason, "tool_calls");
@@ -1355,4 +1356,126 @@ fn https_tls_streaming_through_explicit_http_connect_proxy() {
         outcome,
         ProviderOutcome::Completed { ref text, .. } if text == "via-connect-proxy"
     ));
+}
+
+#[test]
+fn anthropic_ledger_breakpoints_are_capped_and_never_land_on_empty_text() {
+    use tofu_core_rs::engine::types::ReasoningBlock;
+
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "read",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            "cache_control": {"type": "ephemeral"}
+        }
+    })];
+    let mut system = Message::text(Role::System, "SYS");
+    system.cache_breakpoint = true;
+    let mut archive = Message::text(Role::User, "<archived_conversation_ledger/>");
+    archive.is_meta = true;
+    archive.cache_breakpoint = true;
+    let mut assistant = Message::text(Role::Assistant, "");
+    assistant.tool_calls = vec![ToolCall {
+        id: "call-1".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"src/lib.rs"}"#.into(),
+    }];
+    assistant.reasoning_blocks = vec![ReasoningBlock {
+        text: Some("private thought".into()),
+        signature: Some("sig-1".into()),
+        redacted_data: None,
+        provider_hint: Some("anthropic".into()),
+    }];
+    assistant.cache_breakpoint = true;
+    let tool = Message::tool_result("call-1", "file body");
+    let mut live = Message::text(Role::User, "live question");
+    live.cache_breakpoint = true;
+    let request = ProviderRequest {
+        allow_tools: true,
+        model: "claude-sonnet-4".into(),
+        messages: vec![system, archive, assistant, tool, live],
+        round: 1,
+    };
+    let options = RequestOptions {
+        protocol: Protocol::Anthropic,
+        route: RouteSpec::plain("http://127.0.0.1:1/v1", "scratch-key"),
+        max_tokens: 4096,
+        temperature: None,
+        tools: Some(&tools),
+        reasoning: None,
+    };
+    let prepared = prepare(&request, &options).unwrap();
+    let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+
+    let mut controls = 0usize;
+    for key in ["tools", "system"] {
+        if let Some(blocks) = payload[key].as_array() {
+            controls += blocks
+                .iter()
+                .filter(|block| block.get("cache_control").is_some())
+                .count();
+        }
+    }
+    let messages = payload["messages"].as_array().unwrap();
+    let mut assistant_blocks = None;
+    for message in messages {
+        let blocks = message["content"].as_array().unwrap();
+        for block in blocks {
+            if block.get("cache_control").is_some() {
+                controls += 1;
+                assert!(
+                    !(block["type"] == "text"
+                        && block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)),
+                    "an empty text block must never carry cache_control"
+                );
+            }
+        }
+        if message["role"] == "assistant" {
+            assistant_blocks = Some(blocks.clone());
+        }
+    }
+    assert_eq!(controls, 4, "global Anthropic cache_control count");
+    let blocks = assistant_blocks.expect("assistant message");
+    let last = blocks.last().expect("assistant blocks");
+    assert_eq!(last["type"], "tool_use");
+    assert!(last.get("cache_control").is_some());
+    assert!(blocks
+        .iter()
+        .any(|block| { block["type"] == "thinking" && block["signature"] == "sig-1" }));
+}
+
+#[test]
+fn gemini_tool_continuation_keeps_the_thought_signature() {
+    use tofu_core_rs::engine::types::ReasoningBlock;
+    let mut assistant = Message::text(Role::Assistant, "");
+    assistant.tool_calls = vec![ToolCall {
+        id: "call-g".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"a.rs"}"#.into(),
+    }];
+    assistant.reasoning_blocks = vec![ReasoningBlock {
+        text: Some("thought".into()),
+        signature: Some("sig-gemini".into()),
+        redacted_data: None,
+        provider_hint: Some("gemini".into()),
+    }];
+    let request = ProviderRequest {
+        allow_tools: true,
+        model: "gemini-2.5-pro".into(),
+        messages: vec![
+            Message::text(Role::User, "go"),
+            assistant,
+            Message::tool_result("call-g", "file body"),
+        ],
+        round: 1,
+    };
+    let prepared = prepare(&request, &options(Protocol::Gemini)).unwrap();
+    let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+    let parts = payload["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["functionCall"]["thoughtSignature"], "sig-gemini");
 }

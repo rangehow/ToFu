@@ -1128,6 +1128,7 @@ pub(crate) async fn handle(
             }
             let scope = research_direction_hash(&direction);
             let owner_prefix = format!("{owner_id}:");
+            let mut tasks: Vec<Value> = Vec::new();
 
             for ns in [PENDING_NAMESPACE, BINDING_NAMESPACE] {
                 let mut cursor = String::new();
@@ -1139,12 +1140,7 @@ pub(crate) async fn handle(
                     payload.insert("limit".to_owned(), Value::from(16));
                     let rows = match routes.query("record.list", payload).await {
                         Ok(Value::Array(list)) => list,
-                        Ok(_) => {
-                            if ns == BINDING_NAMESPACE {
-                                return None;
-                            }
-                            break;
-                        }
+                        Ok(_) => break,
                         Err(err) => {
                             if ns == BINDING_NAMESPACE {
                                 return Some(v4_storage_problem(
@@ -1155,60 +1151,69 @@ pub(crate) async fn handle(
                         }
                     };
                     if rows.len() > 16 {
-                        return None;
+                        break;
                     }
                     let count = rows.len();
                     for row in rows {
-                        let key = row.get("key").and_then(Value::as_str)?;
+                        let Some(key) = row.get("key").and_then(Value::as_str) else {
+                            continue;
+                        };
                         if key <= cursor.as_str() {
-                            return None;
+                            continue;
                         }
                         cursor = key.to_owned();
                         let Ok(val) = extract_v1_record_value(&row) else {
-                            return None;
+                            continue;
                         };
-                        let binding = val.get("binding")?;
+                        let Some(binding) = val.get("binding").and_then(Value::as_object) else {
+                            continue;
+                        };
                         if binding.get("user_id").and_then(Value::as_i64) != Some(owner_id) {
-                            return None;
+                            continue;
                         }
-                        let tid = binding.get("task_id").and_then(Value::as_str)?;
-                        let Ok(expected_key) = task_prefix(owner_id, tid) else {
-                            return None;
+                        let Some(tid) = binding.get("task_id").and_then(Value::as_str) else {
+                            continue;
                         };
-                        if expected_key != key {
-                            return None;
-                        }
-                        if binding.get("direction_hash").and_then(Value::as_str)
-                            != Some(scope.as_str())
+                        let Ok(expected_key) = task_prefix(owner_id, tid) else {
+                            continue;
+                        };
+                        if expected_key != key
+                            || binding.get("direction_hash").and_then(Value::as_str)
+                                != Some(scope.as_str())
                             || binding.get("lang").and_then(Value::as_str) != Some(lang.as_str())
                         {
                             continue;
                         }
-                        // Check if already settled in `research.action_terminal.v1`; if not,
-                        // fall through to Python for live runtime / PID inspection.
                         let mut term_payload = Map::new();
                         term_payload.insert(
                             "namespace".to_owned(),
                             Value::String(TERMINAL_NAMESPACE.to_owned()),
                         );
-                        term_payload.insert("key".to_owned(), Value::String(expected_key));
-                        match routes.query("record.get", term_payload).await {
+                        term_payload.insert("key".to_owned(), Value::String(expected_key.clone()));
+                        let settled = match routes.query("record.get", term_payload).await {
                             Ok(term_row) if !term_row.is_null() => {
-                                // Validate terminal identity; fall through on mismatch.
-                                let Ok(term_val) = extract_v1_record_value(&term_row) else {
-                                    return None;
-                                };
-                                if term_val.get("user_id").and_then(Value::as_i64) != Some(owner_id)
-                                    || term_val.get("task_id").and_then(Value::as_str) != Some(tid)
-                                    || term_val.get("direction_hash").and_then(Value::as_str)
-                                        != Some(scope.as_str())
-                                    || term_val.get("lang").and_then(Value::as_str)
-                                        != Some(lang.as_str())
-                                {
-                                    return None;
-                                }
+                                extract_v1_record_value(&term_row).is_ok_and(|term_val| {
+                                    term_val.get("user_id").and_then(Value::as_i64)
+                                        == Some(owner_id)
+                                        && term_val.get("task_id").and_then(Value::as_str)
+                                            == Some(tid)
+                                        && term_val
+                                            .get("direction_hash")
+                                            .and_then(Value::as_str)
+                                            == Some(scope.as_str())
+                                        && term_val.get("lang").and_then(Value::as_str)
+                                            == Some(lang.as_str())
+                                })
                             }
-                            _ => return None,
+                            _ => false,
+                        };
+                        if !settled {
+                            tasks.push(json!({
+                                "taskId": tid,
+                                "key": expected_key,
+                                "binding": Value::Object(binding.clone()),
+                                "status": "unfinished",
+                            }));
                         }
                     }
                     if count < 16 {
@@ -1219,7 +1224,7 @@ pub(crate) async fn handle(
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &json!({"tasks": [], "complete": true}),
+                &json!({"tasks": tasks, "complete": true}),
                 request_id,
             ))
         }

@@ -534,7 +534,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             tool_call_id: None,
-            steer_blocks: Vec::new(),
+            ..Message::default()
         });
         let mut ledger = SteerLedger::default();
         assert!(!inject_steers(

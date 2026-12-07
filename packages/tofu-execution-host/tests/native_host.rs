@@ -13,9 +13,7 @@ use tofu_core_rs::engine::ports::{
     DurableStore, EventSink, ProviderPort, ProviderRequest, StreamItem, ToolPort,
 };
 use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
-use tofu_core_rs::engine::types::{
-    EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun,
-};
+use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_execution_host::{
     wait_for_terminal, AbortRequest, BackgroundCommandRequest, CoreSessionLauncher, EnginePorts,
     EnginePortsFactory, EventRequest, ExecutionHostPort, HostError, NativeExecutionHost,
@@ -92,6 +90,7 @@ fn tool_call() -> ProviderOutcome {
         }],
         finish_reason: "tool_calls".into(),
         usage: json!({}),
+        reasoning_blocks: Vec::new(),
     }
 }
 
@@ -101,6 +100,7 @@ fn answer(text: &str) -> ProviderOutcome {
         tool_calls: Vec::new(),
         finish_reason: "stop".into(),
         usage: json!({}),
+        reasoning_blocks: Vec::new(),
     }
 }
 
@@ -162,9 +162,10 @@ impl EnginePortsFactory for ScriptFactory {
             provider: self.provider.clone(),
             tools: self.tools.clone(),
             store: self.store.clone(),
-            redactor: Arc::new(ExactValueRedactor::new(
-                std::iter::empty::<(&str, &str)>(),
-            )) as Arc<dyn SettlementRedactor>,
+            redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>()))
+                as Arc<dyn SettlementRedactor>,
+            ledger: None,
+            compaction: None,
         })
     }
 }
@@ -284,7 +285,11 @@ fn start_drives_a_tool_round_and_commits_a_terminal() {
         .start(start_request(7, "task-1", "attempt-1"))
         .unwrap();
     assert!(replay.duplicate);
-    assert_eq!(provider.requests().len(), 2, "a duplicate start reran the engine");
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "a duplicate start reran the engine"
+    );
 }
 
 #[test]
@@ -345,9 +350,9 @@ fn abort_accepts_a_stop_and_settles_the_active_provider_wait() {
                 provider: self.provider.clone(),
                 tools: ScriptTools::new(),
                 store: self.store.clone(),
-                redactor: Arc::new(ExactValueRedactor::new(
-                    std::iter::empty::<(&str, &str)>(),
-                )),
+                redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                ledger: None,
+                compaction: None,
             })
         }
     }
@@ -374,10 +379,7 @@ fn abort_accepts_a_stop_and_settles_the_active_provider_wait() {
     assert!(report.terminal_committed);
     assert_eq!(report.terminal, "done");
     assert_eq!(report.finish_reason.as_deref(), Some("aborted"));
-    assert_eq!(
-        host.status(7, "task-abort").unwrap().status,
-        "aborted"
-    );
+    assert_eq!(host.status(7, "task-abort").unwrap().status, "aborted");
     let terminal = store.terminal().expect("durable terminal");
     assert_eq!(terminal.0["type"], "done");
     assert_eq!(terminal.0["finishReason"], "aborted");
@@ -412,7 +414,9 @@ fn a_live_steer_reaches_the_next_provider_request() {
             task_id: "task-steer".into(),
             command_id: "cmd-steer-1".into(),
             text: "please focus on the failing test".into(),
-            author: Some(json!({"kind": "person", "id": "u7", "text": "please focus on the failing test"})),
+            author: Some(
+                json!({"kind": "person", "id": "u7", "text": "please focus on the failing test"}),
+            ),
         })
         .unwrap();
     assert!(receipt.accepted);
@@ -427,8 +431,7 @@ fn a_live_steer_reaches_the_next_provider_request() {
         .messages
         .iter()
         .find(|message| {
-            message.role == Role::User
-                && message.content == "please focus on the failing test"
+            message.role == Role::User && message.content == "please focus on the failing test"
         })
         .expect("steer text in the second provider request");
     assert_eq!(injected.content, "please focus on the failing test");
@@ -464,9 +467,9 @@ fn start_is_owner_scoped_and_idempotent() {
                 provider: self.provider.clone(),
                 tools: ScriptTools::new(),
                 store: Arc::new(MemoryStore::new()),
-                redactor: Arc::new(ExactValueRedactor::new(
-                    std::iter::empty::<(&str, &str)>(),
-                )),
+                redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                ledger: None,
+                compaction: None,
             })
         }
     }
@@ -513,14 +516,15 @@ fn start_is_owner_scoped_and_idempotent() {
         "task_not_found"
     );
 
-    assert!(host
-        .abort(AbortRequest {
+    assert!(
+        host.abort(AbortRequest {
             owner_user_id: 7,
             task_id: "task-owner".into(),
             reason: "user_abort".into(),
         })
         .unwrap()
-        .accepted);
+        .accepted
+    );
     let report = wait(&host, "task-owner");
     assert_eq!(report.finish_reason.as_deref(), Some("aborted"));
 }
@@ -555,9 +559,9 @@ fn unsupported_operations_are_typed_and_never_fall_back() {
                 provider: self.provider.clone(),
                 tools: ScriptTools::new(),
                 store: Arc::new(MemoryStore::new()),
-                redactor: Arc::new(ExactValueRedactor::new(
-                    std::iter::empty::<(&str, &str)>(),
-                )),
+                redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                ledger: None,
+                compaction: None,
             })
         }
     }
@@ -660,9 +664,9 @@ fn shutdown_cancels_and_joins_every_active_task() {
                 provider: self.provider.clone(),
                 tools: ScriptTools::new(),
                 store: Arc::new(MemoryStore::new()),
-                redactor: Arc::new(ExactValueRedactor::new(
-                    std::iter::empty::<(&str, &str)>(),
-                )),
+                redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                ledger: None,
+                compaction: None,
             })
         }
     }

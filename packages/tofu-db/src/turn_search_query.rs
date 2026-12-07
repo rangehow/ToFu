@@ -374,12 +374,7 @@ pub(crate) fn search_page_with_coverage_in_database(
             GRAM_EXCLUSION_NAMESPACE,
             b"",
         )?;
-        let rows = database.entity_scan(
-            &mut transaction,
-            &start,
-            &end,
-            GRAM_EXCLUSION_SCAN_CAP,
-        )?;
+        let rows = database.entity_scan(&mut transaction, &start, &end, GRAM_EXCLUSION_SCAN_CAP)?;
         if rows.len() == GRAM_EXCLUSION_SCAN_CAP {
             // Too many excluded generations to trust the index: walk.
             gram_index_ready = false;
@@ -503,7 +498,11 @@ pub(crate) fn search_page_with_coverage_in_database(
                 chunks_read = chunks_read
                     .saturating_add(usize::try_from(header.chunk_count).unwrap_or(usize::MAX));
                 state.pending = None;
-                set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+                set_after(
+                    &mut state.after,
+                    header.updated_at_ms,
+                    &header.conversation_id,
+                );
                 barren += 1;
                 continue;
             }
@@ -527,20 +526,22 @@ pub(crate) fn search_page_with_coverage_in_database(
                 } else {
                     let digest = scope_digest(&header.conversation_id, &header.scope);
                     let fingerprint = u64::from_be_bytes(digest[..8].try_into().unwrap());
-                    let scope_id = generation_dictionary::lookup(
-                        database,
-                        &mut transaction,
-                        &digest,
-                    )?
-                    .ok_or_else(|| invalid_data("published search scope has no stable ID"))?;
+                    let scope_id =
+                        generation_dictionary::lookup(database, &mut transaction, &digest)?
+                            .ok_or_else(|| {
+                                invalid_data("published search scope has no stable ID")
+                            })?;
                     !gram_excluded.contains(&fingerprint) && !candidates.contains(&scope_id)
                 };
                 if skip {
-                    chunks_read = chunks_read.saturating_add(
-                        usize::try_from(header.chunk_count).unwrap_or(usize::MAX),
-                    );
+                    chunks_read = chunks_read
+                        .saturating_add(usize::try_from(header.chunk_count).unwrap_or(usize::MAX));
                     state.pending = None;
-                    set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+                    set_after(
+                        &mut state.after,
+                        header.updated_at_ms,
+                        &header.conversation_id,
+                    );
                     continue;
                 }
             }
@@ -559,7 +560,11 @@ pub(crate) fn search_page_with_coverage_in_database(
                 }),
                 ..Default::default()
             });
-        set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+        set_after(
+            &mut state.after,
+            header.updated_at_ms,
+            &header.conversation_id,
+        );
         let mut best: Option<(TurnMeta, String, Option<String>, bool)> = None;
         if !pending.best.is_empty() {
             let (meta, text, lower, phrase) = cursor_chunk_in(
@@ -614,12 +619,8 @@ pub(crate) fn search_page_with_coverage_in_database(
             chunks_read += rows.len();
             for (stored_key, raw) in &rows {
                 deadline(&mut deadline_elapsed)?;
-                if !meta_bloom_precheck(
-                    raw,
-                    &header.conversation_id,
-                    &header.scope,
-                    &word_blooms,
-                )? {
+                if !meta_bloom_precheck(raw, &header.conversation_id, &header.scope, &word_blooms)?
+                {
                     continue;
                 }
                 let meta = decode_meta(raw)?;

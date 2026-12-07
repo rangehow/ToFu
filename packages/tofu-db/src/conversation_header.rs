@@ -3702,7 +3702,9 @@ pub(crate) fn list_encoded(
     };
 
     if request.limit == 0 {
-        return Ok(crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish());
+        return Ok(
+            crate::response_json::EncodedArrayBuilder::new(maximum_response_bytes, 2).finish(),
+        );
     }
     if matches!(request.order, ListOrder::UpdatedDescending) {
         // Covered requests are served from the per-owner recency directory

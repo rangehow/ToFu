@@ -14,10 +14,7 @@ pub const OWNER: &str = "native-core";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
     /// A request field is missing, empty or outside the contract bound.
-    InvalidRequest {
-        field: &'static str,
-        detail: String,
-    },
+    InvalidRequest { field: &'static str, detail: String },
     /// The request owner is not positive.
     UnauthorizedOwner,
     /// No live task with this identity exists for the request owner.

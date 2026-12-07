@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 392
+    "maximumExecutableOperations": 400
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -5538,8 +5538,16 @@
     {
       "name": "swarm.agents.page",
       "snapshotCut": {
-        "selectors": ["user_id", "expected_task_id", "expected_updated_at"],
-        "activationFields": ["expected_task_id", "expected_updated_at", "snapshot_cut"],
+        "selectors": [
+          "user_id",
+          "expected_task_id",
+          "expected_updated_at"
+        ],
+        "activationFields": [
+          "expected_task_id",
+          "expected_updated_at",
+          "snapshot_cut"
+        ],
         "tokenField": "snapshot_cut",
         "tokenEncoding": "opaque authority-local lowercase SHA-256 hex",
         "continuation": "With nonempty after_agent_id, supply the first page token and repeat all selectors. Without a cursor, omit the token to capture a cut.",
@@ -5887,6 +5895,24 @@
       "receiptRequired": true
     },
     {
+      "name": "turn.compaction.load_slice",
+      "kind": "query",
+      "table": "conversation_turns",
+      "receiptRequired": false
+    },
+    {
+      "name": "turn.compaction.seal_episode",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
+      "name": "turn.compaction.seal_era",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
       "name": "turn.context.read",
       "kind": "query",
       "table": "conversation_turns",
@@ -5935,6 +5961,12 @@
       "receiptRequired": false
     },
     {
+      "name": "turn.frame.fold",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
       "name": "turn.get",
       "kind": "query",
       "table": "conversation_turns",
@@ -5942,6 +5974,24 @@
     },
     {
       "name": "turn.image.get",
+      "kind": "query",
+      "table": "conversation_turns",
+      "receiptRequired": false
+    },
+    {
+      "name": "turn.ledger.append_group",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
+    },
+    {
+      "name": "turn.ledger.compile_view",
+      "kind": "query",
+      "table": "conversation_turns",
+      "receiptRequired": false
+    },
+    {
+      "name": "turn.ledger.recall_span",
       "kind": "query",
       "table": "conversation_turns",
       "receiptRequired": false
@@ -6011,6 +6061,12 @@
       "kind": "query",
       "table": "conversation_turns",
       "receiptRequired": false
+    },
+    {
+      "name": "turn.rule_board.mutate",
+      "kind": "command",
+      "table": "conversation_turns",
+      "receiptRequired": true
     },
     {
       "name": "turn.search.backfill",

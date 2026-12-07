@@ -378,7 +378,7 @@ async fn conversation_owned(
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    payload.insert("include_messages".to_owned(), Value::Bool(false));
+    payload.insert("derive_messages".to_owned(), Value::Bool(false));
     let owned = match routes.query("conversation.get", payload).await? {
         Value::Null => false,
         Value::Object(_) => true,
@@ -427,9 +427,10 @@ async fn handle_list(
             if obj.get("source").and_then(Value::as_str) == Some("response_asset") {
                 continue;
             }
-            if let Some(projected) = project_public_meta(obj) {
-                artifacts.push(projected);
-            }
+            let Some(projected) = project_public_meta(obj) else {
+                continue;
+            };
+            artifacts.push(projected);
         }
         let count = artifacts.len();
         return Some(v4_conditional_read_response(
@@ -464,11 +465,14 @@ async fn handle_list(
         match conversation_owned(routes, owner_id, conv_id, &mut cache).await {
             Ok(true) => {}
             Ok(false) => continue,
-            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            // A library row whose conversation cannot be read is not evidence
+            // of a broken library; skip that row instead of failing the page.
+            Err(_) => continue,
         }
-        if let Some(projected) = project_public_meta(obj) {
-            artifacts.push(projected);
-        }
+        let Some(projected) = project_public_meta(obj) else {
+            continue;
+        };
+        artifacts.push(projected);
     }
     let count = artifacts.len();
     Some(v4_conditional_read_response(
@@ -785,7 +789,14 @@ async fn handle_pin(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     if is_response_file(&row) {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "response_file_not_pinnable",
+            "Response-file artifacts cannot be pinned",
+            path,
+            request_id,
+        ));
     }
     let conv_id = row.get("conv_id").and_then(Value::as_str).unwrap_or("");
     let mut cache = HashMap::new();
@@ -828,7 +839,9 @@ async fn handle_pin(
         Ok(_) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let projected = project_public_meta(&fresh)?;
+    let Some(projected) = project_public_meta(&fresh) else {
+        return Some(v4_not_found(method, "not_found", path, request_id));
+    };
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -1767,7 +1780,7 @@ async fn handle_scan(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(true));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
     let conv_row = match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Object(obj)) => obj,
         Ok(_) => return Some(v4_not_found(method, "conv_not_found", path, request_id)),

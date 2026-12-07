@@ -22,7 +22,11 @@ pub(crate) mod diagnostic;
 pub(crate) mod dispatchable_index;
 pub(crate) mod event_retirement;
 #[allow(dead_code)] // consumed by the ledger operations landing next; every item is test-covered
+pub(crate) mod fallback_seal;
+#[allow(dead_code)] // consumed by the ledger operations landing next; every item is test-covered
 pub(crate) mod l1_skeleton;
+#[allow(dead_code)] // the semantic dispatch binds these eight operations below
+pub(crate) mod ledger_ops;
 mod metadata_read;
 mod metadata_summary;
 pub(crate) mod model_context;
@@ -797,7 +801,7 @@ pub(crate) fn conversation_recoverable_ranges(
     conversation_id: &str,
 ) -> io::Result<Vec<(EntityKey, EntityKey)>> {
     let prefix = conversation_prefix(conversation_id)?;
-    [
+    let mut ranges = [
         TURN_DOCUMENT_NAMESPACE,
         TURN_LANE_INDEX_NAMESPACE,
         TURN_LANE_COMPACTION_INDEX_NAMESPACE,
@@ -821,7 +825,17 @@ pub(crate) fn conversation_recoverable_ranges(
             &prefix,
         )
     })
-    .collect()
+    .collect::<io::Result<Vec<_>>>()?;
+    let ledger_prefix = ledger_ops::conversation_prefix(conversation_id)?;
+    for namespace in ledger_ops::CONVERSATION_SCOPED_NAMESPACES {
+        ranges.push(EntityKey::prefix_range(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            namespace,
+            ledger_prefix.as_bytes(),
+        )?);
+    }
+    Ok(ranges)
 }
 
 pub(crate) fn conversation_executable_ranges(
@@ -15779,8 +15793,14 @@ fn load_event_record_state_with_projection(
         None | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) if request.terminal && request.status == "failed" => {
             if attempt_status != "pending"
-                || loaded_attempt.document.get("taskId").and_then(Value::as_str) != Some("")
-                || loaded_attempt.document.get("_queueState")
+                || loaded_attempt
+                    .document
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    != Some("")
+                || loaded_attempt
+                    .document
+                    .get("_queueState")
                     .or_else(|| loaded_attempt.document.get("queueState"))
                     .is_some_and(|value| value.as_str() != Some(""))
             {
@@ -17853,10 +17873,7 @@ fn max_receipt_write_bytes(transaction: &AuthorityTransaction) -> io::Result<usi
     Ok(crate::entity::overlay_write_bytes(
         key.encoded().len(),
         Some(crate::receipt::MAX_RECEIPT_ENTRY_BYTES),
-    ) + crate::entity::overlay_write_bytes(
-        retention.encoded().len(),
-        Some(8),
-    ))
+    ) + crate::entity::overlay_write_bytes(retention.encoded().len(), Some(8)))
 }
 
 /// Every Attempt age locator written since history root 91b4c7e205

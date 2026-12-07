@@ -639,6 +639,12 @@ pub trait TaskExecutionPort: Send + Sync {
         0
     }
 
+    /// Owner-scoped live task rows for the list/status surfaces. A composition
+    /// without resident execution keeps the empty default.
+    fn snapshot_tasks(&self, _owner_user_id: i64) -> Value {
+        Value::Array(Vec::new())
+    }
+
     /// Drop an owned task from the execution registry after it settles.
     fn remove_task(
         &self,

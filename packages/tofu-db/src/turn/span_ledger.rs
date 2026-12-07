@@ -136,6 +136,18 @@ pub struct RuleBoard {
 }
 
 impl RuleBoard {
+    /// Active `key -> value` map. This is the whole-map copy a sweep stores in
+    /// `FrameMeta::anchored_rules_snapshot`; compile never derives it itself.
+    pub fn active_snapshot(&self) -> BTreeMap<String, String> {
+        let mut snapshot = BTreeMap::new();
+        for (key, entry) in &self.entries {
+            if let Some(value) = &entry.active_value {
+                snapshot.insert(key.clone(), value.clone());
+            }
+        }
+        snapshot
+    }
+
     /// Applies one set/remove mutation and bumps the revision when the board
     /// actually changed. A no-op keeps the revision stable so cached views
     /// are not invalidated.
@@ -189,6 +201,12 @@ pub struct FrameMeta {
     /// Layer 3 rule revision anchored by the last sweep. It trails
     /// `RuleBoard::revision` until the next sweep.
     pub anchored_rule_revision: u64,
+    /// Long-term rules frozen at the last sweep or cold-resume settlement.
+    /// Compile mode `Normal` reads only this map, so a live `rule_board`
+    /// mutation between sweeps can never change the Layer 3 bytes (or its
+    /// cache prefix). A sweep refreshes it with a whole-map copy.
+    #[serde(default)]
+    pub anchored_rules_snapshot: BTreeMap<String, String>,
     /// `old_seq -> first_superseding_newer_seq`. Frozen once with
     /// `or_insert`; a later re-read must never rewrite the target.
     pub pinned_tombstones: BTreeMap<SeqNo, SeqNo>,
@@ -213,6 +231,7 @@ impl FrameMeta {
             evicted_era_upto: 0,
             evicted_seq_upto: 0,
             anchored_rule_revision: 0,
+            anchored_rules_snapshot: BTreeMap::new(),
             pinned_tombstones: BTreeMap::new(),
             forced_stub_seqs: BTreeSet::new(),
             forced_micro_stub_seqs: BTreeSet::new(),
@@ -308,5 +327,190 @@ pub fn render_recall_span_page(
             "{page}\n[EOF: bytes {start}..{next_offset} of {}]",
             full.len()
         )
+    }
+}
+
+/// One structured span of a `turn.compaction.load_slice`
+/// (`kind = "episode_spans"`) response. Tool-only assistant rounds keep
+/// `content_text == ""`, so the tool name and L1 argument document are the
+/// only evidence the background summarizer can see; both are carried
+/// explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompactionSpanSliceItem {
+    pub seq_no: SeqNo,
+    pub role_tag: String,
+    pub tool_name: Option<String>,
+    pub is_error: bool,
+    pub l1_stub_text: String,
+    /// `(tool_name, arguments_l1_json)` pairs of this span.
+    pub tool_calls_l1: Vec<(String, String)>,
+}
+
+/// A slice cut on complete `TurnGroup` boundaries. `actual_seq_end` is the
+/// right edge the background worker must summarize and seal; a truncated
+/// slice can never silently drop the tail of a group while claiming the whole
+/// requested range.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EpisodeSpanSliceResult {
+    pub items: Vec<CompactionSpanSliceItem>,
+    pub actual_seq_end: SeqNo,
+    pub truncated: bool,
+}
+
+/// Builds the bounded, group-aligned episode slice used by
+/// `turn.compaction.load_slice`. At least one complete group is always
+/// returned when the input is non-empty so an asynchronous compactor makes
+/// monotonic progress even when a single group exceeds the byte bound.
+pub fn build_episode_span_slice(
+    spans: &[SpanRecord],
+    max_total_bytes: usize,
+) -> EpisodeSpanSliceResult {
+    let mut used = 0usize;
+    let mut items = Vec::with_capacity(spans.len());
+    let mut truncated = false;
+
+    let mut index = 0usize;
+    while index < spans.len() {
+        let group_id = spans[index].turn_group_id;
+        let group_start = index;
+        while index < spans.len() && spans[index].turn_group_id == group_id {
+            index += 1;
+        }
+        let mut group_items = Vec::with_capacity(index - group_start);
+        let mut group_bytes = 0usize;
+        for span in &spans[group_start..index] {
+            let (role_tag, tool_name, is_error) = match &span.role {
+                SpanRole::User => ("user", None, false),
+                SpanRole::Assistant => ("assistant", None, false),
+                SpanRole::ToolResult {
+                    tool_name,
+                    is_error,
+                    ..
+                } => ("tool_result", Some(tool_name.clone()), *is_error),
+                SpanRole::SubFrameReceipt { .. } => ("subframe_receipt", None, false),
+            };
+            let stub = utf8_prefix_by_bytes(&span.l1_stub_text, 4096).to_owned();
+            let calls_l1: Vec<(String, String)> = span
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    (
+                        call.name.clone(),
+                        utf8_prefix_by_bytes(&call.arguments_l1_json, 1024).to_owned(),
+                    )
+                })
+                .collect();
+            group_bytes = group_bytes
+                .saturating_add(stub.len())
+                .saturating_add(
+                    calls_l1
+                        .iter()
+                        .map(|(name, args)| name.len() + args.len())
+                        .sum::<usize>(),
+                )
+                .saturating_add(32);
+            group_items.push(CompactionSpanSliceItem {
+                seq_no: span.seq_no,
+                role_tag: role_tag.to_owned(),
+                tool_name,
+                is_error,
+                l1_stub_text: stub,
+                tool_calls_l1: calls_l1,
+            });
+        }
+        if !items.is_empty() && used.saturating_add(group_bytes) > max_total_bytes {
+            truncated = true;
+            break;
+        }
+        used = used.saturating_add(group_bytes);
+        items.extend(group_items);
+    }
+
+    let actual_seq_end = items.last().map(|item| item.seq_no).unwrap_or(0);
+    EpisodeSpanSliceResult {
+        items,
+        actual_seq_end,
+        truncated,
+    }
+}
+
+/// One span header as the write-time reconciler consumes it. Keeping this a
+/// separate projection of [`SpanRecord`] lets reconciliation run on a
+/// metadata-only read without materializing tool bodies.
+pub fn span_header(span: &SpanRecord) -> super::reconcile_watermarks::SpanHeader {
+    use super::reconcile_watermarks::{SpanHeader, SpanRoleKind};
+    let role = match &span.role {
+        SpanRole::User => SpanRoleKind::User,
+        SpanRole::Assistant => SpanRoleKind::Assistant,
+        SpanRole::ToolResult { .. } => SpanRoleKind::ToolResult,
+        SpanRole::SubFrameReceipt { .. } => SpanRoleKind::SubFrameReceipt,
+    };
+    SpanHeader {
+        seq_no: span.seq_no,
+        role,
+        lineage_key: span.lineage_key.clone(),
+        raw_token_cost: span.raw_token_cost,
+        l1_token_cost: span.l1_token_cost,
+    }
+}
+
+#[cfg(test)]
+mod compaction_slice_tests {
+    use super::*;
+    use crate::turn::l1_skeleton::calibrated_token_count;
+
+    fn span(seq: SeqNo, group: u64, role: SpanRole, text: &str) -> SpanRecord {
+        let cost = calibrated_token_count(text);
+        SpanRecord {
+            owner_user_id: 11,
+            seq_no: seq,
+            frame_id: FrameId(0),
+            turn_group_id: TurnGroupId(group),
+            role,
+            reasoning_blocks: Vec::new(),
+            content_text: text.to_owned(),
+            l0_recalled_attachment: None,
+            content_sha256: [0; 32],
+            tool_calls: Vec::new(),
+            lineage_key: LineageKey::None,
+            raw_token_cost: cost,
+            l1_stub_text: text.to_owned(),
+            l1_token_cost: cost,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn a_tool_only_assistant_step_is_never_blind() {
+        let mut assistant = span(1, 1, SpanRole::Assistant, "");
+        assistant.tool_calls = vec![ToolCallSpec {
+            id: "call-1".into(),
+            name: "write_file".into(),
+            arguments_json: r#"{"path":"packages/tofu-db/src/embed_ffi.rs","content":"x"}"#.into(),
+            arguments_l1_json: r#"{"path":"packages/tofu-db/src/embed_ffi.rs"}"#.into(),
+        }];
+        let slice = build_episode_span_slice(&[assistant], 65_536);
+        assert_eq!(slice.items.len(), 1);
+        assert_eq!(slice.items[0].tool_calls_l1[0].0, "write_file");
+        assert!(slice.items[0].tool_calls_l1[0]
+            .1
+            .contains("packages/tofu-db/src/embed_ffi.rs"));
+    }
+
+    #[test]
+    fn a_truncated_slice_ends_on_the_previous_complete_group() {
+        let mut spans = Vec::new();
+        for group in 1..=4 {
+            for offset in 0..2 {
+                let seq = (group - 1) * 2 + offset + 1;
+                spans.push(span(seq, group, SpanRole::User, &"x".repeat(400)));
+            }
+        }
+        let slice = build_episode_span_slice(&spans, 900);
+        assert!(slice.truncated);
+        assert_eq!(slice.actual_seq_end % 2, 0);
+        assert!(slice.items.len() < spans.len());
+        let group = slice.actual_seq_end / 2;
+        assert!(slice.items.iter().all(|item| item.seq_no <= group * 2));
     }
 }

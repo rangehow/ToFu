@@ -40,7 +40,7 @@ use super::cancel::{CancelGuard, CancelToken};
 use super::ports::{ProviderPort, ProviderRequest, StreamItem};
 use super::provider_adapters::{apply_vendor_adaptations, ProviderVendor};
 use super::provider_routing::ResolvedProviderRoute;
-use super::types::{ProviderOutcome, ToolCall};
+use super::types::{Message, ProviderOutcome, ReasoningBlock, ToolCall};
 
 pub struct RequestOptions<'a> {
     pub protocol: Protocol,
@@ -203,6 +203,10 @@ pub fn prepare(
         ));
     }
     let has_media = has_videos || request.messages.iter().any(|message| !message.images.is_empty());
+    let compiler_breakpoints = request
+        .messages
+        .iter()
+        .any(|message| message.cache_breakpoint);
     let messages = request
         .messages
         .iter()
@@ -247,6 +251,15 @@ pub fn prepare(
             if let Some(id) = &message.tool_call_id {
                 row["tool_call_id"] = json!(id);
             }
+            if message.is_meta {
+                row["_isMeta"] = json!(true);
+            }
+            if !message.reasoning_blocks.is_empty() {
+                apply_reasoning_blocks(&mut row, message, options.protocol);
+            }
+            if message.cache_breakpoint && options.protocol == Protocol::Anthropic {
+                mark_compiler_breakpoint(&mut row);
+            }
             Ok(row)
         })
         .collect::<canonical::Result<Vec<_>>>()?;
@@ -258,12 +271,17 @@ pub fn prepare(
         inference_profile: options.route.inference_profile,
         reasoning: options.reasoning,
     };
-    let body = if has_media {
+    let mut body = if has_media {
         canonical::build_body_with_verified_media(&messages, &spec)?
     } else {
         canonical::build_body(&messages, &spec)?
     };
-    let sealed = if has_media {
+    if compiler_breakpoints {
+        // The four-layer compiler already placed the exact breakpoints; the
+        // automatic mid-anchor layout must not move or multiply them.
+        body.insert("_tofuCompilerBreakpoints".to_owned(), json!(true));
+    }
+    let mut sealed = if has_media {
         wire::prepare_with_owned_media(body, options.protocol, &options.route)?
     } else {
         wire::prepare(body, options.protocol, &options.route)?
@@ -273,12 +291,248 @@ pub fn prepare(
             "The full Gemini inline video request exceeds the provider limit".into(),
         ));
     }
+    if options.protocol == Protocol::Anthropic {
+        if let Ok(mut body) = serde_json::from_slice::<Value>(&sealed.payload) {
+            if cap_anthropic_cache_controls(&mut body, 4) {
+                sealed.payload = serde_json::to_vec(&body).map_err(|error| {
+                    canonical::Error::Unsupported(format!(
+                        "anthropic payload cannot be re-encoded: {error}"
+                    ))
+                })?;
+            }
+        }
+    }
     Ok(PreparedRequest {
         sealed,
         protocol: options.protocol,
         model: request.model.clone(),
         max_tokens,
     })
+}
+
+/// Renders structured reasoning state into the provider's own message fields.
+/// Anthropic receives native `thinking` / `redacted_thinking` blocks so a
+/// continuation after a tool call keeps its signature; Gemini attaches the
+/// thought signature to the first tool call it belongs to.
+fn apply_reasoning_blocks(message: &mut Value, source: &Message, protocol: Protocol) {
+    let signed_gemini = source
+        .reasoning_blocks
+        .iter()
+        .find_map(|block| block.signature.clone());
+    match protocol {
+        Protocol::Anthropic => {
+            let mut blocks = Vec::new();
+            for block in &source.reasoning_blocks {
+                if let Some(text) = &block.text {
+                    if !text.is_empty() {
+                        let mut thinking = json!({"type": "thinking", "thinking": text});
+                        if let Some(signature) = &block.signature {
+                            thinking["signature"] = json!(signature);
+                        }
+                        blocks.push(thinking);
+                    }
+                }
+                if let Some(data) = &block.redacted_data {
+                    if !data.is_empty() {
+                        blocks.push(json!({"type": "redacted_thinking", "data": data}));
+                    }
+                }
+            }
+            if !source.content.is_empty() {
+                blocks.push(json!({"type": "text", "text": source.content}));
+            }
+            if !blocks.is_empty() {
+                message["content"] = Value::Array(blocks);
+            }
+        }
+        Protocol::Gemini => {
+            if let Some(signature) = signed_gemini {
+                if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
+                    if let Some(Value::Object(first)) = calls.first_mut() {
+                        let mut extra = first
+                            .get("extra_content")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut google = extra
+                            .get("google")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        google.insert("thought_signature".to_owned(), json!(signature));
+                        extra.insert("google".to_owned(), Value::Object(google));
+                        first.insert("extra_content".to_owned(), Value::Object(extra));
+                    }
+                }
+            }
+        }
+        _ => {
+            let text: String = source
+                .reasoning_blocks
+                .iter()
+                .filter_map(|block| block.text.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                message["reasoning_content"] = json!(text);
+            }
+        }
+    }
+}
+
+/// Attaches one compiler breakpoint to the last content block, never to an
+/// empty `text` block. A pure tool-call assistant keeps only `tool_use`
+/// blocks, so the marker lands on the final tool call.
+fn mark_compiler_breakpoint(message: &mut Value) {
+    let marker = json!({"type": "ephemeral"});
+    let content = match message.get_mut("content") {
+        Some(Value::Array(blocks)) => {
+            if let Some(Value::Object(last)) = blocks.last_mut() {
+                if last.get("type").and_then(Value::as_str) == Some("text")
+                    && last
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    blocks.pop();
+                }
+            }
+            if let Some(Value::Object(last)) = blocks.last_mut() {
+                last.insert("cache_control".to_owned(), marker);
+            }
+            return;
+        }
+        Some(Value::String(text)) if !text.is_empty() => Value::Array(vec![
+            json!({"type": "text", "text": text, "cache_control": marker}),
+        ]),
+        _ => {
+            // A pure tool-call assistant has no content array yet; the marker
+            // is hoisted onto the last `tool_use` block by `to_anthropic`.
+            message["cache_control"] = marker;
+            return;
+        }
+    };
+    message["content"] = content;
+}
+
+/// Ensures Anthropic's global `cache_control` count never exceeds
+/// `max_blocks` across `tools`, `system` and `messages`. Returns whether any
+/// byte changed, so callers can skip re-encoding an unchanged payload.
+pub fn cap_anthropic_cache_controls(req_body: &mut serde_json::Value, max_blocks: usize) -> bool {
+    let Some(root) = req_body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    // A breakpoint on an empty text block is an immediate HTTP 400. Drop the
+    // marker (never the block) so a malformed compiler view still sends.
+    if let Some(messages) = root.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                    && block
+                        .as_object_mut()
+                        .and_then(|object| object.remove("cache_control"))
+                        .is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let system_has_control = root
+        .get("system")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("cache_control").is_some())
+        });
+    if system_has_control {
+        if let Some(tools) = root.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                if let Some(object) = tool.as_object_mut() {
+                    changed |= object.remove("cache_control").is_some();
+                }
+            }
+        }
+    }
+
+    let count_controls = |root: &serde_json::Map<String, Value>| -> usize {
+        let mut count = 0usize;
+        for key in ["tools", "system"] {
+            if let Some(blocks) = root.get(key).and_then(Value::as_array) {
+                count += blocks
+                    .iter()
+                    .filter(|block| block.get("cache_control").is_some())
+                    .count();
+            }
+        }
+        if let Some(messages) = root.get("messages").and_then(Value::as_array) {
+            for message in messages {
+                if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+                    count += blocks
+                        .iter()
+                        .filter(|block| block.get("cache_control").is_some())
+                        .count();
+                }
+            }
+        }
+        count
+    };
+
+    let mut total = count_controls(root);
+    if total <= max_blocks {
+        return changed;
+    }
+    if let Some(system) = root.get_mut("system").and_then(Value::as_array_mut) {
+        for block in system {
+            if total <= max_blocks {
+                break;
+            }
+            if block
+                .as_object_mut()
+                .and_then(|object| object.remove("cache_control"))
+                .is_some()
+            {
+                total -= 1;
+                changed = true;
+            }
+        }
+    }
+    if total > max_blocks {
+        if let Some(messages) = root.get_mut("messages").and_then(Value::as_array_mut) {
+            for message in messages {
+                if total <= max_blocks {
+                    break;
+                }
+                if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                    for block in blocks {
+                        if total <= max_blocks {
+                            break;
+                        }
+                        if block
+                            .as_object_mut()
+                            .and_then(|object| object.remove("cache_control"))
+                            .is_some()
+                        {
+                            total -= 1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// The transport must retain bytes received before a failure and must observe
@@ -315,6 +569,38 @@ pub struct ProviderReport {
     pub outcome: ProviderOutcome,
     pub parsed: Option<canonical::Result<StreamOutcome>>,
     pub response: TransportResponse,
+}
+
+/// Rebuild the structured thinking state the stream parser recorded on the
+/// finished message. Anthropic's `thinking_signature` is protocol state: a
+/// tool continuation that loses it is rejected with HTTP 400.
+fn reasoning_from_finished_message(
+    message: &serde_json::Map<String, Value>,
+) -> Vec<ReasoningBlock> {
+    let text = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let signature = message
+        .get("thinking_signature")
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty())
+        .map(str::to_owned);
+    let redacted_data = message
+        .get("redacted_thinking")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
+        .map(str::to_owned);
+    if text.is_none() && signature.is_none() && redacted_data.is_none() {
+        return Vec::new();
+    }
+    vec![ReasoningBlock {
+        text,
+        signature,
+        redacted_data,
+        provider_hint: None,
+    }]
 }
 
 fn map_parsed_outcome(
@@ -415,6 +701,7 @@ fn map_parsed_outcome(
                     tool_calls,
                     finish_reason: done.finish_reason().to_owned(),
                     usage: Value::Object(done.usage.clone()),
+                    reasoning_blocks: reasoning_from_finished_message(&done.message),
                 }
             }
         }
@@ -2366,6 +2653,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         text: String::new(),
                                         tool_calls: Vec::new(),
                                         finish_reason: "stop".to_owned(),
+                                        reasoning_blocks: Vec::new(),
                                         usage: Value::Object(done.usage.clone()),
                                     }, total_attempts);
                                 }

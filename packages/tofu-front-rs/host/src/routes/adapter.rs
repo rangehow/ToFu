@@ -99,6 +99,17 @@ async fn agent_definitely_absent(
     matches!(routes.query("record.get", payload).await, Ok(Value::Null))
 }
 
+fn adapter_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "adapter_runtime_unavailable",
+        "Subscription-adapter control needs the desktop CLIProxy bridge",
+        path,
+        request_id,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn live_status(
     routes: &NativeRoutes,
@@ -533,7 +544,7 @@ pub(crate) async fn handle(
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }
-            None
+            Some(adapter_runtime_unavailable(method, path, request_id))
         }
         (&Method::POST, "/api/v4/adapter/ensure" | "/api/v4/adapter/stop") => {
             let owner_id = match require_admin(principal) {
@@ -555,7 +566,7 @@ pub(crate) async fn handle(
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }
-            None
+            Some(adapter_runtime_unavailable(method, path, request_id))
         }
         (&Method::POST, "/api/v4/adapter/oauth/start") => {
             let owner_id = match require_admin(principal) {
@@ -587,7 +598,7 @@ pub(crate) async fn handle(
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }
-            None
+            Some(adapter_runtime_unavailable(method, path, request_id))
         }
         (&Method::POST, "/api/v4/adapter/oauth/callback") => {
             let owner_id = match require_admin(principal) {
@@ -667,7 +678,7 @@ pub(crate) async fn handle(
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }
-            None
+            Some(adapter_runtime_unavailable(method, path, request_id))
         }
         (&Method::DELETE, "/api/v4/adapter/accounts") => {
             let owner_id = match require_admin(principal) {

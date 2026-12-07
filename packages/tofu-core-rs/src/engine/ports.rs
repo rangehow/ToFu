@@ -313,3 +313,48 @@ pub trait ApprovalGatePort: Send + Sync {
         cancel: &CancelToken,
     ) -> ApprovalDecision;
 }
+
+/// One execution frame of the unified context ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerFrame {
+    pub owner_user_id: u64,
+    pub conversation_id: String,
+    pub frame_id: u64,
+}
+
+/// Archive work the ledger asks the host to run off the agent loop.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LedgerTickets {
+    pub soft_seal: Option<Value>,
+    pub era_rollup: Option<Value>,
+}
+
+/// The engine's context-ledger boundary. The host adapter compiles these
+/// values into the existing `turn.ledger.*` / `turn.frame.fold` storage
+/// operations over `StorageV2Client`; the loop itself stays sans-IO.
+pub trait ContextLedgerPort: Send + Sync {
+    /// Align watermarks before a resumed attempt. Idempotent; a fresh attempt
+    /// may call it too.
+    fn settle_cold_resume(&self, frame: &LedgerFrame) -> Result<(), StoreError>;
+    /// Append one atomic `TurnGroup` (an assistant round plus its tool
+    /// results, a user turn, or a steer receipt).
+    fn append_round_group(
+        &self,
+        frame: &LedgerFrame,
+        group_token: &str,
+        spans: &[Value],
+    ) -> Result<LedgerTickets, StoreError>;
+    /// Compile the four-layer view with `mode = normal`.
+    fn compile_round_context(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+    ) -> Result<Vec<Value>, StoreError>;
+}
+
+/// Background compaction work, dispatched after a committed append. Both
+/// methods must be non-blocking: a full in-flight queue returns `false`.
+pub trait CompactionWorkerPort: Send + Sync {
+    fn enqueue_soft_episode(&self, frame: &LedgerFrame, ticket: &Value) -> bool;
+    fn enqueue_era_rollup(&self, frame: &LedgerFrame, ticket: &Value) -> bool;
+}

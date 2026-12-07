@@ -477,7 +477,21 @@ pub fn dispatch_op_dispatch(
         "pd_del_worker_profile" => Some((|| {
             let tools = vec_strings(payload, "tools");
             let mcp = vec_strings(payload, "mcp_servers");
-            Ok(dcd::del_worker_profile(&tools, &mcp))
+            // Exact write scopes are injected by the DAG task node; there is no
+            // repo-root default any more. A missing field is a caller defect,
+            // not an invitation to grant `["."]`.
+            let write_scopes = payload
+                .get("write_scopes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ProjectError::value(
+                        "write_scopes is required: inject the DAG node's exact write scopes",
+                    )
+                })?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            Ok(dcd::del_worker_profile(&tools, &mcp, &write_scopes))
         })()),
         "pd_del_control_record" => Some((|| {
             let target: Map<String, Value> = payload

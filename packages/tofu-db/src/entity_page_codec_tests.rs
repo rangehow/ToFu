@@ -71,7 +71,10 @@ fn legacy_and_compact_leaf_internal_pages_keep_exact_keys_values_and_versions() 
             .collect(),
         _ => unreachable!(),
     };
-    for page in [leaf, Page::Internal(InternalPage::from_children(1, children))] {
+    for page in [
+        leaf,
+        Page::Internal(InternalPage::from_children(1, children)),
+    ] {
         let old = legacy_encode(&page);
         let new = page.encode().unwrap();
         assert!(new.len() < old.len());
@@ -112,7 +115,9 @@ fn invalid_prefix_counts_versions_and_order_fail_closed_before_unbounded_allocat
         _ => unreachable!(),
     };
     unsorted.swap(0, 1);
-    assert!(Page::Leaf(LeafPage::from_entries(unsorted)).encode().is_err());
+    assert!(Page::Leaf(LeafPage::from_entries(unsorted))
+        .encode()
+        .is_err());
 }
 
 #[test]

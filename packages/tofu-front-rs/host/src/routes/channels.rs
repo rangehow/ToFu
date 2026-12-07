@@ -1,8 +1,8 @@
 //! Native Rust handlers for API v4 channel reads and thread configuration
 //! mutations (mirrors `routes/api_v1/channels.py` + `lib/channels/*`):
 //! - `GET` / `HEAD` `/api/v4/channels/github`
-//! - `GET` / `HEAD` `/api/v4/channels/{wecom,qq,wechat}` (falls through to
-//!   Python when WeChat has a pending `login.state == "waiting"` QR payload)
+//! - `GET` / `HEAD` `/api/v4/channels/{wecom,qq,wechat}` (a waiting WeChat
+//!   login renders its QR payload as a native PNG data URI)
 //! - `GET` / `HEAD` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads`
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
@@ -24,8 +24,8 @@ use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
     random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_problem_with_headers,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
+    v4_problem_with_headers, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -36,6 +36,7 @@ use http::header::{
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 mod outbox_approval;
 #[cfg(unix)]
@@ -868,6 +869,17 @@ async fn handle_github_account(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
+fn channel_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "channel_runtime_unavailable",
+        "This channel operation needs the resident channel runtime",
+        path,
+        request_id,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_bot_account(
     routes: &NativeRoutes,
@@ -887,7 +899,6 @@ async fn handle_bot_account(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
 
-    // WeChat waiting login needs `lib.qr.qr_png_data_uri` rendering in Python.
     let login_view = match account.get("login").and_then(Value::as_object) {
         None => Value::Null,
         Some(login) if login.is_empty() => Value::Null,
@@ -897,16 +908,20 @@ async fn handle_bot_account(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("failed");
-            let has_content = login
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if state == "waiting" && has_content {
-                return None;
-            }
+            let qr_data_uri = if state == "waiting" {
+                login
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .and_then(crate::routes::mobile::qr_png_data_uri)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             json!({
                 "state": state,
-                "qrDataUri": Value::Null,
+                "qrDataUri": qr_data_uri,
                 "detail": login.get("detail").and_then(Value::as_str).unwrap_or(""),
             })
         }
@@ -1750,6 +1765,24 @@ fn attachment_bytes_response(method: &Method, bytes: Vec<u8>, mime: &str) -> Res
     resp
 }
 
+/// Read one queued workspace attachment without following the final symlink.
+/// The canonical file must stay under the project or data root.
+fn read_workspace_attachment(file: &Path, roots: &[PathBuf]) -> Option<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(file).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let canonical = file.canonicalize().ok()?;
+    if !roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| canonical.starts_with(root))
+    {
+        return None;
+    }
+    std::fs::read(canonical).ok()
+}
+
 async fn handle_outbox_attachment(
     routes: &NativeRoutes,
     item_id: &str,
@@ -1866,9 +1899,47 @@ async fn handle_outbox_attachment(
             }
         });
     }
-    // Other workspace sources use a separate provenance boundary.
-    if source.contains_key("path") {
-        return None;
+    if let Some(raw_path) = source.get("path").and_then(Value::as_str) {
+        let file = PathBuf::from(raw_path);
+        let roots = vec![routes.project_root(), routes.data_dir()];
+        let bytes = match tokio::task::spawn_blocking(move || {
+            read_workspace_attachment(&file, &roots)
+        })
+        .await
+        {
+            Ok(Some(bytes)) => bytes,
+            _ => {
+                return Some(channel_error(
+                    method,
+                    "attachment_unavailable",
+                    &format!(
+                        "{} is not a readable workspace file",
+                        record.get("name").and_then(Value::as_str).unwrap_or("")
+                    ),
+                    path,
+                    request_id,
+                ))
+            }
+        };
+        let expected_sha = record.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if !expected_sha.is_empty() && sha256_hex(&bytes) != expected_sha {
+            return Some(channel_error(
+                method,
+                "attachment_changed",
+                &format!(
+                    "{} changed after it was queued; send it again",
+                    record.get("name").and_then(Value::as_str).unwrap_or("")
+                ),
+                path,
+                request_id,
+            ));
+        }
+        let mime = record
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("application/octet-stream");
+        return Some(attachment_bytes_response(method, bytes, mime));
     }
     let Some(artifact_id) = source.get("artifact").and_then(Value::as_str) else {
         return Some(channel_error(
@@ -1914,7 +1985,7 @@ async fn handle_outbox_attachment(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(art_conv.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Object(_)) => {}
         Ok(_) => return Some(missing_artifact()),
@@ -1961,7 +2032,7 @@ async fn handle_outbox_attachment(
                 method,
                 "attachment_unavailable",
                 &format!(
-                    "{} has no readable source",
+                    "{} uses an unsupported artifact encoding",
                     record.get("name").and_then(Value::as_str).unwrap_or("")
                 ),
                 path,
@@ -2208,9 +2279,20 @@ async fn render_bot_account_view(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("failed");
+            let qr_data_uri = if state == "waiting" {
+                login
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .and_then(crate::routes::mobile::qr_png_data_uri)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             json!({
                 "state": state,
-                "qrDataUri": Value::Null,
+                "qrDataUri": qr_data_uri,
                 "detail": login.get("detail").and_then(Value::as_str).unwrap_or(""),
             })
         }
@@ -2331,8 +2413,8 @@ async fn handle_approve_outbox(
     };
     let state = item.get("state").and_then(Value::as_str).unwrap_or("");
     match state {
-        // A live draft approval enqueues and kicks Python's resident outbox executor.
-        "draft" => None,
+        // A draft approval needs the resident channel outbox executor.
+        "draft" => Some(channel_runtime_unavailable(method, path, request_id)),
         "queued" | "sending" | "unknown" | "sent" => {
             // If the owning channel account is enabled, let Python kick() if needed for non-sent states.
             if state != "sent" {
@@ -2345,7 +2427,7 @@ async fn handle_approve_outbox(
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false)
                             {
-                                return None;
+                                return Some(channel_runtime_unavailable(method, path, request_id));
                             }
                         }
                     }
@@ -2657,7 +2739,7 @@ async fn handle_bot_account_update(
         })
         .await;
         if !matches!(save_res, Ok(Ok(_))) {
-            return Some(crate::routes::v4_internal_error(
+            return Some(v4_internal_error(
                 method, "Failed to store the channel secret", path, request_id,
             ));
         }
@@ -2704,7 +2786,7 @@ async fn handle_bot_account_update(
             "moment_ms": moment,
         }));
         let Some(next) = plan.ok().and_then(|plan| plan["account"].as_object().cloned()) else {
-            return Some(crate::routes::v4_internal_error(
+            return Some(v4_internal_error(
                 method, "Invalid bot account update", path, request_id,
             ));
         };
@@ -3002,9 +3084,14 @@ async fn handle_github_account_update(
         }
     }
 
-    // Any token probe or active/enabling supervisor transition falls through cleanly to Python.
     if token.is_some() || was_enabled || enabled_opt == Some(true) {
-        return None;
+        return Some(channel_error(
+            method,
+            "github_unavailable",
+            "Token probing and supervisor sessions require the native channel runtime",
+            path,
+            request_id,
+        ));
     }
 
     // Safe disabled -> disabled update with no GitHub network probe.
@@ -3021,7 +3108,7 @@ async fn handle_github_account_update(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return None;
+            return Some(channel_runtime_unavailable(method, path, request_id));
         }
         if parsed.contains_key("apiBaseUrl") {
             let stored = if api_base == DEFAULT_GITHUB_API_BASE {

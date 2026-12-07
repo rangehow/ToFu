@@ -36,9 +36,9 @@ use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
 use super::context::{
     enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
-    ContextBudgetConfig, ContextEnforcement, ScheduledSummary, ScheduledSummarySource,
-    DEFAULT_MAX_INLINE_TOOL_CHARS,
+    ContextBudgetConfig, ContextEnforcement, DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
+use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
@@ -47,8 +47,10 @@ use super::intent_stall::{
     ToolResultMeta, ToolRoundOutcome,
 };
 use super::ports::{
-    ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
-    StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
+    ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
+    EventSink, LedgerFrame, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
+    WorkingFactWireInput,
+    FILE_WRITE_PREPARED,
 };
 use super::redaction::{redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
@@ -59,7 +61,9 @@ use super::tool_effect::{
     INTENT_NOT_ACKNOWLEDGED,
 };
 use super::tool_repair::parse_and_repair_tool_arguments;
-use super::types::{EffectClass, Message, ProviderOutcome, RaisedClass, Role, ToolCall, ToolRun};
+use super::types::{
+    EffectClass, Message, ProviderOutcome, RaisedClass, ReasoningBlock, Role, ToolCall, ToolRun,
+};
 use crate::pyjson::{dumps_spaced, py_prefix};
 
 /// `turn_retry._AUTO_TURN_RETRY_MAX` is the default of the per-task
@@ -115,9 +119,24 @@ pub struct RuntimeOptions<'a> {
     pub emit_round_usage: bool,
     /// Optional human-approval gate checked before mutating tool entry.
     pub approval_gate: Option<&'a dyn ApprovalGatePort>,
+    /// Optional unified context ledger. When bound, every committed round is
+    /// appended and every request is compiled from the four-layer view; the
+    /// legacy in-memory history still feeds checkpoints and recovery.
+    pub ledger: Option<LedgerBinding<'a>>,
     /// When true (e.g., Coordinator / Lead turns), nudge prose-only replies
     /// that promise dispatch/delegation without issuing any tool call.
     pub require_action_on_open_work: bool,
+}
+
+pub struct LedgerBinding<'a> {
+    pub port: &'a dyn ContextLedgerPort,
+    pub worker: Option<&'a dyn CompactionWorkerPort>,
+    pub conversation_id: String,
+    pub frame_id: u64,
+    /// `true` when the initial messages are the new turn's input, so the
+    /// engine appends the trailing user message. A recovered attempt passes
+    /// `false`: its rounds were already committed before the crash.
+    pub append_initial: bool,
 }
 
 /// One settled tool call as the loop recorded it.
@@ -175,6 +194,7 @@ enum RoundEnd {
         text: String,
         tool_calls: Vec<ToolCall>,
         finish_reason: String,
+        reasoning_blocks: Vec<ReasoningBlock>,
         carried_steers: BTreeSet<String>,
         pre_executed: PreExecutedMap,
     },
@@ -206,6 +226,8 @@ struct Loop<'a> {
     ledger: SteerLedger,
     settlement: TurnSettlement,
     pending_events: Vec<Value>,
+    /// The ledger-compiled request view for the next provider call.
+    request_messages: Option<Vec<Message>>,
     turn_retries: u32,
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
@@ -270,6 +292,7 @@ pub fn run_with_runtime(
         ledger: SteerLedger::default(),
         settlement: TurnSettlement::new(),
         pending_events: Vec::new(),
+        request_messages: None,
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
@@ -304,6 +327,9 @@ pub fn run_with_runtime(
 
 impl Loop<'_> {
     fn drive(&mut self) {
+        if let Some(error) = self.prepare_ledger() {
+            return self.settle_storage_failure(&error);
+        }
         let mut round: u32 = 0;
         let mut canonical_text_retry = true;
         let mut applied_scheduled_request = None;
@@ -349,6 +375,9 @@ impl Loop<'_> {
                     }
                 }
             }
+            if let Err(error) = self.compile_ledger_request() {
+                return self.settle_storage_failure(&error);
+            }
             self.emit("round_start", json!({"roundNum": round}));
             match self.request_round(round, canonical_text_retry, &mut applied_scheduled_request) {
                 RoundEnd::Stopped { partial } => {
@@ -362,8 +391,10 @@ impl Loop<'_> {
                 } => return self.settle_failed(round, &finish_reason, &kind, &detail),
                 RoundEnd::Resend { text_only, backoff_s } => {
                     canonical_text_retry &= text_only;
-                    let boundary = self.runtime.scheduled_summary
-                        .filter(|_| canonical_text_retry && applied_scheduled_request.is_none());
+                    let boundary = self.runtime.scheduled_summary.filter(|_| {
+                        self.runtime.ledger.is_none()
+                            && canonical_text_retry && applied_scheduled_request.is_none()
+                    });
                     if let Some(source) = boundary {
                         source.begin_reply_retry(&self.trace.messages);
                     }
@@ -388,6 +419,7 @@ impl Loop<'_> {
                     text,
                     tool_calls,
                     finish_reason,
+                    reasoning_blocks,
                     carried_steers,
                     pre_executed,
                 } => {
@@ -429,6 +461,7 @@ impl Loop<'_> {
                                 json!({"roundNum": round, "reason": "intent_stall"}),
                             );
                         } else {
+                            let before = self.trace.messages.len();
                             self.trace.messages.push(Message {
                                 retained_user_history: Vec::new(),
                                 images: Vec::new(),
@@ -437,8 +470,12 @@ impl Loop<'_> {
                                 content: text.trim_end().to_string(),
                                 tool_calls: Vec::new(),
                                 tool_call_id: None,
-                                steer_blocks: Vec::new(),
+                                reasoning_blocks: reasoning_blocks.clone(),
+                                ..Message::default()
                             });
+                            if let Err(error) = self.append_ledger_delta(before, round) {
+                                return self.settle_storage_failure(&error);
+                            }
                             let answer = format!("{}{text}", self.live_text);
                             self.trace.content = delivered_answer(&answer).into_owned();
                             let publishes_scheduled_retry = canonical_text_retry
@@ -462,6 +499,7 @@ impl Loop<'_> {
                         continue;
                     }
                     canonical_text_retry = false;
+                    let before = self.trace.messages.len();
                     self.trace.messages.push(Message {
                         retained_user_history: Vec::new(),
                         images: Vec::new(),
@@ -470,7 +508,8 @@ impl Loop<'_> {
                         content: text.trim_end().to_string(),
                         tool_calls: tool_calls.clone(),
                         tool_call_id: None,
-                        steer_blocks: Vec::new(),
+                        reasoning_blocks: reasoning_blocks.clone(),
+                        ..Message::default()
                     });
                     if let Some(reason) = self.tool_limit.and_then(|limit| {
                         attended_tool_budget::refusal(limit, self.admitted_tool_calls, &tool_calls)
@@ -483,6 +522,9 @@ impl Loop<'_> {
                     }
                     self.run_tools(round, &tool_calls, pre_executed);
                     if let Some(error) = self.bounded_tool_receipt_error.take() {
+                        return self.settle_storage_failure(&error);
+                    }
+                    if let Err(error) = self.append_ledger_delta(before, round) {
                         return self.settle_storage_failure(&error);
                     }
                     self.checkpoint(None);
@@ -513,6 +555,185 @@ impl Loop<'_> {
         let steered = !items.is_empty();
         inject_steers(&mut self.trace.messages, items, &mut self.ledger);
         Ok(steered)
+    }
+
+    fn ledger_frame(&self) -> Option<LedgerFrame> {
+        let binding = self.runtime.ledger.as_ref()?;
+        Some(LedgerFrame {
+            owner_user_id: self.config.owner_user_id,
+            conversation_id: binding.conversation_id.clone(),
+            frame_id: binding.frame_id,
+        })
+    }
+
+    fn system_prompt(&self) -> String {
+        self.trace
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Align the resumed frame and append the new turn's trailing user
+    /// message. A recovered attempt already committed its rounds, so the host
+    /// binds `append_initial = false`.
+    fn prepare_ledger(&mut self) -> Option<StoreError> {
+        let binding = self.runtime.ledger.as_ref()?;
+        let frame = self.ledger_frame()?;
+        if let Err(error) = binding.port.settle_cold_resume(&frame) {
+            return Some(error);
+        }
+        let ledger_empty = binding
+            .port
+            .compile_round_context(&frame, "")
+            .map(|messages| {
+                messages.iter().all(|message| {
+                    message.get("kind").and_then(Value::as_str) == Some("system")
+                        || message.get("is_meta").and_then(Value::as_bool) == Some(true)
+                })
+            })
+            .unwrap_or(false);
+        if binding.append_initial || ledger_empty {
+            let trailing_start = self
+                .trace
+                .messages
+                .iter()
+                .rposition(|message| message.role != Role::User)
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            let pending: Vec<Message> = self.trace.messages[trailing_start..]
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .cloned()
+                .collect();
+            if let Err(error) = self.append_ledger_messages(&pending, 0) {
+                return Some(error);
+            }
+        }
+        None
+    }
+
+    fn compile_ledger_request(&mut self) -> Result<(), StoreError> {
+        let Some(binding) = self.runtime.ledger.as_ref() else {
+            self.request_messages = None;
+            return Ok(());
+        };
+        let frame = self.ledger_frame().expect("a bound ledger has a frame");
+        let system_prompt = self.system_prompt();
+        let compiled = binding.port.compile_round_context(&frame, &system_prompt)?;
+        if compiled.is_empty() {
+            self.request_messages = None;
+        } else {
+            self.request_messages = Some(messages_from_compiled_view(&compiled));
+        }
+        Ok(())
+    }
+
+    fn append_ledger_delta(&mut self, from: usize, round: u32) -> Result<(), StoreError> {
+        let pending: Vec<Message> =
+            self.trace.messages[from.min(self.trace.messages.len())..].to_vec();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.append_ledger_messages(&pending, round)?;
+        self.request_messages = None;
+        Ok(())
+    }
+
+    fn append_ledger_messages(
+        &mut self,
+        messages: &[Message],
+        round: u32,
+    ) -> Result<(), StoreError> {
+        let Some(binding) = self.runtime.ledger.as_ref() else {
+            return Ok(());
+        };
+        // A coordinator wake can start a Turn with only system context, so the
+        // pending user delta is empty. The ledger has nothing to append and
+        // `turn.ledger.append_group` rejects an empty group; skipping the no-op
+        // keeps the Turn alive without inventing a synthetic user span.
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let frame = self.ledger_frame().expect("a bound ledger has a frame");
+        let spans: Vec<Value> = messages
+            .iter()
+            .map(|message| self.ledger_span(message))
+            .collect();
+        let group_token = format!("{}:{round}", self.config.attempt_id);
+        let tickets = binding
+            .port
+            .append_round_group(&frame, &group_token, &spans)?;
+        if let Some(worker) = binding.worker {
+            if let Some(ticket) = tickets.soft_seal.as_ref() {
+                let _ = worker.enqueue_soft_episode(&frame, ticket);
+            }
+            if let Some(ticket) = tickets.era_rollup.as_ref() {
+                let _ = worker.enqueue_era_rollup(&frame, ticket);
+            }
+        }
+        Ok(())
+    }
+
+    fn ledger_span(&self, message: &Message) -> Value {
+        match message.role {
+            Role::Tool => {
+                let (tool_name, is_error) = self
+                    .trace
+                    .tools
+                    .iter()
+                    .rev()
+                    .find(|record| {
+                        record.call.id == message.tool_call_id.clone().unwrap_or_default()
+                    })
+                    .map(|record| (record.call.name.clone(), record.is_error))
+                    .unwrap_or_default();
+                json!({
+                    "role": "tool_result",
+                    "content_text": message.content,
+                    "tool_call_id": message.tool_call_id,
+                    "tool_name": tool_name,
+                    "is_error": is_error,
+                })
+            }
+            Role::Assistant => {
+                let reasoning: Vec<Value> = message
+                    .reasoning_blocks
+                    .iter()
+                    .map(|block| {
+                        json!({
+                            "text": block.text,
+                            "signature": block.signature,
+                            "redacted_data": block.redacted_data,
+                            "provider_hint": block.provider_hint,
+                        })
+                    })
+                    .collect();
+                let calls: Vec<Value> = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "arguments_json": call.arguments,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "role": "assistant",
+                    "content_text": message.content,
+                    "reasoning_blocks": reasoning,
+                    "tool_calls": calls,
+                })
+            }
+            _ => json!({
+                "role": "user",
+                "content_text": message.content,
+            }),
+        }
     }
 
     fn enforce_reply_context(
@@ -582,7 +803,10 @@ impl Loop<'_> {
             let mut request = ProviderRequest {
                 allow_tools: !planner_text_only,
                 model,
-                messages: self.trace.messages.clone(),
+                messages: self
+                    .request_messages
+                    .clone()
+                    .unwrap_or_else(|| self.trace.messages.clone()),
                 round,
             };
             let fact_input = self.runtime.context_budget.as_ref().and_then(|cfg| {
@@ -767,6 +991,7 @@ impl Loop<'_> {
                         tool_calls,
                         finish_reason,
                         usage,
+                        reasoning_blocks,
                     } = outcome
                     else {
                         unreachable!("fallback accepts only completed outcomes")
@@ -783,6 +1008,7 @@ impl Loop<'_> {
                         text,
                         tool_calls,
                         finish_reason,
+                        reasoning_blocks,
                         carried_steers: self.ledger.carried_blocks(&request.messages),
                         pre_executed,
                     };
@@ -795,7 +1021,9 @@ impl Loop<'_> {
                         ProviderOutcome::Completed { text, tool_calls, finish_reason, .. }
                             if super::fallback::is_empty_stop(text, tool_calls.is_empty(), finish_reason)
                     );
-                    if canonical_text_retry && applied_scheduled_request.is_none()
+                    if canonical_text_retry
+                        && self.request_messages.is_none()
+                        && applied_scheduled_request.is_none()
                         && !self.cancel.is_cancelled()
                     {
                         let scheduled = self.runtime.scheduled_summary.and_then(ScheduledSummarySource::claim);
@@ -1340,7 +1568,6 @@ impl Loop<'_> {
                 result = notice.preview;
             }
         }
-
         if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
@@ -1666,6 +1893,110 @@ impl Loop<'_> {
 
 /// Retry only the retained terminal event/projection, without executing the
 /// model, tools, checkpoint or terminal observers again.
+fn messages_from_compiled_view(messages: &[Value]) -> Vec<Message> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let kind = message.get("kind").and_then(Value::as_str).unwrap_or("");
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let breakpoint = message
+            .get("cache_breakpoint")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match kind {
+            "system" => out.push(Message::text(Role::System, content)),
+            "user" => {
+                let mut parsed = Message::text(Role::User, content);
+                parsed.is_meta = message
+                    .get("is_meta")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                parsed.cache_breakpoint = breakpoint;
+                out.push(parsed);
+            }
+            "assistant" => {
+                let tool_calls = message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .map(|call| ToolCall {
+                                id: call
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                                name: call
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                                arguments: call
+                                    .get("arguments_json")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("{}")
+                                    .to_owned(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let reasoning_blocks = message
+                    .get("reasoning_blocks")
+                    .and_then(Value::as_array)
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .map(|block| ReasoningBlock {
+                                text: block.get("text").and_then(Value::as_str).map(str::to_owned),
+                                signature: block
+                                    .get("signature")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                redacted_data: block
+                                    .get("redacted_data")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                provider_hint: block
+                                    .get("provider_hint")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(Message {
+                    role: Role::Assistant,
+                    content,
+                    images: Vec::new(),
+                    videos: Vec::new(),
+                    tool_calls,
+                    tool_call_id: None,
+                    retained_user_history: Vec::new(),
+                    reasoning_blocks,
+                    cache_breakpoint: breakpoint,
+                    is_meta: false,
+                    steer_blocks: Vec::new(),
+                });
+            }
+            "tool_result" => {
+                let call_id = message
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut parsed = Message::tool_result(call_id, content);
+                parsed.cache_breakpoint = breakpoint;
+                out.push(parsed);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn retry_terminal(
     outcome: &mut SessionOutcome,
     store: &dyn DurableStore,

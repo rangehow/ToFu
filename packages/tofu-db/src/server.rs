@@ -511,6 +511,7 @@ impl StorageV2Session {
         .into_response()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_borrowed_query<'a>(
         &self,
         owner_id: u64,

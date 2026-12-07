@@ -3,6 +3,7 @@
 //! and scheduled-turn admission remain explicit borrowed host authorities.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
@@ -36,6 +37,7 @@ pub struct CheckpointArchive {
 #[derive(Debug, Clone)]
 pub struct PreparedTurnEvent {
     pub projection: Map<String, Value>,
+    pub patch_operations: Option<Vec<Value>>,
     pub base_revision: u64,
     pub status: String,
     pub settlement: Map<String, Value>,
@@ -83,6 +85,8 @@ pub struct StorageV2DurableStore {
     flow_root_attempt_id: Option<String>,
     model_continuation: Mutex<Option<Value>>,
     steer_deliveries: Mutex<HashMap<u32, BTreeSet<String>>>,
+    checkpoint_created: AtomicBool,
+    steers_known_empty_at_rev: Mutex<Option<u64>>,
     // A failed command may have committed: keep its exact prepared payload
     // until acknowledgement, rather than re-projecting changed live state.
     pending: Mutex<HashMap<String, Value>>,
@@ -780,6 +784,8 @@ impl StorageV2DurableStore {
             flow_root_attempt_id: None,
             model_continuation: Mutex::new(None),
             steer_deliveries: Mutex::new(HashMap::new()),
+            checkpoint_created: AtomicBool::new(false),
+            steers_known_empty_at_rev: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -848,6 +854,21 @@ impl StorageV2DurableStore {
             json!({
                 "conversation_id": self.identity.conversation_id,
                 "turn_id": self.identity.turn_id, "user_id": self.identity.owner_user_id,
+            }),
+        )
+    }
+
+    /// Lightweight authoritative Turn metadata (`include_projection: false`),
+    /// avoiding multi-MB projection materialization when only revision/attempt
+    /// fences are needed.
+    pub fn read_turn_metadata(&self) -> Result<Value, StoreError> {
+        self.query(
+            "turn.get",
+            json!({
+                "conversation_id": self.identity.conversation_id,
+                "turn_id": self.identity.turn_id,
+                "user_id": self.identity.owner_user_id,
+                "include_projection": false,
             }),
         )
     }
@@ -960,6 +981,9 @@ impl StorageV2DurableStore {
             .base_revision
             .checked_add(1)
             .ok_or_else(|| refused("Projection revision overflow"))?;
+        let operations = prepared
+            .patch_operations
+            .unwrap_or_else(|| vec![json!({"op": "set", "path": [], "value": prepared.projection})]);
         let mut payload = json!({
             "attempt_id": self.identity.attempt_id, "user_id": self.identity.owner_user_id,
             "task_id": self.identity.task_id, "terminal": terminal.is_some(),
@@ -969,7 +993,7 @@ impl StorageV2DurableStore {
             "projection_patch": {
                 "version": 1, "baseRevision": prepared.base_revision,
                 "targetRevision": target_revision,
-                "operations": [{"op": "set", "path": [], "value": prepared.projection}],
+                "operations": operations,
             },
             "task_event": {
                 "task_id": self.identity.task_id, "sequence": prepared.sequence,
@@ -1138,10 +1162,31 @@ impl StorageV2DurableStore {
         }
         {
             let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut any_steer_delivery = false;
             for entry in entries {
                 if let Some(round) = entry["steer_delivery"]["round"].as_u64().and_then(|round| u32::try_from(round).ok()) {
                     deliveries.remove(&round);
+                    any_steer_delivery = true;
                 }
+            }
+            if !any_steer_delivery {
+                if let (Some(first_base), Some(last_target)) = (
+                    entries.first().and_then(|e| e["projection_patch"]["baseRevision"].as_u64()),
+                    entries.last().and_then(|e| e["projection_patch"]["targetRevision"].as_u64()),
+                ) {
+                    let mut known = self
+                        .steers_known_empty_at_rev
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if *known == Some(first_base) {
+                        *known = Some(last_target);
+                    }
+                }
+            } else {
+                *self
+                    .steers_known_empty_at_rev
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
             }
         }
         let payload = pending.remove(&id).expect("acknowledged prepared event payload");
@@ -1246,20 +1291,28 @@ impl DurableStore for StorageV2DurableStore {
         {
             return Err(refused("Checkpoint does not match the bound attempt"));
         }
-        let create = json!({
-            "archive_id": self.archive.archive_id, "conversation_id": self.identity.conversation_id,
-            "archive_scope": "", "user_id": self.identity.owner_user_id,
-            "messages": [], "summary": "", "trigger": "checkpoint", "task_id": self.identity.task_id,
-            "created_at_ms": self.archive.created_at_ms,
-            "receipt": {"status": "pending", "implementation": super::super::checkpoint::CHECKPOINT_IMPLEMENTATION,
-                "trigger": "checkpoint"},
-        });
-        let id = self.command_id("compaction_archive.create", &create);
-        let created = self.command("compaction_archive.create", &create, &id)?;
-        if created["archiveId"] != self.archive.archive_id {
-            return Err(acknowledgement(
-                "Storage did not acknowledge the checkpoint archive identity",
-            ));
+        let ensure_created = || -> Result<(), StoreError> {
+            let create = json!({
+                "archive_id": self.archive.archive_id, "conversation_id": self.identity.conversation_id,
+                "archive_scope": "", "user_id": self.identity.owner_user_id,
+                "messages": [], "summary": "", "trigger": "checkpoint", "task_id": self.identity.task_id,
+                "created_at_ms": self.archive.created_at_ms,
+                "receipt": {"status": "pending", "implementation": super::super::checkpoint::CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint"},
+            });
+            let id = self.command_id("compaction_archive.create", &create);
+            let created = self.command("compaction_archive.create", &create, &id)?;
+            if created["archiveId"] != self.archive.archive_id {
+                return Err(acknowledgement(
+                    "Storage did not acknowledge the checkpoint archive identity",
+                ));
+            }
+            self.checkpoint_created.store(true, Ordering::Release);
+            Ok(())
+        };
+        let skipped_create = self.checkpoint_created.load(Ordering::Acquire);
+        if !skipped_create {
+            ensure_created()?;
         }
         let mut receipt = checkpoint.as_object().unwrap().clone();
         let post = receipt.remove("postMessages").unwrap();
@@ -1269,7 +1322,21 @@ impl DurableStore for StorageV2DurableStore {
             "receipt": receipt, "post_messages": post,
         });
         let id = self.command_id("compaction_archive.update_summary", &update);
-        let result = self.command("compaction_archive.update_summary", &update, &id)?;
+        let result = match self.command("compaction_archive.update_summary", &update, &id) {
+            Ok(result) if result["updated"] == true => result,
+            Ok(_) if skipped_create => {
+                // Defensive recovery if the archive disappeared between rounds.
+                self.checkpoint_created.store(false, Ordering::Release);
+                ensure_created()?;
+                self.command("compaction_archive.update_summary", &update, &id)?
+            }
+            Err(err) if skipped_create && err.code == "database_not_found" => {
+                self.checkpoint_created.store(false, Ordering::Release);
+                ensure_created()?;
+                self.command("compaction_archive.update_summary", &update, &id)?
+            }
+            other => other?,
+        };
         if result["updated"] != true {
             return Err(acknowledgement(
                 "Storage did not update the checkpoint archive",
@@ -1370,15 +1437,44 @@ impl DurableStore for StorageV2DurableStore {
     }
 
     fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+        let known_empty_rev = *self
+            .steers_known_empty_at_rev
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(known_rev) = known_empty_rev {
+            if let Ok(meta) = self.read_turn_metadata() {
+                if meta["currentAttemptId"] != self.identity.attempt_id {
+                    return Err(acknowledgement(
+                        "Steer read no longer names the current attempt",
+                    ));
+                }
+                if meta.get("projectionRevision").and_then(Value::as_u64) == Some(known_rev) {
+                    return Ok(Vec::new());
+                }
+            }
+        }
         let turn = self.read_turn()?;
         if turn["currentAttemptId"] != self.identity.attempt_id {
             return Err(acknowledgement(
                 "Steer read no longer names the current attempt",
             ));
         }
+        let rev = turn.get("projectionRevision").and_then(Value::as_u64);
         match turn["projection"].get("_userSteerInjects") {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(records)) => Ok(records.clone()),
+            None | Some(Value::Null) => {
+                *self
+                    .steers_known_empty_at_rev
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = rev;
+                Ok(Vec::new())
+            }
+            Some(Value::Array(records)) => {
+                *self
+                    .steers_known_empty_at_rev
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = if records.is_empty() { rev } else { None };
+                Ok(records.clone())
+            }
             _ => Err(acknowledgement("Stored steer lane is not an array")),
         }
     }
@@ -1400,6 +1496,10 @@ impl DurableStore for StorageV2DurableStore {
     }
 
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
+        *self
+            .steers_known_empty_at_rev
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         self.requeue.confirm(&self.identity, steers)?;
         if self.worker_claim.is_none()
             || self.flow_root_attempt_id.is_some()

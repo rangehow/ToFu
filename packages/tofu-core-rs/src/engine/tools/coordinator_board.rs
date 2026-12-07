@@ -13,7 +13,7 @@ use tofu_turn_lifecycle::{commitments, mailbox_progress_ops as board_ops, progre
 
 use super::super::{cancel::CancelToken, types::ToolRun};
 use super::coordinator_report::Binding;
-use super::coordinator_report_tasks::read_index;
+use super::coordinator_report_tasks::{read_index, read_keys};
 use super::storage_tools::{storage_err_run, StorageToolContext};
 
 pub(in crate::engine) const NAME: &str = "update_task_progress";
@@ -351,8 +351,17 @@ fn run(
                 "The retained board has inconsistent task identities",
             ));
         }
-        let mut indexed =
-            read_index(ctx, scope, &cancellation).map_err(|error| storage_err_run(NAME, error))?;
+        // Fast path: when every task on the updated board already matched an
+        // existing board key (status/progress edits, removals, or single-edit
+        // renames), point-read only the active `keys` instead of paginating the
+        // entire historical task archive. Only genuinely new/returning titles
+        // require scanning full history for returning-key resolution.
+        let matched = task_history::plan_transition_match_existing(old_board, &keys, &board);
+        let mut indexed = if matched.iter().all(Option::is_some) {
+            read_keys(ctx, scope, &keys, &cancellation).map_err(|error| storage_err_run(NAME, error))?
+        } else {
+            read_index(ctx, scope, &cancellation).map_err(|error| storage_err_run(NAME, error))?
+        };
         for entry in
             contract::history_delta(head, scope).ok_or_else(|| reject(contract::CONFLICT))?
         {

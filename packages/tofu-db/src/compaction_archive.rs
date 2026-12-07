@@ -785,12 +785,14 @@ fn create_contents(
         ),
     )?;
     database.entity_put(transaction, count_key, (count + 1).to_le_bytes().to_vec())?;
-    crate::search_dirty::mark(
-        database,
-        transaction,
-        crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
-        &request.conversation_id,
-    )?;
+    if request.trigger != "checkpoint" {
+        crate::search_dirty::mark(
+            database,
+            transaction,
+            crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+            &request.conversation_id,
+        )?;
+    }
     serde_json::to_vec(&json!({"created": true, "archiveId": request.archive_id}))
         .map_err(|_| invalid_data("archive create response cannot be encoded"))
 }

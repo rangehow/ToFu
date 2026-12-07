@@ -126,6 +126,45 @@ fn read_owned_board(
         .collect())
 }
 
+pub(super) fn read_keys(
+    ctx: &StorageToolContext<'_>,
+    scope: &ReportScope,
+    task_keys: &[String],
+    cancellation: &Cancellation,
+) -> StorageResult<BTreeMap<String, Value>> {
+    let mut indexed = BTreeMap::new();
+    let expected_scope = json!(scope);
+    let prefix = scope_prefix(&expected_scope);
+    let namespace = &project_contract()["taskProgress"]["historyNamespace"];
+    for task_key in task_keys {
+        if indexed.contains_key(task_key) {
+            continue;
+        }
+        let full_key = format!("{prefix}{task_key}");
+        let req = json!({
+            "namespace": namespace,
+            "key": full_key,
+            "user_id": scope.owner,
+        });
+        let row = ctx.client.query_with_wait(
+            "record.get",
+            req.as_object(),
+            None,
+            Some(cancellation),
+            false,
+        )?;
+        if row.is_null() {
+            continue;
+        }
+        let record = &row["value"];
+        if record["key"] != *task_key || record["scope"] != expected_scope {
+            return Err(invalid_history());
+        }
+        indexed.insert(task_key.clone(), record.clone());
+    }
+    Ok(indexed)
+}
+
 pub(super) fn read_index(
     ctx: &StorageToolContext<'_>,
     scope: &ReportScope,

@@ -995,6 +995,7 @@ mod tests {
         }))
         .is_ok());
     }
+
     #[test]
     fn open_mode_shell_grant_follows_mode_and_peer_policy() {
         let validator = || {

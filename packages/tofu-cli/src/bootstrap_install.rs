@@ -3,7 +3,7 @@
 //! Replaces `bootstrap_pkg/install.py` natively inside `tofu`, and dispatches
 //! `tofu install <exec|tx|wheels|artifacts|conda-deps|requirements|pip|mypyc>`.
 
-mod native_source;
+pub(crate) mod native_source;
 
 use crate::bootstrap_status::EventBus;
 use crate::bounded_exec;

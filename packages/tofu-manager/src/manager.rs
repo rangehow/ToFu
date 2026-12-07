@@ -261,12 +261,24 @@ impl LifecycleManager {
             .and_then(|raw| raw.trim().parse::<i64>().ok())
             .unwrap_or(DEFAULT_MAX_FAILURES)
             .clamp(2, 100);
+        // A packaged app may be installed read-only or inside a macOS bundle;
+        // the launcher then names a writable runtime root explicitly. Without
+        // that declaration the manager keeps the checkout's own data/logs.
+        let environment = envpolicy::process_environment();
+        let runtime_base = if environment
+            .get("TOFU_DATA_DIR")
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            datapaths::runtime_base(&project, &environment)
+        } else {
+            project.clone()
+        };
         let manager = LifecycleManager {
-            data_dir: project.join("data"),
-            logs_dir: project.join("logs"),
-            state_path: project.join("data").join(MANAGER_STATE_FILE),
-            worker_log: project.join("logs/server-console.log"),
-            front_door_log: project.join("logs/front-door.log"),
+            data_dir: runtime_base.join("data"),
+            logs_dir: runtime_base.join("logs"),
+            state_path: runtime_base.join("data").join(MANAGER_STATE_FILE),
+            worker_log: runtime_base.join("logs/server-console.log"),
+            front_door_log: runtime_base.join("logs/front-door.log"),
             storage: ResidentService::new(Kind::Storage, &project),
             execution: ResidentService::new(Kind::Execution, &project)
                 .with_source_root(source_root.clone()),

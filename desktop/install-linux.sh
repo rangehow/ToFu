@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Per-user desktop integration with staged publication and rollback.
-# Owns menu/icon/login entries only; application data and bundles are retained.
+# Per-user desktop integration with staged publication and rollback for the
+# native bundle. Owns menu/icon/login entries only; application data and the
+# bundle are retained.
 set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fail() { echo "ERROR: $*" >&2; exit 1; }
@@ -46,7 +47,7 @@ AUTO_DIR="$CONFIG_HOME/autostart"
 ENTRY="$APPS_DIR/tofu.desktop"
 ICON="$ICON_DIR/tofu.png"
 AUTO="$AUTO_DIR/tofu.desktop"
-ICON_SRC="$APP_DIR/_internal/static/icons/logo.png"
+ICON_SRC="$APP_DIR/static/icons/logo.png"
 DESKTOP_SRC="$APP_DIR/tofu.desktop"
 owned_entry() {
   [ ! -e "$1" ] || grep -Fxq "X-Tofu-Install-Dir=$APP_DIR" "$1" \

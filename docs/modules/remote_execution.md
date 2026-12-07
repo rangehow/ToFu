@@ -28,14 +28,14 @@ the same thing; the tool field keeps the name `device`.
 | Node links: one loop per joined server + local server | `packages/tofu-node/` |
 | Joining: redeem a pairing link, persist the attachment | `packages/tofu-node/`, `packages/tofu-node/` |
 | Agent permission policy | `packages/tofu-node/` |
-| Remote project binding | `packages/tofu-runtime-ops/`, lib/conv_config/ |
+| Remote project binding | `packages/tofu-node/src/commands/`, `packages/tofu-runtime-ops/` |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |
-| Thin Python boundary to the resource fabric | `packages/tofu-runtime-ops/` |
+| Native boundary to the resource fabric | `packages/tofu-runtime-ops/`, `packages/tofu-front-rs/host/src/routes/devices/` |
 | Waits for an offline device (`await_device`) | `packages/tofu-runtime-ops/`, `contracts/device_waits_v1.schema.json` |
-| Remote project execution | `packages/tofu-tasks-handlers/`, agent `_project.py`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler via agent `_paper.py` |
-| Subscription egress routing | `packages/tofu-runtime-ops/`, `egress_preferences.py`, Sidecar `desktop` domain, agent `_egress.py` |
-| Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/`, agent `_adapter.py`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
-| Desktop app launcher, join dialog, role window | `desktop/launcher.py`, `desktop/connect_ui.py`, `desktop/role_window.py` |
+| Remote project execution | `packages/tofu-tasks-handlers/`, `packages/tofu-node/src/commands/`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler |
+| Subscription egress routing | `packages/tofu-runtime-ops/src/desktop/`, `packages/tofu-node/src/commands/` |
+| Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/src/desktop/adapter.rs`, `packages/tofu-node/src/commands/codex_login.rs`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
+| Desktop app launcher, join dialog, tray | `packages/tofu-cli/src/desktop_launcher.rs`, `packages/tofu-node/src/tray/` |
 | Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices.rs`, `devices/distribution.rs` |
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
 
@@ -260,7 +260,7 @@ remote-worktree UX but cannot weaken bridge authority.
 
 ## Client execution and connection lifecycle
 
-`packages/tofu-node/` owns link start/stop/restart: the desktop app and the headless CLI (`python -m lib.desktop_agent [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
+`packages/tofu-node/` owns link start/stop/restart: the native desktop app (`tofu-cli` launcher plus this tray) and the headless CLI (`tofu node [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
 
 Rejoining an already-running server replaces only that attachment's worker;
 the join cancellation event belongs to pairing, not link shutdown. If shutdown
@@ -455,7 +455,7 @@ Decision: one node model.
   `<server base>/#tofu-pair=<secret>[&via=<route>]*` and the same pairing as a
   6-digit `code`. The owner pastes the link into the desktop app's "Join a
   server" dialog (tray or control panel) or passes it to
-  `tofu node --join` (or `python -m lib.desktop_agent --join`). The node tries
+  `tofu node --join` (or the tray's "Join a server"). The node tries
   the `via` routes (a reachable direct LAN address: the LAN IP with the port
   the minting request arrived on, never the environment's `PORT`, so a test
   Home never names production) first and the browser-visible base last, and
@@ -532,21 +532,21 @@ builds from the status request are pending Rust integration.
 Stable registry/install-directory, bundle IDs and protocol/config keys preserve
 upgrades. An installer manifest can record `source='built'` and the commit it
 came from (`git_sha`). VERSION alone cannot distinguish a
-rebuilt installer from an earlier one with the same number, so `tofu.spec`
-freezes `BUILD_REVISION` into the bundle
-(`packages/tofu-server-platform/src/runtime/`) and the
+rebuilt installer from an earlier one with the same number, so the native
+bundle staging script freezes the commit and the server embeds
+`BUILD_REVISION` (`packages/tofu-server-platform/src/runtime/`) and the
 copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
 each native build runs a frozen-runtime smoke before packaging and the smoke
 line names the same revision. The two macOS
 DMGs also require Developer ID signing, notarization, stapling and native
 verification of the final image and its mounted app before promotion (see the
-[desktop release runbook](../../desktop/README.md#macos-release-trust)). The full-app
-spec preserves the `lib/model_info/data` catalog, the `contracts/` directory
-and `frontend/authoring-inputs.json` metadata at their runtime-relative paths,
-and checks source freshness before building. Login startup uses per-user HKCU
-Run, XDG autostart or macOS LaunchAgents via `desktop/autostart.py` and starts
-the desktop app; failed publication preserves the prior entry.
+[desktop release runbook](../../desktop/README.md#macos-release-trust)). The
+native bundle preserves the `contracts/` directory and frontend metadata at
+their runtime-relative paths, and checks source freshness before building.
+Login startup uses per-user HKCU Run, XDG autostart or macOS LaunchAgents via
+`tofu node autostart` and starts the desktop app; failed publication preserves
+the prior entry.
 
 The installer mirror protocol uses github.com for release discovery. The
 `/releases/latest` redirect names the tag, and that release's `SHA256SUMS`

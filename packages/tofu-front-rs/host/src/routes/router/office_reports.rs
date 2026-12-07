@@ -22,6 +22,14 @@ struct Baseline {
 struct Feed {
     owners: BTreeMap<i64, Arc<AsyncMutex<Option<Baseline>>>>,
     pending: BTreeSet<i64>,
+    /// Conversations observed in `scopes` for an owner whose latest
+    /// `read_office_facts` proved they are NOT bound coordinator conversations.
+    /// Avoids full-owner Office fan-out storms during unrelated chat streaming,
+    /// while clearing automatically on global (`None`) invalidations or binding changes.
+    non_coordinator_convs: BTreeMap<i64, BTreeSet<String>>,
+    /// Triggering conversation IDs queued for the next owner refresh so any
+    /// non-coordinator conversation can be classified once.
+    pending_convs: BTreeMap<i64, BTreeSet<String>>,
     running: bool,
 }
 
@@ -56,13 +64,39 @@ impl OfficeReports {
 
     fn schedule(&self, routes: &Arc<NativeRoutes>, scopes: Option<&[(i64, String)]>) {
         let mut feed = self.feed.lock().expect("Office reports feed");
-        let owners: BTreeSet<i64> = match scopes {
-            Some(scopes) => scopes.iter().map(|(owner, _)| *owner).collect(),
-            None => feed.owners.keys().copied().collect(),
-        };
-        for owner in owners {
-            if feed.owners.contains_key(&owner) && Self::subscribed(routes, owner) {
-                feed.pending.insert(owner);
+        match scopes {
+            Some(scopes) => {
+                for (owner, conv_id) in scopes {
+                    if !feed.owners.contains_key(owner) || !Self::subscribed(routes, *owner) {
+                        continue;
+                    }
+                    if !conv_id.is_empty()
+                        && feed
+                            .non_coordinator_convs
+                            .get(owner)
+                            .is_some_and(|ignored| ignored.contains(conv_id))
+                    {
+                        continue;
+                    }
+                    feed.pending.insert(*owner);
+                    if !conv_id.is_empty() {
+                        feed.pending_convs
+                            .entry(*owner)
+                            .or_default()
+                            .insert(conv_id.clone());
+                    }
+                }
+            }
+            None => {
+                // Global/record-level invalidation (including binding writes):
+                // clear negative caches so any newly bound coordinator is picked up.
+                feed.non_coordinator_convs.clear();
+                let owners: Vec<i64> = feed.owners.keys().copied().collect();
+                for owner in owners {
+                    if Self::subscribed(routes, owner) {
+                        feed.pending.insert(owner);
+                    }
+                }
             }
         }
         if feed.running || feed.pending.is_empty() {
@@ -83,21 +117,39 @@ impl OfficeReports {
                         feed.running = false;
                         return;
                     };
+                    let triggered_convs = feed.pending_convs.remove(&owner).unwrap_or_default();
                     (
                         owner,
                         feed.owners
                             .get(&owner)
                             .cloned()
                             .expect("queued Office owner"),
+                        triggered_convs,
                     )
                 };
-                let (owner, entry) = work;
+                let (owner, entry, triggered_convs) = work;
                 let mut baseline = entry.lock().await;
                 if let Some(baseline) = baseline
                     .as_mut()
                     .filter(|_| Self::subscribed(&routes, owner))
                 {
                     if let Ok(projection) = read_office_facts(&routes, owner).await {
+                        {
+                            let mut feed = routes
+                                .office_reports
+                                .feed
+                                .lock()
+                                .expect("Office reports feed");
+                            let ignored = feed.non_coordinator_convs.entry(owner).or_default();
+                            for conv_id in &projection.coordinator_convs {
+                                ignored.remove(conv_id);
+                            }
+                            for conv_id in triggered_convs {
+                                if !projection.coordinator_convs.contains(&conv_id) {
+                                    ignored.insert(conv_id);
+                                }
+                            }
+                        }
                         if Self::subscribed(&routes, owner) {
                             baseline.commit(&routes, owner, projection);
                         }
@@ -125,6 +177,14 @@ impl OfficeReports {
             sse.ensure_watch_started();
         }
         let projection = read_office_facts(routes, owner).await?;
+        {
+            let mut feed = self.feed.lock().expect("Office reports feed");
+            if let Some(ignored) = feed.non_coordinator_convs.get_mut(&owner) {
+                for conv_id in &projection.coordinator_convs {
+                    ignored.remove(conv_id);
+                }
+            }
+        }
         if let Some(baseline) = baseline.as_mut() {
             baseline.commit(routes, owner, projection);
         } else {

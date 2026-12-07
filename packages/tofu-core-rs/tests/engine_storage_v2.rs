@@ -31,6 +31,7 @@ impl StorageProjection for Projection {
                 .as_object()
                 .unwrap()
                 .clone(),
+            patch_operations: None,
             status: if terminal.is_some() {
                 "completed"
             } else {
@@ -179,6 +180,13 @@ fn checkpoint_pending_create_precedes_atomic_view_and_receipt_update() {
     store.save_checkpoint(&checkpoint).unwrap();
     store.save_checkpoint(&checkpoint).unwrap();
     let seen = daemon.seen();
+    // Round 1 creates pending archive then atomically updates view + receipt;
+    // subsequent rounds on the same bound attempt skip redundant `create` and
+    // retain deterministic command_id idempotency on `update_summary`.
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].operation, "compaction_archive.create");
+    assert_eq!(seen[1].operation, "compaction_archive.update_summary");
+    assert_eq!(seen[2].operation, "compaction_archive.update_summary");
     assert_eq!(seen[0].payload["receipt"]["status"], "pending");
     assert_eq!(seen[1].payload["receipt"]["status"], "completed");
     assert!(seen[1].payload["receipt"].get("postMessages").is_none());
@@ -186,8 +194,15 @@ fn checkpoint_pending_create_precedes_atomic_view_and_receipt_update() {
         .payload
         .to_string()
         .contains("secret-value-0123456789"));
-    assert_eq!(seen[0].command_id, seen[2].command_id);
-    assert_eq!(seen[1].command_id, seen[3].command_id);
+    assert_eq!(seen[1].command_id, seen[2].command_id);
+    // A fresh store for the same attempt (e.g. crash recovery) produces the
+    // exact same deterministic create/update command_ids.
+    let recovered = self::store(&daemon, Arc::new(Requeue::default()));
+    recovered.save_checkpoint(&checkpoint).unwrap();
+    let seen = daemon.seen();
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen[0].command_id, seen[3].command_id);
+    assert_eq!(seen[1].command_id, seen[4].command_id);
 }
 
 #[test]

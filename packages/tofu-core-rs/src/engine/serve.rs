@@ -823,6 +823,7 @@ struct ProjectionAccumulator {
     file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
+    projection_initialized: bool,
 }
 
 impl LiveProjection {
@@ -848,6 +849,7 @@ impl LiveProjection {
                 file_undo_exclusive,
                 rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
+                projection_initialized: false,
             }),
         }
     }
@@ -877,7 +879,53 @@ impl StorageProjection for LiveProjection {
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match event.get("type").and_then(Value::as_str) {
+        let event_type_str = event.get("type").and_then(Value::as_str);
+        if terminal.is_none() && event_type_str == Some("delta") && guard.projection_initialized {
+            let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
+            let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
+            let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
+            if delta_bytes <= tofu_db::generated_tofudb_ir::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+                if !content_chunk.is_empty() {
+                    guard.content.push_str(content_chunk);
+                }
+                if !thinking_chunk.is_empty() {
+                    guard.thinking.push_str(thinking_chunk);
+                }
+                let mut ops = Vec::with_capacity(2);
+                if !content_chunk.is_empty() {
+                    ops.push(json!({
+                        "op": "append_text",
+                        "path": ["content"],
+                        "value": content_chunk,
+                    }));
+                }
+                if !thinking_chunk.is_empty() {
+                    ops.push(json!({
+                        "op": "append_text",
+                        "path": ["thinking"],
+                        "value": thinking_chunk,
+                    }));
+                }
+                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                return Ok(PreparedTurnEvent {
+                    projection: Map::new(),
+                    patch_operations: Some(ops),
+                    base_revision,
+                    status: "running".to_owned(),
+                    settlement: Map::new(),
+                    error: Value::Null,
+                    event_type: "projection_updated".to_owned(),
+                    event_payload: json!({"updateKind": event["type"]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    sequence: seq,
+                    now_ms: now_unix_ms(),
+                });
+            }
+        }
+        match event_type_str {
             Some("delta") => {
                 if let Some(chunk) = event.get("content").and_then(Value::as_str) {
                     guard.content.push_str(chunk);
@@ -1109,8 +1157,10 @@ impl StorageProjection for LiveProjection {
                 Map::new(),
             )
         };
+        guard.projection_initialized = true;
         Ok(PreparedTurnEvent {
             projection,
+            patch_operations: None,
             base_revision,
             status,
             settlement,
@@ -1862,6 +1912,50 @@ fn load_initial_messages(
             return parse_checkpoint_messages(raw_messages).map_err(|e| e.to_string());
         }
     }
+    let mut prefetched: HashMap<String, Value> = HashMap::new();
+    if turn.get("laneId").and_then(Value::as_str) == Some("main") {
+        if let Some(target_turn_id) = turn.get("turnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let mut after_turn_id: Option<String> = None;
+            let mut visited_pages = HashSet::new();
+            loop {
+                let mut payload = json!({
+                    "user_id": owner_user_id,
+                    "conversation_id": conversation_id,
+                    "turn_id": target_turn_id,
+                    "replay": false,
+                });
+                if let Some(cursor_id) = &after_turn_id {
+                    payload["after_turn_id"] = json!(cursor_id);
+                }
+                let Ok(context) = client.query("turn.context.read", payload.as_object(), None, None) else {
+                    prefetched.clear();
+                    break;
+                };
+                if context.get("supported") != Some(&Value::Bool(true)) {
+                    prefetched.clear();
+                    break;
+                }
+                if let Some(rows) = context.get("turns").and_then(Value::as_array) {
+                    for row in rows {
+                        // Paged turns arrive as {"pagedTurn": head} and must fall back
+                        // to full turn.get so attachments/content are never truncated.
+                        if row.get("pagedTurn").is_some() {
+                            continue;
+                        }
+                        if let Some(id) = row.get("turnId").and_then(Value::as_str) {
+                            prefetched.insert(id.to_owned(), row.clone());
+                        }
+                    }
+                }
+                match context.get("nextTurnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(next) if visited_pages.insert(next.to_owned()) => {
+                        after_turn_id = Some(next.to_owned());
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     let mut references = HashMap::new();
@@ -1873,12 +1967,20 @@ fn load_initial_messages(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let submitted_parent = cursor.clone();
+    let mut steps = 0usize;
     while let Some(parent_id) = cursor {
-        if chain.len() >= MAX_HISTORY_CHAIN_STEPS || !visited.insert(parent_id.clone()) {
+        if steps >= MAX_HISTORY_CHAIN_STEPS
+            || chain.len() >= MAX_HISTORY_CHAIN_STEPS
+            || !visited.insert(parent_id.clone())
+        {
             break;
         }
-        let parent = read_turn_record(client, owner_user_id, conversation_id, &parent_id)
-            .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?;
+        steps += 1;
+        let parent = match prefetched.remove(&parent_id) {
+            Some(row) => row,
+            None => read_turn_record(client, owner_user_id, conversation_id, &parent_id)
+                .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?,
+        };
         cursor = parent
             .get("parentTurnId")
             .and_then(Value::as_str)
@@ -4875,5 +4977,52 @@ mod checkpoint_projection_tests {
             Some(&json!({"status":"completed"}))).unwrap();
         assert_eq!(completed.projection["content"], "New answer");
         assert_eq!(completed.projection["rolledBack"], source);
+    }
+
+    #[test]
+    fn live_projection_emits_append_text_patches_after_initialization() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att".into(),
+        };
+        let first = projection
+            .prepare(&identity, &json!({"type": "delta", "content": "Hello"}), None)
+            .unwrap();
+        assert!(first.patch_operations.is_none());
+        assert_eq!(first.projection["content"], "Hello");
+
+        let second = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": " world", "thinking": "step1"}),
+                None,
+            )
+            .unwrap();
+        let ops = second
+            .patch_operations
+            .expect("second delta should use incremental append_text");
+        assert!(second.projection.is_empty());
+        assert_eq!(
+            ops,
+            vec![
+                json!({"op": "append_text", "path": ["content"], "value": " world"}),
+                json!({"op": "append_text", "path": ["thinking"], "value": "step1"}),
+            ]
+        );
+
+        let completed = projection
+            .prepare(
+                &identity,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert!(completed.patch_operations.is_none());
+        assert_eq!(completed.projection["content"], "Hello world");
+        assert_eq!(completed.projection["thinking"], "step1");
     }
 }

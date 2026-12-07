@@ -72,6 +72,8 @@ fn generic_namespace(namespace: &str) -> io::Result<()> {
     if namespace.is_empty()
         || namespace.chars().count() > 128
         || namespace == crate::model_continuation::CONTINUATION_NAMESPACE
+        || namespace == crate::model_continuation::CONTINUATION_HEAD_NAMESPACE
+        || namespace == crate::model_continuation::CONTINUATION_DELTA_NAMESPACE
         || MIGRATION_SESSION_EXCLUDED_NAMESPACES.contains(&namespace)
         || MIGRATION_SESSION_EXCLUDED_PREFIXES
             .iter()

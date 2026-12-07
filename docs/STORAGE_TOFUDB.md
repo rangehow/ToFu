@@ -1956,4 +1956,50 @@ activates the two scripts currently skipped for native, and the swarm runtime
 drops its `uses_sql_lifecycle` branch. That is an authority change, not a
 tuning change, and needs its own certification.
 
+## Long-conversation data-layer scaling (2026-12-07)
+
+**Problem:** Ultra-long conversations (especially Coordinator lanes) suffered
+write and read amplification in the data layer above `tofu-db`: every streaming
+token emitted a full `op: "set"` projection rewrite (`LiveProjection`), marked
+`CONVERSATION_SEARCH_DIRTY`, and invalidated sealed `transcript_archive` pages;
+`load_initial_messages` walked `parentTurnId` sequentially via up to 2,048+
+`turn.get` RPCs; `save_checkpoint` re-issued `compaction_archive.create` and
+marked search dirty on every tool round; `take_steers` materialized multi-MB
+projections on empty-steer rounds; `model.continuation.v1` rewrote the full
+message array on every settled Turn; `legacy_messages` scanned `skip + take + 1`
+rows ($O(N^2)$ across backward pages); complete-read `conversation.get`
+livelocked when live tail streaming advanced `rev`; `OfficeReports` refreshed
+all projects on unrelated chat deltas and duplicated binding lookups; and
+`update_task_progress` paginated the entire task history on every status edit.
+
+**Decision:**
+1. Emit incremental `append_text` patches (`text_tail` fast path) after initial
+   projection setup in `LiveProjection`, gate `CONVERSATION_SEARCH_DIRTY` on
+   attempt start / terminal settlement and non-checkpoint archives, and skip
+   `transcript_archive` invalidation for tail ordinals strictly past
+   `sealedMaxOrdinal`.
+2. Batch-prefetch main-lane history in `load_initial_messages` via
+   `turn.context.read` (`replay: false`) and bound step count including report
+   turns.
+3. Cache `checkpoint_created` and `steers_known_empty_at_rev` (checked via
+   `include_projection: false` metadata reads) on `StorageV2DurableStore`.
+4. Store live `model.continuation.v1` updates using the canonical key as the
+   immutable base document plus a tiny `model.continuation.v1.head` overlay and
+   `model.continuation.v1.delta` append slices, resetting cleanly on prefix
+   rewrites (compaction) and conversation deletion while preserving exact v1
+   offline migration compatibility.
+5. Add a cursor-bounded dense-ordinal $O(\text{page})$ scan in
+   `legacy_messages` and check `transcript_archive` before live reverse scans;
+   tolerate monotonic tail advances during windowed complete reads; classify
+   non-coordinator scopes and reuse binding rows with `tokio::join!` in
+   `OfficeReports`; and point-read active task keys in `coordinator_board` when
+   no new/returning task titles are introduced.
+
+**Alternatives considered:** (a) Increasing client-side caches or adding
+debounce/throttle knobs — rejected under Principle 5 (no tuning
+hyperparameters) and because caches mask rather than eliminate $O(N^2)$ write
+and read amplification. (b) Replacing `model.continuation.v1` wire payloads
+with delta RPCs — rejected because server-side base+delta segmentation achieves
+the same write-amplification reduction with zero wire-contract breakage.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

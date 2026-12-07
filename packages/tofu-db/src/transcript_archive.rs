@@ -122,6 +122,7 @@ struct ArchivePage {
 struct ArchiveManifest {
     sealed_messages: u64,
     decoded_bytes: u64,
+    sealed_max_ordinal: Option<u64>,
     pages: Vec<ArchivePage>,
 }
 
@@ -187,33 +188,50 @@ fn decode_manifest(raw: &[u8]) -> io::Result<Option<ArchiveManifest>> {
     }
     let sealed_messages = uint("sealedMessages")?;
     let decoded_bytes = uint("decodedBytes")?;
+    let sealed_max_ordinal = match value.get("sealedMaxOrdinal") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            raw.as_u64()
+                .ok_or_else(|| invalid_data("transcript archive manifest ordinal is malformed"))?,
+        ),
+    };
     if covered > sealed_messages {
         return Err(invalid_data("transcript archive totals differ"));
     }
     Ok(Some(ArchiveManifest {
         sealed_messages,
         decoded_bytes,
+        sealed_max_ordinal,
         pages,
     }))
 }
 
 fn encode_manifest(manifest: &ArchiveManifest) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "format": FORMAT,
-        "sealedMessages": manifest.sealed_messages,
-        "decodedBytes": manifest.decoded_bytes,
-        "pages": manifest
-            .pages
-            .iter()
-            .map(|page| json!({
-                "start": page.start,
-                "count": page.count,
-                "bytes": page.bytes,
-                "sha256": page.sha256,
-            }))
-            .collect::<Vec<_>>(),
-    }))
-    .expect("transcript archive manifest is encodable")
+    let mut obj = serde_json::Map::new();
+    obj.insert("format".to_owned(), json!(FORMAT));
+    obj.insert("sealedMessages".to_owned(), json!(manifest.sealed_messages));
+    obj.insert("decodedBytes".to_owned(), json!(manifest.decoded_bytes));
+    if let Some(max_ordinal) = manifest.sealed_max_ordinal {
+        obj.insert("sealedMaxOrdinal".to_owned(), json!(max_ordinal));
+    }
+    obj.insert(
+        "pages".to_owned(),
+        Value::Array(
+            manifest
+                .pages
+                .iter()
+                .map(|page| {
+                    json!({
+                        "start": page.start,
+                        "count": page.count,
+                        "bytes": page.bytes,
+                        "sha256": page.sha256,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    serde_json::to_vec(&Value::Object(obj)).expect("transcript archive manifest is encodable")
 }
 
 fn load_manifest_for(
@@ -311,12 +329,33 @@ fn vd_read(
 /// must start at the archive's current sealed count and be built from the
 /// lane by the caller's exact materialization path — the archive never
 /// interprets turn documents itself.
+#[cfg(test)]
 pub(crate) fn maybe_seal(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,
     lane_message_count: u64,
     pending: Vec<Value>,
+    updated_at_ms: u64,
+) -> io::Result<()> {
+    maybe_seal_with_max_ordinal(
+        database,
+        transaction,
+        conversation_id,
+        lane_message_count,
+        pending,
+        None,
+        updated_at_ms,
+    )
+}
+
+fn maybe_seal_with_max_ordinal(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_message_count: u64,
+    pending: Vec<Value>,
+    max_ordinal: Option<u64>,
     updated_at_ms: u64,
 ) -> io::Result<()> {
     let mut manifest =
@@ -358,6 +397,13 @@ pub(crate) fn maybe_seal(
         .sealed_messages
         .checked_add(pending_count)
         .ok_or_else(|| invalid_data("transcript archive message count overflow"))?;
+    if let Some(max_ord) = max_ordinal {
+        manifest.sealed_max_ordinal = Some(
+            manifest
+                .sealed_max_ordinal
+                .map_or(max_ord, |prev| prev.max(max_ord)),
+        );
+    }
     if manifest.pages.len() > MAX_TRANSCRIPT_ARCHIVE_PAGES
         || manifest.sealed_messages > MAX_TRANSCRIPT_ARCHIVE_MESSAGES as u64
         || manifest.decoded_bytes > MAX_TRANSCRIPT_ARCHIVE_DECODED_BYTES as u64
@@ -392,6 +438,50 @@ pub(crate) fn invalidate(
     INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     database.entity_delete(transaction, manifest_key(transaction, conversation_id)?)?;
     database.entity_delete(transaction, tail_key(transaction, conversation_id)?)
+}
+
+/// Invalidate only when the mutated lane ordinal could fall inside a sealed
+/// archive page. Streaming deltas on a live tail Turn strictly past
+/// `sealed_max_ordinal` leave sealed historical pages intact and create zero
+/// phantom tombstones.
+pub(crate) fn invalidate_at_ordinal(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    ordinal: u64,
+) -> io::Result<()> {
+    let m_key = manifest_key(transaction, conversation_id)?;
+    let Some(stored) = database.entity_get(transaction, &m_key)? else {
+        let t_key = tail_key(transaction, conversation_id)?;
+        if database.entity_get(transaction, &t_key)?.is_some() {
+            INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            database.entity_delete(transaction, t_key)?;
+        }
+        return Ok(());
+    };
+    let (_, bytes) = crate::versioned_document::materialize_stored_document_bounded(
+        database,
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        &stored,
+        TRANSCRIPT_ARCHIVE_MANIFEST_NAMESPACE,
+        MAX_TRANSCRIPT_ARCHIVE_PAGE_BYTES,
+    )?;
+    if let Some(manifest) = decode_manifest(&bytes)? {
+        if manifest
+            .sealed_max_ordinal
+            .is_some_and(|max_ord| ordinal > max_ord)
+        {
+            return Ok(());
+        }
+    }
+    INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    database.entity_delete(transaction, m_key)?;
+    let t_key = tail_key(transaction, conversation_id)?;
+    if database.entity_get(transaction, &t_key)?.is_some() {
+        database.entity_delete(transaction, t_key)?;
+    }
+    Ok(())
 }
 
 /// The archive's sealed coverage; reads combine these sealed pages with
@@ -794,7 +884,7 @@ fn prepare_one_conversation(
     let execution_epoch =
         crate::conversation_header::execution_epoch(replica, &mut transaction, conversation_id)?;
     let end = (sealed + SEAL_ROUND_MESSAGES).min(lane_count);
-    let pending = crate::turn::materialize_lane_range(
+    let (pending, max_ordinal) = crate::turn::materialize_lane_range_with_max_ordinal(
         replica,
         &mut transaction,
         conversation_id,
@@ -811,12 +901,13 @@ fn prepare_one_conversation(
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(1)
         .max(1);
-    maybe_seal(
+    maybe_seal_with_max_ordinal(
         replica,
         &mut transaction,
         conversation_id,
         lane_count,
         pending,
+        max_ordinal,
         now_ms,
     )?;
     Ok(Some(PreparedArchivePage {

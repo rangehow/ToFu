@@ -26,20 +26,23 @@
   longer turns a reachable Wikipedia page into a timeout. The managed search
   also retries a keyless engine through the ordinary HTTP client when the
   shared route authority has no route (Mwmbl returned `RoutesExhausted`), and
-  calls keyless Exa MCP only when no self-hosted engine produced an established
-  row. All six live cases now return 2/2 facts: 12/12, 0 errors, 9.7 s mean.
-  HKO is 2/2 with 6 sources and 15/19 coverage at 9.2 s; WCAG is 2/2 with 8
-  sources and 10/10 coverage. Wikipedia is a default keyless engine; Hacker News
-  and Stack Overflow remain explicit choices. The zero-cost deployment options
-  are recorded in `docs/search-backends.md`.
+  uses keyless Exa MCP as a content supplement when a free discovery row has no
+  text. The evidence pipeline now shares one `coverage_complete` stop condition:
+  candidate reads stop as soon as every facet has an exact passage, standalone
+  Markdown links do not count as coverage, and official-source routing is an
+  enrichment rather than a gate once readable candidates exist. All six live
+  cases now return 2/2 facts: 12/12, 0 errors, 4.7 s mean. HKO is 2/2 with 4
+  sources and 17/19 coverage at 3.9 s; WCAG is 2/2 with 4 sources and 9/10
+  coverage at 6.5 s; Databricks is 2.3 s. Wikipedia is a default keyless engine;
+  Hacker News and Stack Overflow remain explicit choices. The zero-cost
+  deployment options are recorded in `docs/search-backends.md`.
 - The frozen free-depth comparison now has a paired Pi arm. `pi-web-access`
   0.48.0 with no keys (Exa MCP) and `includeContent` returned 12/12 literal
   facts, 0 errors and $0 declared cost at a 2.7 s mean; the Tofu self-hosted
-  arm also returned 12/12 at a 9.7 s mean after the Mwmbl/Exa fallbacks.
-  Accuracy is matched on this cohort, but the hosted content path is still much
-  faster: Pi returns content in one hosted call, while Tofu reads several pages
-  for exact passages. Raw records and configuration are under
-  `evaluations/search_quality/runs/2026-12-07-free-depth-paired-exa-fallback/`.
+  arm also returned 12/12 at a 4.7 s mean after the content supplement and
+  coverage stop. Accuracy is matched on this cohort; the hosted content path is
+  still 2.0 s faster. Raw records and configuration are under
+  `evaluations/search_quality/runs/2026-12-07-free-depth-paired-highlight-stop/`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section

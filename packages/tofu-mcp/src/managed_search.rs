@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use futures::future::BoxFuture;
 use reqwest::{Request, RequestBuilder, Response};
 use serde_json::{json, Value};
+use tofu_search_native::fusion::SearchCandidate;
 use tofu_search_native::host_search::strict_saved_skip_domains;
 use tofu_search_native::http_fetch::{
     RuntimeConfig, SearchHttpTransport, SearchRequest, SearchResponse, SearchRuntime,
@@ -98,8 +99,9 @@ impl ManagedSearch {
             .engine_errors
             .values()
             .any(|error| error.contains("network_error"));
+        let direct_runtime = SearchRuntime::new(fallback_config).ok();
         if transport_unreachable {
-            if let Ok(direct) = SearchRuntime::new(fallback_config) {
+            if let Some(direct) = direct_runtime.as_ref() {
                 let retry = direct.web_search(&request).await;
                 let score = |response: &SearchResponse| {
                     response.results.len() + response.diagnostics.unverified_candidates.len()
@@ -109,6 +111,55 @@ impl ManagedSearch {
                 }
             }
         }
+
+        // The free discovery engines answer with snippets, not page text. Use
+        // the keyless Exa MCP content lane as a supplement when any row lacks
+        // text, then prefer content-bearing rows. This is the same
+        // `EvidencePage` contract the self-hosted reader uses; it does not
+        // replace the free ranking, and a rate-limited content lane is simply
+        // ignored.
+        let needs_content = result.results.is_empty()
+            || result
+                .results
+                .iter()
+                .any(|candidate| candidate.full_content.trim().is_empty());
+        if needs_content {
+            if let Some(direct) = direct_runtime.as_ref() {
+                if let Ok(rows) = direct.search_exa_mcp(query, request.max_results).await {
+                    for row in rows {
+                        if let Some(existing) = result
+                            .results
+                            .iter_mut()
+                            .find(|candidate| candidate.url == row.url)
+                        {
+                            if existing.full_content.trim().is_empty() {
+                                existing.full_content = row.full_content;
+                            }
+                            if existing.snippet.trim().is_empty() {
+                                existing.snippet = row.snippet;
+                            }
+                            continue;
+                        }
+                        let mut candidate = SearchCandidate {
+                            title: row.title,
+                            snippet: row.snippet,
+                            url: row.url,
+                            source: row.source,
+                            full_content: row.full_content,
+                            published_date: row.published_date,
+                            ..SearchCandidate::default()
+                        };
+                        candidate.relevance = "lexical_match".into();
+                        result.results.push(candidate);
+                    }
+                }
+            }
+        }
+        result
+            .results
+            .sort_by_key(|candidate| candidate.full_content.trim().is_empty());
+        result.results.truncate(request.max_results);
+
         let results: Vec<Value> = result
             .results
             .iter()

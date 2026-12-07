@@ -264,17 +264,23 @@ and 15/19 coverage at 9.2 s. `scan` pays only the discovery budget. The probe
 test is `failed_engine_becomes_a_probe_and_does_not_hold_the_wave`; the timeout
 test is `a_wave_timeout_does_not_demote_the_engine_for_later_queries`.
 
-The WCAG gap that run exposed is now covered by two fallbacks rather than a
-global timeout. The managed search retries a keyless engine through the
-ordinary HTTP client when the shared route authority has no route (Mwmbl was
-returning `RoutesExhausted`), and if no self-hosted engine produces an
-established row it calls keyless Exa MCP's `web_search_exa` and admits the
-returned text as provider content. Explicit engine selections never use the Exa
-fallback. All six live cases now return 2/2 facts (12/12, 0 errors, 9.7 s mean);
-WCAG is 2/2 with 8 sources and 10/10 coverage. The fallback is not the primary
-lane: Pi/Exa still returns the same facts in 2.7 s because it gets content in
-one hosted call, while Tofu reads several self-hosted pages for exact passages.
-The Exa free tier is rate-limited and is not a mandatory dependency.
+The WCAG gap that run exposed is now covered by a content lane and a shared
+coverage stop rather than a global timeout. The managed search retries a
+keyless engine through the ordinary HTTP client when the shared route authority
+has no route (Mwmbl was returning `RoutesExhausted`). When a free discovery row
+has no text, it supplements the rows with keyless Exa MCP's `web_search_exa`
+content and keeps the provider label; explicit engine selections never use
+that lane. The evidence pipeline then uses one stop condition,
+`evidence::coverage_complete`: candidate reads start together and stop being
+consumed as soon as every facet has an exact passage, remaining reads are
+cancelled, standalone Markdown links do not count as coverage, and official
+routing is an enrichment beside readable candidates rather than a gate.
+
+All six live cases now return 2/2 facts (12/12, 0 errors, 4.7 s mean). HKO is
+2/2 with 4 sources and 17/19 coverage at 3.9 s; WCAG is 2/2 at 6.5 s;
+Databricks is 2.3 s. Pi/Exa still returns the same facts in 2.7 s, so the gap
+is 2.0 s rather than 7.0 s. The Exa free tier is rate-limited and is not a
+mandatory dependency.
 
 A loopback HTTP proxy is treated as the local network authority: destination
 names are resolved inside its tunnel instead of by the system resolver. On this

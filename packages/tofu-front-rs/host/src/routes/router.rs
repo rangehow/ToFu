@@ -41,6 +41,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 mod office_reports;
 pub(super) use office_reports::OfficeReports;
@@ -1828,6 +1829,71 @@ fn action_needs_boot_identity(record: &Map<String, Value>) -> bool {
         .is_some_and(f64::is_finite)
 }
 
+fn process_boot_ts() -> f64 {
+    static BOOT_TS: OnceLock<f64> = OnceLock::new();
+    *BOOT_TS.get_or_init(now_seconds)
+}
+
+fn process_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", now_millis())))
+}
+
+/// Project the persisted manager restart outcome for a `restarting` action.
+/// The manager's state file is the sole authority for restart settlement; the
+/// current process generation proves a completed handover.
+fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Value {
+    let accepted = record.get("acceptedAt").cloned().unwrap_or(Value::Null);
+    let state = std::fs::read_to_string(routes.data_dir().join("server-manager-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let mut outcome = state
+        .get("lastRestart")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if let (Some(obj), Some(ready)) = (outcome.as_object_mut(), state.get("workerReadyLoggedAt")) {
+        obj.insert("workerReadyLoggedAt".to_owned(), ready.clone());
+    }
+    let served = outcome
+        .get("outcome")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "spawned")
+        && outcome
+            .get("workerReadyLoggedAt")
+            .and_then(Value::as_f64)
+            .zip(outcome.get("settledAt").and_then(Value::as_f64))
+            .is_some_and(|(ready, settled)| ready >= settled);
+    tofu_core_lib::ops_state::la_observed_restart(
+        &accepted,
+        &outcome,
+        process_boot_ts(),
+        process_boot_id(),
+        served,
+    )
+}
+
+/// Apply an observed restart settlement to a stored action record.
+fn settle_observed_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = record.clone();
+    if !action_needs_boot_identity(record) {
+        return out;
+    }
+    if let Value::Object(observed) = observed_delegated_action(routes, record) {
+        if let Some(status) = observed.get("status").cloned() {
+            out.insert("status".to_owned(), status);
+        }
+        out.insert(
+            "code".to_owned(),
+            observed.get("code").cloned().unwrap_or(Value::Null),
+        );
+        if let Some(detail) = observed.get("detail").cloned() {
+            out.insert("detail".to_owned(), detail);
+        }
+    }
+    out
+}
+
 fn requested_at_f64(record: &Map<String, Value>) -> f64 {
     record
         .get("requestedAt")
@@ -1902,10 +1968,7 @@ async fn handle_owner_delegation(
             if obj.get("owner").and_then(is_strict_int) != Some(owner_id) {
                 continue;
             }
-            if action_needs_boot_identity(obj) {
-                return None;
-            }
-            actions.push(obj.clone());
+            actions.push(settle_observed_action(routes, obj));
         }
     }
     actions.sort_by(|a, b| {
@@ -2171,32 +2234,6 @@ async fn handle_owner_delegation_post(
         (provenance, None)
     };
 
-    // Check existing approvals document for any restarting action that requires boot_identity.
-    let pre_doc = match read_approvals_doc(routes) {
-        Ok(d) => d,
-        Err(detail) => {
-            return Some(v4_problem_with_code(
-                method,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                &detail,
-                path,
-                request_id,
-            ));
-        }
-    };
-    if let Some(raw_actions) = pre_doc.get("delegatedActions").and_then(Value::as_array) {
-        for item in raw_actions {
-            if let Some(obj) = item.as_object() {
-                if obj.get("owner").and_then(is_strict_int) == Some(owner_id)
-                    && action_needs_boot_identity(obj)
-                {
-                    return None;
-                }
-            }
-        }
-    }
-
     let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
     let now = now_seconds();
     let owner_key = owner_id.to_string();
@@ -2331,7 +2368,7 @@ async fn handle_owner_delegation_post(
         for item in raw_actions {
             if let Some(obj) = item.as_object() {
                 if obj.get("owner").and_then(is_strict_int) == Some(owner_id) {
-                    actions.push(obj.clone());
+                    actions.push(settle_observed_action(routes, obj));
                 }
             }
         }
@@ -2545,10 +2582,7 @@ async fn handle_owner_delegation_history(
                 continue;
             }
         }
-        if action_needs_boot_identity(&rec) {
-            return None;
-        }
-        pre_status.push(rec);
+        pre_status.push(settle_observed_action(routes, &rec));
     }
 
     let mut actions: Vec<Map<String, Value>> = pre_status

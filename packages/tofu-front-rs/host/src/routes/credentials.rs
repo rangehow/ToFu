@@ -990,6 +990,8 @@ impl NativeRoutes {
             json!(sha256_hex(token.as_bytes())),
         );
         payload.insert("scopes".to_owned(), json!([ADMIN_SCOPE]));
+        payload.insert("rate_limit_rpm".to_owned(), json!(0));
+        payload.insert("rate_limit_tpd".to_owned(), json!(0));
         payload.insert("created_at".to_owned(), json!(now_seconds()));
         payload.insert(
             "metadata".to_owned(),

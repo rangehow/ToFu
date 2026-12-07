@@ -1287,6 +1287,7 @@ fn read_provider_response(
             tool_calls,
             finish_reason,
             usage,
+            reasoning_blocks: _,
         } => {
             assert!(tool_calls.is_empty());
             json!({"text":text,"finish_reason":finish_reason,"usage":usage})

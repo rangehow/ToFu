@@ -1393,6 +1393,7 @@ fn anthropic_ledger_breakpoints_are_capped_and_never_land_on_empty_text() {
     let mut live = Message::text(Role::User, "live question");
     live.cache_breakpoint = true;
     let request = ProviderRequest {
+        allow_tools: true,
         model: "claude-sonnet-4".into(),
         messages: vec![system, archive, assistant, tool, live],
         round: 1,
@@ -1464,6 +1465,7 @@ fn gemini_tool_continuation_keeps_the_thought_signature() {
         provider_hint: Some("gemini".into()),
     }];
     let request = ProviderRequest {
+        allow_tools: true,
         model: "gemini-2.5-pro".into(),
         messages: vec![
             Message::text(Role::User, "go"),

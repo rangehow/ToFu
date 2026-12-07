@@ -2518,6 +2518,135 @@ fn status_page_cli_enforces_security_and_writes_private_dotenv() {
 }
 
 #[test]
+fn storage_preflight_requires_contract_evidence_and_deploys_a_verified_record() {
+    use tofu_manager::{certification, native_engine};
+
+    let dir = TempDir::new("storage-preflight");
+    let crate_dir = dir.path().join("packages/tofu-db");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::create_dir_all(crate_dir.join("target/release")).unwrap();
+    fs::create_dir_all(dir.path().join("contracts")).unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"tofu-db\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(crate_dir.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    for filename in [
+        "storage_v2.json",
+        "native_storage_connection_v2.json",
+        "tofudb_ir_v1.json",
+    ] {
+        fs::write(dir.path().join("contracts").join(filename), "{}\n").unwrap();
+    }
+
+    let binary = crate_dir.join("target/release/tofu-db");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{}\"}}'\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = Command::new(tofu_bin());
+    command
+        .args([
+            "ctl",
+            "prepare-frontend",
+            "--parts",
+            "storage-engine",
+            "--project",
+        ])
+        .arg(dir.path())
+        .env("TOFUDB_BIN", &binary)
+        .env_remove("TOFUDB_EXPECTED_SHA256")
+        .env("TOFUDB_ENGINE_CERTIFICATION", "on")
+        .env("TOFU_DEPLOYMENT_MODE", "personal")
+        .env("TOFU_PROCESS_ROLE", "all")
+        .env("TOFUDB_TRANSPORT", "daemon")
+        .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb");
+    let result = command.output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(diagnostic.contains("storage contract"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(r#""decision":"refused""#),
+        "{diagnostic}"
+    );
+
+    let source = native_engine::source_fingerprint(dir.path())
+        .unwrap()
+        .unwrap();
+    let contract = native_engine::storage_contract_sha256(dir.path()).unwrap();
+    let receipt = binary.with_file_name("build.json");
+    fs::write(
+        &receipt,
+        json!({
+            "binary_sha256": certification::sha256_file(&binary).unwrap(),
+            "storage_contract_sha256": contract,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let kept = command.output().unwrap();
+    assert!(
+        kept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    assert!(String::from_utf8_lossy(&kept.stdout).contains(r#""decision":"kept""#));
+
+    let record_dir = certification::record_directory(dir.path(), &source, &contract).unwrap();
+    fs::create_dir_all(&record_dir).unwrap();
+    let candidate = record_dir.join(certification::BINARY_NAME);
+    fs::write(
+        &candidate,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+    let digest = certification::sha256_file(&candidate).unwrap();
+    let record = json!({
+        "format": certification::RECORD_FORMAT,
+        "source_sha256": source,
+        "storage_contract_sha256": contract,
+        "binary_sha256": digest,
+        "verdict": "pass",
+        "checks": certification::REQUIRED_CHECKS.map(|id| json!({"id":id,"verdict":"pass"})),
+    });
+    fs::write(
+        record_dir.join(certification::RECORD_FILE),
+        record.to_string(),
+    )
+    .unwrap();
+    let deployed = command.output().unwrap();
+    assert!(
+        deployed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deployed.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&deployed.stdout).contains(r#""decision":"deployed-certified""#)
+    );
+    assert_eq!(certification::sha256_file(&binary).unwrap(), digest);
+    assert_eq!(
+        fs::read_to_string(binary.with_file_name("tofu-db.sha256")).unwrap(),
+        format!("{digest}  tofu-db\n")
+    );
+    let current = command.output().unwrap();
+    assert!(
+        current.status.success(),
+        "{}",
+        String::from_utf8_lossy(&current.stderr)
+    );
+    assert!(String::from_utf8_lossy(&current.stdout).contains(r#""decision":"current""#));
+}
+
+#[test]
 fn ctl_prepare_frontend_help_invalid_parts_and_fresh_artifact() {
     let help = Command::new(tofu_bin())
         .args(["ctl", "prepare-frontend", "--help"])

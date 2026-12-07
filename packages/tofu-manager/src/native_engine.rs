@@ -1,19 +1,15 @@
 //! Native storage engine identity, contract binding, known-good retention,
-//! rollback deployment, and background precertification.
+//! rollback deployment, and source-bound engine preparation.
 //!
 //! Ports the manager-owned surface of these historical Python owners; the
 //! Python tree and its engine-certification writer were retired on 2026-12-05:
 //! - `serverctl_pkg/native_engine.py` (`source_fingerprint`,
 //!   `storage_contract_sha256`, `retention_refusal`, `engine_input_paths`,
-//!   `uncommitted_engine_inputs`, `certification_gate_lock`,
-//!   `background_certification_status`, `managed_engine_destination`)
+//!   `managed_engine_destination`)
 //! - `serverctl_pkg/native_storage_service.py` (`retain_known_good`,
 //!   `restore_known_good`)
 //! - `scripts/deploy_tofudb_engine.py` (`deploy`)
 //! - `serverctl_pkg/store_features.py` (`require_readable`)
-//! - `serverctl_pkg/engine_precertify.py` (`pending_certification`,
-//!   `start_background`); `start_background` now returns a typed refusal because
-//!   the Python gate no longer exists
 
 use crate::certification::{self, is_sha256, sha256_file};
 use crate::child::{self, Spec};
@@ -21,7 +17,6 @@ use crate::datapaths;
 use crate::envpolicy::{self, process_environment, Env};
 use crate::json::{python_pretty, Object, ObjectExt};
 use crate::local_placement::{expanduser, realpath_non_strict};
-use crate::resource_policy;
 use crate::runtime::FlockLease;
 use crate::timing::{now, sleep, Deadline};
 use crate::toml_lite;
@@ -46,13 +41,9 @@ pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
 ];
 pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
 pub const MANAGED_ENGINE_ROOT: &str = "packages/tofu-db/target";
+pub const ENGINE_PREPARATION_TARGET: &str = "packages/tofu-db/target/engine-preparation";
 pub const CERTIFICATION_GATE_LOCK: &str =
     "packages/tofu-db/target/engine-certifications/.gate.lock";
-pub const BACKGROUND_CERTIFICATION_STATUS: &str =
-    "packages/tofu-db/target/engine-certifications/background.json";
-pub const PRECERTIFY_IDENTITY_CACHE: &str =
-    "packages/tofu-db/target/engine-certifications/precertify-identity.json";
-pub const PRECERTIFY_LOG_FILE: &str = "logs/engine-precertify.log";
 
 const MAX_ENGINE_BYTES: u64 = 512 * 1024 * 1024;
 const SMOKE_TIMEOUT_SECS: f64 = 10.0;
@@ -910,6 +901,24 @@ pub fn probe_library_attestation(library: &Path) -> Result<String, String> {
     Ok(format!("{sha}:{allocator}"))
 }
 
+/// Private subprocess entry used by the manager and the unified CLI.
+pub fn run_library_probe(args: &[String]) -> i32 {
+    let [path] = args else {
+        eprintln!("usage: probe-library PATH");
+        return 2;
+    };
+    match probe_library_attestation(Path::new(path)) {
+        Ok(identity) => {
+            println!("{identity}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
 fn verify_library_source(binary: &Path, expected: &str) -> Result<(), String> {
     let library = binary
         .parent()
@@ -1405,7 +1414,7 @@ pub fn restore_known_good(
     ))
 }
 
-// ── Background engine precertification ─────────────────────────────────
+// ── Source-bound engine preparation ────────────────────────────────────
 
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let raw = environment
@@ -1417,14 +1426,6 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
         None => root.join("packages/tofu-db/target/release/tofu-db"),
     };
     realpath_non_strict(&path)
-}
-
-pub fn background_certification_status(root: &Path) -> Option<Object> {
-    let text = fs::read_to_string(root.join(BACKGROUND_CERTIFICATION_STATUS)).ok()?;
-    match serde_json::from_str::<Value>(&text).ok()? {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
 }
 
 fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> {
@@ -1451,216 +1452,227 @@ fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> 
     Ok(Some(FlockLease::from_owned(OwnedFd::from(file))))
 }
 
-fn input_tree_key(root: &Path, paths: &[String]) -> Result<String, String> {
-    let mut args: Vec<&str> = vec!["ls-tree", "--full-tree", "HEAD", "--"];
-    args.extend(paths.iter().map(String::as_str));
-    let output = run_git(root, &args, "git ls-tree")?;
-    Ok(Sha256::digest(output.as_bytes())
+fn uncertified_engine_override(
+    environment: &Env,
+    source: &str,
+    explicit: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    if let Some(explicit) = explicit {
+        return certification::parse_engine_override(explicit).map(Some);
+    }
+    let disabled = environment
+        .get("TOFUDB_ENGINE_CERTIFICATION")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "off" | "0" | "false" | "disabled" | "none"));
+    if !disabled {
+        return Ok(None);
+    }
+    let decision = Sha256::digest(format!("tofu-owner-engine-rebuild:{source}").as_bytes());
+    let decision_id: String = decision[..16]
         .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(Some(json!({
+        "decisionId": decision_id,
+        "operator": "owner-policy",
+        "reason": "engine certification disabled; rebuild changed engine source",
+    })))
 }
 
-fn uncommitted_engine_inputs(root: &Path, paths: &[String]) -> Result<Vec<String>, String> {
-    let mut differing = Vec::new();
-    for base in [
-        vec!["diff", "--name-only", "HEAD", "--"],
-        vec!["ls-files", "--others", "--exclude-standard", "--"],
-    ] {
-        let mut args = base;
-        args.extend(paths.iter().map(String::as_str));
-        let out = run_git(root, &args, "Listing uncommitted engine inputs")?;
-        for line in out.lines() {
-            if !line.is_empty() {
-                differing.push(line.to_owned());
+fn pinned_engine_digest(binary: &Path, environment: &Env) -> Result<String, String> {
+    let digest = sha256_file(binary).map_err(|error| error.to_string())?;
+    let pin = environment
+        .get(ENV_PIN_KEY)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .or_else(|| read_previous_pin(binary));
+    if pin.as_ref().is_some_and(|pin| pin != &digest) {
+        return Err(format!(
+            "Storage engine {} does not match its SHA-256 pin.",
+            binary.display()
+        ));
+    }
+    Ok(digest)
+}
+
+fn installed_engine_identity(
+    binary: &Path,
+    environment: &Env,
+    embedded: bool,
+) -> Result<(String, String), String> {
+    let source = certification::build_source_identity(binary)?;
+    let digest = pinned_engine_digest(binary, environment)?;
+    if embedded {
+        verify_library_source(binary, &source)?;
+    }
+    Ok((source, digest))
+}
+
+/// Prepare the selected TofuDB artifact before the lifecycle manager drains the
+/// serving worker. Only an existing verified record can certify a deployment.
+pub fn prepare_managed_engine(
+    project: &Path,
+    environment: &Env,
+    explicit_override: Option<&Value>,
+    build: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<Value, String> {
+    let project = &fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let binary = managed_engine_destination(project, environment);
+    let embedded = environment
+        .get("TOFUDB_TRANSPORT")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("embedded"));
+    let Some(source) = source_fingerprint(project)? else {
+        // Without a checkout-owned engine source there is no source identity to
+        // compare; a configured external engine stays under its owner's path,
+        // but its configured pin still has to match its bytes.
+        if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
+            installed_engine_identity(&binary, environment, embedded)?;
+            store_features_require_readable(project, &binary, "restart preparation")?;
+        } else {
+            pinned_engine_digest(&binary, environment)?;
+        }
+        return Ok(json!({"decision": "current"}));
+    };
+    let contract = storage_contract_sha256(project)?;
+    let _gate = try_gate_lock_nonblocking(project)?
+        .ok_or("another storage engine preparation is in progress")?;
+    let installed = installed_engine_identity(&binary, environment, embedded);
+    let previous_config = envpolicy::read_dotenv(&project.join(".env"))?;
+    let require_unchanged_inputs = || -> Result<(), String> {
+        if source_fingerprint(project)?.as_deref() != Some(&source)
+            || storage_contract_sha256(project)? != contract
+        {
+            return Err("Storage source or contracts changed during engine preparation.".into());
+        }
+        let current = envpolicy::read_dotenv(&project.join(".env"))?;
+        for key in [
+            "TOFUDB_BIN",
+            ENV_PIN_KEY,
+            "TOFUDB_TRANSPORT",
+            "TOFU_PERSONAL_STORAGE_BACKEND",
+            "TOFU_DEPLOYMENT_MODE",
+            "TOFUDB_ENGINE_CERTIFICATION",
+            "TOFU_DATA_DIR",
+            "TOFU_DATA_LAYOUT",
+        ] {
+            if previous_config.get(key) != current.get(key) {
+                return Err("Storage configuration changed during engine preparation.".into());
             }
         }
-    }
-    Ok(differing)
-}
-
-fn write_precertify_json(path: &Path, document: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let staging = path.with_file_name(format!(".{name}.{}", std::process::id()));
-    let mut text = python_pretty(document);
-    text.push('\n');
-    fs::write(&staging, text).map_err(|e| e.to_string())?;
-    fs::rename(&staging, path).map_err(|e| e.to_string())
-}
-
-fn precertify_log(root: &Path, message: &str) {
-    let path = root.join(PRECERTIFY_LOG_FILE);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut handle) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(
-            handle,
-            "{} [engine-precertify pid={}] {message}",
-            utc_iso8601(now(), false),
-            std::process::id()
-        );
-    }
-}
-
-fn head_identity(root: &Path) -> Result<Option<(String, String, String)>, String> {
-    let commit = run_git(root, &["rev-parse", "--verify", "HEAD"], "git rev-parse")?
-        .trim()
-        .to_owned();
-    let cache_path = root.join(PRECERTIFY_IDENTITY_CACHE);
-    if let Ok(text) = fs::read_to_string(&cache_path) {
-        if let Ok(Value::Object(cached)) = serde_json::from_str::<Value>(&text) {
-            if let (Some(paths_val), Some(key), Some(source), Some(contract)) = (
-                cached.get("paths").and_then(Value::as_array),
-                cached.get("key").and_then(Value::as_str),
-                cached.get("sourceSha256").and_then(Value::as_str),
-                cached.get("contractSha256").and_then(Value::as_str),
-            ) {
-                let paths: Option<Vec<String>> = paths_val
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                if let Some(paths) = paths {
-                    if input_tree_key(root, &paths).ok().as_deref() == Some(key) {
-                        if !uncommitted_engine_inputs(root, &paths)?.is_empty() {
-                            return Ok(None);
-                        }
-                        return Ok(Some((commit, source.to_owned(), contract.to_owned())));
-                    }
-                }
-            }
+        Ok(())
+    };
+    if let Ok((actual, digest)) = &installed {
+        let receipt = deployment_receipt(&binary);
+        let binding = receipt.str_of("storage_contract_sha256");
+        if actual == &source && (binding.is_empty() || binding == contract) {
+            store_features_require_readable(project, &binary, "restart preparation")?;
+            let certified = certification::passing_record(project, &source, &contract)
+                .is_ok_and(|record| &record.binary_sha256 == digest);
+            return Ok(json!({
+                "decision": "current", "headSourceSha256": source, "certified": certified,
+                "message": "The installed storage engine matches the checkout source.",
+            }));
         }
     }
-    let paths = engine_input_paths(root)?;
-    if !uncommitted_engine_inputs(root, &paths)?.is_empty() {
-        return Ok(None);
-    }
-    let key = input_tree_key(root, &paths)?;
-    let Some(source) = source_fingerprint(root)? else {
-        return Ok(None);
-    };
-    let contract = storage_contract_sha256(root)?;
-    let _ = write_precertify_json(
-        &cache_path,
-        &json!({
-            "paths": paths,
-            "key": key,
-            "commit": commit,
-            "sourceSha256": source,
-            "contractSha256": contract,
-        }),
-    );
-    Ok(Some((commit, source, contract)))
-}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingCertification {
-    pub commit: String,
-    pub source_sha256: String,
-    pub contract_sha256: String,
-}
+    let record = certification::passing_record(project, &source, &contract);
+    let manages_destination = binary.starts_with(project.join(MANAGED_ENGINE_ROOT))
+        && !binary.starts_with(realpath_non_strict(&certification::certifications_root(
+            project,
+        )))
+        && !binary.starts_with(realpath_non_strict(
+            &project.join(ENGINE_PREPARATION_TARGET),
+        ));
+    if manages_destination {
+        if let Ok(record) = &record {
+            if embedded && record.library_sha256.is_none() {
+                return Err(
+                    "The selected embedded storage transport requires a certified engine library."
+                        .into(),
+                );
+            }
+            require_unchanged_inputs()?;
+            deploy_engine(
+                project,
+                &record.binary,
+                &binary,
+                &contract,
+                &record.summary(),
+            )?;
+            return Ok(json!({
+                "decision": "deployed-certified", "headSourceSha256": source,
+                "headStorageContractSha256": contract, "deployedBinarySha256": record.binary_sha256,
+                "certificationRecord": record.directory, "message": record.summary(),
+            }));
+        }
+        if let Some(approval) =
+            uncertified_engine_override(environment, &source, explicit_override)?
+        {
+            let candidate = build()?;
+            require_unchanged_inputs()?;
+            let candidate_source = certification::build_source_identity(&candidate)?;
+            if candidate_source != source {
+                return Err(
+                    "The candidate storage engine reports a different source identity.".into(),
+                );
+            }
+            if embedded {
+                verify_library_source(&candidate, &source)?;
+            }
+            let digest = sha256_file(&candidate).map_err(|error| error.to_string())?;
+            crate::resident::ResidentService::new(crate::resident::Kind::Storage, project)
+                .probe_generation(
+                    Some(&json!({"binary": candidate, "binarySha256": digest})),
+                    environment,
+                )?;
+            require_unchanged_inputs()?;
+            if sha256_file(&candidate).map_err(|error| error.to_string())? != digest {
+                return Err(
+                    "The candidate storage engine changed during the readiness probe.".into(),
+                );
+            }
+            let decision = approval["decisionId"].as_str().unwrap_or_default();
+            let operator = approval["operator"].as_str().unwrap_or_default();
+            let note = format!("uncertified engine authorized by {operator} ({decision})");
+            deploy_engine(project, &candidate, &binary, &contract, &note)?;
+            append_audit_event(
+                project,
+                "storage_engine.uncertified_deployed",
+                json!({
+                    "decision_id": decision, "operator": operator, "reason": approval["reason"],
+                    "source_sha256": source, "binary_sha256": digest, "storage_contract_sha256": contract,
+                }),
+            );
+            return Ok(json!({
+                "decision": "deployed-uncertified", "headSourceSha256": source,
+                "headStorageContractSha256": contract, "deployedBinarySha256": digest,
+                "overrideDecisionId": decision, "message": note,
+            }));
+        }
+    }
 
-/// Exact port of `engine_precertify.pending_certification`.
-pub fn pending_certification(root: &Path) -> Result<Option<PendingCertification>, String> {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut environment = envpolicy::read_dotenv(&root.join(".env")).unwrap_or_default();
-    for (k, v) in process_environment() {
-        environment.insert(k, v);
-    }
-    if resource_policy::deployment_storage_backend(&root, &environment)? != "tofudb"
-        || !root.join("packages/tofu-db/Cargo.toml").is_file()
-    {
-        return Ok(None);
-    }
-    let dest = managed_engine_destination(&root, &environment);
-    if !dest.starts_with(root.join(MANAGED_ENGINE_ROOT)) {
-        return Ok(None);
-    }
-    let Some((commit, source, contract)) = head_identity(&root)? else {
-        return Ok(None);
+    let compatible = match &installed {
+        Ok((_, digest)) => {
+            retention_refusal(project, &json!({"binary": binary, "binarySha256": digest}))
+        }
+        Err(error) => error.clone(),
     };
-    if certification::build_source_identity(&dest).ok().as_deref() == Some(source.as_str()) {
-        return Ok(None);
+    if compatible.is_empty() {
+        store_features_require_readable(project, &binary, "restart preparation")?;
+        return Ok(json!({
+            "decision": "kept", "headSourceSha256": source, "headStorageContractSha256": contract,
+            "message": "The installed storage engine is bound to this storage contract.",
+        }));
     }
-    if certification::passing_record(&root, &source, &contract).is_ok() {
-        return Ok(None);
-    }
-    Ok(Some(PendingCertification {
-        commit,
-        source_sha256: source,
-        contract_sha256: contract,
+    let condition = if manages_destination {
+        "There is no passing certification for this engine source and storage contract."
+    } else {
+        "The configured external storage engine must be updated by its owner."
+    };
+    Ok(json!({
+        "decision": "refused", "headSourceSha256": source, "headStorageContractSha256": contract,
+        "message": format!("{condition} {compatible}"),
     }))
-}
-
-/// `engine_precertify.start_background`: never panics or raises.
-///
-/// The Python engine gate was retired with the Python tree, so no background
-/// certification writer exists. Restart preparation compiles, identity-checks
-/// and smoke-probes a changed engine natively; report the pending identity and
-/// the audited uncertified-deploy path instead of spawning a missing module.
-pub fn start_background_precertify(root: &Path, _python: &str) -> Object {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let result = (|| -> Result<Object, String> {
-        let lock = try_gate_lock_nonblocking(&root)?;
-        if lock.is_none() {
-            let mut out = Object::new();
-            out.insert("started".into(), json!(false));
-            out.insert(
-                "reason".into(),
-                json!("an engine gate run is already in progress"),
-            );
-            out.insert(
-                "status".into(),
-                background_certification_status(&root)
-                    .map(Value::Object)
-                    .unwrap_or(Value::Null),
-            );
-            return Ok(out);
-        }
-        drop(lock);
-        let Some(pending) = pending_certification(&root)? else {
-            let mut out = Object::new();
-            out.insert("started".into(), json!(false));
-            out.insert(
-                "reason".into(),
-                json!("HEAD's storage engine needs no certification"),
-            );
-            return Ok(out);
-        };
-        let short_source: String = pending.source_sha256.chars().take(12).collect();
-        let reason = format!(
-            "background storage engine certification is unavailable: the Python engine \
-             gate was retired, and restart preparation now compiles, identity-checks \
-             and smoke-probes a changed engine natively. HEAD's engine source \
-             {short_source} is not certified; deploy it once with \
-             `tofu ctl restart --deploy-uncertified-engine \"<reason>\"`."
-        );
-        precertify_log(&root, &reason);
-        let mut out = Object::new();
-        out.insert("started".into(), json!(false));
-        out.insert("reason".into(), json!(reason));
-        out.insert("commit".into(), json!(pending.commit));
-        out.insert("sourceSha256".into(), json!(pending.source_sha256));
-        out.insert("contractSha256".into(), json!(pending.contract_sha256));
-        Ok(out)
-    })();
-    match result {
-        Ok(map) => map,
-        Err(error) => {
-            let reason = format!("cannot start background engine certification: {error}");
-            precertify_log(&root, &reason);
-            let mut out = Object::new();
-            out.insert("started".into(), json!(false));
-            out.insert("reason".into(), json!(reason));
-            out
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1703,6 +1715,93 @@ mod tests {
         )
         .unwrap();
         engine
+    }
+
+    #[test]
+    fn an_owner_policy_rebuild_is_probed_and_recorded_as_uncertified() {
+        let root = temp("owner-engine-rebuild");
+        let installed = make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let candidate = root.join("candidate/tofu-db");
+        fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        fs::write(
+            &candidate,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
+    init) ;;
+    serve)
+        echo '{{"type":"storage.ready","protocol":2,"backend":"tofudb","port":41234}}'
+        while read -r line; do :; done
+        ;;
+    *) echo tofu-db ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = sha256_file(&candidate).unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        let decision = prepare_managed_engine(&root, &env, None, || Ok(candidate)).unwrap();
+        assert_eq!(decision["decision"], "deployed-uncertified");
+        assert_eq!(sha256_file(&installed).unwrap(), digest);
+        assert_eq!(
+            deployment_receipt(&installed).str_of("storage_contract_sha256"),
+            contract
+        );
+        assert!(certification::passing_record(&root, &source, &contract).is_err());
+        let audit = fs::read_to_string(root.join("logs/audit.log")).unwrap();
+        assert!(
+            audit.contains("storage_engine.uncertified_deployed") && audit.contains("owner-policy")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_source_change_during_the_build_preserves_the_installed_engine() {
+        let root = temp("engine-build-drift");
+        let installed = make_mini_project(&root);
+        let previous_digest = sha256_file(&installed).unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        let error = prepare_managed_engine(&root, &env, None, || {
+            fs::write(
+                root.join("packages/tofu-db/src/lib.rs"),
+                "pub fn newer() {}\n",
+            )
+            .unwrap();
+            Ok(root.join("candidate"))
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("changed during engine preparation"),
+            "{error}"
+        );
+        assert_eq!(sha256_file(&installed).unwrap(), previous_digest);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn managed_preparation_never_overwrites_an_existing_certification_artifact() {
+        let root = temp("immutable-engine-certification");
+        let installed = make_mini_project(&root);
+        let target = certification::record_directory(&root, &"a".repeat(64), &"b".repeat(64))
+            .unwrap()
+            .join(certification::BINARY_NAME);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(installed, &target).unwrap();
+        let env = Env::from([
+            ("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into()),
+            ("TOFUDB_BIN".into(), target.to_string_lossy().into_owned()),
+        ]);
+        let result = prepare_managed_engine(&root, &env, None, || {
+            panic!("certification artifacts are not managed build destinations");
+        })
+        .unwrap();
+        assert_eq!(result["decision"], "refused");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1805,42 +1904,6 @@ mod tests {
         )
         .unwrap();
         assert!(store_features_require_readable(&root, &engine, "engine publication").is_ok());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn precertify_reports_in_progress_when_gate_lock_is_held() {
-        let root = temp("precert");
-        make_mini_project(&root);
-        let held = try_gate_lock_nonblocking(&root).unwrap().unwrap();
-        let res = start_background_precertify(&root, "/bin/true");
-        assert_eq!(res.get("started"), Some(&json!(false)));
-        assert!(res.str_of("reason").contains("already in progress"));
-        drop(held);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn precertify_never_spawns_the_retired_python_gate() {
-        let root = temp("precert-retired");
-        make_mini_project(&root);
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(["-C", root.to_str().unwrap()])
-                .args(["-c", "user.name=tofu-test", "-c", "user.email=tofu@test"])
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "fixture"]);
-        let res = start_background_precertify(&root, "/bin/true");
-        assert_eq!(res.get("started"), Some(&json!(false)));
-        let reason = res.str_of("reason");
-        assert!(!reason.contains("serverctl_pkg"), "{reason}");
-        assert!(!reason.contains("engine_precertify"), "{reason}");
         let _ = fs::remove_dir_all(&root);
     }
 

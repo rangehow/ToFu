@@ -972,20 +972,11 @@ words. Article-oriented references and an average score can hide omitted facts
 or extra bylines; inspect individual cases and preserve separate agent results.
 Verify `tests/meta/test_search_html_reference.py` before comparing measurements.
 
-### Agent retrieval diagnostic
+### Free retrieval diagnostic
 
-[`evaluations/search_quality`](../../../evaluations/search_quality/README.md)
-compares free Tofu/DDGS retrieval through the application's existing agent
-runtime. It freezes four multilingual public tasks, one model/provider,
-identical search/fetch schemas and budgets, and a common Tofu fetcher.
-Success requires observed source quotations and reference matches, with actual
-dispatch and tool-surface evidence. Model accounting, unavailable search,
-unsupported citations and incomplete runs remain separate observations.
-The default command is offline; live model/network execution requires `--live`.
-This small retrieval diagnostic does not certify product-wide superiority.
-
-The separate [community source probe](../../../evaluations/search_quality/source-probe.md)
-uses pinned external questions and URL annotations, with topic-balanced sampling
-before retrieval. It measures recorded-source coverage and optional first-result
-fetch availability through the same free workers. It uses no reference answers
-or model grading; neither a source hit nor nonempty text establishes an answer.
+The Rust live harness at [`packages/tofu-core-rs/tests/live_search_cases.rs`](../../../packages/tofu-core-rs/tests/live_search_cases.rs)
+runs frozen multilingual cases through the resident `web_search` tool without a
+model. It reports literal fact presence, authority-host hints, output size and
+wall time. The frozen manifests live under
+`packages/tofu-core-rs/tests/fixtures/`. This is a delivery diagnostic, not a
+model-answer grade or a product-wide ranking.

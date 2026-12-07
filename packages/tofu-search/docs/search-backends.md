@@ -85,19 +85,20 @@ claim passages with exact offsets. Sources:
 no API keys answered the twelve-case v2 cohort through Exa MCP. A single
 `web_search` per case with `numResults=6` and `includeContent=true` returned
 24/24 literal facts, 11/12 authority-host hints, 0 errors, declared cost $0 and
-a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 10/12 host hints, 0
-errors and $0 at 3,017 ms mean; the v1 subset is 12/12 facts and 6/6 hosts at
-3,063 ms versus Pi 2,714 ms. Nine of twelve cases are at or below Pi's time. The
-outliers are the Exa free-tier rate limit: the self-hosted wave and official
-chain still complete, but slower. Raw records:
-`evaluations/search_quality/runs/2026-12-07-free-depth-v2/`.
+a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 12/12 host hints, 0
+errors and $0 at 3,388 ms mean; the v1 subset is 12/12 facts and 6/6 hosts at
+3,970 ms versus Pi 2,714 ms. EU is 8/8 at 2.4 s; WCAG is the slow case at 6.8 s
+with 9/10 coverage. A repeat query reuses exact archived evidence: EU 466 ms,
+PostgreSQL 46 ms. Raw records:
+`packages/tofu-core-rs/tests/fixtures/free-depth-cases-v2.json`.
 
-**Partially implemented (2026-12-07).** Keyless Exa MCP (`web_search_exa`) runs
-beside free discovery. Free content wins when it is ready; otherwise the
-content lane answers and the slow free wave is cancelled. It is a content
-supplement, not the ranking authority, and explicit engine selections never use
-it. The same coverage function stops self-hosted page reads and official
-enrichment once every facet has an exact passage. A latency-first hosted
+**Coverage-driven content supplement (2026-12-08).** Keyless Exa MCP
+(`web_search_exa`) is called only when the free rows' content does not cover
+every query facet, using the same coverage function as the resident reader.
+It is a content supplement, not the ranking authority, and explicit engine
+selections never use it. Before any network call, the owner evidence archive is
+checked; a query with complete prior coverage returns the exact archived
+dossier. A latency-first hosted
 lane that becomes the primary path for deployments with a BYOK/gateway
 provider is still a decision candidate. The native wave already has the
 probe/early-settle policy. Keep the free/no-key path as the default. Do not

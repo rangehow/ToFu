@@ -169,7 +169,7 @@ fn routing_error_response(
     method: &Method,
     path: &str,
     request_id: &str,
-    error: tofu_model_routing::rpc::RoutingError,
+    error: tofu_model_routing::error::RoutingError,
 ) -> Response<BoxBody> {
     if error.kind == "model_routing_revision_conflict" {
         return v4_conflict(method, &error.message, path, request_id);

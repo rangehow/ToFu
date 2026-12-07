@@ -9,10 +9,6 @@ description = "External agent runtime contracts and vendor CLI adapters"
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "tofu-agent-runtime"
-path = "src/main.rs"
-
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

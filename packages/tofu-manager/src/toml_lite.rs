@@ -591,7 +591,6 @@ mod tests {
         for rel in [
             "packages/tofu-db/Cargo.toml",
             "packages/tofu-runtime/Cargo.toml",
-            "packages/vendor/reqwest/Cargo.toml",
         ] {
             let text = std::fs::read_to_string(repo.join(rel)).unwrap();
             let parsed = parse(&text).unwrap_or_else(|e| panic!("{rel}: {e}"));

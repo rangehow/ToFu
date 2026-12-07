@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::channels::model::{
     approval_code, channel_trait_bool, channel_trait_str, parse_event_id, ThreadKey,
 };
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{
     html_escape, local_iso_seconds, py_int_or_zero, py_str, py_str_or_empty, sha256_hex,
 };

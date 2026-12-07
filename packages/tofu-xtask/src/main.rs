@@ -50,7 +50,9 @@
 //! first-party manifests, replacing the hand-maintained CI list.
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
+//! `tofu-xtask android-check-proot <ANDROID_NATIVE_DIR> [BUILD_DIR]` checks Android proot ELF packages.
 
+mod android_proot;
 mod api_v1;
 mod api_v1_model_routing;
 mod api_v4;
@@ -346,48 +348,12 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             )?)?,
         ),
         Output::borrowed(
-            policy_and_abi::TOKEN_COUNT_ABI_RS_OUTPUT,
-            policy_and_abi::render_native_token_count_abi(&read(
-                root,
-                policy_and_abi::TOKEN_COUNT_ABI_CONTRACT,
-            )?)?,
-        ),
-        Output::borrowed(
-            policy_and_abi::FLOW_ABI_RS_OUTPUT,
-            output::rustfmt(
-                root,
-                policy_and_abi::FLOW_ABI_RS_OUTPUT,
-                policy_and_abi::render_native_flow_abi(&read(
-                    root,
-                    policy_and_abi::FLOW_ABI_CONTRACT,
-                )?)?,
-            )?,
-        ),
-        Output::borrowed(
             policy_and_abi::CHECKPOINT_STORAGE_ABI_H_OUTPUT,
             checkpoint_storage_abi.header,
         ),
         Output::borrowed(
             policy_and_abi::CHECKPOINT_STORAGE_ABI_RS_OUTPUT,
             checkpoint_storage_abi.rust,
-        ),
-        Output::borrowed(
-            policy_and_abi::HTML_PROJECTION_ABI_RS_OUTPUT,
-            policy_and_abi::render_native_html_projection_abi(&read(
-                root,
-                policy_and_abi::HTML_PROJECTION_ABI_CONTRACT,
-            )?)?,
-        ),
-        Output::borrowed(
-            policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
-            output::rustfmt(
-                root,
-                policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
-                policy_and_abi::render_native_usage_aggregate(&read(
-                    root,
-                    policy_and_abi::USAGE_AGGREGATE_CONTRACT,
-                )?)?,
-            )?,
         ),
     ];
     outputs.extend(tofudb_ir::render_all(&ir_loaded, root)?);
@@ -483,7 +449,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             Err("ci-matrix takes no flags".into())
         }
         Some("ci-matrix") => Ok(Command::CiMatrix),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|ci-matrix|native-proof|server-test-authority>".into()),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|ci-matrix|native-proof|server-test-authority|android-check-proot>".into()),
     }
 }
 
@@ -496,6 +462,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "native-proof") {
         return native_proof::run(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "android-check-proot") {
+        return android_proot::run(&args[1..]);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

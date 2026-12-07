@@ -20,7 +20,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check ci-matrix clean-caches retired-tests-check
+.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check ci-matrix clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -60,10 +60,7 @@ test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, li
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	RUST_TEST_THREADS=8 $(RUST_TEST) --workspace
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index ## Run the composed native runtime suites
-
-test-environment-runner: ## Verify the native environment SDK, storage checkpoints and batch runner
-	$(RUST_TEST) -p tofu-environments
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
 
 test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST) -p tofu-trading
@@ -98,19 +95,13 @@ test-sql-authority: ## Run the SQL authority suite
 	$(RUST_TEST) -p tofu-sql-authority
 
 test-project: ## Run native Git workspace and publication tests
-	$(RUST_TEST) -p tofu-project -p tofu-workspace
+	$(RUST_TEST) -p tofu-project
 
 test-contracts: ## Verify generated HTTP and event wire contracts
 	$(RUST_TEST) -p tofu-contracts
 
-test-channel-stdio: ## Exercise native stdio peer, link and adapter behavior
-	$(RUST_TEST) -p tofu-channel-stdio
-
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
 	$(RUST_TEST) -p tofu-mcp
-
-test-ops-tools: ## Verify native packaging and operational tools
-	$(RUST_TEST) -p tofu-ops-tools
 
 test-runtime-ops: ## Verify native process, desktop and rootless runtime tools
 	$(RUST_TEST) -p tofu-runtime-ops

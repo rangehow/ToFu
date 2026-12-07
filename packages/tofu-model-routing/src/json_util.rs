@@ -3,7 +3,7 @@
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 
 pub const NONFINITE_TAG: &str = "__tofu_nonfinite__";
 pub const TUPLE_TAG: &str = "__tofu_tuple__";

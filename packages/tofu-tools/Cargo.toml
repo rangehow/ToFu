@@ -15,7 +15,6 @@ crate-type = ["rlib"]
 [dependencies]
 base64 = "0.22"
 hex = "0.4"
-percent-encoding = "2"
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"

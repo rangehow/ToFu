@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::py_int_or_zero;
 
 const ATTEMPT_TASK: &str = "conversation-attempt:";

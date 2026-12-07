@@ -12,7 +12,7 @@ use crate::channels::model::{
     ThreadKey,
 };
 use crate::channels::policy::{effective_reply_policy, is_command_chat, owner_uid};
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 
 pub const DEFERRED_SEND_CODES: &[&str] = &["not_connected", "rate_limited"];

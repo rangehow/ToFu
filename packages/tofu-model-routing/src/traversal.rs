@@ -16,7 +16,7 @@ use crate::json_util::{
     py_text_or_empty, py_truthy,
 };
 use crate::registration::model_registration_ready;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::subscriptions;
 

@@ -15,7 +15,7 @@
 //! - `tofu install <source|exec|tx> ...` — native Rust source installer & bounded command tooling
 //! - `tofu status-page ...` — loopback-only bootstrap SSE status page and API configuration form
 //! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
-//! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric> ...`
+//! - `tofu <serve|engine|db|sql-authority|node|mcp-host|project|fabric> ...`
 //!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
 
 pub mod approval;
@@ -226,15 +226,13 @@ Core commands:
   version              Print Tofu version and compiled Rust binary inventory
 
 Dispatched Rust subsystem binaries:
-  serve                tofu-front-host          (Rust HTTP/SSE/WS front-door server)
+  serve                tofu-server              (Rust HTTP/API server composition)
   engine               tofu-engine              (Rust agent execution engine)
   db                   tofu-db                  (Native TofuDB storage engine)
   sql-authority        tofu-sql-authority       (Rust SQL storage authority)
   node                 tofu-node                (Peer node daemon)
   mcp-host             tofu-mcp-host            (Rust MCP client host)
   project              tofu-project-cli         (Project folder and Git workspace operations)
-  channel-stdio-link   tofu-channel-stdio-link  (Rust stdio channel bridge)
-  agent-runtime        tofu-agent-runtime       (External agent runtime adapter)
   fabric               tofu-fabric              (Resource Fabric 2.0 CLI)"
     );
 }

@@ -1570,29 +1570,14 @@ pub fn cl_finish_generated_steps(
 
 pub fn gs_candidate_binaries(
     override_bin: &str,
-    code_root: &str,
-    repo_path: Option<&str>,
+    _code_root: &str,
+    _repo_path: Option<&str>,
     which_bin: Option<&str>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let trimmed = override_bin.trim();
     if !trimmed.is_empty() {
         out.push(trimmed.to_owned());
-    }
-    let mut roots = vec![code_root.to_owned()];
-    if let Some(rp) = repo_path {
-        if rp != code_root {
-            roots.push(rp.to_owned());
-        }
-    }
-    for r in roots {
-        let r_clean = r.trim_end_matches('/');
-        out.push(format!(
-            "{r_clean}/packages/tofu-workspace/target/release/tofu-land"
-        ));
-        out.push(format!(
-            "{r_clean}/packages/tofu-workspace/target/debug/tofu-land"
-        ));
     }
     if let Some(w) = which_bin.filter(|s| !s.is_empty()) {
         out.push(w.to_owned());

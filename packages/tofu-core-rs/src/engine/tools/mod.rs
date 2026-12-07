@@ -105,7 +105,7 @@ pub use tool_role_policy::{
 };
 pub use web::{
     extract_html_fallback, http_fetch, is_forbidden_ip, HttpFetchError, HttpResponse,
-    SearchCliClient, SearchProviderKind, WebToolConfig, WEB_SEARCH_MAX_QUERY_CHARS,
+    SearchProviderKind, WebToolConfig, WEB_SEARCH_MAX_QUERY_CHARS,
 };
 
 /// Production `ToolPort` wired into `tofu-engine serve`.
@@ -147,7 +147,6 @@ pub struct ProductionToolPort {
     colab_execution: Option<(PathBuf, Arc<McpHostClient>, resource_tools::colab::HomeWorkspace)>,
     pub web_config: WebToolConfig,
     managed_search_host: Option<Arc<McpHostClient>>,
-    pub search_cli: Option<Arc<SearchCliClient>>,
     pub domain_cli: Option<Arc<DomainCliPool>>,
     pub browser: Option<browser::BrowserTools>,
     pub checklist: Arc<Mutex<Vec<Value>>>,
@@ -211,7 +210,6 @@ impl ProductionToolPort {
             colab_execution: None,
             web_config: WebToolConfig::default(),
             managed_search_host: None,
-            search_cli: None,
             domain_cli: None,
             browser: None,
             checklist: Arc::new(Mutex::new(Vec::new())),
@@ -299,13 +297,8 @@ impl ProductionToolPort {
         self
     }
 
-    pub fn with_web(
-        mut self,
-        web_config: WebToolConfig,
-        search_cli: Option<Arc<SearchCliClient>>,
-    ) -> Self {
+    pub fn with_web(mut self, web_config: WebToolConfig) -> Self {
         self.web_config = web_config;
-        self.search_cli = search_cli;
         self
     }
 
@@ -1026,7 +1019,6 @@ impl ProductionToolPort {
                         .map(|host| (host, self.owner_user_id));
                     web::tool_web_search(
                         &self.web_config,
-                        self.search_cli.as_ref(),
                         managed_search,
                         &args,
                         cancel,
@@ -2624,13 +2616,10 @@ done
             None,
             Some(client.clone()),
         )
-        .with_web(
-            WebToolConfig {
-                search_enabled: false,
-                ..WebToolConfig::default()
-            },
-            None,
-        );
+        .with_web(WebToolConfig {
+            search_enabled: false,
+            ..WebToolConfig::default()
+        });
         assert!(matches!(
             disabled.run(&call, &CancelToken::new()),
             ToolRun::RefusedBeforeEntry { .. }
@@ -2912,7 +2901,7 @@ done
     #[test]
     fn production_tool_port_dispatches_linked_domains_in_process_and_refuses_retired_pyhost() {
         let ws = temp_workspace("in-process-and-retired");
-        let pool = DomainCliPool::new(HashMap::new(), Vec::new());
+        let pool = DomainCliPool::new();
         let port = ProductionToolPort::new(ws.clone(), 7, "task-domain", None, None)
             .with_domain_cli(Arc::clone(&pool));
         let cancel = CancelToken::new();

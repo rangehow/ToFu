@@ -20,7 +20,7 @@ pub mod runtime;
 
 use serde_json::Value;
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 /// Dispatch a `channels.*` RPC operation.
 pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {

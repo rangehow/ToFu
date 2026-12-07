@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::channels::contracts::channels_contract;
 use crate::channels::model::{contract_channels, external_id_after, parse_event_id, ThreadKey};
 use crate::channels::policy::{effective_mode, effective_reply_policy, is_command_chat};
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty, sha256_hex};
 
 const NAME_LIMIT: usize = 240;

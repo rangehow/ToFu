@@ -4,7 +4,6 @@ members = [
     "packages/tofu-agent-runtime",
     "packages/tofu-browser",
     "packages/tofu-business-domains",
-    "packages/tofu-channel-stdio",
     "packages/tofu-channels-router",
     "packages/tofu-cli",
     "packages/tofu-compaction",
@@ -15,7 +14,6 @@ members = [
     "packages/tofu-core-utils",
     "packages/tofu-db",
     "packages/tofu-desktop",
-    "packages/tofu-environments",
     "packages/tofu-execution-host",
     "packages/tofu-front-rs/host",
     "packages/tofu-front-rs/push",
@@ -29,7 +27,6 @@ members = [
     "packages/tofu-model-routing",
     "packages/tofu-node",
     "packages/tofu-oauth",
-    "packages/tofu-ops-tools",
     "packages/tofu-orchestration",
     "packages/tofu-overleaf-mcp-rs",
     "packages/tofu-paper-build",
@@ -48,12 +45,10 @@ members = [
     "packages/tofu-tasks",
     "packages/tofu-tools",
     "packages/tofu-turn-lifecycle",
-    "packages/tofu-workspace",
     "packages/tofu-xtask",
     "plugins/tofu-trading",
 ]
 exclude = [
-    "packages/vendor/reqwest",
     "data",
     ".tofu",
 ]

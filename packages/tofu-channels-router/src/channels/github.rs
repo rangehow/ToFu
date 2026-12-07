@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::channels::contracts::channels_contract;
 use crate::channels::model::{session_owns_status, ThreadKey};
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 
 static SUBJECT_URL_RE: OnceLock<Regex> = OnceLock::new();

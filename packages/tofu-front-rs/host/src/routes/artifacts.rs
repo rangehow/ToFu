@@ -145,9 +145,7 @@ async fn render_presentation_page(
         }))
     }).await;
     if let Ok(Ok(payload)) = rendered {
-        if let Ok(page) = tofu_core_utils::artifacts::dispatch(
-            &mut tofu_core_utils::rpc::RpcState, "art_preview_page_payload", &payload,
-        ) {
+        if let Ok(page) = tofu_core_utils::artifacts::preview_page_payload(&payload) {
             return v4_conditional_read_response(method, headers, &page, request_id);
         }
     }

@@ -9,7 +9,6 @@ pub mod git_benchmark;
 pub mod network_auth;
 pub mod ops_state;
 pub mod pycompat;
-pub mod rpc;
 pub mod telemetry_traj;
 pub mod turn_contracts;
 pub mod turn_projection;

@@ -15,7 +15,7 @@ use crate::json_util::{
     py_float_or_zero, py_text_or_empty, py_truthy,
 };
 use crate::model_defaults::ModelDefaultsTable;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 
 pub const REGISTRATION_FACT_FIELDS: &[&str] = &[
     "release_date",

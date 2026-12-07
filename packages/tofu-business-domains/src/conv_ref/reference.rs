@@ -3,7 +3,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::{dispatch, ConvRefState};
+use super::detail;
 
 const HEAD: i64 = 3;
 const TAIL: i64 = 60;
@@ -63,8 +63,7 @@ pub fn read_reference<E>(
         .and_then(Value::as_str)
         .filter(|title| !title.is_empty())
         .unwrap_or("(untitled)");
-    let text = dispatch(
-        &mut ConvRefState,
+    let text = detail::dispatch(
         "convref_render_prose",
         &json!({
             "title":title,"conversation_id":conversation_id,"settings":metadata.get("settings"),

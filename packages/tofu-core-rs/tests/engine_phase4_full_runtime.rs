@@ -34,7 +34,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -78,7 +77,7 @@ use tofu_core_rs::engine::storage_v2::{
     StorageProjection, StorageV2DurableStore, WorkerClaim,
 };
 use tofu_core_rs::engine::tools::{
-    builtin_tool_schemas, DomainCliPool, DomainKind, ProductionToolPort, ARTIFACT_NAMESPACE,
+    builtin_tool_schemas, DomainCliPool, ProductionToolPort, ARTIFACT_NAMESPACE,
 };
 use tofu_core_rs::engine::tools::web::WebToolConfig;
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
@@ -1992,23 +1991,7 @@ fn native_patch_git_todo_and_domain_cli_pool_dispatch() {
     fs::create_dir_all(&ws).unwrap();
     fs::write(ws.join("alpha.txt"), "line1\nline2\nline3\n").unwrap();
 
-    // Fake domain CLI speaking `<bin> jsonl`.
-    let fake_project = dir.join("fake-project-cli.sh");
-    fs::write(
-        &fake_project,
-        r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  printf '{"id":%s,"ok":true,"result":{"project":true,"domain":"project"}}\n' "$id"
-done
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_project, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut bins = HashMap::new();
-    bins.insert(DomainKind::Project, fake_project);
-    let pool = DomainCliPool::new(bins, Vec::new());
+    let pool = DomainCliPool::new();
 
     let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-nat", None, None)
         .with_domain_cli(Arc::clone(&pool));
@@ -2109,21 +2092,21 @@ done
         other => panic!("unexpected todo_list: {other:?}"),
     }
 
-    // 4. Domain CLI pool dispatch (`project_info`)
+    // 4. In-process domain dispatch (`topology_board` -> `tofu_project::dag_rpc::board_snapshot`)
     let br = port.run(
         &ToolCall {
             id: "br1".into(),
-            name: "project_info".into(),
-            arguments: "{}".into(),
+            name: "topology_board".into(),
+            arguments: json!({"dag_revision": 1, "nodes": {}}).to_string(),
         },
         &cancel,
     );
     match br {
         ToolRun::Finished { output, is_error } => {
             assert!(!is_error, "{output}");
-            assert!(output.contains("\"project\": true"));
+            assert!(output.contains("\"dagRevision\": 1"), "{output}");
         }
-        other => panic!("unexpected project_info: {other:?}"),
+        other => panic!("unexpected topology_board: {other:?}"),
     }
 
     pool.close();

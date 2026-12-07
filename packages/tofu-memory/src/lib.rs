@@ -9,22 +9,9 @@
 //! working-facts pure kernels, trigger backfill, verdict ledgers, and canonical
 //! tool schemas.
 
-pub mod cache;
-pub mod consolidate;
 pub mod contracts;
 pub mod frontmatter;
 pub mod fs_util;
-pub mod owner_memory;
-pub mod prefetch;
-pub mod profile;
 pub mod redact;
-pub mod resident;
-pub mod rpc;
-pub mod schemas;
-pub mod score;
-pub mod search;
 pub mod storage;
-pub mod tokenize;
-pub mod triggers;
-pub mod verification;
 pub mod working_facts;

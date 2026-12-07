@@ -11,23 +11,6 @@ publish = false
 name = "tofu_search_native"
 crate-type = ["rlib"]
 
-# Standalone pure-Rust CLI / JSON-lines / MCP pipeline binary (zero CPython link).
-[[bin]]
-name = "tofu-search-cli"
-path = "src/bin/tofu_search_cli.rs"
-required-features = ["http-runtime"]
-
-# Dedicated standalone stdio MCP server binary (zero CPython link).
-[[bin]]
-name = "tofu-search-mcp"
-path = "src/bin/tofu_search_mcp.rs"
-required-features = ["http-runtime"]
-
-[[bin]]
-name = "tofu-search-gateway"
-path = "src/bin/tofu_search_gateway.rs"
-required-features = ["http-runtime"]
-
 [features]
 default = ["http-runtime"]
 http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]

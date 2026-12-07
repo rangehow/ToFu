@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use crate::channels::contracts::protocol_table;
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{local_iso_seconds, py_int_or_zero, py_str_or_empty};
 
 pub const QUOTE_PREFIX: &str = "↪ 引用 ";

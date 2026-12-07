@@ -8,7 +8,7 @@
 use serde_json::{Map, Value};
 
 use crate::json_util::{as_plain_object, is_positive_exact_int};
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 
 pub const MODEL_METADATA_FIELDS: [&str; 2] = ["capabilities", "context_window"];
 /// Admission budget for an unbound ID-only listing, never a provider claim.

@@ -45,8 +45,6 @@ tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-scheduler = { path = "../tofu-scheduler" }
 tofu-tasks = { path = "../tofu-tasks" }
 tofu-tools = { path = "../tofu-tools" }
-tofu-media-studio = { path = "../tofu-media-studio" }
-tofu-model-routing = { path = "../tofu-model-routing" }
 tofu-memory = { path = "../tofu-memory" }
 tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 tofu-browser = { path = "../tofu-browser" }

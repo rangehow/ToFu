@@ -109,7 +109,6 @@ fn live_search_depth_cases() {
         let started = Instant::now();
         let run = tool_web_search(
             &config,
-            None,
             Some((client.as_ref(), 7)),
             &json!({
                 "query": &case.query,

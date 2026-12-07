@@ -104,10 +104,6 @@ pub(in crate::engine) fn specification() -> Value {
     .clone()
 }
 
-fn artifact_op(op: &str, payload: &Value) -> Option<Value> {
-    tofu_core_utils::artifacts::dispatch(&mut tofu_core_utils::rpc::RpcState, op, payload).ok()
-}
-
 fn open_file_without_links(path: &Path) -> io::Result<File> {
     let mut components = path.components().peekable();
     if components.next() != Some(Component::RootDir) {
@@ -170,10 +166,8 @@ fn read_snapshot(path: &Path, cancel: &CancelToken) -> io::Result<Vec<u8>> {
 }
 
 fn resolve_file(root: &PublicationRoot, path: &Value) -> Option<PathBuf> {
-    artifact_op(
-        "art_resolve_snapshot_path",
-        &json!({"path": path, "roots": [root.path]}),
-    )?["candidate"]
+    tofu_core_utils::artifacts::resolve_snapshot_path(&json!({"path": path, "roots": [root.path]}))
+        .ok()?["candidate"]
         .as_str()
         .map(PathBuf::from)
 }
@@ -209,12 +203,10 @@ pub(super) fn prepare_report_file(
     let (format, info) = tofu_core_utils::artifacts::response_file_info(&bytes, filename)
         .map_err(|_| refuse("Report file is unsupported or malformed"))?;
     let content = if format == "file" {
-        artifact_op(
-            "art_response_file_envelope",
-            &json!({"data_b64": STANDARD.encode(bytes)}),
-        )
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or_else(|| refuse("Report file could not be encoded"))?
+        tofu_core_utils::artifacts::response_file_envelope(&json!({"data_b64": STANDARD.encode(bytes)}))
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .ok_or_else(|| refuse("Report file could not be encoded"))?
     } else {
         String::from_utf8(bytes).map_err(|_| refuse("Report document is not UTF-8"))?
     };
@@ -273,7 +265,7 @@ pub(super) fn publish(
         .get("title")
         .cloned()
         .unwrap_or_else(|| json!(filename));
-    if artifact_op("art_validate_publish_title", &json!({"title":title})).is_none() {
+    if tofu_core_utils::artifacts::validate_publish_title(&json!({"title":title})).is_err() {
         return error("Invalid response file title");
     }
     let bytes = match read_snapshot(&path, cancel) {
@@ -312,12 +304,9 @@ pub(super) fn publish(
         }
         Err(error) => return super::storage_tools::storage_err_run(NAME, error),
     };
-    let Some(receipt) = artifact_op(
-        "art_build_publish_receipt",
-        &json!({
-            "row":created["artifact"], "format":format, "info":info, "user_id":ctx.owner_user_id,
-        }),
-    ) else {
+    let Ok(receipt) = tofu_core_utils::artifacts::build_publish_receipt(&json!({
+        "row":created["artifact"], "format":format, "info":info, "user_id":ctx.owner_user_id,
+    })) else {
         return error("Response file collides with incompatible saved evidence");
     };
     ToolRun::Finished {

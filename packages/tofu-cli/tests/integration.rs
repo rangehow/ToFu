@@ -1070,14 +1070,13 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     for expected in [
         "tofu",
         "tofu-manager",
-        "tofu-front-host",
+        "tofu-server",
         "tofu-sql-authority",
         "tofu-engine",
         "tofu-mcp-host",
-        "tofu-channel-stdio-link",
+        "tofu-project-cli",
         "tofu-node",
         "tofu-db",
-        "tofu-agent-runtime",
         "tofu-fabric",
     ] {
         assert!(names.contains(&expected), "missing {expected} in {names:?}");

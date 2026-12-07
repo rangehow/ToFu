@@ -17,7 +17,7 @@ use crate::json_util::{
     as_exact_i64, as_plain_object, canonical_json_string, py_int_or, py_text_or_empty, sha256_hex,
 };
 use crate::locality::is_local_inference;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 

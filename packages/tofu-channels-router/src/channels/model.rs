@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::channels::contracts::{channels_contract, with_current_overrides};
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::py_str_or_empty;
 
 const GITHUB_PREFIX: &str = "github:";

@@ -14,12 +14,9 @@ crate-type = ["rlib"]
 
 [dependencies]
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crc32fast = "1.5"
 flate2 = "1.1"
 hex = "0.4"
-indexmap = "2"
-percent-encoding = "2"
 png = "0.18"
 gif = { version = "=0.14.2", default-features = false, features = ["std"] }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
@@ -27,9 +24,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
-url = "2"
 uuid = { version = "1", features = ["v4"] }
-walkdir = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

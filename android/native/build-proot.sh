@@ -130,8 +130,8 @@ grep -qx "const ssize_t offset_to_pokedata_workaround=$((0x$stub - 0x$start));" 
 
 "$llvm/llvm-strip" --strip-all -o "$out/libproot.so" "$proot_src/proot"
 "$llvm/llvm-strip" --strip-all -o "$out/libproot-loader.so" "$proot_src/loader/loader"
-cargo run --manifest-path "$here/../../packages/tofu-ops-tools/Cargo.toml" \
-  --locked --offline --bin tofu-ops-tools-cli -- android-check-proot "$here" "$build_dir" || {
+cargo run --manifest-path "$here/../../packages/tofu-xtask/Cargo.toml" \
+  --locked --offline --bin tofu-xtask -- android-check-proot "$here" "$build_dir" || {
   rm -rf "$build_dir/jniLibs"
   die "static checks failed; outputs removed"
 }

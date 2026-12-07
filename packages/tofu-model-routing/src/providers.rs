@@ -10,7 +10,7 @@ use crate::creator_identity::merge_keys;
 use crate::inference::profile_from_metadata;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty, sha256_hex};
 use crate::offering::discovery_context_budget_val;
-use crate::rpc::RoutingError;
+use crate::error::RoutingError;
 
 pub const DISCOVERY_RETAINED_MODEL_COUNT: usize = 512;
 

@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::channels::contracts::channels_contract;
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::py_str_or_empty;
 
 const MIB: i64 = 1024 * 1024;

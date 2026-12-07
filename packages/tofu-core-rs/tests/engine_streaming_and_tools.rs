@@ -8,7 +8,7 @@
 //! 3. Native Rust `web_fetch` / `fetch_url` & `web_search` built-in tool adapters
 //!    (SSRF fail-closed refusal on initial URL & redirects, HTTP & HTTPS/TLS with
 //!    rustls + gzip + 302 redirects + HTML extraction + concurrent batch + cancellation +
-//!    `tofu-search-cli jsonl` integration & pure-Rust fallback).
+//!    native `tofu_search_native` pipeline integration).
 //! 4. Owner-scoped storage-backed `memory`, `schedule`, and `subagent`/`swarm` +
 //!    artifact tool adapters tested against a real isolated `tofu-db` daemon.
 //! 5. Full end-to-end multi-turn `tofu-engine serve` integration test streaming
@@ -48,7 +48,7 @@ use tofu_core_rs::engine::storage_v2::{
 };
 use tofu_core_rs::engine::tools::storage_tools::{tool_spawn_agents, StorageToolContext};
 use tofu_core_rs::engine::tools::{
-    http_fetch, is_forbidden_ip, ProductionToolPort, SearchCliClient, SearchProviderKind,
+    http_fetch, is_forbidden_ip, ProductionToolPort, SearchProviderKind,
     WebToolConfig, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
@@ -1286,7 +1286,7 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
         ..WebToolConfig::default()
     };
     let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-fetch", None, None)
-        .with_web(web_cfg, None);
+        .with_web(web_cfg);
 
     // Single fetch through 302 redirect + gzip + HTML extraction.
     let single = port.run(
@@ -1387,10 +1387,10 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
 }
 
 #[test]
-fn web_search_supports_search_cli_jsonl_pure_rust_fallback_batch_and_limits() {
+fn web_search_supports_native_pipeline_batch_and_limits() {
     let ws = unique_test_dir("web-search");
 
-    // Mock SearXNG HTTP JSON endpoint accepting 3 queries (1 CLI + 2 batch fallback).
+    // Mock SearXNG HTTP JSON endpoint accepting 3 queries (1 single + 2 batch).
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = thread::spawn(move || {
@@ -1427,70 +1427,40 @@ fn web_search_supports_search_cli_jsonl_pure_rust_fallback_batch_and_limits() {
         }
     });
 
-    // Mock `tofu-search-cli` speaking the `jsonl` subcommand protocol.
-    let fake_cli = ws.join("fake-tofu-search-cli.sh");
-    let script = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
-    *'"op":"query-plan"'*)
-      printf '{"id":%s,"ok":true,"result":{"queries":["rust"]}}\n' "$id"
-      ;;
-    *'"op":"parse-provider"'*)
-      printf '{"id":%s,"ok":true,"result":[{"title":"CLI Parsed Rust","url":"https://www.rust-lang.org/","snippet":"Parsed by tofu-search-cli","engine":"searxng"}]}\n' "$id"
-      ;;
-    *'"op":"fuse-rank"'*)
-      printf '{"id":%s,"ok":true,"result":{"results":[{"title":"CLI Ranked Rust","url":"https://www.rust-lang.org/","snippet":"Ranked by tofu-search-cli","engine":"searxng"}]}}\n' "$id"
-      ;;
-    *'"op":"format-results"'*)
-      printf '{"id":%s,"ok":true,"result":"[1] CLI Formatted Rust — https://www.rust-lang.org/\\nRanked by tofu-search-cli"}\n' "$id"
-      ;;
-    *)
-      printf '{"id":%s,"ok":false,"error":"unknown op"}\n' "$id"
-      ;;
-  esac
-done
-"#;
-    fs::write(&fake_cli, script).unwrap();
-    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
-
     let web_cfg = WebToolConfig {
-        search_cli_bin: Some(fake_cli.clone()),
         search_endpoint: Some(format!("http://{addr}/search")),
         search_provider: SearchProviderKind::Searxng,
         allow_private_ips: true,
         ..WebToolConfig::default()
     };
-    let cli_client = SearchCliClient::new(fake_cli);
 
-    // 1. Single `web_search` routed through `tofu-search-cli jsonl`.
-    let port_cli = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-1", None, None)
-        .with_web(web_cfg.clone(), Some(Arc::clone(&cli_client)));
-    let cli_res = port_cli.run(
+    // 1. Single `web_search` routed through native `tofu_search_native` pipeline.
+    let port_single = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-1", None, None)
+        .with_web(web_cfg.clone());
+    let single_res = port_single.run(
         &ToolCall {
             id: "ws1".into(),
             name: "web_search".into(),
-            arguments: json!({"query": "rust"}).to_string(),
+            arguments: json!({"query": "rust", "depth": "scan"}).to_string(),
         },
         &CancelToken::new(),
     );
-    match cli_res {
+    match single_res {
         ToolRun::Finished { output, is_error } => {
-            assert!(!is_error, "CLI web_search failed: {output}");
-            assert!(output.contains("CLI Formatted Rust"), "{output}");
+            assert!(!is_error, "single web_search failed: {output}");
+            assert!(output.contains("Rust Lang"), "{output}");
         }
         other => panic!("unexpected {other:?}"),
     }
-    cli_client.close();
 
-    // 2. Concurrent batch `web_search(queries=[...])` via pure-Rust fallback (no CLI binary).
-    let port_fallback = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None)
-        .with_web(web_cfg, None);
-    let batch_res = port_fallback.run(
+    // 2. Concurrent batch `web_search(queries=[...])` via native pipeline.
+    let port_batch = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None)
+        .with_web(web_cfg);
+    let batch_res = port_batch.run(
         &ToolCall {
             id: "ws2".into(),
             name: "web_search".into(),
-            arguments: json!({"queries": ["rust", "tofu"]}).to_string(),
+            arguments: json!({"queries": ["rust", "tofu"], "depth": "scan"}).to_string(),
         },
         &CancelToken::new(),
     );
@@ -1505,7 +1475,7 @@ done
 
     // 3. Over-length query (> 400 chars) refused cleanly.
     let too_long = "q".repeat(WEB_SEARCH_MAX_QUERY_CHARS + 5);
-    let refused = port_fallback.run(
+    let refused = port_batch.run(
         &ToolCall {
             id: "ws3".into(),
             name: "web_search".into(),

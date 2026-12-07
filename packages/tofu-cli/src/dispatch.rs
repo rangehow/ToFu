@@ -46,15 +46,6 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         in_process_via_tofu: false,
     },
     BinarySpec {
-        binary: "tofu-front-host",
-        subcommand: Some("front-host"),
-        package: "packages/tofu-front-rs/host",
-        package_dirs: &["packages/tofu-front-rs/host"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-front-rs/host/Cargo.toml --bin tofu-front-host",
-        description: "Rust HTTP/SSE/WebSocket front-door server (front-door topology only)",
-        in_process_via_tofu: false,
-    },
-    BinarySpec {
         binary: "tofu-engine",
         subcommand: Some("engine"),
         package: "packages/tofu-core-rs",
@@ -106,24 +97,6 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         package_dirs: &["packages/tofu-project"],
         build_hint: "cargo build --locked --release --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli",
         description: "Native project folder preparation and Git workspace operations",
-        in_process_via_tofu: false,
-    },
-    BinarySpec {
-        binary: "tofu-channel-stdio-link",
-        subcommand: Some("channel-stdio-link"),
-        package: "packages/tofu-channel-stdio",
-        package_dirs: &["packages/tofu-channel-stdio"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-channel-stdio/Cargo.toml --bin tofu-channel-stdio-link",
-        description: "Rust stdio channel bridge",
-        in_process_via_tofu: false,
-    },
-    BinarySpec {
-        binary: "tofu-agent-runtime",
-        subcommand: Some("agent-runtime"),
-        package: "packages/tofu-agent-runtime",
-        package_dirs: &[],
-        build_hint: "cargo build --release -p tofu-agent-runtime",
-        description: "External agent runtime & vendor CLI adapter",
         in_process_via_tofu: false,
     },
     BinarySpec {
@@ -466,14 +439,12 @@ mod tests {
     fn all_dispatched_subcommands_are_registered() {
         for name in [
             "serve",
-            "front-host",
             "engine",
             "db",
             "sql-authority",
             "node",
             "mcp-host",
-            "channel-stdio-link",
-            "agent-runtime",
+            "project",
             "fabric",
         ] {
             assert!(
@@ -483,5 +454,11 @@ mod tests {
         }
         // `manager` runs in-process, never out-of-process.
         assert!(find_dispatched_subcommand("manager").is_none());
+        for removed in ["front-host", "channel-stdio-link", "agent-runtime"] {
+            assert!(
+                find_dispatched_subcommand(removed).is_none(),
+                "unexpected removed subcommand {removed}"
+            );
+        }
     }
 }

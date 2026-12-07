@@ -80,12 +80,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ambient-authority"
-version = "0.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9d4ee0d472d1cd2e28c97dfa124b3d8d992e10eb0a035f33f5d12e3a177ba3b"
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -93,12 +87,6 @@ checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "arboard"
@@ -450,7 +438,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
 dependencies = [
  "memchr",
- "regex-automata",
  "serde_core",
 ]
 
@@ -483,36 +470,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
-name = "cap-primitives"
-version = "3.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e0bf07d379916947be6c4a07f43684153d710a2896c31f9e97781362895596c"
-dependencies = [
- "ambient-authority",
- "fs-set-times",
- "io-extras",
- "io-lifetimes",
- "ipnet",
- "maybe-owned",
- "rustix",
- "rustix-linux-procfs",
- "windows-sys 0.59.0",
- "winx",
-]
-
-[[package]]
-name = "cap-std"
-version = "3.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a59e59fa26472d29680ece6a9f8ee8b0551a719a33df2f5240bde065ecbddfd7"
-dependencies = [
- "cap-primitives",
- "io-extras",
- "io-lifetimes",
- "rustix",
-]
 
 [[package]]
 name = "cc"
@@ -1143,17 +1100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs-set-times"
-version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
-dependencies = [
- "io-lifetimes",
- "rustix",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "fs2"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1349,19 +1295,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "git2"
-version = "0.20.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b88256088d75a56f8ecfa070513a775dd9107f6530ef14919dac831af9cfe2b"
-dependencies = [
- "bitflags",
- "libc",
- "libgit2-sys",
- "log",
- "url",
-]
-
-[[package]]
 name = "globset"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1526,7 +1459,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1718,22 +1650,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "io-extras"
-version = "0.18.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2285ddfe3054097ef4b2fe909ef8c3bcd1ea52a8f0d274416caebeef39f04a65"
-dependencies = [
- "io-lifetimes",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "io-lifetimes"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06432fb54d3be7964ecd3649233cddf80db2832f47fec34c01f65b3d9d774983"
-
-[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1847,28 +1763,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazy_static"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libgit2-sys"
-version = "0.18.8+1.9.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50"
-dependencies = [
- "cc",
- "libc",
- "libz-sys",
- "pkg-config",
-]
 
 [[package]]
 name = "libmimalloc-sys"
@@ -1895,18 +1793,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
  "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
-name = "libz-sys"
-version = "1.1.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
-dependencies = [
- "cc",
- "libc",
  "pkg-config",
  "vcpkg",
 ]
@@ -1943,12 +1829,6 @@ name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
-
-[[package]]
-name = "maybe-owned"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "memchr"
@@ -2448,7 +2328,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash 2.1.3",
+ "rustc-hash",
  "rustls",
  "socket2",
  "thiserror",
@@ -2470,7 +2350,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_pcg",
  "ring",
- "rustc-hash 2.1.3",
+ "rustc-hash",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -2649,46 +2529,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "futures-util",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-streams 0.4.2",
- "web-sys",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -2725,7 +2565,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams 0.5.0",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -2760,7 +2600,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "process-wrap",
- "reqwest 0.13.5",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",
@@ -2789,12 +2629,6 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
 ]
-
-[[package]]
-name = "rustc-hash"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
@@ -2836,16 +2670,6 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rustix-linux-procfs"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fc84bf7e9aa16c4f2c758f27412dc9841341e16aa682d9c7ac308fe3ee12056"
-dependencies = [
- "once_cell",
- "rustix",
 ]
 
 [[package]]
@@ -3355,21 +3179,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiktoken-rs"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fac4a168cfc1d8ed65bf17a6ee0843ad9a68f863c63c0fb2fa7eab67838782ee"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex",
- "lazy_static",
- "regex",
- "rustc-hash 1.1.0",
-]
-
-[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3401,13 +3210,11 @@ name = "tofu-browser"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "hex",
  "hmac",
  "regex",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "url",
  "uuid",
 ]
@@ -3416,27 +3223,16 @@ dependencies = [
 name = "tofu-business-domains"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "fancy-regex",
  "hex",
  "hmac",
- "indexmap",
- "percent-encoding",
  "regex",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "url",
-]
-
-[[package]]
-name = "tofu-channel-stdio"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde_json",
 ]
 
 [[package]]
@@ -3478,7 +3274,6 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2 0.10.9",
- "uuid",
 ]
 
 [[package]]
@@ -3544,9 +3339,7 @@ dependencies = [
  "tofu-db",
  "tofu-front-host",
  "tofu-knowledge-studio",
- "tofu-media-studio",
  "tofu-memory",
- "tofu-model-routing",
  "tofu-oauth",
  "tofu-orchestration",
  "tofu-paper",
@@ -3573,22 +3366,17 @@ name = "tofu-core-utils"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "crc32fast",
  "flate2",
  "gif",
  "hex",
- "indexmap",
- "percent-encoding",
  "png",
  "regex",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "url",
  "uuid",
- "walkdir",
  "zune-jpeg",
 ]
 
@@ -3633,30 +3421,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-environments"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "crc32fast",
- "flate2",
- "rmcp",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tofu-db",
- "tofu-knowledge-studio",
- "tofu-mcp",
- "tofu-ops-tools",
- "tofu-runtime",
- "tofu-sql-authority",
- "tofu-storage-client",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "tofu-execution-host"
 version = "0.1.0"
 dependencies = [
@@ -3688,7 +3452,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "ring",
  "rustix",
  "serde",
@@ -3777,7 +3541,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
- "unicode-normalization",
  "url",
  "uuid",
 ]
@@ -3817,7 +3580,7 @@ dependencies = [
  "libc",
  "process-wrap",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rmcp",
  "rustix",
  "serde",
@@ -3861,11 +3624,9 @@ dependencies = [
  "chrono",
  "crc32fast",
  "regex",
- "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
- "unicode-normalization",
  "uuid",
 ]
 
@@ -3937,29 +3698,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-ops-tools"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "crc32c",
- "fancy-regex",
- "flate2",
- "hex",
- "image",
- "indexmap",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "toml 0.9.12+spec-1.1.0",
- "url",
- "walkdir",
-]
-
-[[package]]
 name = "tofu-orchestration"
 version = "0.1.0"
 dependencies = [
@@ -3977,12 +3715,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "fancy-regex",
  "hex",
+ "regex",
  "rmcp",
  "serde_json",
  "sha2 0.10.9",
- "tofu-ops-tools",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -4048,14 +3788,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
- "fancy-regex",
  "flate2",
  "hex",
  "percent-encoding",
  "regex",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "url",
 ]
@@ -4079,20 +3817,10 @@ name = "tofu-runtime"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
- "fancy-regex",
- "libc",
- "memchr",
- "reqwest 0.12.28",
- "rustc-hash 1.1.0",
  "serde",
- "serde_core",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
- "tiktoken-rs",
  "tofu-process-identity",
- "tokio",
 ]
 
 [[package]]
@@ -4101,12 +3829,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "crc32fast",
- "flate2",
  "hex",
- "indexmap",
- "percent-encoding",
- "png",
  "regex",
  "rustix",
  "serde",
@@ -4114,7 +3837,6 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-contracts",
  "url",
- "walkdir",
 ]
 
 [[package]]
@@ -4138,8 +3860,8 @@ dependencies = [
  "futures-util",
  "idna",
  "percent-encoding",
- "reqwest 0.13.5",
- "rustc-hash 2.1.3",
+ "reqwest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tokio",
@@ -4156,7 +3878,7 @@ dependencies = [
  "fs2",
  "http",
  "http-body-util",
- "reqwest 0.13.5",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -4246,7 +3968,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
- "percent-encoding",
  "regex",
  "serde_json",
  "sha2 0.10.9",
@@ -4276,24 +3997,10 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "regex",
- "serde",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
  "uuid",
-]
-
-[[package]]
-name = "tofu-workspace"
-version = "0.1.0"
-dependencies = [
- "cap-std",
- "git2",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
 ]
 
 [[package]]
@@ -4814,19 +4521,6 @@ dependencies = [
 
 [[package]]
 name = "wasm-streams"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
-dependencies = [
- "futures-util",
- "js-sys",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "wasm-streams"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
@@ -5034,15 +4728,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -5136,16 +4821,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "winx"
-version = "0.36.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f3fd376f71958b862e7afb20cfe5a22830e1963462f3a17f49d82a6c1d1f42d"
-dependencies = [
- "bitflags",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

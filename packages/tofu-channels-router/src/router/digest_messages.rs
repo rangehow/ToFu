@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 pub const DEFAULT_UI_LANGUAGE: &str = "zh";
 pub const UI_LANGUAGES: &[&str] = &["zh", "en", "ja", "ko", "fr", "de", "ru"];

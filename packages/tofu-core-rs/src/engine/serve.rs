@@ -78,7 +78,7 @@ use super::storage_v2::{
     StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
-    DomainCliPool, McpHostClient, ProductionToolPort, SearchCliClient, SearchProviderKind,
+    DomainCliPool, McpHostClient, ProductionToolPort, SearchProviderKind,
     WebToolConfig, ARTIFACT_NAMESPACE,
 };
 use super::types::{Message, MessageImage, MessageVideo, Role, ToolCall};
@@ -134,6 +134,7 @@ pub struct ServeConfig {
     pub provider_base_url: Option<String>,
     pub proxy_url: Option<String>,
     pub mcp_host_bin: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-search-cli` has been retired; search runs in-process via `tofu-search-native`).
     pub search_cli_bin: Option<PathBuf>,
     pub search_endpoint: Option<String>,
     /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
@@ -1670,7 +1671,6 @@ struct ServeContext {
     redactor: Arc<dyn SettlementRedactor>,
     mcp_client: Option<Arc<McpHostClient>>,
     web_config: WebToolConfig,
-    search_cli: Option<Arc<SearchCliClient>>,
     domain_cli: Arc<DomainCliPool>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
     scratch: Option<ScratchBinding>,
@@ -3737,7 +3737,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     )
     .with_storage(Arc::clone(&ctx.client), conversation_id)
     .with_frame_id(frame_id)
-    .with_web(turn_web_cfg, ctx.search_cli.clone())
+    .with_web(turn_web_cfg)
     .with_domain_cli(Arc::clone(&ctx.domain_cli));
     #[cfg(unix)]
     if let Some(tenant) = working_fact_scope {
@@ -4608,10 +4608,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             config.storage_config.clone(),
         )
     });
-    let search_cli_bin = SearchCliClient::discover_binary(config.search_cli_bin.as_deref(), None);
-    let search_cli = search_cli_bin.clone().map(SearchCliClient::new);
     let web_config = WebToolConfig {
-        search_cli_bin,
         search_endpoint: config.search_endpoint.clone(),
         proxy_url: config.proxy_url.clone(),
         fetch_quality_settings: Some(config_dir.join("server_config.json")),
@@ -4946,7 +4943,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         redactor,
         mcp_client: mcp_client.clone(),
         web_config,
-        search_cli: search_cli.clone(),
         domain_cli: Arc::clone(&domain_cli),
         browser,
         scratch: match ScratchRoot::open(&config.data_root) {
@@ -5118,9 +5114,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let _ = background_recovery.join();
     if let Some(ref mcp) = mcp_client {
         mcp.close();
-    }
-    if let Some(ref scli) = search_cli {
-        scli.close();
     }
     domain_cli.close();
     control_server.close();

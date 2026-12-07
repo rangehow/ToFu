@@ -396,10 +396,17 @@ async fn read_key_health(config: &std::path::Path) -> Result<Value, Failure> {
 }
 
 fn key_is_enabled(snapshot: &Value, key: &str, model: &str) -> Result<bool, Failure> {
-    let verdict = tofu_core_utils::key_stats::dispatch(
-        &mut tofu_core_utils::rpc::RpcState::new(), "ks_is_key_enabled",
-        &json!({"pk": key, "model": model, "strict": true,
-            "stats": snapshot.get("stats").unwrap_or(&snapshot["keys"]), "overrides": snapshot["overrides"]}),
-    ).map_err(|_| Failure::Model(StatusCode::SERVICE_UNAVAILABLE))?;
-    Ok(verdict["enabled"] == true)
+    let empty = serde_json::Map::new();
+    let stats = snapshot
+        .get("stats")
+        .or_else(|| snapshot.get("keys"))
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let overrides = snapshot
+        .get("overrides")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let (enabled, _) =
+        tofu_core_utils::key_stats::eval_is_key_enabled(key, model, true, &[], stats, overrides);
+    Ok(enabled)
 }

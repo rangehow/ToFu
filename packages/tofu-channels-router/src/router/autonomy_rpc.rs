@@ -26,7 +26,7 @@ use crate::router::scoped_directive::{
     build_validated_scoped_directive, guard_legacy_broadcast_disabled, mark_directive_revoked,
     DirectiveOriginKind, EmitDirectiveInput, ScopedDirective,
 };
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 
 fn bad(message: impl Into<String>) -> RpcError {
     RpcError::value(message)

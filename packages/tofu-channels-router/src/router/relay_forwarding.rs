@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::rpc::RpcError;
+use crate::error::RpcError;
 use crate::util::{canonical_json_sorted, sha256_hex};
 
 pub use tofu_contracts::router_report_notice::{json_dumps_ascii_compact, render_notice, NOTICE_HEADER};

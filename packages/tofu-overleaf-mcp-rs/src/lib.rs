@@ -9,7 +9,10 @@
 //!
 //! Artifact bytes never leave this process except through `paper_read_artifact`;
 //! the manifest, lease identity and chunk envelopes are assembled by the
-//! existing `tofu-ops-tools` Overleaf operations.
+//! local `overleaf_mcp` operations.
+
+pub mod error;
+pub mod overleaf_mcp;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -228,7 +231,7 @@ impl OverleafServer {
             "project_id": project,
             "request_id": request,
         });
-        let manifest = tofu_ops_tools::overleaf_mcp::dispatch(
+        let manifest = crate::overleaf_mcp::dispatch(
             "export_build_manifest",
             &json!({
                 "identity": identity,
@@ -283,7 +286,7 @@ impl OverleafServer {
                 return Err(invalid("paper build lease identity does not match"));
             }
         }
-        let prepared = tofu_ops_tools::overleaf_mcp::dispatch(
+        let prepared = crate::overleaf_mcp::dispatch(
             "export_prepare_read",
             &json!({
                 "request": Value::Object(args.clone()),
@@ -310,7 +313,7 @@ impl OverleafServer {
             "project_id": manifest["project_id"],
             "request_id": manifest["request_id"],
         });
-        tofu_ops_tools::overleaf_mcp::dispatch(
+        crate::overleaf_mcp::dispatch(
             "export_build_chunk",
             &json!({
                 "identity": identity,
@@ -350,7 +353,7 @@ impl OverleafServer {
             "project_id": args.get("project_id").cloned().unwrap_or(Value::Null),
             "request_id": args.get("request_id").cloned().unwrap_or(Value::Null),
         });
-        tofu_ops_tools::overleaf_mcp::dispatch(
+        crate::overleaf_mcp::dispatch(
             "export_build_release",
             &json!({"identity": identity, "released": released}),
         )
@@ -358,7 +361,7 @@ impl OverleafServer {
     }
 
     fn custom_tools() -> Result<Vec<Tool>, ErrorData> {
-        let specs = tofu_ops_tools::overleaf_mcp::dispatch("server_export_tool_specs", &json!({}))
+        let specs = crate::overleaf_mcp::dispatch("server_export_tool_specs", &json!({}))
             .map_err(|error| ErrorData::internal_error(format!("tool specs: {error:?}"), None))?;
         let mut tools = Vec::new();
         for spec in specs.as_array().cloned().unwrap_or_default() {

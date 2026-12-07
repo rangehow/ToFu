@@ -172,7 +172,6 @@ arguments. Run it once a day, after midnight, as an owner-visible scheduler
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 A one-day run reads about 0.5 GB in 5 minutes; a seven-day run reads about
 1.5 GB in 26 minutes. That is why the week is merged from daily evidence. A

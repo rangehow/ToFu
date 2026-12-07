@@ -1,0 +1,673 @@
+//! Shared wire, crypto, file-serving, path-normalization, atomic JSON file,
+//! and civil local-time helpers used across native HTTP route modules.
+
+use crate::routes::{v4_internal_error, v4_not_found};
+use crate::BoxBody;
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn is_split_execution() -> bool {
+    std::env::var("TOFU_PROCESS_ROLE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("api"))
+}
+
+pub(crate) fn is_personal_deployment() -> bool {
+    let mode = std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default();
+    let trimmed = mode.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("personal")
+}
+
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Cryptographically secure random lowercase hex string (`2 * byte_len` chars)
+/// sourced directly from the OS CSPRNG (`/dev/urandom`).
+pub(crate) fn random_hex(byte_len: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; byte_len];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("CSPRNG unavailable: {error}"))?;
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("CSPRNG read failed: {error}"))?;
+    Ok(hex::encode(bytes))
+}
+
+pub(crate) fn sha256_hex(value: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(value);
+    hex::encode(hasher.finalize())
+}
+
+/// Pure safe-Rust FIPS 180-4 SHA-1 hex digest (lowercase 40 hex chars).
+/// Used for `project_channel_key` (`sha1(normalized_path)[:16]`), matching
+/// `lib/conversations/project_identity.py` with zero extra Cargo crates.
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (idx, word) in w.iter_mut().take(16).enumerate() {
+            let off = idx * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Mirror `lib/conversations/project_identity.py:project_channel_key`.
+pub(crate) fn project_channel_key(project_path: &str) -> String {
+    let normalized = normalize_project_path(project_path);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    sha1_hex(normalized.as_bytes())[..16].to_owned()
+}
+
+/// Percent-encode a string matching Python `urllib.parse.quote(s, safe="")`.
+pub(crate) fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Guess MIME type from filename extension (matching Python `mimetypes.guess_type`
+/// for common document/media/archive types served by native file routes).
+pub(crate) fn guess_mime_type(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "txt" | "log" | "md" | "markdown" | "rst" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "json" | "jsonl" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "srt" => "application/x-subrip",
+        "vtt" => "text/vtt",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "apk" => "application/vnd.android.package-archive",
+        "exe" => "application/vnd.microsoft.portable-executable",
+        "msi" => "application/x-msi",
+        "dmg" => "application/x-apple-diskimage",
+        "deb" => "application/vnd.debian.binary-package",
+        "rpm" => "application/x-rpm",
+        "appimage" => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serve a local file via `static_http::serve_file_result` with conditional
+/// ETag/Last-Modified (`304`) and Range (`206`/`416`) support, attaching extra
+/// response headers and returning RFC 7807 `404`/`500` on failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_conditional_file(
+    method: &Method,
+    request_headers: &HeaderMap,
+    file: &Path,
+    content_type: &str,
+    cache_control: &'static str,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    not_found_detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let ct = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let options = crate::static_http::StaticOptions {
+        content_type: Some(ct),
+        cache_control,
+        is_font: false,
+        advertise_accept_ranges: true,
+    };
+    match crate::static_http::serve_file_result(method, request_headers, file, options).await {
+        Ok(mut response) => {
+            for (name, value) in extra_headers {
+                response.headers_mut().insert(name.clone(), value.clone());
+            }
+            response
+        }
+        Err(StatusCode::NOT_FOUND) => v4_not_found(method, not_found_detail, instance, request_id),
+        Err(_) => v4_internal_error(method, "Internal server error", instance, request_id),
+    }
+}
+
+/// Format an HTTP `Content-Disposition: attachment; filename="..."` header
+/// sanitized against CR/LF/quote injection.
+pub(crate) fn attachment_content_disposition(download_name: &str) -> HeaderValue {
+    let safe: String = download_name
+        .chars()
+        .filter(|&c| {
+            c >= ' ' && c != '\x7f' && c != '"' && c != '\\' && c != '/' && c != '\r' && c != '\n'
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "download"
+    } else {
+        safe.as_str()
+    };
+    HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+pub(crate) fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == name {
+            return Some(value.into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    if query.is_empty() {
+        return Vec::new();
+    }
+    url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+pub(crate) fn is_strict_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num.as_i64(),
+        _ => None,
+    }
+}
+
+/// Mirror `lib/conversations/project_identity.py:normalize_project_path`:
+/// strip trailing `/` and `\`.
+pub(crate) fn normalize_project_path(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).to_owned()
+}
+
+/// Resolve symlinks on the longest existing ancestor and append remaining
+/// components lexically, matching Python `os.path.realpath` even when leaf
+/// directories do not exist yet.
+pub(crate) fn resolve_realpath_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        cursor = parent;
+    }
+    normalized
+}
+
+/// Percent-decode a multi-segment path capture (e.g. Flask `<path:thread_key>`),
+/// allowing `/` while rejecting empty strings, NUL bytes, and invalid UTF-8.
+pub(crate) fn percent_decode_path(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[index + 1])?;
+            let lo = hex_nibble(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Percent-decode a single path segment, rejecting invalid UTF-8, NUL bytes,
+/// and encoded slashes.
+pub(crate) fn percent_decode_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[index + 1])?;
+            let lo = hex_nibble(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') || decoded.contains('/') {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Derive a deterministic per-request command id matching
+/// `routes/conversations.py:_idempotency_key`.
+pub(crate) fn http_idempotency_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    resource_id: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> String {
+    let supplied = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| (!request_id.is_empty()).then_some(request_id))
+        .map(str::to_owned)
+        .unwrap_or_else(|| random_hex(16).unwrap_or_else(|_| format!("{}", now_millis())));
+    let material = format!("{operation}\0{owner_user_id}\0{resource_id}\0{supplied}");
+    format!("http:{}", sha256_hex(material.as_bytes()))
+}
+
+fn file_mutex_for(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = resolve_realpath_lexical(path);
+    let mut guard = table.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+#[derive(Debug)]
+pub(crate) enum JsonFileError<E> {
+    Io(String),
+    Corrupt(String),
+    Mutator(E),
+}
+
+/// Atomically read-modify-write a JSON file serialized per canonical path,
+/// writing via a unique sibling temp file (`0o600` on Unix) + `sync_all` +
+/// atomic `rename`. Mirrors `lib/json_store.py:update_json_atomic`.
+pub(crate) fn update_json_file_atomic<F, T, E>(
+    path: &Path,
+    default: Value,
+    strict: bool,
+    mutator: F,
+) -> Result<T, JsonFileError<E>>
+where
+    F: FnOnce(Value) -> Result<(Option<Value>, T), E>,
+{
+    let lock = file_mutex_for(path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    #[cfg(unix)]
+    let _server_config_lock = if path.file_name().is_some_and(|name| name == "server_config.json") {
+        Some(
+            tofu_core_utils::server_config::lock::acquire(path)
+                .map_err(|error| JsonFileError::Io(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    // The operator CLI and the MCP child can transact these stores
+    // independently of the API process.
+    let mcp_settings = path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "mcp_servers");
+    let _shared_lock = if mcp_settings
+        || path
+            .file_name()
+            .is_some_and(|name| name == "lifecycle_approvals.json")
+    {
+        let make_lock = || -> std::io::Result<std::fs::File> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            if mcp_settings {
+                use rustix::fs::OFlags;
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+            }
+            let file = options.open(path.with_extension("json.lock"))?;
+            if mcp_settings && !file.metadata()?.is_file() {
+                return Err(std::io::Error::other(
+                    "MCP settings lock is not a regular file",
+                ));
+            }
+            fs2::FileExt::lock_exclusive(&file)?;
+            Ok(file)
+        };
+        Some(make_lock().map_err(|err| JsonFileError::Io(err.to_string()))?)
+    } else {
+        None
+    };
+
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(val) => val,
+            Err(err) if strict => {
+                return Err(JsonFileError::Corrupt(format!("corrupt JSON file: {err}")));
+            }
+            Err(_) => default,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => default,
+        Err(err) => return Err(JsonFileError::Io(err.to_string())),
+    };
+
+    let (next_opt, output) = mutator(current).map_err(JsonFileError::Mutator)?;
+    let Some(next) = next_opt else {
+        return Ok(output);
+    };
+
+    tofu_core_utils::json_store::replace_json_atomically(path, &next)
+        .map_err(|err| JsonFileError::Io(err.to_string()))?;
+    Ok(output)
+}
+
+// ── Pure-Rust local time & RFC 8536 TZif reader (no `unsafe`) ─────────
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CivilDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub microsecond: u32,
+    /// Python `datetime.weekday()`: Monday = 0 .. Sunday = 6.
+    pub weekday: i32,
+}
+
+impl CivilDateTime {
+    pub fn format_iso_no_micros(&self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    pub fn format_iso(&self) -> String {
+        if self.microsecond == 0 {
+            self.format_iso_no_micros()
+        } else {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
+                self.year,
+                self.month,
+                self.day,
+                self.hour,
+                self.minute,
+                self.second,
+                self.microsecond
+            )
+        }
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian).
+pub(crate) fn civil_from_unix_secs(local_secs: i64, microsecond: u32) -> CivilDateTime {
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // 1970-01-01 was Thursday (Python weekday = 3).
+    let weekday = (days + 3).rem_euclid(7) as i32;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = (y + i64::from(month <= 2)) as i32;
+
+    CivilDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+        weekday,
+    }
+}
+
+pub(crate) fn unix_secs_from_civil(dt: &CivilDateTime) -> i64 {
+    let y = i64::from(dt.year) - i64::from(dt.month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(dt.month);
+    let d = u64::from(dt.day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    days * 86_400 + i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60 + i64::from(dt.second)
+}
+
+pub(crate) use tofu_contracts::utc::local_utc_offset_seconds;
+
+pub(crate) fn local_now() -> CivilDateTime {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let unix_secs = duration.as_secs() as i64;
+    let micros = duration.subsec_micros();
+    let offset = local_utc_offset_seconds(unix_secs);
+    civil_from_unix_secs(unix_secs.saturating_add(offset), micros)
+}
+
+pub(crate) fn local_iso_now() -> String {
+    local_now().format_iso()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_segment_rejects_slashes_and_nul() {
+        assert_eq!(percent_decode_segment("conv-123"), Some("conv-123".into()));
+        assert_eq!(percent_decode_segment("a%20b"), Some("a b".into()));
+        assert_eq!(percent_decode_segment("a%2Fb"), None);
+        assert_eq!(percent_decode_segment("a%00b"), None);
+        assert_eq!(percent_decode_segment(""), None);
+    }
+
+    #[test]
+    fn civil_datetime_round_trip_and_weekday_match_python() {
+        // 2026-11-30 09:30:00 is a Monday (weekday = 0).
+        let dt = CivilDateTime {
+            year: 2026,
+            month: 11,
+            day: 30,
+            hour: 9,
+            minute: 30,
+            second: 0,
+            microsecond: 0,
+            weekday: 0,
+        };
+        let secs = unix_secs_from_civil(&dt);
+        let back = civil_from_unix_secs(secs, 0);
+        assert_eq!(back, dt);
+        assert_eq!(back.format_iso_no_micros(), "2026-11-30T09:30:00");
+
+        // 1970-01-01 00:00:00 is a Thursday (weekday = 3).
+        let epoch = civil_from_unix_secs(0, 0);
+        assert_eq!(epoch.year, 1970);
+        assert_eq!(epoch.month, 1);
+        assert_eq!(epoch.day, 1);
+        assert_eq!(epoch.weekday, 3);
+    }
+
+    #[test]
+    fn sha1_hex_and_project_channel_key_match_python() {
+        // Known FIPS 180-4 test vectors.
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        // `project_channel_key('/tmp/demo/')` normalizes trailing slash and
+        // returns the first 16 hex chars of SHA-1 (matching `lib/conversations/project_identity.py`).
+        let key_a = project_channel_key("/tmp/demo");
+        let key_b = project_channel_key("/tmp/demo/");
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_a, sha1_hex(b"/tmp/demo")[..16]);
+    }
+}

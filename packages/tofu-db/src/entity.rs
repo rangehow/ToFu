@@ -556,6 +556,15 @@ impl EntityKey {
         &self.0[17 + namespace_bytes..]
     }
 
+    /// Rebuild a key from bytes produced by [`Self::encoded`]. The caller owns
+    /// ordering; this only enforces the physical key bound.
+    pub(crate) fn from_encoded(encoded: Vec<u8>) -> io::Result<Self> {
+        if encoded.len() > MAX_ENTITY_KEY_BYTES {
+            return Err(invalid_input("entity key exceeds its bound"));
+        }
+        Ok(Self(encoded))
+    }
+
     pub fn prefix_range(
         tenant_id: u64,
         owner_user_id: u64,
@@ -742,10 +751,10 @@ impl LeafPage {
 
     /// Returns `[lo..hi)` of entries with `start <= key < end` in O(log N).
     pub(crate) fn range_bounds(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
-        let lo = self.slots.partition_point(|slot| self.slot_key(slot) < start);
-        let hi = lo
-            + self.slots[lo..]
-                .partition_point(|slot| self.slot_key(slot) < end);
+        let lo = self
+            .slots
+            .partition_point(|slot| self.slot_key(slot) < start);
+        let hi = lo + self.slots[lo..].partition_point(|slot| self.slot_key(slot) < end);
         (lo, hi)
     }
 
@@ -773,9 +782,11 @@ impl LeafPage {
     }
 
     fn owned_allocation_bytes(&self) -> usize {
-        self.data
-            .len()
-            .saturating_add(self.slots.len().saturating_mul(std::mem::size_of::<LeafSlot>()))
+        self.data.len().saturating_add(
+            self.slots
+                .len()
+                .saturating_mul(std::mem::size_of::<LeafSlot>()),
+        )
     }
 }
 
@@ -2180,8 +2191,7 @@ impl Page {
     fn validate(&self) -> io::Result<()> {
         match self {
             Self::Leaf(leaf) => {
-                if leaf.is_empty()
-                    || (1..leaf.len()).any(|i| leaf.key_at(i - 1) >= leaf.key_at(i))
+                if leaf.is_empty() || (1..leaf.len()).any(|i| leaf.key_at(i - 1) >= leaf.key_at(i))
                 {
                     return Err(invalid_data("entity leaf keys are empty or unsorted"));
                 }
@@ -3265,9 +3275,7 @@ impl<'a> Tree<'a> {
                     let child = internal.child_index_for(targets[first].0);
                     let last = if child + 1 < internal.len() {
                         let next_key = internal.key_at(child + 1);
-                        first
-                            + targets[first..]
-                                .partition_point(|(key, _)| *key < next_key)
+                        first + targets[first..].partition_point(|(key, _)| *key < next_key)
                     } else {
                         targets.len()
                     };
@@ -3477,14 +3485,7 @@ impl<'a> Tree<'a> {
                 continue;
             }
             if !Self::reclaimable_tombstone(key, value, version, reclaim_below) {
-                self.push_leaf_frame_entry(
-                    key,
-                    version,
-                    value,
-                    buffer,
-                    pages,
-                    written_block_ids,
-                )?;
+                self.push_leaf_frame_entry(key, version, value, buffer, pages, written_block_ids)?;
             }
         }
         while write_index < writes.len() {
@@ -3857,7 +3858,8 @@ impl<'a> Tree<'a> {
                 if next_children.is_empty() {
                     return Ok((Vec::new(), true));
                 }
-                let packed = self.pack_internal(internal.level, next_children, written_block_ids)?;
+                let packed =
+                    self.pack_internal(internal.level, next_children, written_block_ids)?;
                 Ok((packed, true))
             }
         }
@@ -7511,11 +7513,7 @@ impl EntityDatabase {
         let root_record = encode_root(expected_sequence, next_root);
         let committed = self
             .writer_engine_mut()?
-            .commit_references_with_authority_state(
-                &root_record,
-                written_block_ids,
-                next_root,
-            )?;
+            .commit_references_with_authority_state(&root_record, written_block_ids, next_root)?;
         if committed.sequence != expected_sequence {
             return Err(invalid_data(
                 "entity sequencer changed during atomic root commit",

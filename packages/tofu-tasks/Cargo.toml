@@ -1,0 +1,20 @@
+[package]
+name = "tofu-tasks"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure task-domain helpers: background command formatting, turn compaction payloads, external runtime handoff, message projection, interaction-mode identity, segment assembly, snapshot replay and wire inspection."
+publish = false
+
+[lib]
+name = "tofu_tasks"
+crate-type = ["rlib"]
+
+[dependencies]
+hex = "0.4"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"

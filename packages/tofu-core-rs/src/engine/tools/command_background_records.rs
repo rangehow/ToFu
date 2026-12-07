@@ -18,7 +18,7 @@ use serde_json::Value;
 use tofu_core_utils::json_store::replace_json_atomically;
 use tofu_process_identity::checkpoint_writer;
 use tofu_storage_client::{StorageBackend, StorageV2Client};
-use tofu_tasks_core::runtime_and_workspace::{
+use tofu_tasks::background::{
     is_background_command_id, shlex_quote, wrap_for_record,
 };
 

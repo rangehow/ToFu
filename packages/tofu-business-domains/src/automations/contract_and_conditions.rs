@@ -117,10 +117,14 @@ pub fn management_schema() -> &'static Value {
         ))
         .expect("embedded automation_management_v1.schema.json must be valid JSON");
         let mut def = definition_schema().clone();
-        let def_obj = def.as_object_mut().unwrap();
-        let def_defs = def_obj.remove("$defs").unwrap_or_else(|| json!({}));
-        def_obj.remove("$id");
-        def_obj.remove("$schema");
+        let def_defs = if let Some(def_obj) = def.as_object_mut() {
+            let defs = def_obj.remove("$defs").unwrap_or_else(|| json!({}));
+            def_obj.remove("$id");
+            def_obj.remove("$schema");
+            defs
+        } else {
+            json!({})
+        };
 
         if let Some(src_defs) = source.get_mut("$defs").and_then(Value::as_object_mut) {
             if let Some(dd) = def_defs.as_object() {
@@ -148,12 +152,17 @@ pub fn management_schema() -> &'static Value {
 
 fn step_source_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^steps/[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$")
+            .expect("valid static step source regex")
+    })
 }
 
 fn array_idx_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:0|[1-9][0-9]*)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:0|[1-9][0-9]*)$").expect("valid static array index regex")
+    })
 }
 
 pub fn definition_schema_op(_payload: &Value) -> RpcResult<Value> {
@@ -496,8 +505,8 @@ pub fn resolve_source<'a>(
             None,
         ));
     }
-    let origin = so["from"].as_str();
-    let Some(pointer) = so["pointer"].as_str() else {
+    let origin = so.get("from").and_then(Value::as_str);
+    let Some(pointer) = so.get("pointer").and_then(Value::as_str) else {
         return Err(RpcError::automation_error(
             "invalid_source",
             "Invalid JSON Pointer",
@@ -506,9 +515,9 @@ pub fn resolve_source<'a>(
     };
     let root_val: Option<&Value> = match origin {
         Some("event") => evidence.get("event"),
-        Some(s) if step_source_re().is_match(s) => {
-            evidence.get("steps").and_then(|st| st.get(&s[6..]))
-        }
+        Some(s) if step_source_re().is_match(s) => s
+            .strip_prefix("steps/")
+            .and_then(|step_id| evidence.get("steps").and_then(|st| st.get(step_id))),
         _ => {
             return Err(RpcError::automation_error(
                 "invalid_source",
@@ -564,7 +573,13 @@ fn resolve_arguments_inner(value: &Value, evidence: &Value) -> RpcResult<Value> 
                         None,
                     ));
                 }
-                let resolved = resolve_source(src, evidence, false)?.unwrap();
+                let resolved = resolve_source(src, evidence, false)?.ok_or_else(|| {
+                    RpcError::automation_error(
+                        "evidence_missing",
+                        "No evidence for source",
+                        None,
+                    )
+                })?;
                 return Ok(resolved.clone());
             }
             let mut out = Map::with_capacity(map.len());
@@ -642,7 +657,9 @@ fn eval_cond_node(node: &Value, evidence: &Value) -> RpcResult<bool> {
     if op == "exists" {
         return Ok(resolve_source(src, evidence, true)?.is_some());
     }
-    let left = resolve_source(src, evidence, false)?.unwrap();
+    let left = resolve_source(src, evidence, false)?.ok_or_else(|| {
+        RpcError::automation_error("evidence_missing", "No evidence for source", None)
+    })?;
     let Some(right) = obj.get("value") else {
         return Err(RpcError::automation_error(
             "invalid_condition",
@@ -674,8 +691,7 @@ fn eval_cond_node(node: &Value, evidence: &Value) -> RpcResult<bool> {
                 "gt" => lf > rf,
                 "gte" => lf >= rf,
                 "lt" => lf < rf,
-                "lte" => lf <= rf,
-                _ => unreachable!(),
+                _ => lf <= rf,
             })
         }
         _ => Err(RpcError::automation_error(

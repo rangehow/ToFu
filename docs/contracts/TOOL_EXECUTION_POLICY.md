@@ -267,7 +267,7 @@ Enforcement and current limits by surface:
 | `fetch_url`, search page fetches, one-hop deepening | `tofu_search.fetch.core` before the cache, reader and auth tiers, and `fetch.utils._should_fetch` (`reason: skip_domain`) |
 | `web_search` listings (title/snippet/fetched excerpts) | `CandidateAccumulator.add_batch` refuses the row, so its URL and text never reach the model |
 | Browser navigation, fetch, file export, and network-affecting commands | Pre-tool URL checks plus conservative refusal at the browser queue owner while operator bans exist; no selective per-hop browser enforcement yet |
-| `run_command` (curl/wget/urlopen/git clone) | pre-tool hook in `packages/tofu-tasks-core/` scans literal lowercase absolute `http(s)` URL tokens in command text. This is **not** a per-request network sandbox: dynamic URLs, uppercase schemes, redirects and other forms can bypass the scan. |
+| `run_command` (curl/wget/urlopen/git clone) | pre-tool hook in `packages/tofu-tasks/` scans literal lowercase absolute `http(s)` URL tokens in command text. This is **not** a per-request network sandbox: dynamic URLs, uppercase schemes, redirects and other forms can bypass the scan. |
 
 A refusal for a matched URL names the entry and tells the model not to retry
 that URL by another transport; it is not a request for user approval. A
@@ -319,7 +319,7 @@ the owning crate's test suite (scratch Settings API and tool
 round-trip), the owning crate's test suite (actual search
 and fetch handlers, including relative redirects), and the
 in-container canary in
-`evaluations/terminal_bench/::guard_check_program`.
+evaluations/terminal_bench/::guard_check_program (retired to git history).
 
 ### Fetch cache provenance and owner isolation
 
@@ -531,7 +531,7 @@ handoff), so every path publishes each command's PID into the registry, keeps
 the mirror on the newest live command, hides an interrupt addressed to a live
 sibling and voids it only once that pid no longer runs. Each command keeps its
 own output clock. The stall watchdog (`reap_stuck_running_tasks`, judging with
-`packages/tofu-tasks-core/`) interrupts the live command whose own output has
+`packages/tofu-tasks/`) interrupts the live command whose own output has
 been silent longest past `TOFU_STUCK_TASK_MAX_SILENT_SECS`, while the dispatch
 heartbeat is stale; a sibling's output no longer hides it, and siblings keep
 running. Only an interrupt that a live command leaves unconsumed past its
@@ -788,7 +788,7 @@ application tests across disposable storage authorities.
 The orchestrator may register a task-scoped, natural-language approval policy
 through `set_approval_delegate`; a call that would reach the human
 write-approval gate is then judged first by a bounded, tool-less adjudicator
-child invocation against that policy (`packages/tofu-tasks-core/`).
+child invocation against that policy (`packages/tofu-tasks/`).
 The adjudicator is a third receipt authority (`agent_adjudicator`, beside
 `human` and `auto_write_mode`): an approve binds a single-use receipt to the
 exact call, a deny settles the call rejected with the reason returned to the
@@ -1843,7 +1843,7 @@ failed Turn error; stall recovery and swarm continuation consume this evidence
 as specified in `TURN_SETTLEMENT.md` rather than interpreting refusal prose.
 
 
-Decision: command progress timing uses the task execution clock: the spawn callback maps the effective timeout budget into that clock's epoch anchor; progress captures `execTimingAtMs`, `execElapsedMs` and optional `deadlineRemainingMs` before observation. These are samples, not a continuously updated stopwatch. The UI formats the latest backend sample and never advances it with its own clock. Missing samples keep ordinary running status without fabricated time. This reuses existing progress frames/coalescing and adds no polling request, thread or queue; existing event byte budgets include the extra numeric fields. Problem: browser/wall-clock jumps changed command countdown and elapsed time. Alternative rejected: correcting a client stopwatch still estimates unobserved execution and creates a second timing authority. Backend sampling keeps the actual spawn boundary, effective timeout and observer delay distinguishable. Local measurement (`benchmarks/`, Python 3.12.13, 100,000 samples × five): sampling/update median 921.4 ns; all three compact numeric fields add 79 bytes to a compact progress-event JSON envelope. This is producer overhead, not a bound on model/subprocess time. The command's 1 Hz browser ticker and DOM scan are removed; watcher scheduling countdowns retain their existing owner.
+Decision: command progress timing uses the task execution clock: the spawn callback maps the effective timeout budget into that clock's epoch anchor; progress captures `execTimingAtMs`, `execElapsedMs` and optional `deadlineRemainingMs` before observation. These are samples, not a continuously updated stopwatch. The UI formats the latest backend sample and never advances it with its own clock. Missing samples keep ordinary running status without fabricated time. This reuses existing progress frames/coalescing and adds no polling request, thread or queue; existing event byte budgets include the extra numeric fields. Problem: browser/wall-clock jumps changed command countdown and elapsed time. Alternative rejected: correcting a client stopwatch still estimates unobserved execution and creates a second timing authority. Backend sampling keeps the actual spawn boundary, effective timeout and observer delay distinguishable. Local measurement (benchmarks/ (retired to git history), Python 3.12.13, 100,000 samples × five): sampling/update median 921.4 ns; all three compact numeric fields add 79 bytes to a compact progress-event JSON envelope. This is producer overhead, not a bound on model/subprocess time. The command's 1 Hz browser ticker and DOM scan are removed; watcher scheduling countdowns retain their existing owner.
 
 ## Errors that need the user
 
@@ -1869,7 +1869,7 @@ Decision: the task engine honors the error's own contract.
   that MCP server, called directly or through `call_mcp_read_tool` /
   `call_mcp_write_tool`, because they share its session and identity. A
   built-in tool's requirement covers that tool.
-- `packages/tofu-tasks-core/` applies it for the rest of the Turn.
+- `packages/tofu-tasks/` applies it for the rest of the Turn.
   Settlement records the first requirement per scope. The model receives that
   first error unchanged, so a model that asks the user ends its Turn normally.
 - Worker-side admission keeps every later call in the scope from its tool,
@@ -1980,7 +1980,7 @@ from legitimate activity by construction:
   receipts) are results, not refusals, and never enter this count;
 - **interleaving does not hide it** because the count is per identity, not per
   consecutive round. The whole-round digest in
-  `packages/tofu-tasks-core/` still owns the stricter
+  `packages/tofu-tasks/` still owns the stricter
   “identical rounds” case, and the model-visible repeat sentence is constant
   so that digest keeps matching after the first repeat.
 

@@ -570,7 +570,7 @@ pub fn prepare_native_engine_artifact(
 }
 
 fn build_native_engine_candidate(project: &Path, environment: &Env) -> Result<PathBuf, String> {
-    let workspace = project.join("packages/tofu-db");
+    let workspace = project.to_path_buf();
     let staging = project.join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET);
     let mut argv = vec![
         "cargo".into(),

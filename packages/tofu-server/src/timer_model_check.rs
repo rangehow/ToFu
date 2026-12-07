@@ -175,6 +175,7 @@ pub(crate) fn check(
             tool_calls,
             finish_reason,
             usage,
+            reasoning_blocks: _,
         },
     ) = (entered, outcome)
     else {

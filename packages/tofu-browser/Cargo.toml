@@ -7,15 +7,10 @@ license = "MIT"
 description = "First-party browser domain engine: access policy, protocol and capabilities, URL/credential redaction, content/network-evidence/data-island/media projection, file-transfer state machine, form-fill and site observation."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_browser"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-browser-cli"
-path = "src/bin/tofu_browser_cli.rs"
 
 [dependencies]
 base64 = "0.22"

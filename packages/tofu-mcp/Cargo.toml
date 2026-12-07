@@ -6,9 +6,6 @@ license = "MIT"
 description = "Native MCP client and `tofu-mcp-host` over rmcp."
 publish = false
 
-# Standalone like packages/tofu-core-rs: its own lock and build.
-[workspace]
-
 [[bin]]
 name = "tofu-mcp-host"
 path = "src/main.rs"

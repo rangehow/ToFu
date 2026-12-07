@@ -36,7 +36,7 @@ fn cases() -> Vec<Case> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../evaluations/search_quality/free-depth-cases.json")
+                .join("tests/fixtures/free-depth-cases-v1.json")
         });
     let text = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", manifest_path.display()));

@@ -18,7 +18,7 @@ bounded paper-build artifact leases.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-overleaf-mcp-rs/Cargo.toml
+cargo test --locked --offline -p tofu-overleaf-mcp
 make test-mcp
 make test-contracts
 ```

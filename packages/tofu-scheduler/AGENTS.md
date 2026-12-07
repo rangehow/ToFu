@@ -23,7 +23,7 @@ Entry points: `src/cron.rs`, `calendar.rs`, `authority.rs`, `executor.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-scheduler/Cargo.toml
+cargo test --locked --offline -p tofu-scheduler
 make test-server
 make test-contracts
 ```

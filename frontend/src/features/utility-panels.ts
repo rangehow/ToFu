@@ -1,4 +1,7 @@
 /** Demand-loaded owner for update, timer, and optimizer utility panels. */
+import '../styles/application/02-update-shell.css';
+import '../styles/application/02-update-steps.css';
+import '../styles/application/02-update-log.css';
 import '../runtime/utility-panels-runtime.generated.js';
 import {
   announceFeatureDomainLoaded,

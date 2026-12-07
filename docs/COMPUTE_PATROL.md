@@ -263,6 +263,7 @@ notice.
 
 All commands run on the Tofu host from the shared checkout.
 
+```sh
 P=/path/to/your/project
 ```
 

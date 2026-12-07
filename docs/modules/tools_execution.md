@@ -18,7 +18,7 @@ separate owners; the wire contracts decide what reaches the model.
 | Result envelope, surfaces and UI metadata | `packages/tofu-tools/src/result_envelope.rs`, `result_surfaces.rs`, `result_projections.rs` |
 | Native built-in tool adapters and dispatch | `packages/tofu-core-rs/src/engine/tools/` |
 | Tool rounds, effect intents and settlement | `packages/tofu-core-rs/src/engine/session.rs`, `tool_effect.rs`, `settlement.rs` |
-| Tool dispatch/context composition | `packages/tofu-tasks-runtime/src/tool_dispatch/`, `context_composer/` |
+| Tool dispatch/context composition | `packages/tofu-core-rs/src/engine/tools/`, `context_composer/` |
 | MCP client, rmcp transports and stdio host | `packages/tofu-mcp/src/` |
 | MCP-over-HTTP routes | `packages/tofu-front-rs/host/src/routes/mcp.rs` |
 | Browser tools | `packages/tofu-browser/`; `packages/tofu-core-rs/src/engine/tools/browser.rs` |
@@ -124,6 +124,7 @@ result to satisfy a display budget.
 
 ## Verification
 
+```sh
 make test-mcp
 cargo test --locked --offline --manifest-path packages/tofu-tools/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml

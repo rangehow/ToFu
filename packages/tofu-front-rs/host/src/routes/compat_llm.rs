@@ -284,7 +284,7 @@ pub(crate) async fn handle(
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }
                     let (content, usage, finish) =
-                        extract_completion_parts(&target.protocol, &raw, &target.model_id);
+                        extract_completion_parts(&target.protocol, &raw);
                     Some(raw_json_response(
                         method,
                         StatusCode::OK,
@@ -611,7 +611,7 @@ pub(crate) async fn handle(
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }
                     let (content, usage, finish) =
-                        extract_completion_parts(&target.protocol, &raw, &target.model_id);
+                        extract_completion_parts(&target.protocol, &raw);
                     let in_tok = usage
                         .get("prompt_tokens")
                         .and_then(Value::as_u64)

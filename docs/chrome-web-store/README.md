@@ -114,7 +114,6 @@ justification blocks and these docs:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 It exists because the store manifest once omitted `downloads` while
 `background.js` really called `chrome.downloads.download` — the `download`

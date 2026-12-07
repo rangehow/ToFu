@@ -136,7 +136,7 @@ async fn authorize_scope(
         routes,
         "conversation.get",
         json!({
-            "user_id": owner, "conv_id": scope.conversation, "include_messages": false,
+            "user_id": owner, "conv_id": scope.conversation, "derive_messages": false,
         }),
     )
     .await?;

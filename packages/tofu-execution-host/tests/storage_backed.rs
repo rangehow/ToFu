@@ -234,11 +234,8 @@ fn start_writes_task_events_and_the_turn_projection_through_storage_v2() {
         "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
     })
     .to_string();
-    let (base_url, provider) = spawn_provider(sse_response(&[
-        &answer_chunk,
-        &finish_chunk,
-        "[DONE]",
-    ]));
+    let (base_url, provider) =
+        spawn_provider(sse_response(&[&answer_chunk, &finish_chunk, "[DONE]"]));
 
     let factory = Arc::new(NativeEnginePortsFactory::new(NativeEngineConfig {
         data_root: root.path().to_path_buf(),

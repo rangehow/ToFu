@@ -23,6 +23,6 @@ the `tofu-ops-tools-cli` operation dispatcher.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-ops-tools/Cargo.toml
+cargo test --locked --offline -p tofu-ops-tools
 make test-ops-tools
 ```

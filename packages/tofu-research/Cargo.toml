@@ -7,16 +7,10 @@ license = "MIT"
 description = "First-party research engine: research program, observation audit, evidence reduction, discovery, evaluation, revision and longform/venue/conformance/provenance pipeline."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_research"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-research-cli"
-path = "src/bin/tofu_research_cli.rs"
 
 [dependencies]
 base64 = "0.22"
@@ -34,7 +28,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

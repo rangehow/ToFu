@@ -38,7 +38,6 @@ pub mod fs_ops;
 pub(crate) mod project_files;
 mod human_guidance;
 pub mod mcp;
-pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
@@ -94,7 +93,6 @@ pub use fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, FileEditGuard, FileEditMutex,
 };
 pub use mcp::{McpCallError, McpHostClient};
-pub use pyhost::{discover_pyhost_binary, PyHostClient, PyHostClientConfig, PyHostClientError};
 pub use registry::{
     builtin_tool_schemas, effect_class_for_tool, route_for_tool, ToolDescriptor, ToolRoute,
 };
@@ -118,6 +116,9 @@ pub struct ProductionToolPort {
     pub owner_user_id: u64,
     pub task_id: String,
     pub conversation_id: String,
+    /// Context-ledger execution frame of this tool host.
+    pub frame_id: u64,
+    pending_subframe_folds: Mutex<Vec<(u64, String)>>,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
@@ -149,7 +150,6 @@ pub struct ProductionToolPort {
     pub search_cli: Option<Arc<SearchCliClient>>,
     pub domain_cli: Option<Arc<DomainCliPool>>,
     pub browser: Option<browser::BrowserTools>,
-    pub pyhost: Option<Arc<PyHostClient>>,
     pub checklist: Arc<Mutex<Vec<Value>>>,
     coordinator_board_observed: Mutex<Option<Value>>,
     pub tool_schemas: HashMap<String, Value>,
@@ -181,6 +181,8 @@ impl ProductionToolPort {
             owner_user_id,
             task_id: task_id.into(),
             conversation_id: String::new(),
+            frame_id: 0,
+            pending_subframe_folds: Mutex::new(Vec::new()),
             registry,
             human_gates: None,
             native_swarm: None,
@@ -212,7 +214,6 @@ impl ProductionToolPort {
             search_cli: None,
             domain_cli: None,
             browser: None,
-            pyhost: None,
             checklist: Arc::new(Mutex::new(Vec::new())),
             coordinator_board_observed: Mutex::new(None),
             tool_schemas: builtin_tool_schemas(),
@@ -291,6 +292,13 @@ impl ProductionToolPort {
         self
     }
 
+    /// Bind the ledger frame of a sub-agent (`FrameId(k)`); a root
+    /// conversation keeps the default 0.
+    pub fn with_frame_id(mut self, frame_id: u64) -> Self {
+        self.frame_id = frame_id;
+        self
+    }
+
     pub fn with_web(
         mut self,
         web_config: WebToolConfig,
@@ -313,11 +321,6 @@ impl ProductionToolPort {
 
     pub fn with_domain_cli(mut self, pool: Arc<DomainCliPool>) -> Self {
         self.domain_cli = Some(pool);
-        self
-    }
-
-    pub fn with_pyhost(mut self, client: Option<Arc<PyHostClient>>) -> Self {
-        self.pyhost = client;
         self
     }
 
@@ -409,6 +412,8 @@ impl ProductionToolPort {
             conversation_id: &self.conversation_id,
             task_id: &self.task_id,
             call_id: "",
+            frame_id: 0,
+            pending_subframe_folds: None,
         })
     }
 
@@ -428,6 +433,8 @@ impl ProductionToolPort {
             conversation_id: &self.conversation_id,
             task_id: &self.task_id,
             call_id: &call.id,
+            frame_id: self.frame_id,
+            pending_subframe_folds: Some(&self.pending_subframe_folds),
         };
         f(&ctx)
     }
@@ -727,6 +734,14 @@ impl ToolPort for ProductionToolPort {
         let run = self.run_inner(call, cancel);
         self.pulse_tool_completion(call, &run);
         run
+    }
+
+    fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
+        let mut guard = self
+            .pending_subframe_folds
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *guard)
     }
 }
 
@@ -1175,6 +1190,12 @@ impl ProductionToolPort {
                 "list_artifacts" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_list_artifacts(ctx, &args, cancel)
                 }),
+                "recall_span" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_recall_span(ctx, &args, cancel)
+                }),
+                "rule_board" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_rule_board(ctx, &args, cancel)
+                }),
                 other => ToolRun::RefusedBeforeEntry {
                     reason: format!("unhandled storage tool {other:?}"),
                 },
@@ -1227,50 +1248,18 @@ impl ProductionToolPort {
                     .or_insert_with(|| json!(call.name));
                 pool.run_tool(domain, resolved_op, &Value::Object(payload), cancel)
             }
-            ToolRoute::PyHostDocuments { method } => {
-                let Some(ref pyhost) = self.pyhost else {
-                    return ToolRun::RefusedBeforeEntry {
-                        reason: format!(
-                            "document tool {:?} requires out-of-process tofu-pyhost",
-                            call.name
-                        ),
-                    };
-                };
-                // Defense-in-depth: validate workspace path confinement in Rust before crossing to tofu-pyhost.
-                let mut doc_args = args.clone();
-                if let Some(raw_path) = doc_args.get("path").and_then(Value::as_str) {
-                    match resolve_confined_path(&self.workspace, raw_path) {
-                        Ok(resolved) => {
-                            if let Some(obj) = doc_args.as_object_mut() {
-                                obj.insert(
-                                    "path".into(),
-                                    Value::String(resolved.to_string_lossy().into_owned()),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            return ToolRun::Finished {
-                                output: format!("Error in {}: {err}", call.name),
-                                is_error: true,
-                            };
-                        }
-                    }
-                }
-                pyhost.run_document_tool(self.owner_user_id, method, &doc_args, cancel)
-            }
-            ToolRoute::PyHostPlugins => {
-                let Some(ref pyhost) = self.pyhost else {
-                    return ToolRun::RefusedBeforeEntry {
-                        reason: format!(
-                            "plugin tool {:?} requires out-of-process tofu-pyhost",
-                            call.name
-                        ),
-                    };
-                };
-                pyhost.run_plugin_tool(self.owner_user_id, &call.name, &args, cancel)
-            }
+            ToolRoute::Retired { reason } => ToolRun::RefusedBeforeEntry {
+                reason: format!("tool {:?} is unavailable: {reason}", call.name),
+            },
         }
     }
+}
+
+fn is_human_gate_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "ask_human" | "ask_user_question" | "request_approval"
+    )
 }
 
 #[cfg(test)]
@@ -1306,7 +1295,7 @@ mod tests {
             "glob",
             "grep_search",
             "search_files",
-            "read_tool_artifact",
+            "recall_span",
         ] {
             assert_eq!(port.effect_class(ro), EffectClass::ReadOnly, "{ro}");
         }
@@ -1341,6 +1330,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn ledger_tools_bind_the_execution_frame_and_hide_the_retired_tool() {
+        use tofu_storage_client::{ClientConfig, StorageV2Client};
+
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                1,
+                b"0123456789abcdef0123456789abcdef",
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv",
+            task_id: "task",
+            call_id: "call",
+            frame_id: 3,
+            pending_subframe_folds: None,
+        };
+        let recall =
+            storage_tools::recall_span_request(&ctx, 1, 2, ctx.frame_id, ctx.frame_id, 0, None);
+        assert_eq!(recall["frame_id"], 3);
+        assert_eq!(recall["owner_user_id"], 7);
+        let (command_id, rules) =
+            storage_tools::rule_board_request(&ctx, "set", "style", Some("compact".into()));
+        assert_eq!(rules["frame_id"], 3);
+        assert_eq!(rules["command_id"], command_id);
+        assert!(!command_id.is_empty());
+
+        assert_eq!(route_for_tool("read_tool_artifact"), None);
+        assert_eq!(route_for_tool("recall_span"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("rule_board"), Some(ToolRoute::Storage));
+        assert_eq!(effect_class_for_tool("recall_span"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("rule_board"), EffectClass::Mutating);
     }
 
     #[test]
@@ -2879,10 +2908,71 @@ done
         assert_eq!(l1_sink.count.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&ws);
     }
-}
-fn is_human_gate_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "ask_human" | "ask_user_question" | "request_approval"
-    )
+
+    #[test]
+    fn production_tool_port_dispatches_linked_domains_in_process_and_refuses_retired_pyhost() {
+        let ws = temp_workspace("in-process-and-retired");
+        let pool = DomainCliPool::new(HashMap::new(), Vec::new());
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-domain", None, None)
+            .with_domain_cli(Arc::clone(&pool));
+        let cancel = CancelToken::new();
+
+        // Linked domain tools execute in-process with zero external binaries.
+        for (name, expected_fragment) in [
+            ("project__version", "tofu-project"),
+            ("paper__version", "tofu-paper"),
+            ("knowledge__ping", "tofu-knowledge-studio"),
+        ] {
+            let res = port.run(
+                &ToolCall {
+                    id: format!("call-{name}"),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            );
+            match res {
+                ToolRun::Finished { output, is_error } => {
+                    assert!(!is_error, "{name} errored: {output}");
+                    assert!(
+                        output.contains(expected_fragment),
+                        "{name} output missing {expected_fragment:?}: {output}"
+                    );
+                }
+                other => panic!("expected in-process Finished for {name}, got {other:?}"),
+            }
+        }
+
+        // Retired tofu-pyhost tools refuse cleanly before entry without spawning anything.
+        for retired in [
+            "pdf_extract",
+            "pdf_to_markdown",
+            "pptx_create",
+            "docx_read",
+            "doc_extract",
+            "plugin_list",
+            "plugin__trading_quote",
+            "trading_order",
+        ] {
+            let res = port.run(
+                &ToolCall {
+                    id: format!("ret-{retired}"),
+                    name: retired.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            );
+            assert!(
+                matches!(
+                    res,
+                    ToolRun::RefusedBeforeEntry { ref reason }
+                        if reason.contains("retired")
+                ),
+                "expected clean retired refusal for {retired}, got {res:?}"
+            );
+        }
+
+        pool.close();
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

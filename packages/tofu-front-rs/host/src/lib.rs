@@ -10,13 +10,16 @@
 //! sized here; the runtime is created by the caller.
 
 use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, SET_COOKIE,
+};
 pub mod auth;
 pub mod auth_mode;
 pub mod authz;
 pub mod conversation_sse;
 mod control_rpc;
 pub mod credential;
+pub mod llm_wire;
 pub mod project_dispatch_service;
 pub mod proxy_identity;
 pub mod routes;
@@ -26,6 +29,7 @@ pub mod static_http;
 pub mod storage_auth;
 
 use crate::auth::AuthContext;
+use crate::auth_mode::address_is_loopback;
 use crate::conversation_sse::ConversationSse;
 use crate::routes::NativeRoutes;
 use crate::static_http::StaticOptions;
@@ -362,6 +366,23 @@ impl FrontHost {
         self.push.as_ref().map(|door| Arc::clone(door.hub()))
     }
 
+    /// Mint the first personal admin credential, if the owner has none.
+    ///
+    /// Returns the plaintext exactly once; the recovery copy is written by
+    /// [`NativeRoutes::bootstrap_personal_admin_key`].
+    pub async fn bootstrap_personal_admin_key(&self) -> Result<Option<String>, String> {
+        match &self.native_routes {
+            Some(routes) => routes.bootstrap_personal_admin_key().await,
+            None => Ok(None),
+        }
+    }
+
+    fn local_first_run_token(&self) -> Option<String> {
+        self.native_routes
+            .as_ref()
+            .and_then(|routes| routes.local_first_run_token())
+    }
+
     pub async fn handle(
         self: Arc<Self>,
         request: Request<Incoming>,
@@ -398,12 +419,6 @@ impl FrontHost {
             let is_private_index = self.native_routes.is_some()
                 && matches!(request.method(), &Method::GET | &Method::HEAD)
                 && matches!(path, "/" | "/index.html");
-            // `/` is a static shell, not a generated operation, so the gate's
-            // operation lookup would answer NotFound and the private-index
-            // branch would return 401 even in open mode. Open mode serves the
-            // shell to every allowed peer; the SPA's API calls are still
-            // gated by their own operations.
-            let open_shell = is_private_index && auth.open_mode_grants_shell(peer);
             let public_endpoint = matches!(
                 path,
                 "/api/openapi.json"
@@ -424,7 +439,7 @@ impl FrontHost {
                 || path == "/metrics"
                 || is_private_index)
                 && !public_endpoint;
-            if gated && path != "/api/push" && !retired_legacy && !open_shell {
+            if gated && path != "/api/push" && !retired_legacy {
                 let host = request
                     .headers()
                     .get(http::header::HOST)
@@ -432,6 +447,13 @@ impl FrontHost {
                     .unwrap_or_default()
                     .to_string();
                 let auth_path = if is_private_index { "/" } else { path };
+                let loopback = address_is_loopback(peer);
+                let auth_mode = auth.mode();
+                let login_token = if is_private_index && loopback {
+                    self.local_first_run_token()
+                } else {
+                    None
+                };
                 match auth
                     .authorize(
                         request.headers(),
@@ -448,15 +470,38 @@ impl FrontHost {
                             return Ok(with_request_id(
                                 routes::pages::private_index_unauthorized_response(
                                     request.method(),
+                                    login_token.as_deref(),
+                                    auth_mode,
+                                    loopback,
                                 ),
                                 &request_id,
                             ));
+                        }
+                        // Only exchange `?token=` into an HttpOnly session cookie on browser
+                        // HTML shell navigations (`/` or `/index.html`); API and SSE clients
+                        // passing `?token=` on `/api/*`, `/v1/*`, or `/metrics` expect a direct
+                        // response rather than a 303 redirect.
+                        if is_private_index && matches!(request.method(), &Method::GET) {
+                            if let Some(token) = routes::query_param(request.uri().query(), "token")
+                            {
+                                if !token.is_empty() {
+                                    return Ok(with_request_id(
+                                        session_cookie_redirect(request.uri(), &token),
+                                        &request_id,
+                                    ));
+                                }
+                            }
                         }
                         principal = context
                     }
                     GateDecision::Unauthorized | GateDecision::NotFound if is_private_index => {
                         return Ok(with_request_id(
-                            routes::pages::private_index_unauthorized_response(request.method()),
+                            routes::pages::private_index_unauthorized_response(
+                                request.method(),
+                                login_token.as_deref(),
+                                auth_mode,
+                                loopback,
+                            ),
                             &request_id,
                         ));
                     }
@@ -1604,6 +1649,37 @@ fn standalone_not_found_response(
     static_error_response(method, StatusCode::NOT_FOUND, "Not Found")
 }
 
+fn session_cookie_redirect(uri: &Uri, token: &str) -> Response<BoxBody> {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
+        if key != "token" {
+            serializer.append_pair(&key, &value);
+        }
+    }
+    let query = serializer.finish();
+    let location = if query.is_empty() {
+        uri.path().to_owned()
+    } else {
+        format!("{}?{}", uri.path(), query)
+    };
+    let cookie = format!("tofu_session={token}; Max-Age=2592000; HttpOnly; Path=/; SameSite=Lax");
+    let (Ok(location), Ok(cookie)) = (
+        HeaderValue::from_str(&location),
+        HeaderValue::from_str(&cookie),
+    ) else {
+        let mut resp = Response::new(full_body(Bytes::new()));
+        *resp.status_mut() = StatusCode::BAD_REQUEST;
+        return resp;
+    };
+    let mut resp = Response::new(full_body(Bytes::new()));
+    *resp.status_mut() = StatusCode::SEE_OTHER;
+    resp.headers_mut().insert(LOCATION, location);
+    resp.headers_mut().insert(SET_COOKIE, cookie);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,6 +1747,20 @@ mod tests {
             static_cache_control("/static/icons/logo.png", None),
             "public, max-age=86400"
         );
+    }
+
+    #[test]
+    fn query_token_login_sets_the_session_cookie_and_strips_the_token() {
+        let uri: Uri = "/?token=tofu_admin_abc&tab=chat".parse().unwrap();
+        let resp = session_cookie_redirect(&uri, "tofu_admin_abc");
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get(LOCATION).unwrap().to_str().unwrap(),
+            "/?tab=chat"
+        );
+        let cookie = resp.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(cookie.starts_with("tofu_session=tofu_admin_abc;"));
+        assert!(cookie.contains("HttpOnly"));
     }
 
     #[test]

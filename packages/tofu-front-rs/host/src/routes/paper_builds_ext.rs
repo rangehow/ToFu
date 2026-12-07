@@ -39,6 +39,17 @@ enum PaperBuildExtRoute {
     BuildRenew(String),
 }
 
+fn paper_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "paper_runtime_unavailable",
+        "This paper build action needs the resident paper runtime",
+        path,
+        request_id,
+    )
+}
+
 fn match_route(method: &Method, path: &str) -> Option<PaperBuildExtRoute> {
     if *method == Method::GET {
         let rest = path.strip_prefix("/api/v4/paper/builds/tasks/")?;
@@ -414,7 +425,7 @@ pub(crate) async fn handle(
                 }
             }
             if routes.has_execution_activity() {
-                return None;
+                return Some(paper_runtime_unavailable(method, path, request_id));
             }
             Some(v4_problem_with_code(
                 method,

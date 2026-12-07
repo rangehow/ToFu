@@ -2,9 +2,10 @@
 //! (`serverctl_pkg/python_bytecode_cache.py`).
 //!
 //! Selects and maintains one private local `PYTHONPYCACHEPREFIX`, reclaims
-//! dead/expired namespaces, validates and reacquires shared namespace leases
-//! directly as `OwnedFd`s in this manager process, and launches detached
-//! bytecode sweeps when due.
+//! dead/expired namespaces, and validates/reacquires shared namespace leases
+//! directly as `OwnedFd`s for draining adopted legacy Python workers. The
+//! detached `serverctl_pkg.python_bytecode_cache` sweep helper was retired
+//! along with the Python runtime.
 
 use crate::child::{self, Spec};
 use crate::envpolicy::{process_environment, Env};
@@ -24,9 +25,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 pub const TTL_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
@@ -698,74 +697,19 @@ pub fn reacquire_server_python_cache_lease(
     open_lock(&candidate.join(ACTIVE_LOCK_NAME), false)
 }
 
-fn sweepable(cache_root: &Path, namespace: &str) -> bool {
-    (is_server_namespace(namespace) || is_run_namespace(namespace))
-        && is_private_directory(cache_root)
-        && is_private_directory(&cache_root.join(namespace))
-}
-
-/// Exact port of `python_bytecode_cache.request_bytecode_sweep`.
+/// Retired background sweep entrypoint.
+///
+/// The external `serverctl_pkg.python_bytecode_cache` Python module was retired
+/// with the Python runtime, so `tofu-manager` never spawns a detached bytecode
+/// sweep subprocess.
 pub fn request_bytecode_sweep(
-    cache_root: &str,
-    namespace: &str,
-    interval_seconds: f64,
-    python: &str,
-    source_root: &Path,
+    _cache_root: &str,
+    _namespace: &str,
+    _interval_seconds: f64,
+    _python: &str,
+    _source_root: &Path,
 ) -> bool {
-    let root = Path::new(cache_root);
-    if !sweepable(root, namespace) {
-        return false;
-    }
-    let directory = root.join(namespace);
-    let marker = directory.join(SWEEP_MARKER_NAME);
-    match fs::symlink_metadata(&marker) {
-        Ok(meta) => {
-            let mtime = (meta.mtime() as f64) + (meta.mtime_nsec() as f64) / 1e9;
-            if now() - mtime < interval_seconds {
-                return false;
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
-    let Some(probe) = open_lock(&directory.join(SWEEP_LOCK_NAME), true) else {
-        return false;
-    };
-    drop(probe);
-    if touch_private_marker(&marker).is_err() {
-        return false;
-    }
-    let mut environment: Env = process_environment()
-        .into_iter()
-        .filter(|(key, _)| !key.starts_with("PYTHON"))
-        .collect();
-    environment.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
-    let mut command = Command::new(python);
-    command
-        .args([
-            "-s",
-            "-m",
-            "serverctl_pkg.python_bytecode_cache",
-            "sweep",
-            "--root",
-            cache_root,
-            "--namespace",
-            namespace,
-        ])
-        .current_dir(source_root)
-        .env_clear()
-        .envs(&environment)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe in pre_exec.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    command.spawn().is_ok()
+    false
 }
 
 #[cfg(test)]
@@ -851,37 +795,31 @@ mod tests {
     }
 
     #[test]
-    fn request_sweep_respects_marker_interval_and_active_lock() {
+    fn request_sweep_is_retired_and_spawns_nothing() {
         let root = temp("sweep");
         let cache = root.join("cache");
         let ns = "ns-0123456789abcdef-fedcba9876543210";
         let ns_dir = cache.join(ns);
         ensure_private_directory(&cache).unwrap();
         ensure_private_directory(&ns_dir).unwrap();
-        let lock = open_lock(&ns_dir.join(SWEEP_LOCK_NAME), true).unwrap();
+        let marker = root.join("python-was-invoked");
+        let fake_py = root.join("fake-python");
+        fs::write(
+            &fake_py,
+            format!("#!/bin/sh\nprintf invoked > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
         assert!(!request_bytecode_sweep(
             &cache.to_string_lossy(),
             ns,
             SWEEP_INTERVAL_SECONDS,
-            "/bin/true",
+            &fake_py.to_string_lossy(),
             &root,
         ));
-        drop(lock);
-        assert!(request_bytecode_sweep(
-            &cache.to_string_lossy(),
-            ns,
-            SWEEP_INTERVAL_SECONDS,
-            "/bin/true",
-            &root,
-        ));
-        // Second immediate call is suppressed by the freshly touched marker.
-        assert!(!request_bytecode_sweep(
-            &cache.to_string_lossy(),
-            ns,
-            SWEEP_INTERVAL_SECONDS,
-            "/bin/true",
-            &root,
-        ));
+        assert!(!marker.exists());
+        assert!(!ns_dir.join(SWEEP_MARKER_NAME).exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

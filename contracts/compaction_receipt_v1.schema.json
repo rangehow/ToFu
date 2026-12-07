@@ -1,4 +1,5 @@
 {
+  "deprecated": true,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Tofu compaction receipt v1",
   "description": "Bounded archive/API inspection metadata, capped at 32 KiB by storage. Never a summary body, transcript, proof of provider delivery, empirical speed/cost improvement, or subscription charge. Legacy archives may have an empty receipt instead. Additive fields absent in older v1 receipts mean unknown, never zero, complete, adopted, or free.",

@@ -161,6 +161,21 @@ impl ApiStoragePort for Wave6MockStore {
                 Ok(Value::Array(rows))
             }
             "conversation.get" => {
+                // The native authority selects messages with `derive_messages`;
+                // `include_messages` is the retired Python read-boundary name.
+                // Catch a route regression here instead of materializing a
+                // multi-megabyte transcript for a metadata-only read.
+                if !payload.contains_key("derive_messages")
+                    && payload.contains_key("include_messages")
+                {
+                    return Err(RouteStorageError::new(
+                        "database_protocol_error",
+                        "conversation.get requires derive_messages",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
                 let conv_id = payload
                     .get("conv_id")
                     .and_then(Value::as_str)
@@ -2218,6 +2233,30 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
     .await;
     assert_eq!(sp_bad.status, 400);
 
+    // project/status must read the conversation metadata-only; the mock
+    // rejects the retired include_messages key at the storage boundary.
+    let project_status = send(
+        srv.addr,
+        "GET",
+        "/api/v4/project/status?conv_id=conv-auth-1",
+        &h_admin,
+    )
+    .await;
+    assert_eq!(project_status.status, 200);
+
+    // A resume/regenerate carries the conversation's autoTranslate preference.
+    // That presentation setting is not an execution owner and must not turn
+    // the attempt into the 501 unsupported-operation refusal.
+    let attempt = send_body(
+        srv.addr,
+        "POST",
+        "/api/v4/conversations/conv-missing/turns/turn-missing/attempts",
+        &h_admin,
+        br#"{"commandId":"cmd-auto-translate","operation":"regenerate","expectedProjectionRevision":1,"config":{"autoTranslate":true}}"#,
+    )
+    .await;
+    assert_ne!(attempt.status, 501, "autoTranslate must not refuse an attempt");
+
     // logs/client empty entries returns 200 natively
     let log_empty = send_body(
         srv.addr,
@@ -2276,12 +2315,14 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
 
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
+    // A non-empty relay burst is written natively; it must never proxy to the
+    // retired Python host.
     let log_relay = send_body(
         srv.addr,
         "POST",
         "/api/v4/logs/client",
         &h_admin,
-        br#"{"session":"wave6-native","entries":[{"lv":"warn","msg":"durable browser relay fixture"}]}"#,
+        br#"{"session":"wave6-native","entries":[{"t":1,"lv":"warn","msg":"durable browser relay fixture"}]}"#,
     )
     .await;
     assert_eq!(log_relay.status, 200);
@@ -2820,7 +2861,8 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     // Every single native path above must have zero upstream hits!
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Ordinary compaction requires the native execution owner.
+    // 6. A non-empty ordinary compaction needs the resident summarizer and
+    // reports a typed conflict instead of proxying to a retired host.
     let cmp_ord = send_body(
         srv.addr,
         "POST",
@@ -2830,10 +2872,14 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     )
     .await;
     assert_eq!(cmp_ord.status, 409);
-    assert_eq!(cmp_ord.json()["code"], "compaction_requires_execution_host");
+    assert_eq!(
+        cmp_ord.json()["code"],
+        "compaction_requires_execution_host"
+    );
     assert_eq!(cmp_ord.headers.get("x-proxied-by"), None);
 
-    // Scene regeneration stays on the native route when the worker is unavailable.
+    // A regen launch belongs to the native motion runtime; the front host
+    // reports worker unavailability without proxying to a retired Python host.
     let mv_regen_done = send_body(
         srv.addr,
         "POST",

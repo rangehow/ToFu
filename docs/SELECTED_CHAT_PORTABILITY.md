@@ -48,7 +48,6 @@ From the isolated worktree, run:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 `restore_selected(raw, user_id=...)` in `lib.conv_ref.portable_import` validates
 all package bytes before staging. It derives destination conversation IDs from
@@ -79,7 +78,6 @@ Additional verification from the isolated worktree:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Use an offline, source-matched release build with `embedded-mimalloc` on Linux
 for the last command. The test checks the binary and loaded library against

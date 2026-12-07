@@ -328,34 +328,33 @@ dialog.ui-dialog--project{
   --accent-hover:var(--project-accent-hover);
   --text-on-accent:var(--project-on-accent);
   width:min(var(--project-dialog-measure),calc(100vw - 2 * var(--space-4)));
-  border:var(--project-frame-width) solid var(--text-primary);
+  border:var(--project-frame-width) solid var(--border);
+  box-shadow:var(--shadow-modal);
   overflow:hidden;
 }
 dialog.ui-dialog--project[open]{display:flex;flex-direction:column}
 .ui-dialog--project .ui-dialog__header{
   flex-shrink:0;padding:var(--space-5) var(--space-6);
   background:var(--bg-tertiary);
-  border-bottom:var(--project-panel-width) solid var(--text-primary);
+  border-bottom:var(--project-panel-width) solid var(--border);
 }
 .ui-dialog--project .ui-dialog__title{font-size:var(--font-size-2xl);font-weight:var(--weight-bold)}
 
 .ui-dialog--project .ui-dialog__header .ui-icon-btn{
-  flex-shrink:0;border:var(--project-panel-width) solid var(--text-primary);
-  border-radius:var(--radius-pill);background:var(--bg-primary);color:var(--text-primary);
-  font-size:var(--font-size-2xl);
+  flex-shrink:0;border:var(--project-panel-width) solid var(--border);
+  border-radius:var(--radius-sm);background:var(--bg-primary);color:var(--text-secondary);
+  font-size:var(--font-size-xl);
 }
 .ui-dialog--project .ui-dialog__body{
   display:flex;flex:1;flex-direction:column;min-height:0;overflow:hidden;
   padding:var(--space-5) var(--space-6);
 }
 .ui-dialog--project .ui-input,.ui-dialog--project .ui-select>select{
-  height:var(--control-h-lg);border-color:var(--text-secondary);
+  height:var(--control-h-lg);border-color:var(--border);
 }
-.ui-dialog--project .ui-btn--primary,.ui-dialog--project .ui-btn--secondary{
-  border:var(--project-panel-width) solid var(--text-primary);
-}
-.ui-dialog--project .ui-btn--primary{background:var(--accent);color:var(--text-on-accent)}
+.ui-dialog--project .ui-btn--primary{border:var(--project-panel-width) solid transparent;background:var(--accent);color:var(--text-on-accent)}
 .ui-dialog--project .ui-btn--primary:hover{background:var(--accent-hover)}
+.ui-dialog--project .ui-btn--secondary{border:var(--project-panel-width) solid var(--border)}
 @media(max-width:600px){
   .ui-dialog--project .ui-dialog__header{padding:var(--space-4)}
   .ui-dialog--project .ui-dialog__body{padding:var(--space-4)}

@@ -21,7 +21,6 @@ For a synthetic text-only archive:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Copy the JSON `confirmation` from preview. It covers the archive bytes and the
 reported target (including owner and the admitted host and port). The endpoint

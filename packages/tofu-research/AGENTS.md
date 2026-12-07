@@ -23,7 +23,7 @@ Entry points: `src/research/`, `src/longform/`, `src/rpc.rs`.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-research/Cargo.toml
+cargo test --locked --offline -p tofu-research
 make test-contracts
 ```
 

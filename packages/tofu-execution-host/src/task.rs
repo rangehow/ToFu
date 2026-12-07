@@ -192,10 +192,7 @@ impl TaskControl {
     }
 
     pub fn status(&self) -> TaskStatus {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status
     }
 
     pub fn finish(&self, report: SessionReport) {
@@ -251,9 +248,7 @@ impl TaskControl {
         queue
             .taken
             .iter()
-            .filter(|record| {
-                record.get("deliveryState").and_then(Value::as_str) == Some("pending")
-            })
+            .filter(|record| record.get("deliveryState").and_then(Value::as_str) == Some("pending"))
             .cloned()
             .collect()
     }
@@ -322,9 +317,6 @@ impl TaskControl {
     }
 
     pub fn event_count(&self) -> usize {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }

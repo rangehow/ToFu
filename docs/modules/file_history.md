@@ -31,7 +31,7 @@ and recovery obligations.
 | Pure full-anchor/delta representation | lib/file_history/snapshot_codec.py |
 | Authorized project paths and undo/redo routing | `packages/tofu-project/` |
 | Descriptor-anchored restoration, deletion, editor notification and metadata | `packages/tofu-project/` |
-| Atomic task-end snapshot and attribution window | `packages/tofu-tasks-handlers/` |
+| Atomic task-end snapshot and attribution window | `packages/tofu-tasks/` |
 
 The store always receives `base_path` explicitly. It holds no process-global
 user or tenant identity; authentication and project-root authority stay at the
@@ -56,6 +56,7 @@ whenever delta JSON would not save 128 bytes.
 
 ## Disk layout and authority
 
+```text
 <project>/.tofu/file-history/
   snapshots.jsonl       authoritative retained round history
   tracked.json           authoritative current path/version index
@@ -163,7 +164,6 @@ size, not API traffic or physical-device block reclamation.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 The snapshot-log tests pin legacy/v2 parity, byte reduction, anchors, corrupt
 chains, torn lines, cache reconstruction and budgets, single-scan version pins,

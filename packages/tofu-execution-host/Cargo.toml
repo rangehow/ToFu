@@ -7,9 +7,6 @@ license = "MIT"
 description = "Resident Rust execution host: owner-scoped task start/steer/abort over the tofu-core-rs agent loop and the existing storage/task/event owners"
 publish = false
 
-# Standalone like the sibling execution crates: own lock and build authority.
-[workspace]
-
 [lib]
 name = "tofu_execution_host"
 path = "src/lib.rs"
@@ -20,7 +17,8 @@ tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-project = { path = "../tofu-project" }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

@@ -60,7 +60,7 @@ use crate::routes::multipart::{
     extract_zip_entry, multipart_boundary, parse_multipart, parse_zip_directory,
 };
 use crate::routes::{
-    now_seconds, parse_json_body, query_param, random_hex, require_owner_id,
+    now_seconds, parse_json_body, query_param, random_hex, require_owner_id, require_principal,
     resolve_realpath_lexical, v4_bad_request, v4_conditional_read_response, v4_forbidden,
     v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
     v4_unauthorized, NativeRoutes,
@@ -96,6 +96,17 @@ struct WorkspaceSnapshot {
     scanned_at: f64,
     session_id: Option<String>,
     gitignore_suggestions: HashMap<PathBuf, Vec<String>>,
+}
+
+fn project_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "project_runtime_unavailable",
+        "This project action needs the resident project runtime",
+        path,
+        request_id,
+    )
 }
 
 fn workspace_state() -> &'static Mutex<WorkspaceSnapshot> {
@@ -483,7 +494,7 @@ async fn handle_project_status(
         let mut payload = Map::new();
         payload.insert("conv_id".to_owned(), Value::String(conv_id));
         payload.insert("user_id".to_owned(), Value::from(owner_id));
-        payload.insert("include_messages".to_owned(), Value::Bool(false));
+        payload.insert("derive_messages".to_owned(), Value::Bool(false));
         let conv = match routes.query("conversation.get", payload).await {
             Ok(v) => v,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -1042,7 +1053,7 @@ fn handle_write_approval(
         ));
     }
     if routes.has_execution_activity() {
-        return None;
+        return Some(project_runtime_unavailable(method, path, request_id));
     }
     Some(v4_not_found(
         method,
@@ -1856,32 +1867,36 @@ async fn handle_coordination_dispatch_post(
             _ => {}
         }
     }
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(resp) => return Some(resp),
+    };
     if let Some((id_field, batch)) = match path {
         "/api/v4/project/coordination/assignments/dispatch" => Some(("assignmentId", false)),
         "/api/v4/project/coordination/batches/dispatch" => Some(("batchId", true)),
         _ => None,
     } {
-        return Some(consultation::dispatch(routes, method, path, principal.expect("authenticated chat principal"), &parsed, id_field, batch, request_id).await);
+        return Some(consultation::dispatch(routes, method, path, auth, &parsed, id_field, batch, request_id).await);
     }
     if path == "/api/v4/project/coordination/assignments/review" {
-        return Some(consultation::review(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
+        return Some(consultation::review(routes, method, path, auth, &parsed, request_id).await);
     }
     if path == "/api/v4/project/coordination/assignments/publish" {
         return Some(consultation::publication::publish(
-            routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id,
+            routes, method, path, auth, &parsed, request_id,
         ).await);
     }
     if path == "/api/v4/project/coordination/assignments/revoke" {
-        return Some(consultation::revoke(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
+        return Some(consultation::revoke(routes, method, path, auth, &parsed, request_id).await);
     }
     if matches!(path, "/api/v4/project/coordination/scope-changes" | "/api/v4/project/coordination/scope-changes/retry") {
         return Some(consultation::scope_change::write(
-            routes, method, path, headers, principal.expect("authenticated chat principal"), parsed, request_id,
+            routes, method, path, headers, auth, parsed, request_id,
         ).await);
     }
     if path == "/api/v4/project/coordination/responsibilities" {
         return Some(consultation::responsibility::create(
-            routes, method, path, headers, principal.expect("authenticated chat principal"),
+            routes, method, path, headers, auth,
             parsed, request_id,
         ).await);
     }
@@ -1891,7 +1906,7 @@ async fn handle_coordination_dispatch_post(
             method,
             path,
             headers,
-            principal.expect("authenticated chat principal"),
+            auth,
             parsed,
             request_id,
         ).await);

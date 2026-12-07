@@ -13,6 +13,7 @@ provider model array, alias pool or separate BYO routing authority.
 
 ## Entity meanings
 
+```text
 Creator ── Model
               ↑
 Provider ── ProviderAccess ── Offering
@@ -55,7 +56,7 @@ data (`lib/model_info/token_unit_facts.json`,
 `tofu.token-unit-facts/v1`), not a registration field. A new tokenizer family
 is measured `local_unbounded` until real rounds exist; never guess a ratio.
 
-`packages/tofu-mcp-and-tooling/src/model_info/taxonomy_and_facts.rs` is the
+`lib/model_info/` is the
 vocabulary authority for capability tags and publishes the taxonomy through
 `/api/v4/capabilities`. Adding a tag updates that taxonomy and its parity test;
 routing consumes the Offering subset and does not maintain another list.
@@ -145,7 +146,7 @@ projection; there is no second route table.
 
 ## Repository and migration
 
-The maintained catalogs live in `packages/tofu-mcp-and-tooling/src/model_info/`
+The maintained catalogs live in `lib/model_info/`
 and the retained data under `lib/model_info/`. A catalog merge may add an
 absent identity; it cannot union capabilities or context back into an existing
 Model, replace its inference profile, display name, price or quality rank.
@@ -210,6 +211,7 @@ existing scheduler owner; no second polling loop is added.
 
 ## Verification
 
+```sh
 cargo test --locked --offline --manifest-path packages/tofu-model-routing/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-oauth/Cargo.toml
 make test-contracts

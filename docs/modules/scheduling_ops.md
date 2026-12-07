@@ -899,7 +899,6 @@ per goal; about 200 KB per record at the worst case, 1–5 KB in practice.
 ## Test map
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 
 ## Complete scheduled-task admission and dispatch

@@ -82,6 +82,7 @@ the owning crate's test suite.
 
 ## Request flow
 
+```text
 Bearer/cookie/device credential
   -> select one transport candidate
   -> auth_credentials read-current validation + conditional audit touch

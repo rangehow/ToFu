@@ -17,7 +17,7 @@ the GitHub repository public (owner request 2026-11-15). The repository
 already publishes twice, and both channels are wrong:
 
 - **Open edition.** `export_pkg` copies the tree, drops `bundles/`,
-  `benchmarks/`, `debug/`, root `scripts/` and some named files, then
+  benchmarks/ (retired to git history), `debug/`, root `scripts/` and some named files, then
   *rewrites* source text: internal hosts, keys, usernames and a few
   `_OPENSOURCE_BUILD` flags are regex-replaced (`_sanitize.py`,
   `_lists._ENDPOINTS`, `_INTERNAL_DOMAIN_LITERALS`, `_OPENSOURCE_FIXED_CANDIDATES`).
@@ -39,10 +39,10 @@ subtract them by rewriting. Measured on 2026-11-15 (before this change):
 
 | Company-specific code | Location | Core modules that reached it |
 |---|---|---|
-| FRIDAY gateway quirks: Claude tool-name budget, keyword (HTTP 450) sanitizer, Claude cache billing, proprietary image API | literals `your-llm-gateway.example.com`, provider id prefix `example-corp`, `('yourprovider','example-corp')` | `packages/tofu-llm/`, `packages/tofu-llm/`, `packages/tofu-tasks-core/`, lib/pricing/_tables.py + `_provider.py`, lib/image_gen/_slots.py |
+| FRIDAY gateway quirks: Claude tool-name budget, keyword (HTTP 450) sanitizer, Claude cache billing, proprietary image API | literals `your-llm-gateway.example.com`, provider id prefix `example-corp`, `('yourprovider','example-corp')` | `packages/tofu-core-rs/`, `packages/tofu-core-rs/`, `packages/tofu-tasks/`, lib/pricing/_tables.py + `_provider.py`, lib/image_gen/_slots.py |
 | Release bundles (provider templates, site packs, search gateways, skills) | `bundles/yourprovider/` | five separate `<repo>/bundles` directory scanners: `packages/tofu-cli/`, lib/provider/provider_template_recipes.py, `packages/tofu-search/rust/`, `lib/site_packs/`, `packages/tofu-front-rs/host/src/routes/`; plus a hard-coded row in `lib/skills/` |
 | 大象 / DX messaging adapter | `packages/tofu-channels-router/src/channels/` | `lib/{ingress,policy,service}.py`, `packages/tofu-channels-router/src/router/`, `packages/tofu-channels-router/src/router/`, `packages/tofu-scheduler/`, lib/server/server_background_services.py, `packages/tofu-manager/`; frontend `features/settings/dx-robot.ts` |
-| CatPaw gateway (`mcli.internal.example.com`) and local key import | `packages/tofu-llm/`, lib/catpaw_local_import.py | `packages/tofu-llm/`, `packages/tofu-llm/`, lib/provider/provider_probe.py, `packages/tofu-llm/`, `packages/tofu-front-rs/host/src/routes/` |
+| CatPaw gateway (`mcli.internal.example.com`) and local key import | `packages/tofu-core-rs/`, lib/catpaw_local_import.py | `packages/tofu-core-rs/`, `packages/tofu-core-rs/`, lib/provider/provider_probe.py, `packages/tofu-core-rs/`, `packages/tofu-front-rs/host/src/routes/` |
 | Internal MCP servers (hope, llm, xuecheng) | sibling repos, launched through `packages/tofu-mcp/` rows | `packages/tofu-mcp/`, `packages/tofu-mcp/` (catalog/icon), `packages/tofu-mcp/` (`km.internal.example.com` default), `packages/tofu-search/rust/` (学城 doc reader) |
 | YourProvider SSO | packages/tofu-mtsso-auth/ (separate distribution) | no core import (only `extra_sources` rows in `packages/tofu-mcp/`) |
 | MLP / CodeLab / Hope environment providers | `bundles/yourprovider/environment-provider/` (entry points `tofu.environment_providers`, `tofu.compute_providers`) | none — already a plugin |
@@ -116,7 +116,7 @@ wins). Groups:
 - `tofu.storage` (`packages/tofu-storage-client/`);
 - `tofu.flags` (lib/feature_registry.py) and `tofu.tools`
   (`packages/tofu-tools/`, `docs/contracts/TOOL_PLUGINS.md`);
-- `tofu.providers` (`packages/tofu-llm-dispatch/`);
+- `tofu.providers` (`packages/tofu-model-routing/`);
 - `tofu.experiments`;
 - `tofu.environment_providers` and `tofu.compute_providers`
   (`docs/ENVIRONMENT_PROVIDERS.md`).
@@ -146,12 +146,12 @@ lib/provider/gateway_profiles.py). A profile has:
 `gateway_trait(name, base_url=, provider_id=)` returns the first matching
 declaration. With no profile installed, every lookup is `None`, so requests
 take the plain provider path. Traits today:
-`anthropic_claude_tool_name_budget_bytes` (`packages/tofu-llm/`),
+`anthropic_claude_tool_name_budget_bytes` (`packages/tofu-core-rs/`),
 `blocked_term_sanitize` (`lib.llm_sanitize.gateway_blocked_term_sanitize`,
 shared by `build_body` and the wire preview), `claude_cache_multipliers`
 (lib/pricing/_provider.py, exact provider ids only) and
 `image_generation_api` (lib/image_gen/_slots.py), `anthropic_system_identity`
-and `working_directory_header` (`packages/tofu-llm/`, the Anthropic
+and `working_directory_header` (`packages/tofu-core-rs/`, the Anthropic
 request fingerprint some gateways require). The YourProvider bundle declares
 `friday.json`, `friday_keyword_filter.json` and `catpaw.json` with the exact
 legacy gates.
@@ -278,7 +278,7 @@ the already-public sanitized mirror, becomes public. Choosing MIT vs Apache-2.0
   (the owning crate's test suite).
 - **Tests.** 大象, CatPaw, FRIDAY and 学城 specifications live in
   `bundles/yourprovider/tests/` (the 大象 conformance baseline in
-  `bundles/yourprovider/tests/channels/`). Core tests that use 大象 as a
+  `bundles/yourprovider/packages/tofu-channel-stdio/`). Core tests that use 大象 as a
   fixture skip without the overlay (the owning crate's test suite `requires_dx`). Gateway behavior tests declare
   synthetic profiles on `*.example.test` hosts.
 
@@ -290,7 +290,7 @@ the already-public sanitized mirror, becomes public. Choosing MIT vs Apache-2.0
 | 6b | The `bundles/yourprovider/skills` row of `lib/skills/` becomes the bundle kind `skills/`; its export-visibility contract test moves with it | public-core Worker with the skills owner | removes the last company path from a core table |
 | 9b | Core tests still naming company hosts or products as fixture data (`git grep -l -i example-corp -- tests` lists ~100 files, mostly provider-face, cache and visual fixtures) switch to `*.example.test` or move to the overlay; run the core suite in CI with the overlay absent | public-core Worker | public CI passes on the bare core |
 | 10 | Plugin settings slot in the frontend plugin host; the 大象 panels (`frontend/src/features/settings/*.ts`) and the CatPaw card move to the overlay | frontend owner | removes company UI from the core bundle |
-| 11 | Remaining company integrations named by the audit: Hope queue policy (`packages/tofu-tools/`, its contract), `scripts/`, internal eval infrastructure (`evaluations/{swebench/yourprovider_sandbox,terminal_bench,owner_memory}`), MLP host recognition (Android `ServerUrl.kt`), lib/private_hosts.py defaults, model-brand and canvas-link tables, the browser extension's Credit-Hub telemetry | their domain owners, through the same registries | extends the boundary test's scanned roots to `evaluations/`, `scripts/`, `browser_extension/`, `android/` |
+| 11 | Remaining company integrations named by the audit: Hope queue policy (`packages/tofu-tools/`, its contract), `scripts/`, internal eval infrastructure (evaluations/{swebench/yourprovider_sandbox,terminal_bench,owner_memory} (retired to git history)), MLP host recognition (Android `ServerUrl.kt`), lib/private_hosts.py defaults, model-brand and canvas-link tables, the browser extension's Credit-Hub telemetry | their domain owners, through the same registries | extends the boundary test's scanned roots to evaluations/ (retired to git history), `scripts/`, `browser_extension/`, `android/` |
 | 7 | Physical split: move `bundles/yourprovider/` and packages/tofu-mtsso-auth/ to the `tofu-yourprovider` repo and install it (`pip install -e`); its `pyproject.toml` already declares the entry points | owner approves; public-core Worker executes | `OVERLAY_PATHS` leave the tree |
 | 8 | Publication becomes verification (D6); delete the rewrite patterns once the ledgers are empty; publish a fresh-history export after the audit's rotation and ref clean-up | owner (visibility, license review, audit §7); export owner | removes `export_pkg` rewriting |
 

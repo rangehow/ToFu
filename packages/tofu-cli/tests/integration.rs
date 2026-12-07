@@ -626,7 +626,9 @@ fn free_closed_port() -> u16 {
 }
 
 fn init_fake_project(dir: &Path) {
-    fs::write(dir.join("server.py"), "# stub\n").unwrap();
+    fs::create_dir_all(dir.join("packages/tofu-server")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(dir.join("packages/tofu-server/Cargo.toml"), "[package]\n").unwrap();
     fs::write(dir.join("stop.sh"), "#!/bin/sh\n").unwrap();
     fs::write(dir.join("VERSION"), "0.19.4\n").unwrap();
     fs::create_dir_all(dir.join("data")).unwrap();
@@ -2453,6 +2455,85 @@ fn install_exec_tx_and_validate_pkgs_end_to_end() {
 }
 
 #[test]
+fn retired_python_install_and_repair_commands_fail_closed_without_spawning_python() {
+    let dir = TempDir::new("retired-python-cli");
+    let marker = dir.path().join("python-was-invoked");
+    let fake_python = dir.path().join("fake-python");
+    write_executable_fixture(
+        &fake_python,
+        &format!("#!/bin/sh\nprintf invoked > '{}'\n", marker.display()),
+        0o755,
+    );
+    let py = fake_python.to_string_lossy().into_owned();
+    let project = dir.path().to_string_lossy().into_owned();
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "install",
+            "pip",
+            "--project",
+            &project,
+            "--python",
+            &py,
+            "requests",
+        ],
+        vec![
+            "install",
+            "conda-deps",
+            "--project",
+            &project,
+            "--python",
+            &py,
+        ],
+        vec![
+            "install",
+            "requirements",
+            "--project",
+            &project,
+            "--python",
+            &py,
+        ],
+        vec!["install", "mypyc", "--project", &project, "--python", &py],
+        vec!["install", "wheels", "identity", &py],
+        vec![
+            "install",
+            "artifacts",
+            "prepare-search",
+            "--root",
+            &project,
+            "--python",
+            &py,
+        ],
+        vec!["install", "deps-json"],
+        vec!["repair", "--repair", "--project", &project, "--python", &py],
+    ];
+
+    for argv in cases {
+        let out = Command::new(tofu_bin()).args(&argv).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {argv:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Python runtime was retired"),
+            "missing retirement notice for {argv:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("tofu install source") && stderr.contains("install.sh"),
+            "missing native install hint for {argv:?}: {stderr}"
+        );
+    }
+
+    assert!(
+        !marker.exists(),
+        "retired CLI subcommands must never spawn Python"
+    );
+}
+
+#[test]
 fn status_page_cli_enforces_security_and_writes_private_dotenv() {
     let dir = TempDir::new("status-page-cli");
     let mut child = Command::new(tofu_bin())
@@ -2805,7 +2886,12 @@ fn bootstrap_provider_waits_for_the_shared_server_configuration_writer() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
         child
     };
     let mut child = persist();
@@ -2815,12 +2901,18 @@ fn bootstrap_provider_waits_for_the_shared_server_configuration_writer() {
         if child.try_wait().unwrap().is_some() {
             break false;
         }
-        if fs::read_dir(&fd_path).into_iter().flatten().flatten()
+        if fs::read_dir(&fd_path)
+            .into_iter()
+            .flatten()
+            .flatten()
             .any(|entry| fs::read_link(entry.path()).ok().as_ref() == Some(&lock_path))
         {
             break true;
         }
-        assert!(Instant::now() < deadline, "CLI never reached the writer lock");
+        assert!(
+            Instant::now() < deadline,
+            "CLI never reached the writer lock"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     let pending = dir.join("fixture-pending.json");
@@ -2830,12 +2922,25 @@ fn bootstrap_provider_waits_for_the_shared_server_configuration_writer() {
     drop(lock);
 
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let saved: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     assert_eq!(saved["hidden_models"], json!(["concurrent-owner-write"]));
-    assert_eq!(saved["model_defaults"]["default_model"], "bootstrap-fixture");
-    assert!(waited, "CLI exited while another writer held the configuration lock");
-    assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        saved["model_defaults"]["default_model"],
+        "bootstrap-fixture"
+    );
+    assert!(
+        waited,
+        "CLI exited while another writer held the configuration lock"
+    );
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
     let corrupt = b"{unfinished";
     fs::write(&config, corrupt).unwrap();

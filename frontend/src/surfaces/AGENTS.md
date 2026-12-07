@@ -22,14 +22,21 @@ frontend/src/surfaces/<surface-name>/
 2. **Fine-grained updates, never `.innerHTML` wipes**: use `lit-html` (`html`,
    `nothing`) via `defineSurface()` so updates patch changed text/attributes
    without destroying focus, selection, or `<details>` folds.
-3. **Budget discipline**: `runtime.ts` (`lit-html`) is imported by lazy/deferred
-   feature surfaces (`world`, `onboarding`, `settings`, `paper`, `devices`) so
-   the `main.ts` startup bundle stays under `BUILD_MAIN_MAX_KIB`. Always-loaded
-   shell adapters (`topbar-status`, `composer-bar`, `welcome`) use the
-   zero-dependency `provenance.ts` helper (< 0.5 KiB).
+3. **Budget discipline**: `runtime.ts` (`lit-html`) and `frontend/src/ui/lit.ts`
+   (declarative `.ui-*` kit helpers) are imported ONLY by lazy/deferred feature
+   surfaces (`world`, `onboarding`, `settings`, `paper`, `devices`,
+   `command-palette`) so the `main.ts` startup bundle stays under
+   `BUILD_MAIN_MAX_KIB`. Always-loaded shell adapters (`topbar-status`,
+   `composer-bar`, `welcome`, `connectivity-status`) use the zero-dependency
+   `provenance.ts` helper (< 0.5 KiB).
 4. **Token-only CSS**: surface stylesheets consume `00-design-tokens.css` tokens
    exclusively — never hardcode hex colors, `rgba()`, raw px spacing, or
    `[data-theme=...]` overrides.
-5. **Visual verification**: run `.venv/bin/python3 designs/ui-lab/audit.py`
-   after visual changes to inspect desktop/mobile screenshots and automated
-   contrast/overflow/coherence checks in ~10 seconds.
+5. **Unit, style & visual verification**: run the surface's `surface.test.ts`
+   (`npm run test:unit`), `npm run check:styles`, and `npm run check:frontend`.
+   For visual changes, also run `npm run audit:ui -- --fail-on-warnings`
+   (`scripts/ui_lab_audit.mjs`, pure Node + headless Chromium CDP) to inspect
+   desktop/mobile screenshots and automated contrast, dark-mode luminance,
+   duplicate-control, and overflow checks in ~5 seconds. In a live browser, call
+   `window.__tofuInspect.inspectSurfaceTree()` to inspect mounted surfaces and
+   provenance.

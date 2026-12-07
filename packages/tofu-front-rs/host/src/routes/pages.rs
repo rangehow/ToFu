@@ -4,6 +4,7 @@
 //! (`/api/v1/*`, `/api/v3/*`), matching `routes/common.py` and `lib/api_v4.py`
 //! byte-for-byte.
 
+use crate::auth_mode::AuthMode;
 use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -16,6 +17,8 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -48,36 +51,70 @@ const EMBEDDED_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" v
 <ellipse cx="8" cy="18.4" rx="1" ry=".7" fill="#ffaaa2" opacity=".5"/><ellipse cx="15" cy="21.3" rx="1.1" ry=".7" fill="#feaca5" opacity=".5"/>
 </svg>"##;
 
-const PRIVATE_INDEX_401_HTML: &str = "<!doctype html><meta charset=\"utf-8\">\
+fn private_index_unauthorized_html(
+    login_token: Option<&str>,
+    auth_mode: AuthMode,
+    loopback: bool,
+) -> String {
+    let local_login = match login_token {
+        Some(token) => format!(
+            "<p><a class=\"login\" href=\"/?token={}\">Open Tofu on this device</a></p>",
+            html_escape_attr(token)
+        ),
+        None => String::new(),
+    };
+    let explanation = if auth_mode == AuthMode::Open && !loopback {
+        "<p>This Tofu instance is in <strong>open</strong> mode, but open-mode \
+         access is limited to this machine.</p>\
+         <p>Open <code>http://localhost:{port}</code> on the machine running \
+         Tofu, or use an SSH/port forward so the request arrives from loopback.</p>\
+         <p>If other machines must connect without a token, the host operator can \
+         set <code>TOFU_OPEN_MODE_ALLOW_REMOTE=1</code> and restart. Prefer a \
+         private login link on an untrusted network.</p>"
+            .replace("{port}", "15000")
+    } else {
+        "<p>This Tofu instance requires a credential.</p>\
+         <p>On another device, ask the host operator for the private login link. \
+         Operators can print one with <code>tofu ctl login-url</code>.</p>"
+            .to_owned()
+    };
+    format!(
+        "<!doctype html><meta charset=\"utf-8\">\
 <title>Sign in required \u{2014} Tofu</title>\
-<style>body{font:14px/1.5 system-ui,sans-serif;margin:6em auto;\
-max-width:36em;padding:0 1.5em;color:#222}h2{margin:0 0 .5em}\
-code{background:#f3f3f3;padding:.1em .4em;border-radius:3px}</style>\
+<style>body{{font:14px/1.5 system-ui,sans-serif;margin:6em auto;\
+max-width:36em;padding:0 1.5em;color:#222}}h2{{margin:0 0 .5em}}\
+code{{background:#f3f3f3;padding:.1em .4em;border-radius:3px}}\
+a.login{{display:inline-block;background:#1a1520;color:#fff;text-decoration:none;\
+padding:.7em 1.2em;border-radius:8px;font-weight:600}}</style>\
 <h2>\u{1f512} Sign in required</h2>\
-<p>This Tofu instance is private. Open this URL with \
-<code>?token=YOUR_TOKEN</code> appended, or send \
-<code>Authorization: Bearer YOUR_TOKEN</code>.</p>\
-<p>The token is printed on first server boot and saved to \
-<code>data/config/.first_run_token</code>.</p>\
-<p>If you copied a token from that file but still get \
-<em>Invalid or expired API key</em>, the key was rotated \u{2014} \
-restart the server to mint a fresh one.</p>";
+{local_login}\
+{explanation}"
+    )
+}
 
-pub(crate) fn private_index_unauthorized_response(method: &Method) -> Response<BoxBody> {
-    let bytes = PRIVATE_INDEX_401_HTML.as_bytes();
+pub(crate) fn private_index_unauthorized_response(
+    method: &Method,
+    login_token: Option<&str>,
+    auth_mode: AuthMode,
+    loopback: bool,
+) -> Response<BoxBody> {
+    let html = private_index_unauthorized_html(login_token, auth_mode, loopback);
+    let length = html.len();
     let body = if *method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        full_body(Bytes::from_static(bytes))
+        full_body(Bytes::from(html))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::UNAUTHORIZED;
     resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        .insert(CONTENT_LENGTH, HeaderValue::from(length));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -418,9 +455,29 @@ fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String
     Ok(tags.join("\n"))
 }
 
+type CssTagCache = HashMap<PathBuf, (SystemTime, u64, String, PathBuf)>;
+
+fn css_tag_cache() -> &'static Mutex<CssTagCache> {
+    static CACHE: OnceLock<Mutex<CssTagCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn css_link_tag(project_root: &Path, stem: &str) -> String {
     let static_dir = project_root.join("static");
     let src_path = static_dir.join(format!("{stem}.css"));
+    let meta = std::fs::metadata(&src_path).ok();
+    let stamp = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+    if let Some((mtime, len)) = stamp {
+        if let Ok(cache) = css_tag_cache().lock() {
+            if let Some((c_mtime, c_len, tag, hashed_path)) = cache.get(&src_path) {
+                if *c_mtime == mtime && *c_len == len && hashed_path.is_file() {
+                    return tag.clone();
+                }
+            }
+        }
+    }
     let Ok(bytes) = std::fs::read(&src_path) else {
         return format!("<link rel=\"stylesheet\" href=\"static/{stem}.css\">");
     };
@@ -430,7 +487,13 @@ fn css_link_tag(project_root: &Path, stem: &str) -> String {
     if !hashed_path.exists() {
         let _ = std::fs::write(&hashed_path, &bytes);
     }
-    format!("<link rel=\"stylesheet\" href=\"static/{hashed_name}\">")
+    let tag = format!("<link rel=\"stylesheet\" href=\"static/{hashed_name}\">");
+    if let Some((mtime, len)) = stamp {
+        if let Ok(mut cache) = css_tag_cache().lock() {
+            cache.insert(src_path, (mtime, len, tag.clone(), hashed_path));
+        }
+    }
+    tag
 }
 
 fn replace_stylesheet_link(html: &str, stem: &str, replacement: &str) -> String {
@@ -588,9 +651,7 @@ fn render_index_html_sync(
     html = html.replacen(APP_ASSET_MARKER, &assets, 1);
 
     let styles_tag = css_link_tag(project_root, "styles");
-    let settings_tag = css_link_tag(project_root, "settings");
     html = replace_stylesheet_link(&html, "styles", &styles_tag);
-    html = replace_stylesheet_link(&html, "settings", &settings_tag);
 
     let app_frags_dir = project_root
         .join("frontend")
@@ -853,6 +914,38 @@ pub(crate) async fn handle(
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_page_offers_a_local_login_instead_of_file_instructions() {
+        let html =
+            private_index_unauthorized_html(Some("tofu_admin_abc123"), AuthMode::Private, true);
+        assert!(html.contains("Open Tofu on this device"));
+        assert!(html.contains("/?token=tofu_admin_abc123"));
+        assert!(!html.contains(".first_run_token"));
+        assert!(!html.contains("data/config"));
+    }
+
+    #[test]
+    fn remote_private_page_never_embeds_a_token() {
+        let html = private_index_unauthorized_html(None, AuthMode::Private, false);
+        assert!(!html.contains("?token="));
+        assert!(html.contains("tofu ctl login-url"));
+    }
+
+    #[test]
+    fn remote_open_mode_explains_the_loopback_boundary_without_a_token() {
+        let html = private_index_unauthorized_html(None, AuthMode::Open, false);
+        assert!(html.contains("open"));
+        assert!(html.contains("limited to this machine"));
+        assert!(html.contains("TOFU_OPEN_MODE_ALLOW_REMOTE=1"));
+        assert!(!html.contains("?token="));
+        assert!(!html.contains("tofu ctl login-url"));
+    }
+}
+
+#[cfg(test)]
 mod trading_replay_page_tests {
     use super::render_trading_html_sync;
     use serde_json::json;
@@ -875,5 +968,24 @@ mod trading_replay_page_tests {
         assert!(html.contains("src=\"static/vite/assets/trading-replays.js\""));
         assert!(html.contains("\"pushOriginProof\":\"fixture-proof\""));
         assert!(!html.contains("TOFU_TRADING_ASSETS"));
+    }
+
+    #[test]
+    fn css_link_tag_caches_by_mtime_and_invalidates_on_stylesheet_change() {
+        let root = tempfile::tempdir().unwrap();
+        let static_dir = root.path().join("static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        let css_path = static_dir.join("styles.css");
+        std::fs::write(&css_path, "body{color:red}").unwrap();
+
+        let first = super::css_link_tag(root.path(), "styles");
+        let second = super::css_link_tag(root.path(), "styles");
+        assert_eq!(first, second);
+        assert!(first.contains("static/styles-"));
+
+        std::fs::write(&css_path, "body{color:blue;background:white}").unwrap();
+        let updated = super::css_link_tag(root.path(), "styles");
+        assert_ne!(first, updated);
+        assert!(updated.contains("static/styles-"));
     }
 }

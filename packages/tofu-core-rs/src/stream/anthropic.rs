@@ -409,6 +409,17 @@ impl AnthropicTranslator {
                     initial_delta.insert("thinking_signature".into(), json!(signature));
                 }
             }
+            "redacted_thinking" => match block.get("data") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(data)) if !data.is_empty() => {
+                    initial_delta.insert("redacted_thinking".into(), json!(data));
+                }
+                Some(_) => {
+                    return Ok(protocol_error(
+                        "redacted_thinking data must be text or null",
+                    ))
+                }
+            },
             "tool_use" | "server_tool_use" => {
                 let input = match block.get("input") {
                     None | Some(Value::Null) => Map::new(),

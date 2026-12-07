@@ -16,12 +16,11 @@ use http::{HeaderMap, Method, Response};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+#[path = "local_serve_reconcile.rs"]
+mod reconcile;
+
 use std::path::Path;
 use std::process::Command;
-use tofu_server_platform::{
-    local_serve::{api, process},
-    logging_pkg::pid_is_alive_native,
-};
 
 const GIB: f64 = (1u64 << 30) as f64;
 const WEIGHT_OVERHEAD: f64 = 1.2;
@@ -784,7 +783,7 @@ fn deployment_rows(ledger_path: &Path, data_root: &Path, owner_id: i64) -> io::R
         let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
-        let ownership = api::evaluate_row_owner(&row, owner_id);
+        let ownership = reconcile::evaluate_row_owner(&row, owner_id);
         if ownership["action"] == "deny" {
             continue;
         }
@@ -792,8 +791,10 @@ fn deployment_rows(ledger_path: &Path, data_root: &Path, owner_id: i64) -> io::R
         if ownership["action"] == "stamp" {
             row["owner_user_id"] = json!(owner_id);
         }
-        let alive = row["pid"].as_i64().is_some_and(pid_is_alive_native);
-        if process::status_reconcile(&row, alive)["reconcile_stopped"] == true {
+        let alive = row["pid"]
+            .as_i64()
+            .is_some_and(reconcile::pid_is_alive_native);
+        if reconcile::status_reconcile(&row, alive)["reconcile_stopped"] == true {
             row["status"] = json!("stopped");
             row["pid"] = Value::Null;
         }
@@ -801,7 +802,7 @@ fn deployment_rows(ledger_path: &Path, data_root: &Path, owner_id: i64) -> io::R
         row["pid_alive"] = Value::Bool(alive);
         row["serving"] = Value::Bool(false);
         row["log_tail"] = Value::String(tail);
-        let mut status = api::reconcile_deployment_status(&row, false);
+        let mut status = reconcile::reconcile_deployment_status(&row, false);
         owned.push(status["status"].take());
     }
     Ok(owned)
@@ -932,7 +933,7 @@ pub(crate) async fn handle(
                     row["serving"] = Value::Bool(probe_managed_model(row).await);
                 }
             }
-            let mut result = api::list_deployments_response(&Value::Array(rows));
+            let mut result = reconcile::list_deployments_response(&Value::Array(rows));
             Some(v4_conditional_read_response(
                 method,
                 headers,

@@ -2329,7 +2329,14 @@ async fn handle_checkout(
                 request_id,
             ));
         }
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "stripe_checkout_unavailable",
+            "Stripe checkout needs the native billing provider client",
+            path,
+            request_id,
+        ));
     }
 
     Some(v4_bad_request(

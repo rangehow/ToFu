@@ -37,7 +37,7 @@ Entry points:
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
+cargo test --locked --offline -p tofu-execution-host
 make test-execution-host
 make test-server
 ```

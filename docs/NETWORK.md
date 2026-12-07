@@ -1,8 +1,8 @@
 # Outbound network authority
 
 Tofu-owned outbound requests enter the shared network policy automatically.
-Application code uses `packages/tofu-server-platform/src/http_transport/`; libraries that need a
-session use the managed client factories in `packages/tofu-server-platform/src/http_transport/`. Provider
+Application code uses `packages/tofu-front-rs/host/src/routes/http_client.rs`; libraries that need a
+session use the managed client factories in `packages/tofu-front-rs/host/src/routes/http_client.rs`. Provider
 selection, credentials, message retries and business authorization remain with
 their domain owners.
 
@@ -166,7 +166,7 @@ global monkeypatching of requests/httpx; treating every timeout as replay-safe.
 ## Upstream proxy node rotation
 
 A configured proxy can be healthy while the node it selected is not.
-`packages/tofu-server-platform/src/http_transport/` is an action on the proxy layer, not
+`packages/tofu-front-rs/host/src/routes/http_client.rs` is an action on the proxy layer, not
 another route selector: it repairs the node *behind* the configured proxy, so
 every existing route heals without a per-destination decision.
 
@@ -196,6 +196,7 @@ Alternatives rejected: a second domain-local route selector; replaying the
 business request against each node; writing `config.yaml`; treating a TCP
 connect as proof that a node works; switching to a node whose probe failed.
 
+```sh
 # Dry-run (default): probe the current node and its siblings, report only.
 python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/
 # Apply the first node that passes the probe, then verify end to end.
@@ -217,7 +218,7 @@ the local rule sends it `DIRECT` while the machine's direct path is down, or
 the rule selects a group whose node is dead. The shared route layer sees one
 `environment proxy` route and cannot see the decision inside the proxy.
 
-`packages/tofu-server-platform/src/http_transport/` explains and repairs that layer without
+`packages/tofu-front-rs/host/src/routes/http_client.rs` explains and repairs that layer without
 writing the proxy configuration file:
 
 - **Explain.** It discovers the loopback mihomo controller, matches the target's
@@ -247,7 +248,7 @@ writing the proxy configuration file:
   delivery. The failed request stays failed; the next request or the channel
   supervisor's next tick uses the repaired plan. Business requests are never
   replayed.
-- **WebSockets.** `packages/tofu-server-platform/src/http_transport/` gives `wss` transports the
+- **WebSockets.** `packages/tofu-front-rs/host/src/routes/http_client.rs` gives `wss` transports the
   same plan: one attempt per route, `proxy=` only for proxy routes, and health
   reported through the shared manager. `probe_route` maps `ws`/`wss` to
   `http`/`https`, so a WebSocket origin is probed over its TLS origin.
@@ -284,7 +285,7 @@ probe mapping).
 ## Provider pacing
 
 A provider that limits requests per window states the limit only in its
-responses. `packages/tofu-server-platform/src/http_transport/` turns those signals into
+responses. `packages/tofu-front-rs/host/src/routes/http_client.rs` turns those signals into
 first-in, first-out send admission for one quota lane: an opaque, non-secret
 identity the request owner names (model dispatch uses `Slot.quota_lane()`:
 routed provider, credential ID, wire model) with the window the provider counts
@@ -323,7 +324,7 @@ constant; nothing is configured.
   abortable, metered wait, binds the transport call with `paced_send`, and
   reports the provider's refusal or answer. Model dispatch paces after the
   shared-contention gate and before transport
-  (`packages/tofu-llm-dispatch/`); immediate-only callers yield with
+  (`packages/tofu-model-routing/`); immediate-only callers yield with
   the lane's delay instead of waiting.
 - **Choosing a lane.** `ProviderPacer.admission_delay` says how long a request
   would wait on a lane, without joining it. Model dispatch prefers, among the
@@ -435,7 +436,7 @@ ownership. A cancelled synchronous model attempt cannot send after route probing
 
 **Owner interruption.** A synchronous owner that must stop a request in
 flight binds a `RequestInterruption` around it
-(`outbound.network_interruption`, `packages/tofu-server-platform/src/http_transport/`).
+(`outbound.network_interruption`, `packages/tofu-front-rs/host/src/routes/http_client.rs`).
 Every managed connection the binding thread's requests use, new or pooled,
 joins the handle; `interrupt()` is final and shuts those sockets down, so
 connection setup or a response wait (a long poll the server holds) fails at

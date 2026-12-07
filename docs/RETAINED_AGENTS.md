@@ -27,7 +27,7 @@ acknowledging historical text consumes another execution's input. Owners:
 `test_dispatch_context_recovery`.
 
 This contract owns durable identities for Swarm children. The task engine
-remains the only model/tool execution path; `packages/tofu-swarm/` owns
+remains the only model/tool execution path; `packages/tofu-front-rs/host/src/routes/swarm/` owns
 assignment transitions and `retained_repository.py` owns persistent records.
 
 ## Same-run team communication
@@ -267,7 +267,7 @@ Consumption revalidates owned conversation/project and retained assignment
 run, uses the registered nonhuman inbox carrier only after complete tool
 pairs, and stays inside the existing prompt/budget admission boundary.
 
-`packages/tofu-tasks-core/` checks logical input admission and
+`packages/tofu-tasks/` checks logical input admission and
 composes a physical-attempt observer with the existing budget lease. Sealed
 translated input and current scope are rechecked before provider ingress after
 waits and on floor resends. This is not universal downstream serialized-wire
@@ -308,7 +308,7 @@ is now one `swarm.agent.state.get` query (`load_session(agent_id=...)`): the
 session header without specs/config plus the bound agent's compact state,
 read in one transaction from both authorities without touching an agent core.
 The outcome rule, the mailbox close and the per-round memo are unchanged.
-`benchmarks/` measures injection at p50 31.2 ms before and
+benchmarks/ (retired to git history) measures injection at p50 31.2 ms before and
 0.31 ms after (8 agents x 512 KiB checkpoints, local native authority) and at
 p50 192.8 ms before and 0.35 ms after with the authority on the DolphinFS
 volume (9 agents x 2 MiB); admitted checks drop from 0.5 ms to 0.17 ms. Alternatives rejected: an optional

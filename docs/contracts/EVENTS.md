@@ -8,7 +8,7 @@
 The event vocabulary is a **single, declared, versioned contract**. Its
 machine-readable authority is [`contracts/events_v1.json`](../../contracts/events_v1.json)
 (events, phases, push frames, field schemas and envelopes). The emission
-registry in `packages/tofu-agent-core/` is the
+registry in `packages/tofu-core-rs/src/engine/` is the
 Python implementation of that contract and the ONE way to construct an event;
 The contract generator fails when an event, phase,
 push frame or field exists on one side only. Add or change an event in the
@@ -33,7 +33,7 @@ observer captures it before dispatch. References from another task or round
 retain the legacy phase fallback. Alternative rejected: joining only by round
 number can attribute restarted or delegated calls to the wrong invocation.
 
-`packages/tofu-tasks-core/` builds both root and child evidence. Finalized
+`packages/tofu-tasks/` builds both root and child evidence. Finalized
 request messages are projected directly; a failed request-body reconstruction
 is labeled `degradedReason=request-build-fallback`. Post-tool state is recorded
 after ordered model-visible results append, with the same reference. Child
@@ -65,7 +65,7 @@ The following recovery phase restores `stream.phase.waitingForModel`.
 
 `swarm_message_receipt` is an owner-scoped projection of a committed exact-run
 mailbox transition, not a consumption acknowledgement by itself. Its schema is
-registered in `packages/tofu-agent-core/`; semantics and bounds are owned by
+registered in `packages/tofu-core-rs/src/engine/`; semantics and bounds are owned by
 `contracts/swarm_messages_v1.json` and [retained agents](../RETAINED_AGENTS.md).
 Exact run/agent/message identity reaches task replay and conversation Swarm push.
 Existing per-agent spawn snapshots carry receipt rows plus mailbox revision for
@@ -82,7 +82,7 @@ telemetry/logs and do not grant authority or create another poller.
 **Problem:** Tool producers already stamp `attemptId` before publishing their
 round, while field validation must also accept that identity before delivery.
 **Decision:** Optional string `attemptId` belongs to the shared task-event
-envelope, declared once in `packages/tofu-agent-core/`; generated event clients
+envelope, declared once in `packages/tofu-core-rs/src/engine/`; generated event clients
 inherit it. It preserves the producer's identity and never grants authority or
 permits a consumer to infer a different attempt. **Alternative considered:**
 stripping the producer stamp would lose scope on replay and allow rounds with
@@ -91,6 +91,7 @@ reused tool-call IDs to collide. Validation still rejects a non-string stamp.
 > **Never write a raw `{'type': '...'}` dict for a streaming event. Always
 > construct it with `build_event(EventType.X, ...)`.**
 
+```python
 from lib.agent_core.events import EventType, build_event
 from lib.tasks_pkg.manager import append_event
 
@@ -231,7 +232,7 @@ one. See [resource control](../RESOURCE_CONTROL.md#latest-value-push-frames).
 
 Owner-scoped push-hub frames outside the shared chat vocabulary are declared
 in the same authority file as stream events: the `PUSH_FRAME_SPECS` registry
-in `packages/tofu-agent-core/` holds each frame's channel, task-id semantics,
+in `packages/tofu-core-rs/src/engine/` holds each frame's channel, task-id semantics,
 prose fields, and machine-readable `FieldSpec` schema. Emitters construct
 frames through `build_push_frame` (the same construction gate as
 `build_event`: strict under the test suite, warn in production), and
@@ -678,8 +679,9 @@ The `phase` event is the stream's **status-text channel** ("Retrying…",
 "Sent to kimi-k3…", "Compressing context…") — the pushes a user actually
 reads while a turn runs. Its `phase` field is a declared sub-vocabulary with
 its own registry (the `Phase` constants + `PhaseSpec` catalogue in
-`packages/tofu-agent-core/`) and its own constructors:
+`packages/tofu-core-rs/src/engine/`) and its own constructors:
 
+```python
 from lib.agent_core.events import Phase, emit_phase
 
 # ✅ CORRECT — one interface, registered value
@@ -761,7 +763,7 @@ For model streaming, the three progress phases have non-overlapping meaning:
   valid tool progress has paused.
 - `llm_thinking` with `detailKey=stream.phase.preparingToolCall` is the model
   writing a tool call's arguments: the provider stream's latest output
-  channel is a tool call (`StreamProgress` in `packages/tofu-llm/`).
+  channel is a tool call (`StreamProgress` in `packages/tofu-core-rs/`).
   Each newly opened call is announced at once through the attempt's
   wait-status port with `detailArgs {model, tool, elapsed}` and the call's
   `toolCallId`; announcements bypass the per-round wait sampler, later
@@ -795,6 +797,7 @@ the transient live phase and is not a second event vocabulary. See
 When fields are added based on runtime conditions, construct the typed base and
 mutate exactly as before:
 
+```python
 done = build_event(EventType.DONE)
 if task.get('preset'):
     done['preset'] = task['preset']
@@ -817,7 +820,7 @@ infer success from non-empty content or from a compatibility `finishReason=stop`
 ## Tool progress is a presentation side channel
 
 `tool_progress` uses its declared, versioned payload in
-`packages/tofu-agent-core/`. A frame identifies `taskId`, model/tool round,
+`packages/tofu-core-rs/src/engine/`. A frame identifies `taskId`, model/tool round,
 `toolCallId`, and a monotonically increasing per-call `seq`; it may carry an
 ordered stream delta or a bounded replacement preview, observed byte/character
 counts, spooling/truncation state, and an optional terminal reason.
@@ -963,7 +966,7 @@ Unknown-vocabulary policy (required-on-read):
 
 ### Event-log invariants (durable reconstruction)
 
-`packages/tofu-tasks-core/` folds the persisted log and returns
+`packages/tofu-tasks/` folds the persisted log and returns
 violations of the relationships every reconstruction path relies on:
 `seq` monotonicity, `round_start`/`round_end` pairing, `tool_start` →
 `tool_complete` settlement (a settle without a start is tolerated — replay
@@ -1029,7 +1032,7 @@ the owning crate's test suite names only emitters that reach the seam
 through a callback or sink without importing it.
 
 Problem: the scan read a hand-kept file list that missed
-`packages/tofu-tools/` and `packages/tofu-tasks-handlers/`, so an unregistered
+`packages/tofu-tools/` and `packages/tofu-tasks/`, so an unregistered
 `custom_tool_call` was emitted while the guard stayed green. Decision: derive
 the directly emitting modules from their imports of the seam; a seam name that
 stops resolving fails `test_scan_targets_all_resolve`. Alternatives
@@ -1091,7 +1094,7 @@ and no frame/result is retained. **Alternatives rejected:** caching validation
 results or skipping delivery checks would miss post-construction mutations;
 an independent global schema cache would need another ownership lifecycle.
 
-`benchmarks/ --baseline-ref 7d0f5ff8a` compares the actual pinned
+benchmarks/ --baseline-ref 7d0f5ff8a (retired to git history) compares the actual pinned
 and current validators, checks valid/invalid frames and generated contract
 parity, and retains nine alternating samples per workload. Python 3.12.13 local
 medians for representative sparse frames (microseconds per validation):
@@ -1143,6 +1146,7 @@ changed, but because the substring it greps for is gone.
 **Before converting an emitter, grep the owning crate's test suite for the event's literal type
 string:**
 
+```bash
 rg -n "'type': 'compaction'|\"type\": \"compaction\"" tests/
 ```
 

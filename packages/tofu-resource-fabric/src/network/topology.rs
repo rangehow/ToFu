@@ -56,7 +56,11 @@ impl NetworkTopology {
     }
 
     pub(super) fn provider_state(
-        &self, source: &NodeId, declared_target: &str, requested_target: &str, now: f64,
+        &self,
+        source: &NodeId,
+        declared_target: &str,
+        requested_target: &str,
+        now: f64,
     ) -> ReachabilityState {
         if declared_target != requested_target {
             let requested = self.state(source, requested_target, now);

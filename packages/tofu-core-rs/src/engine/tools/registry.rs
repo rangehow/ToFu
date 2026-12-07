@@ -13,9 +13,9 @@
 //!   research, slides, motion, desktop/node, MCP
 //! - Interactive: `todo_write`, `todo_list`, `ask_human`, `ask_user_question`,
 //!   `request_approval`
-//! - Out-of-process `tofu-pyhost` boundaries: C-bound document tools
-//!   (`pdf_*`, `pptx_*`, `docx_*`, `doc_extract`) and opt-in third-party
-//!   Python plugins (`plugin_list`, `plugin_call`, `plugin__*`, `trading_*`).
+//! - Retired `tofu-pyhost` tools (`pdf_*`, `pptx_*`, `docx_*`, `doc_extract`,
+//!   `plugin_*`, `trading_*`) fail closed with a clean native refusal instead
+//!   of attempting to spawn a deleted Python supervisor.
 
 #![forbid(unsafe_code)]
 
@@ -40,15 +40,15 @@ pub enum ToolRoute {
     Mcp,
     /// Interactive session tool (`todo_write`, `todo_list`, `ask_human`, `request_approval`).
     Interactive,
-    /// Compiled pure-Rust domain CLI (`<bin> jsonl`).
+    /// Compiled pure-Rust domain engine (in-process for linked crates,
+    /// `<bin> jsonl` fallback for unlinked external binaries).
     DomainCli {
         domain: DomainKind,
         op: &'static str,
     },
-    /// Out-of-process `tofu-pyhost` C-bound Python document boundary (`documents` mode).
-    PyHostDocuments { method: &'static str },
-    /// Out-of-process `tofu-pyhost` opt-in third-party Python plugin boundary (`plugins` mode).
-    PyHostPlugins,
+    /// Legacy tool whose backing runtime (`tofu-pyhost`) has been retired;
+    /// always refused before entry with an honest native diagnostic.
+    Retired { reason: &'static str },
 }
 
 /// Canonical tool metadata entry.
@@ -105,6 +105,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "subagent_status"
         | "read_artifact"
         | "list_artifacts"
+        | "recall_span"
         | "resource_query"
         | "read_tool_artifact"
         // Checklist read-only
@@ -126,7 +127,8 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "swarm_status"
         | "desktop_status"
         | "node_status"
-        // Document extraction read-only (`tofu-pyhost` documents mode)
+        // Retired document extraction tools (retained read-only classification
+        // for replay of legacy transcripts).
         | "pdf_extract"
         | "pdf_read"
         | "pdf_to_markdown"
@@ -134,7 +136,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "pptx_read"
         | "docx_read"
         | "doc_extract"
-        // Plugin discovery read-only
+        // Retired plugin discovery tool
         | "plugin_list" => EffectClass::ReadOnly,
         _ => EffectClass::Mutating,
     }
@@ -164,7 +166,9 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | super::device_wait::NAME | super::coordinator_report::NAME | super::coordinator_board::NAME
         | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" | "resource_execute" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "recall_span" | "rule_board" | "resource_query" | "resource_change" | "resource_execute" => {
+            Some(ToolRoute::Storage)
+        }
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
@@ -379,37 +383,19 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "action",
         }),
 
-        // ── Out-of-process `tofu-pyhost` C-bound Python document tools ────────
-        "pdf_extract" | "pdf_read" => Some(ToolRoute::PyHostDocuments {
-            method: "pdf.extract_text",
-        }),
-        "pdf_to_markdown" => Some(ToolRoute::PyHostDocuments {
-            method: "pdf.to_markdown",
-        }),
-        "pdf_metadata" => Some(ToolRoute::PyHostDocuments {
-            method: "pdf.metadata",
-        }),
-        "pptx_read" => Some(ToolRoute::PyHostDocuments {
-            method: "pptx.read",
-        }),
-        "pptx_create" => Some(ToolRoute::PyHostDocuments {
-            method: "pptx.create",
-        }),
-        "docx_read" => Some(ToolRoute::PyHostDocuments {
-            method: "docx.read",
-        }),
-        "docx_create" => Some(ToolRoute::PyHostDocuments {
-            method: "docx.create",
-        }),
-        "doc_extract" => Some(ToolRoute::PyHostDocuments {
-            method: "doc.extract",
-        }),
-
-        // ── Out-of-process `tofu-pyhost` opt-in third-party Python plugins ────
-        "plugin_list" | "plugin_call" => Some(ToolRoute::PyHostPlugins),
-        n if n.starts_with("plugin__") || n.starts_with("trading_") => {
-            Some(ToolRoute::PyHostPlugins)
+        // ── Retired `tofu-pyhost` Python document & plugin tools ──────────────
+        "pdf_extract" | "pdf_read" | "pdf_to_markdown" | "pdf_metadata" | "pptx_read"
+        | "pptx_create" | "docx_read" | "docx_create" | "doc_extract" => {
+            Some(ToolRoute::Retired {
+                reason: "Python document tools (tofu-pyhost) have been retired; use native Rust tools or workspace commands instead",
+            })
         }
+        "plugin_list" | "plugin_call" => Some(ToolRoute::Retired {
+            reason: "Python plugin tools (tofu-pyhost) have been retired in the pure-Rust runtime",
+        }),
+        n if n.starts_with("plugin__") || n.starts_with("trading_") => Some(ToolRoute::Retired {
+            reason: "Python plugin tools (tofu-pyhost) have been retired in the pure-Rust runtime",
+        }),
 
         // Generic `<domain>__<op>` escape hatch for any pure-Rust domain CLI.
         n if n.starts_with("project__") => Some(ToolRoute::DomainCli {
@@ -616,6 +602,32 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
         }),
     );
     map.insert(
+        "recall_span".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "seq_start": {"type": "integer", "minimum": 1},
+                "seq_end": {"type": "integer", "minimum": 1},
+                "child_frame_id": {"type": "integer", "minimum": 0},
+                "byte_offset": {"type": "integer", "minimum": 0},
+                "keyword_filter": {"type": "string"}
+            },
+            "required": ["seq_start"]
+        }),
+    );
+    map.insert(
+        "rule_board".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["set", "remove"]},
+                "key": {"type": "string"},
+                "value": {"type": "string"}
+            },
+            "required": ["op", "key"]
+        }),
+    );
+    map.insert(
         "glob".into(),
         json!({
             "type": "object",
@@ -629,40 +641,6 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     map.insert("web_search".into(), super::web::search_parameters());
     map.insert("web_fetch".into(), super::web::fetch_parameters());
     map.insert("fetch_url".into(), super::web::fetch_parameters());
-    map.insert(
-        "pdf_extract".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "start_page": {"type": "integer"},
-                "end_page": {"type": "integer"}
-            },
-            "required": ["path"]
-        }),
-    );
-    map.insert(
-        "pptx_create".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "slides": {"type": "array"}
-            },
-            "required": ["path", "slides"]
-        }),
-    );
-    map.insert(
-        "docx_create".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "paragraphs": {"type": "array"}
-            },
-            "required": ["path"]
-        }),
-    );
     map.insert(
         "ask_human".into(),
         json!({
@@ -717,16 +695,14 @@ mod tests {
             route_for_tool("browser_navigate"),
             Some(ToolRoute::Browser)
         );
-        assert_eq!(
+        assert!(matches!(
             route_for_tool("pdf_to_markdown"),
-            Some(ToolRoute::PyHostDocuments {
-                method: "pdf.to_markdown"
-            })
-        );
-        assert_eq!(
+            Some(ToolRoute::Retired { .. })
+        ));
+        assert!(matches!(
             route_for_tool("plugin__trading_quote"),
-            Some(ToolRoute::PyHostPlugins)
-        );
+            Some(ToolRoute::Retired { .. })
+        ));
         assert_eq!(
             route_for_tool("slides_create"),
             Some(ToolRoute::DomainCli {

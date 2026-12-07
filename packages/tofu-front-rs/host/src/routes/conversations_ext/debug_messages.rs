@@ -3,9 +3,8 @@
 
 use serde_json::{json, Value};
 use tofu_core_utils::llm_sanitize::reconstruct_snapshot_messages;
-use tofu_tasks_handlers::manager::strip_base64_for_snapshot;
-use tofu_tasks_handlers::wave4_pipeline::{
-    prepare_and_assemble_assistant_messages, prepare_transform_plan,
+use tofu_tasks::message_builder::{
+    prepare_and_assemble_assistant_messages, prepare_transform_plan, strip_base64_for_snapshot,
 };
 
 pub(super) fn reconstruct(raw: &[Value], owner: i64, system_prompt: &str) -> Value {

@@ -337,7 +337,7 @@ child's argv from an execution cwd to JSON `-C` steps, every hardened
 `git diff` of the running server crashed with `JSONDecodeError` until the
 2026-10-27 restart; the reverse pairing (a new caller with an older on-disk
 child) fails the same way. Decision: the caller pins the child source when it
-is imported and spawns that copy (`packages/tofu-server-platform/src/runtime/`, rule
+is imported and spawns that copy (`packages/tofu-server/`, rule
 in [DEFENSIVE_PATTERNS.md](../DEFENSIVE_PATTERNS.md#long-running-processes-spawn-helpers-from-their-loaded-source)),
 so caller and child always come from one code version. The child rejects any
 other argument shape with exit 126 and "restart the Tofu server" instead of a
@@ -708,6 +708,7 @@ the owning crate's test suite.
 
 ### Lease API and identity
 
+```python
 from lib.project_mod.workspace_lease import (
     WorkspaceBusyError, WorkspaceLeaseCancelled,
     workspace_read_lease, workspace_write_lease,
@@ -817,7 +818,7 @@ The rebinding check on every key entry is a lookup in a root -> active key
 index maintained beside the registry, never a scan of all active keys. A
 task-delta delivery admits one file claim per changed path, so a 1,100-path
 delta holds about 3,700 keys at once; the former per-entry scan made that
-one admission quadratic (`benchmarks/`, local disk:
+one admission quadratic (benchmarks/ (retired to git history), local disk:
 14.6-15.0 s CPU before, 7.1-8.8 s after). The remaining cost is per-claim
 chain/realpath stats and held-descriptor validation, which the admission
 still repeats for every public scope it reenters.
@@ -1231,7 +1232,7 @@ failure is reported; immutable checkpoint refs remain recoverable.
 | Command lifetime / inherited lock FDs of internal holders | `packages/tofu-project/` |
 | Checkpoint capture / publication | lib/linear_git_checkpoint.py |
 | Dispatch, in-process copy fast path, outer snapshot/journal | `packages/tofu-project/` |
-| Approval / active-peer decision | `packages/tofu-tasks-runtime/src/tool_dispatch/` |
+| Approval / active-peer decision | `packages/tofu-core-rs/src/engine/tools/` |
 
 This is not a filesystem sandbox. External editors, direct Git commands, scripts
 writing undisclosed roots, Git-environment redirects, and remote filesystems
@@ -1258,7 +1259,6 @@ application service or real shared-repository destructive command is required.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Use host-compatible Git/Python/Node binaries; the checkpoint ESM syntax test
 invokes Node. When validating an occupied worktree, run from a private temporary

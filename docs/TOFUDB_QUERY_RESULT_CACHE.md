@@ -265,7 +265,7 @@ An earlier full run during compilation failed one existing immediate-warm-hit
 assertion before fault injection; its log and successful unchanged reruns are
 retained. Passing correctness checks does not waive the latency rejection.
 
-The retained `benchmarks/` uses disposable strict
+The retained benchmarks/ (retired to git history) uses disposable strict
 authorities. First-use has 512 distinct reads per leg without result-cache
 warmup; warm point has 20,000 reads of 64 keys after three complete warmup
 passes. The larger bodies contain escaping, Unicode and nested values; 64/512

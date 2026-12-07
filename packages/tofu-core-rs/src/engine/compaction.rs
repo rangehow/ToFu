@@ -41,14 +41,14 @@ use serde_json::{json, Value};
 
 use super::types::{Message, ProviderOutcome, Role};
 
-/// `_constants._OUTPUT_RESERVE`.
-pub const OUTPUT_RESERVE_TOKENS: u64 = 128_000;
-/// `_constants._COMPACTION_RESERVE`.
-pub const COMPACTION_RESERVE_TOKENS: u64 = 8_000;
-/// `_tokens._MIN_USABLE_RATIO`.
-pub const MIN_USABLE_RATIO: f64 = 0.7;
-/// `_constants._SUMMARY_TRIGGER_RATIO`.
-pub const SUMMARY_TRIGGER_RATIO: f64 = 0.90;
+/// `_constants._OUTPUT_RESERVE` (single source of truth in `tofu-compaction`).
+pub const OUTPUT_RESERVE_TOKENS: u64 = tofu_compaction::tokens::OUTPUT_RESERVE as u64;
+/// `_constants._COMPACTION_RESERVE` (single source of truth in `tofu-compaction`).
+pub const COMPACTION_RESERVE_TOKENS: u64 = tofu_compaction::tokens::COMPACTION_RESERVE as u64;
+/// `_tokens._MIN_USABLE_RATIO` (single source of truth in `tofu-compaction`).
+pub const MIN_USABLE_RATIO: f64 = tofu_compaction::tokens::MIN_USABLE_RATIO;
+/// `_constants._SUMMARY_TRIGGER_RATIO` (single source of truth in `tofu-compaction`).
+pub use tofu_compaction::tokens::SUMMARY_TRIGGER_RATIO;
 /// `_prompt_admission._MIN_SUMMARY_PRESERVE_TOKENS` / `_MAX_…`.
 pub const MIN_SUMMARY_PRESERVE_TOKENS: u64 = 8_000;
 pub const MAX_SUMMARY_PRESERVE_TOKENS: u64 = 32_000;
@@ -544,6 +544,8 @@ mod tests {
             tool_calls: vec![],
             finish_reason: finish.into(),
             usage: json!({}),
+
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -647,6 +649,8 @@ mod tests {
             }],
             finish_reason: "stop".into(),
             usage: json!({}),
+
+            reasoning_blocks: Vec::new(),
         };
         assert_eq!(summary_verdict(&with_call), Err(SummaryFailure::Incomplete));
     }
@@ -860,7 +864,7 @@ mod tests {
                     arguments: "{}".into(),
                 }],
                 tool_call_id: None,
-                steer_blocks: Vec::new(),
+                ..Message::default()
             },
             Message::tool_result(
                 "t",

@@ -12,11 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tofu_core_rs::engine::ports::EventSink;
-use tofu_core_rs::engine::steer::{
-    SteerCommand, MAX_COMMAND_ID_CHARS, MAX_STEER_TEXT_CHARS,
-};
+use tofu_core_rs::engine::steer::{SteerCommand, MAX_COMMAND_ID_CHARS, MAX_STEER_TEXT_CHARS};
 
 use crate::engine::{ControlEventSink, NullEventSink, SessionLauncher, TeeSink};
 use crate::error::{HostError, OWNER};
@@ -32,6 +30,7 @@ pub const HOST_REASON: &str =
 
 struct ActiveTask {
     owner_user_id: u64,
+    conversation_id: String,
     attempt_id: String,
     registered_at: SystemTime,
     control: Arc<TaskControl>,
@@ -40,6 +39,7 @@ struct ActiveTask {
 
 struct SettledTask {
     owner_user_id: u64,
+    conversation_id: String,
     attempt_id: String,
     status: TaskStatus,
     report: SessionReport,
@@ -181,6 +181,119 @@ impl NativeExecutionHost {
     }
 }
 
+impl NativeExecutionHost {
+    /// Owner-scoped live task rows for the API task list and background
+    /// activity chip. Active tasks come first; settled receipts follow.
+    pub fn snapshot_owned(&self, owner_user_id: u64) -> Value {
+        if owner_user_id == 0 {
+            return json!([]);
+        }
+        let mut rows = Vec::new();
+        {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            for (task_id, entry) in active.iter() {
+                if entry.owner_user_id != owner_user_id {
+                    continue;
+                }
+                rows.push(json!({
+                    "id": task_id,
+                    "task_id": task_id,
+                    "kind": "native-turn",
+                    "status": entry.control.status().as_str(),
+                    "created_at": 0,
+                    "finished_at": Value::Null,
+                    "meta": {
+                        "conversation_id": entry.conversation_id,
+                        "attempt_id": entry.attempt_id,
+                    },
+                }));
+            }
+        }
+        {
+            let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+            for (task_id, entry) in settled.iter() {
+                if entry.owner_user_id != owner_user_id {
+                    continue;
+                }
+                rows.push(json!({
+                    "id": task_id,
+                    "task_id": task_id,
+                    "kind": "native-turn",
+                    "status": entry.status.as_str(),
+                    "created_at": 0,
+                    "finished_at": Value::Null,
+                    "meta": {
+                        "conversation_id": entry.conversation_id,
+                        "attempt_id": entry.attempt_id,
+                        "terminal": entry.report.terminal,
+                        "requests": entry.report.requests,
+                    },
+                }));
+            }
+        }
+        Value::Array(rows)
+    }
+
+    /// Abort the active task bound to one worker conversation. The DAG stores
+    /// the worker conversation id, not the task id, so the dispatch effect port
+    /// needs this identity-resolving entry point.
+    pub fn abort_conversation(
+        &self,
+        owner_user_id: u64,
+        conversation_id: &str,
+        reason: &str,
+    ) -> Result<AbortReceipt, HostError> {
+        if owner_user_id == 0 {
+            return Err(HostError::UnauthorizedOwner);
+        }
+        let mut found: Option<(String, Arc<TaskControl>)> = None;
+        {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            for (task_id, entry) in active.iter() {
+                if entry.owner_user_id == owner_user_id
+                    && entry.conversation_id == conversation_id
+                {
+                    found = Some((task_id.clone(), Arc::clone(&entry.control)));
+                    break;
+                }
+            }
+        }
+        if let Some((task_id, control)) = found {
+            if control.status().is_terminal() {
+                return Ok(AbortReceipt {
+                    task_id,
+                    accepted: false,
+                    already_cancelled: false,
+                });
+            }
+            let reason = if reason.trim().is_empty() {
+                "dag_abort"
+            } else {
+                reason.trim()
+            };
+            let accepted = control.cancel(reason);
+            return Ok(AbortReceipt {
+                task_id,
+                accepted,
+                already_cancelled: !accepted,
+            });
+        }
+        let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((task_id, _)) = settled.iter().find(|(_, entry)| {
+            entry.owner_user_id == owner_user_id && entry.conversation_id == conversation_id
+        }) {
+            return Ok(AbortReceipt {
+                task_id: task_id.clone(),
+                accepted: false,
+                already_cancelled: true,
+            });
+        }
+        Err(HostError::TaskNotFound {
+            task_id: conversation_id.to_owned(),
+        })
+    }
+}
+
 impl ExecutionHostPort for NativeExecutionHost {
     fn capability(&self) -> HostCapability {
         HostCapability {
@@ -195,7 +308,11 @@ impl ExecutionHostPort for NativeExecutionHost {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(HostError::ShuttingDown);
         }
-        let _admission = self.inner.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(HostError::ShuttingDown);
         }
@@ -267,6 +384,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                 key.clone(),
                 ActiveTask {
                     owner_user_id,
+                    conversation_id: request.identity.conversation_id.clone(),
                     attempt_id: attempt_id.clone(),
                     registered_at: SystemTime::now(),
                     control: Arc::clone(&control),
@@ -282,6 +400,7 @@ impl ExecutionHostPort for NativeExecutionHost {
         let thread_key = key.clone();
         let thread_attempt = attempt_id.clone();
         let thread_owner = owner_user_id;
+        let thread_conversation = request.identity.conversation_id.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("tofu-exec-{}", short_name(&key)))
             .spawn(move || {
@@ -314,6 +433,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                         thread_key,
                         SettledTask {
                             owner_user_id: thread_owner,
+                            conversation_id: thread_conversation,
                             attempt_id: thread_attempt,
                             status: report.status(),
                             report,
@@ -395,10 +515,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                 })
             }
         };
-        let block_id = record["blockId"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
+        let block_id = record["blockId"].as_str().unwrap_or("").to_owned();
         let accepted = entry.control.enqueue_steer(record);
         Ok(SteerReceipt {
             task_id: request.task_id,
@@ -449,10 +566,7 @@ impl ExecutionHostPort for NativeExecutionHost {
         })
     }
 
-    fn background_command(
-        &self,
-        request: BackgroundCommandRequest,
-    ) -> Result<Value, HostError> {
+    fn background_command(&self, request: BackgroundCommandRequest) -> Result<Value, HostError> {
         self.task_visible(request.owner_user_id, &request.task_id)?;
         Err(HostError::UnsupportedOperation {
             operation: "background-command",
@@ -471,11 +585,7 @@ impl ExecutionHostPort for NativeExecutionHost {
         })
     }
 
-    fn status(
-        &self,
-        owner_user_id: u64,
-        task_id: &str,
-    ) -> Result<TaskSnapshot, HostError> {
+    fn status(&self, owner_user_id: u64, task_id: &str) -> Result<TaskSnapshot, HostError> {
         if owner_user_id == 0 {
             return Err(HostError::UnauthorizedOwner);
         }
@@ -516,7 +626,11 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn shutdown(&self, reason: &str) -> usize {
-        let _admission = self.inner.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         let mut handles = Vec::new();
         let mut controls = Vec::new();
@@ -581,11 +695,7 @@ fn failed_report(request: &StartRequest, error: &HostError) -> SessionReport {
     failed_report_detail(request, error.code(), &error.detail())
 }
 
-fn failed_report_detail(
-    request: &StartRequest,
-    code: &str,
-    detail: &str,
-) -> SessionReport {
+fn failed_report_detail(request: &StartRequest, code: &str, detail: &str) -> SessionReport {
     SessionReport {
         task_id: request.identity.task_id.clone(),
         attempt_id: request.identity.attempt_id.clone(),
@@ -598,5 +708,99 @@ fn failed_report_detail(
         requests: 0,
         tools: Vec::new(),
         published_events: 0,
+    }
+}
+
+#[cfg(test)]
+mod conversation_abort_tests {
+    use super::*;
+    use crate::engine::{NullEventSink, SessionLauncher};
+    use crate::ops::StartRequest;
+    use crate::CancelToken;
+    use crate::task::{SessionReport, TaskStatus};
+    use std::sync::Arc;
+
+    struct BlockingLauncher;
+
+    impl SessionLauncher for BlockingLauncher {
+        fn launch(
+            &self,
+            task: &StartRequest,
+            _control: Arc<TaskControl>,
+            cancel: CancelToken,
+            _sink: Arc<dyn EventSink>,
+        ) -> Result<SessionReport, HostError> {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(SessionReport {
+                task_id: task.identity.task_id.clone(),
+                attempt_id: task.identity.attempt_id.clone(),
+                terminal: "aborted",
+                terminal_committed: true,
+                finish_reason: Some("aborted".to_owned()),
+                content: String::new(),
+                error_kind: None,
+                error_detail: None,
+                requests: 0,
+                tools: Vec::new(),
+                published_events: 0,
+            })
+        }
+    }
+
+    fn request(conversation_id: &str) -> StartRequest {
+        StartRequest {
+            identity: crate::ops::TaskIdentity {
+                owner_user_id: 7,
+                task_id: format!("dag-{conversation_id}"),
+                conversation_id: conversation_id.to_owned(),
+                turn_id: "turn-1".to_owned(),
+                attempt_id: "attempt-1".to_owned(),
+            },
+            model: "worker-model".to_owned(),
+            fallback_model: None,
+            auto_turn_retry_max: 0,
+            messages: vec![crate::Message::text(crate::Role::User, "Implement n1")],
+            content: String::new(),
+            base_revision: 0,
+            context: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn abort_conversation_finds_the_task_by_worker_conversation() {
+        let host = NativeExecutionHost::with_event_sink(
+            Arc::new(BlockingLauncher),
+            Arc::new(NullEventSink),
+        );
+        let receipt = host.start(request("conv-worker")).expect("start");
+        assert!(!receipt.duplicate);
+
+        let aborted = host
+            .abort_conversation(7, "conv-worker", "parked for redline")
+            .expect("abort by conversation");
+        assert!(aborted.accepted);
+        assert_eq!(aborted.task_id, "dag-conv-worker");
+
+        // A foreign owner can never address the worker.
+        assert!(matches!(
+            host.abort_conversation(8, "conv-worker", "not mine"),
+            Err(HostError::TaskNotFound { .. })
+        ));
+        // Unknown conversation is a typed not-found, never a silent Ok.
+        assert!(matches!(
+            host.abort_conversation(7, "conv-unknown", "missing"),
+            Err(HostError::TaskNotFound { .. })
+        ));
+
+        // Let the cancelled launcher settle, then a second abort is a no-op
+        // that still resolves the same conversation.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let settled = host
+            .abort_conversation(7, "conv-worker", "again")
+            .expect("settled task stays addressable");
+        assert!(settled.already_cancelled || !settled.accepted);
+        let _ = TaskStatus::Aborted;
     }
 }

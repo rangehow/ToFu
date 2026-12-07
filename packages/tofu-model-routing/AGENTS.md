@@ -30,7 +30,7 @@ Entry points: `src/registration.rs`, `candidate.rs`, `selection.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-model-routing/Cargo.toml
+cargo test --locked --offline -p tofu-model-routing
 make test-contracts
 make test-frontend
 ```

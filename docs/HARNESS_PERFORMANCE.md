@@ -2,13 +2,13 @@
 
 What the agent harness itself costs per model round, measured with the model
 removed, and how that compares with the reference harnesses (codex,
-claude-code, opencode, pi). Owner of the method: `benchmarks/`.
+claude-code, opencode, pi). Owner of the method: benchmarks/ (retired to git history).
 This document is the current baseline, the hotspot list and the targets that
 optimization work is judged against.
 
 ## Method
 
-`python3 benchmarks/ [--smoke] [--references all]`
+*python3 benchmarks/ [--smoke] [--references all]* (retired to git history)
 
 - **Model removed.** `stub_provider.py` answers every request at once (with
   `TCP_NODELAY`, as provider front ends send) from a
@@ -154,17 +154,17 @@ shares are of non-idle samples, self time unless marked inclusive.
 2. **Synchronous storage round trips on the round path.**
    `StorageV2Client._request_once` (`packages/tofu-storage-client/`) 21.3 % self
    under load (11.2 % sequential); `wait_for_persistence`
-   (`packages/tofu-tasks-core/`) 20.6 % inclusive: a round waits for
+   (`packages/tofu-tasks/`) 20.6 % inclusive: a round waits for
    its task events to commit before continuing.
 3. **Event delivery coordinator lock.** `EventDeliveryCoordinator.submit`
-   (`packages/tofu-tasks-core/`, entering the shared `condition`)
+   (`packages/tofu-tasks/`, entering the shared `condition`)
    12.1 %, plus `_run`, `_await_target`, `_await_ready` 6.2 %, only under
    concurrency: one condition serializes every lane's submissions.
 4. **Whole-history hashing and re-encoding every round.** `span_hash`
-   (`packages/tofu-llm/`) 3.9 %, `block_content_hash`
-   (`packages/tofu-llm/`) 2.2 %, `wire_fingerprint._md5`
-   and `_strip_cache_control` (`packages/tofu-tasks-core/,729`)
-   2.8 %, `packages/tofu-llm/` `_encode`/`_detached_json` 4.2 % and tokenizer
+   (`packages/tofu-core-rs/`) 3.9 %, `block_content_hash`
+   (`packages/tofu-core-rs/`) 2.2 %, `wire_fingerprint._md5`
+   and `_strip_cache_control` (`packages/tofu-tasks/,729`)
+   2.8 %, `packages/tofu-core-rs/` `_encode`/`_detached_json` 4.2 % and tokenizer
    `_dump_tool_schemas`/`count_text` 3.1 % sequential. Stage attribution:
    request assembly 27.5 %, context build 5.6–11 %. Work grows with history
    length, while each round appends about 313 bytes.
@@ -210,7 +210,7 @@ re-run in the same session to cancel host load.
 
 ### Method
 
-`python3 benchmarks/ --rounds N [--json F]`
+*python3 benchmarks/ --rounds N [--json F]* (retired to git history)
 
 - One real storage-free `tofu_agent` session (`AgentRuntime.local`): tool
   assembly, context composition, request building and sealing, wire
@@ -229,9 +229,9 @@ re-run in the same session to cancel host load.
 - Profiles: py-spy (`record -f raw|speedscope`), because cProfile sees only
   the calling thread and the loop runs on a task worker thread.
 
-Component checks: `benchmarks/` (gateway catalog
+Component checks: benchmarks/ (retired to git history) (gateway catalog
 projection with 150 MCP + 60 native tools) and the existing
-`benchmarks/` (pipeline only, one call at a time).
+benchmarks/ (retired to git history) (pipeline only, one call at a time).
 
 ### Results (2026-11-17)
 
@@ -253,7 +253,7 @@ rounds). Steady-state loop samples for the same 200-round session fell from
 10,820 to 8,911 before the last two changes. The pipeline-only component is
 unchanged: the gains are in round assembly and settlement around dispatch.
 
-Deployment suite (`benchmarks/ --smoke`, both hosts and
+Deployment suite (benchmarks/ --smoke (retired to git history), both hosts and
 native storage), three ABAB pairs, arm A `76fa978731`, arm B `a6b200bfb3`,
 medians of each run (n = 7 steady rounds per run):
 
@@ -420,7 +420,7 @@ persistence to another process (at most the 21 % of host CPU it uses).
 Follow-up to "Execution shards and `run_command`". Owners:
 `packages/tofu-manager/` (decision record in its header),
 `packages/tofu-manager/`, lib/durable_worker/service.py,
-`packages/tofu-llm/`, `packages/tofu-llm/`.
+`packages/tofu-core-rs/`, `packages/tofu-core-rs/`.
 
 ### Root cause of the slow first Turn
 
@@ -530,9 +530,9 @@ changed here beyond change 3.
 
 ## Per-round cost follow-up (2026-11-18)
 
-Owners: `packages/tofu-tasks-core/` (deferred ready boundary),
-`packages/tofu-tasks-core/` (`through` barriers), `packages/tofu-tasks-core/`,
-`packages/tofu-tasks-core/`, `packages/tofu-manager/`.
+Owners: `packages/tofu-tasks/` (deferred ready boundary),
+`packages/tofu-tasks/` (`through` barriers), `packages/tofu-tasks/`,
+`packages/tofu-tasks/`, `packages/tofu-manager/`.
 
 ### Changes
 
@@ -638,10 +638,10 @@ the primary now runs the same owner-death sweep when it observes a shard exit.
 
 ## Incremental request building (2026-11-18)
 
-Owners: `packages/tofu-llm/` (`detach_input`, `_content_digest`),
-`packages/tofu-tasks-core/`, `packages/tofu-llm/`,
-`packages/tofu-llm/`, `packages/tofu-llm/`,
-`packages/tofu-tasks-core/`, `packages/tofu-tasks-core/`.
+Owners: `packages/tofu-core-rs/` (`detach_input`, `_content_digest`),
+`packages/tofu-tasks/`, `packages/tofu-core-rs/`,
+`packages/tofu-core-rs/`, `packages/tofu-core-rs/`,
+`packages/tofu-tasks/`, `packages/tofu-tasks/`.
 Contract: `docs/CONTEXT_INJECTIONS.md`, "Incremental request sealing".
 
 ### Problem
@@ -686,7 +686,7 @@ body builder copies every message every round.
 
 ### Request build cost against history length
 
-`benchmarks/`, calling-thread CPU ms, median of 10
+benchmarks/ (retired to git history), calling-thread CPU ms, median of 10
 rounds per checkpoint; `build` is `build_round_request`, `prepare` the slot
 adaptation plus Anthropic `prepare_request`; `cold` is the same history's
 first request on a fresh task (the first request of a Turn). Arm A is
@@ -767,19 +767,19 @@ heavy-state release deliberately refuses.
 
 ## Round hops (2026-11-18)
 
-Owners: `benchmarks/` (stub, `round_profile.py`),
-`packages/tofu-tasks-handlers/` (provider abort check),
-`packages/tofu-tasks-core/` (prefetch pool),
-`packages/tofu-tasks-runtime/src/tool_dispatch/` (round partitions, effect-free
-batches), `packages/tofu-tasks-core/`,
-`packages/tofu-tasks-core/`,
+Owners: benchmarks/ (retired to git history) (stub, `round_profile.py`),
+`packages/tofu-tasks/` (provider abort check),
+`packages/tofu-tasks/` (prefetch pool),
+`packages/tofu-core-rs/src/engine/tools/` (round partitions, effect-free
+batches), `packages/tofu-tasks/`,
+`packages/tofu-tasks/`,
 `packages/tofu-tools/`. Contracts:
 `docs/TASK_EVENT_DELIVERY.md` (effect-free batches), `docs/ROUTER.md` R16
 (PATH search reuse).
 
 ### Method
 
-`benchmarks/` boots the deployment of `run.py`,
+benchmarks/ (retired to git history) boots the deployment of `run.py`,
 runs `noop` Turns (20 read rounds) and `true` Turns, and samples the execution
 host and its shards with `py-spy --idle --subprocesses`, so waits count as
 wall time. Every sample of the thread running the Turn is charged to the
@@ -954,8 +954,8 @@ component:
 ## Round floor (2026-11-18)
 
 Owners: `packages/tofu-tools/` (wire preflight), `packages/tofu-conversation-sync/`
-(`rows_memo`), `packages/tofu-tasks-core/`, `packages/tofu-storage-client/`
-(`PrefetchedReads`), `packages/tofu-tasks-core/`, `packages/tofu-llm/`
+(`rows_memo`), `packages/tofu-tasks/`, `packages/tofu-storage-client/`
+(`PrefetchedReads`), `packages/tofu-tasks/`, `packages/tofu-core-rs/`
 (carrier pools); the chaos instance (the owning crate's test suite). Contracts:
 `docs/STORAGE.md` ("Commands, queries, and idempotency"),
 `docs/DEFENSIVE_PATTERNS.md` ("Fault contracts of the chaos suite").
@@ -1116,11 +1116,11 @@ the worktree was being edited, and 47/47 on the merged tree.
 
 ## Round floor II: settled-state reuse (2026-11-18)
 
-Owners: `packages/tofu-llm/` (`TextMemo`,
-`text_memo_scope`, `memoized_text`), `packages/tofu-tasks-core/` (scope),
-`packages/tofu-tasks-core/` (round boundary),
-`packages/tofu-tasks-runtime/src/context_composer/`, `packages/tofu-llm/`,
-`packages/tofu-tasks-core/`, `packages/tofu-tasks-core/`.
+Owners: `packages/tofu-core-rs/` (`TextMemo`,
+`text_memo_scope`, `memoized_text`), `packages/tofu-tasks/` (scope),
+`packages/tofu-tasks/` (round boundary),
+`packages/tofu-core-rs/src/engine/`, `packages/tofu-core-rs/`,
+`packages/tofu-tasks/`, `packages/tofu-tasks/`.
 Artifacts: `output/harness_perf/round-floor-ii-abab-20261118/`.
 
 ### Problem
@@ -1200,11 +1200,11 @@ up in "Round floor III" below, which also holds the current floor.
 
 ## Round floor III: the itemized remainder (2026-11-18)
 
-Owners: `packages/tofu-tasks-core/` (`mark_state_evidence_tail`),
-`packages/tofu-tasks-core/` (`starts_run`), `packages/tofu-tasks-core/`,
+Owners: `packages/tofu-tasks/` (`mark_state_evidence_tail`),
+`packages/tofu-tasks/` (`starts_run`), `packages/tofu-tasks/`,
 `packages/tofu-storage-client/` (`PrefetchedReads.send_now`), `packages/tofu-storage-client/`
 (`send_query_many`), `packages/tofu-db/` (`send_many`),
-`packages/tofu-tasks-core/`, `packages/tofu-server-platform/src/runtime/`
+`packages/tofu-tasks/`, `packages/tofu-server/`
 (`relay_session`, session verbs), `packages/tofu-project/`
 (`resolved_scoped_guidance`), lib/experiments/registry.py.
 Artifacts: `output/harness_perf/round-floor-iii-20261118/` (`abab/` the
@@ -1336,11 +1336,11 @@ which holds the current floor.
 
 ## Round floor IV: fewer Python passes per round (2026-11-18)
 
-Owners: `packages/tofu-llm/` (`range_hash`), `packages/tofu-llm/`
-(`AdmittedRequest.tool_names`, `wire_tool_names`), `packages/tofu-llm/`
-(`_sent_tool_names`), `packages/tofu-tasks-core/`,
-`packages/tofu-tasks-core/`, lib/utils.py
-(`md5_holding_gil`), `packages/tofu-tasks-core/`,
+Owners: `packages/tofu-core-rs/` (`range_hash`), `packages/tofu-core-rs/`
+(`AdmittedRequest.tool_names`, `wire_tool_names`), `packages/tofu-core-rs/`
+(`_sent_tool_names`), `packages/tofu-tasks/`,
+`packages/tofu-tasks/`, lib/utils.py
+(`md5_holding_gil`), `packages/tofu-tasks/`,
 `packages/tofu-turn-lifecycle/` (`conversation_read_request`),
 `packages/tofu-turn-lifecycle/` (`scope(reads=)`),
 `packages/tofu-project/` (`take_notices`).
@@ -1395,7 +1395,7 @@ Turn).
 
 ### Byte identity
 
-`benchmarks/` replays every recorded request of
+benchmarks/ (retired to git history) replays every recorded request of
 the LLM replay corpus (25 requests) through `build_body` and
 `prepare_request` on the Chat, Anthropic and Responses faces as one Turn
 would (text-memo scope, settled-row holder, managed section and event
@@ -1463,12 +1463,12 @@ takes up translation and recount and records the current floor.
 
 Owners: `packages/tofu-conversation-sync/` (`settled_prefix`,
 `store_settled_prefix`, `settled_run_length`),
-`packages/tofu-llm/` (`_PrefixState`,
-`_resumed_report`), `packages/tofu-llm/` (`validate_request(
+`packages/tofu-core-rs/` (`_PrefixState`,
+`_resumed_report`), `packages/tofu-core-rs/` (`validate_request(
 validated_messages=)`, `reasoning_omitted`, `message_losses`),
-`packages/tofu-llm/` (`wire_tool_call_ids(accepted_prefix=)`,
-`rejects_an_id`), `packages/tofu-llm/` (`recount_anthropic_input`),
-`lib/token_counter/` (`_count_request_with_view`,
+`packages/tofu-core-rs/` (`wire_tool_call_ids(accepted_prefix=)`,
+`rejects_an_id`), `packages/tofu-core-rs/` (`recount_anthropic_input`),
+`packages/tofu-runtime/src/token_rank_counter.rs` (`_count_request_with_view`,
 `_hold_count_prefix`). Contract: `docs/CONTEXT_INJECTIONS.md`, "Prefix
 resumption". Artifacts: `output/harness_perf/round-floor-v-20261118/`.
 
@@ -1510,7 +1510,7 @@ more (72.4 vs 75.9 ms at 1,000 rows), repaid from the second round on.
 
 ### Byte identity
 
-`benchmarks/` now also takes the task-owned memo
+benchmarks/ (retired to git history) now also takes the task-owned memo
 path (settled canonical rows, the text-count view, the tool-input memo), so the
 resumed counts are on its lines. All 75 lines are identical between the
 f8b942a2 tree (`335cfcd534`) and this tree, with both the previous and the
@@ -1601,7 +1601,7 @@ and the manager's preparation for them (`serverctl.py start`).
 
 ### Method
 
-- **Manager-composed instance.** `benchmarks/` runs
+- **Manager-composed instance.** benchmarks/ (retired to git history) runs
   the real `serverctl.py start` composition of the checkout it lives in
   (manager, API host, execution host, SQL Sidecar) with a scrubbed
   environment, private manager/API ports, a private `TOFU_HEARTBEAT_DIR` and
@@ -1611,7 +1611,7 @@ and the manager's preparation for them (`serverctl.py start`).
   involuntary context switches of every thread as wakeups, threads named via
   py-spy), `dispatch` measures `POST /turns` to the first request byte at a
   loopback provider (20 Turns, plus the first Turn after ready).
-- **Suite.** `benchmarks/ --smoke` (TofuDB engine, fresh
+- **Suite.** benchmarks/ --smoke (retired to git history) (TofuDB engine, fresh
   private root per run, so the storage-boundary cache starts cold) for the
   execution-host cold start and idle RSS, 3 alternating pairs.
 - **Arms.** Before is `08e08feec55f` exported to a private directory, after is
@@ -1728,7 +1728,7 @@ token encoder.
 
 ### Second pass (2026-11-17): safety, boot recovery, first Turn
 
-Method additions. **Boot recovery:** `benchmarks/`
+Method additions. **Boot recovery:** benchmarks/ (retired to git history)
 runs `recover_active_work_items` against a disposable **TofuDB on DolphinFS**
 (`.eval-runs/`), 32 restart-paused work items over 4 Git checkouts on the
 same volume (the live shape of 2026-11-17 00:15), 5 passes per process, arms
@@ -1807,14 +1807,14 @@ Considered and not taken in this pass:
 - **A byte bound instead of the encoder for small requests.** Byte-level BPE
   never yields more tokens than bytes, but admission counts feed serving-unit
   conversion, telemetry and the memoized-count parity contract of
-  `lib/token_counter`; the encoder load is about 80 ms of the first Turn.
+  `packages/tofu-runtime/src/token_rank_counter.rs`; the encoder load is about 80 ms of the first Turn.
 
 ### Third pass (2026-11-17): dispatch recovery, per-Turn preparation
 
 Method. **Dispatch recovery:** a private authority restored with `tofu-db
 restore` from the live store's closed backup (`data/backups/tofudb/closed`,
 durable sequence 1,005,251, 02:04 that day) into `.eval-runs/` on DolphinFS,
-opened by an engine built from this source; `benchmarks/`
+opened by an engine built from this source; benchmarks/ (retired to git history)
 runs one `recover_persisted_dispatch` pass per fresh process (the boot shape:
 4 project scopes, 188 assignments, 5.4 MB of rows), arms alternating on the
 same converged copy after one warm-up pass, storage exchanges counted by
@@ -1939,7 +1939,7 @@ tool. No cache, invalidation lifetime, policy control or result evidence changes
 **Alternative rejected:** caching the whole catalog adds state without evidence
 of repeated calls in the application entry (currently one call per execution).
 
-`benchmarks/ --parent 15b9ff6ee5 --samples 200`
+benchmarks/ --parent 15b9ff6ee5 --samples 200 (retired to git history)
 loads the exact parent's two catalog functions from Git; without `--parent` it
 loads the candidate functions. Both borrow the same current dependencies and
 12 synthetic declaration fixtures, never execute tools or call storage/providers.

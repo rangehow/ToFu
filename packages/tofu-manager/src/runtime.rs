@@ -1,32 +1,30 @@
-//! Worker runtime replica selection, leasing, rejection, and build launching
+//! Worker runtime replica selection, leasing, and rejection
 //! (`serverctl_pkg/runtime_replica.py`).
 //!
-//! Selection, fingerprinting, lease acquisition, rejection markers, and
-//! detached background build requests all run natively here. Shared `flock`
-//! leases on `.tofu-replica.lease` are acquired once during selection and held
-//! directly in the manager for the worker's lifetime.
+//! Selection, fingerprinting, lease acquisition, and rejection markers run
+//! natively here for draining adopted legacy Python workers. Shared `flock`
+//! leases on `.tofu-replica.lease` are held directly in the manager; detached
+//! `serverctl_pkg.runtime_replica` background builds were retired with the
+//! Python runtime.
 
 use crate::bytecode_cache;
 use crate::child::{self, Spec};
 use crate::envpolicy::{process_environment, Env};
 use crate::json::{python_compact_sorted, Object, ObjectExt};
 use crate::local_placement::{
-    choose_local_root, ensure_private_directory, has_free_space, is_within, realpath_non_strict,
-    PURPOSE_RUNTIME,
+    choose_local_root, has_free_space, is_within, realpath_non_strict, PURPOSE_RUNTIME,
 };
 use crate::timing::now;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 
 const REPLICA_SCHEMA: i64 = 1;
 const MANIFEST_NAME: &str = ".tofu-replica.json";
@@ -34,8 +32,6 @@ const LEASE_NAME: &str = ".tofu-replica.lease";
 const REJECTED_NAME: &str = ".tofu-replica.rejected";
 const LIVE_NAME: &str = "live";
 const STATUS_NAME: &str = "build-status.json";
-const LOCK_NAME: &str = "build.lock";
-const LOG_NAME: &str = "build.log";
 const ACTIVE_LOCK_NAME: &str = ".active.lock";
 
 const BUILDING_STATE: &str = "building";
@@ -43,7 +39,6 @@ const UNSUPPORTED_STATE: &str = "unsupported";
 const REJECTIONS_BEFORE_UNSUPPORTED: i64 = 3;
 const FAILURE_BACKOFF_SECONDS: f64 = 1800.0;
 const MAX_FAILURE_BACKOFF_SECONDS: f64 = 24.0 * 3600.0;
-const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
 const PROBE_TIMEOUT_SECONDS: f64 = 120.0;
 
 const SYSTEM_PREFIXES: [&str; 6] = ["/", "/usr", "/usr/local", "/opt", "/bin", "/sbin"];
@@ -888,67 +883,18 @@ pub fn select_worker_runtime(python: &str, environ: &Env, avoid: &str) -> Worker
     }
 }
 
-/// Exact port of `runtime_replica.request_build`.
-pub fn request_build(pythons: &[String], root: &Path, launcher: &str, source_root: &Path) -> bool {
-    let mut sources = Vec::new();
-    for py in pythons {
-        if !py.is_empty() && !sources.contains(py) {
-            sources.push(py.clone());
-        }
-    }
-    if sources.is_empty() {
-        return false;
-    }
-    if ensure_private_directory(root).is_err() {
-        return false;
-    }
-    let Some(probe) = open_lock(&root.join(LOCK_NAME), true, true, false) else {
-        return false;
-    };
-    drop(probe);
-
-    let log_path = root.join(LOG_NAME);
-    if fs::metadata(&log_path).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
-        let _ = fs::rename(&log_path, root.join(format!("{LOG_NAME}.1")));
-    }
-
-    let Ok(log_out) = OpenOptions::new().create(true).append(true).open(&log_path) else {
-        return false;
-    };
-    let Ok(log_err) = log_out.try_clone() else {
-        return false;
-    };
-
-    let mut argv = vec![
-        "-s".to_owned(),
-        "-m".to_owned(),
-        "serverctl_pkg.runtime_replica".to_owned(),
-        "build".to_owned(),
-        "--root".to_owned(),
-        root.to_string_lossy().into_owned(),
-    ];
-    for py in &sources {
-        argv.push("--python".to_owned());
-        argv.push(py.clone());
-    }
-
-    let mut command = Command::new(authoritative_interpreter(launcher));
-    command
-        .args(&argv)
-        .current_dir(source_root)
-        .env_clear()
-        .envs(&clean_environment())
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err));
-    // SAFETY: setsid is async-signal-safe in pre_exec.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    command.spawn().is_ok()
+/// Retired background replica build entrypoint.
+///
+/// The external `serverctl_pkg.runtime_replica` Python module was retired with
+/// the Python runtime, so `tofu-manager` never spawns a detached replica build
+/// subprocess.
+pub fn request_build(
+    _pythons: &[String],
+    _root: &Path,
+    _launcher: &str,
+    _source_root: &Path,
+) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1062,24 +1008,27 @@ mod tests {
     }
 
     #[test]
-    fn request_build_respects_build_lock_and_starts_once() {
+    fn request_build_is_retired_and_spawns_nothing() {
+        use std::os::unix::fs::PermissionsExt;
         let root = temp("reqbuild");
         let target = root.join("replicas");
-        ensure_private_directory(&target).unwrap();
-        let held = open_lock(&target.join(LOCK_NAME), true, true, false).unwrap();
+        let marker = root.join("launcher-was-invoked");
+        let fake_py = root.join("fake-python");
+        fs::write(
+            &fake_py,
+            format!("#!/bin/sh\nprintf invoked > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
         assert!(!request_build(
-            &["/bin/true".into()],
+            &[fake_py.to_string_lossy().into_owned()],
             &target,
-            "/bin/true",
+            &fake_py.to_string_lossy(),
             &root
         ));
-        drop(held);
-        assert!(request_build(
-            &["/bin/true".into()],
-            &target,
-            "/bin/true",
-            &root
-        ));
+        assert!(!marker.exists());
+        assert!(!target.exists());
         let _ = fs::remove_dir_all(&root);
     }
 

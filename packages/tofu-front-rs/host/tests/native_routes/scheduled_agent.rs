@@ -60,8 +60,14 @@ async fn manual_scheduled_agent_dispatch_uses_the_native_storage_receipt() {
         Ok(json!({"outcome":"started","execution_task_id":"scheduled-job"})),
     );
     let response = trigger(&owner).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
     let decoded: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(decoded["data"]["execution_task_id"], "scheduled-job");
     let commands = store.recorded_commands();

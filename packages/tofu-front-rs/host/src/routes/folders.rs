@@ -8,8 +8,9 @@
 //!
 //! Folder metadata updates run under the existing atomic owner and revision
 //! guard, including when the browser echoes the retained project links.
-//! A new preset can reference one registered project with an available Router.
-//! Project Router provisioning owns new project roots and root changes.
+//! A new preset may reference any owner project root; the Router provisions
+//! that root separately, so folder creation never waits for a coordination
+//! binding and stores the path natively.
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
@@ -415,32 +416,23 @@ async fn handle_create_folder(
             request_id,
         ));
     }
-    let primary_project = match project_paths.as_slice() {
-        [] => String::new(),
-        [project] => {
-            if principal
-                .and_then(|auth| auth.tenant_id.as_deref())
-                .is_some_and(|tenant| {
-                    routes
-                        .store
-                        .bound_tofudb_tenant()
-                        .is_none_or(|bound| tenant != bound.to_string())
-                })
-            {
-                return None;
-            }
-            match super::projects::registered_folder_project(routes, owner_id, project).await {
-                Ok(true) => project.clone(),
-                Ok(false) => return None,
-                Err(error) => {
-                    return Some(super::projects::project_error_response(
-                        method, path, request_id, error,
-                    ));
-                }
-            }
-        }
-        _ => return None,
-    };
+    // A folder preset may name any owner project root. The Router projects
+    // that root separately, so an unregistered path is stored natively instead
+    // of being proxied; only a tenant outside the bound TofuDB tenant still
+    // belongs to the multi-user upstream.
+    if project_paths.len() == 1
+        && principal
+            .and_then(|auth| auth.tenant_id.as_deref())
+            .is_some_and(|tenant| {
+                routes
+                    .store
+                    .bound_tofudb_tenant()
+                    .is_none_or(|bound| tenant != bound.to_string())
+            })
+    {
+        return None;
+    }
+    let primary_project = project_paths.first().cloned().unwrap_or_default();
 
     let id_hex = match random_hex(12) {
         Ok(hex) => hex,
@@ -546,7 +538,6 @@ async fn handle_update_folder(
     enum UpdateErr {
         Corrupt,
         Conflict,
-        ProjectLinksChanged,
         BadRequest(String),
     }
 
@@ -589,9 +580,6 @@ async fn handle_update_folder(
                         });
                         same_paths && same_read_only
                     };
-                    if includes_project_links && !retains_project_links {
-                        return Err(UpdateErr::ProjectLinksChanged);
-                    }
                     let existing_paths: Vec<String> = view
                         .get("projectPaths")
                         .and_then(Value::as_array)
@@ -674,7 +662,6 @@ async fn handle_update_folder(
             path,
             request_id,
         )),
-        Ok(Err(JsonFileError::Mutator(UpdateErr::ProjectLinksChanged))) => None,
         Ok(Err(JsonFileError::Mutator(UpdateErr::BadRequest(detail)))) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }

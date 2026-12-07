@@ -77,7 +77,12 @@ struct Node {
 }
 
 impl Node {
-    fn measure(records: &[Arc<Record>], children: &[Arc<Node>], r_cap: usize, c_cap: usize) -> usize {
+    fn measure(
+        records: &[Arc<Record>],
+        children: &[Arc<Node>],
+        r_cap: usize,
+        c_cap: usize,
+    ) -> usize {
         let _ = (records, children);
         std::mem::size_of::<Self>()
             + ARC_HEADER_BYTES
@@ -308,11 +313,7 @@ fn remove_min(node_arc: &mut Arc<Node>, tree_bytes: &mut usize) -> Arc<Record> {
     min
 }
 
-fn remove_rec<const S: bool>(
-    node_arc: &mut Arc<Node>,
-    record: &Record,
-    tree_bytes: &mut usize,
-) {
+fn remove_rec<const S: bool>(node_arc: &mut Arc<Node>, record: &Record, tree_bytes: &mut usize) {
     let found = node_arc
         .records
         .binary_search_by(|existing| compare::<S>(existing, record));
@@ -637,7 +638,12 @@ mod tests {
         let mut index = Index::<false>::default();
         for n in 0..1_500u64 {
             let key = (n * 7919) % 1_500;
-            index.insert(Record::new(key.to_be_bytes().to_vec(), None, key, &resident));
+            index.insert(Record::new(
+                key.to_be_bytes().to_vec(),
+                None,
+                key,
+                &resident,
+            ));
         }
         for boundary in [0u64, 1, 15, 16, 31, 32, 255, 749, 1499, 1500] {
             let bound = boundary.to_be_bytes();

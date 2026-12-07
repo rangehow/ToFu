@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 396,
-  "operationsSha256": "f7f8cb6dcca904fbd0a42684bef44107189512605f50c4de228a585a52f33547",
+  "operationCount": 404,
+  "operationsSha256": "5578a787ff8296a9e1dac449dac51c4ad6a88334f0c731e58cc3425950d00595",
   "operations": [
     {
       "name": "artifact.create",
@@ -2849,6 +2849,30 @@
       "ownerScope": "handler-enforced"
     },
     {
+      "name": "turn.compaction.load_slice",
+      "domain": "turns",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.compaction.seal_episode",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.compaction.seal_era",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
       "name": "turn.context.read",
       "domain": "turns",
       "kind": "query",
@@ -2914,6 +2938,14 @@
       "ownerScope": "handler-enforced"
     },
     {
+      "name": "turn.frame.fold",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
       "name": "turn.get",
       "domain": "turns",
       "kind": "query",
@@ -2923,6 +2955,30 @@
     },
     {
       "name": "turn.image.get",
+      "domain": "turns",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.ledger.append_group",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.ledger.compile_view",
+      "domain": "turns",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.ledger.recall_span",
       "domain": "turns",
       "kind": "query",
       "receiptRequired": false,
@@ -3014,6 +3070,14 @@
       "domain": "turns",
       "kind": "query",
       "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "turn.rule_board.mutate",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },

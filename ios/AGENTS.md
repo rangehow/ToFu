@@ -24,15 +24,14 @@ invariants live in `ios/README.md`; this file is the operational map.
   `tofu:native-visibility`, `window.tofuStartPending`,
   `SupervisorBridge.pendingDefaultsKey`) are shared with the SPA
   (`frontend/` native bridge). A rename must land in all three places.
-- The supervisor HTTP contract matches the host-side `supervisor.py`
-  (sibling proxied port, `projectPath` JSON body).
+- The supervisor HTTP contract matches the host-side `packages/tofu-manager/`
+  protocol (sibling proxied port, `projectPath` JSON body).
 
 ## Verification ladder
 
 1. `swift test` in `ios/` — real core tests on macOS or Linux with system
    SQLite headers. Linux excludes Apple Keychain/WebKit adapters, never stubs them.
-2. `python3 -m pytest tests/mobile/test_ios_client_structure.py` checks package
-   and shell wiring. CI (`.github/workflows/build-ios.yml`) also runs the core
-   tests on macOS and builds an unsigned simulator app.
+2. `make contracts-check` verifies Swift generated contract outputs alongside
+   `contracts/`. CI workflows live in `.github/workflows/`.
 3. Manual device check only for WebKit behaviour XCTest can't see (cookie
    persistence across cold starts, TLS prompt, media capture).

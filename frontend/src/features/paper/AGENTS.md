@@ -29,26 +29,18 @@ media runtime/UX specs; keep the UX fault-injection probes on this shared owner.
 explicit view/publication ports. `report-runtime.ts` owns start, polling, push
 attachment and cleanup through the shared `push-transport.ts` sequence/lifecycle
 owner. The retained presenter only supplies the view adapter; remove that bridge
-when its view/publication owners migrate. Audit cards and reading-time estimates
-stay in the presenter. Event specs are co-located; compiled lifecycle specs live
-in `tests/frontend/test_frontend_paper_report_runtime_vite.py`, and
-`tests/paper/test_paper_report_inline_timeline.py` verifies both reading views.
-Primary completion can precede worker exit: follow the shared `workerActive`
+when its view/publication owners migrate. Audit cards and reading-time estimates stay in the presenter. Primary
+completion can precede worker exit: follow the shared `workerActive`
 observation and reconcile body snapshots through `report-events.ts` so late
 addenda survive polling. Teardown still releases the exact view's subscription.
 Report/title adoption projects confirmed server state locally without writing
-unrelated library fields. Verify stale-entry protection and retained
-reader title adoption in `tests/frontend/test_frontend_paper_report_publication.py`.
-Completion metadata belongs to `report-article/metadata.ts`. Event projection
-keeps active-view identity; article painting reconciles both event and snapshot
-updates. Deepen imports the same owner after its existing source/lifecycle fence.
-Verify the browser timeline with metadata events and snapshot-only delivery.
+unrelated library fields. Completion metadata belongs to
+`report-article/metadata.ts`. Event projection keeps active-view identity;
+article painting reconciles both event and snapshot updates. Deepen imports the
+same owner after its existing source/lifecycle fence.
 
 ## Verification
 
-Run style composition/token checks and `npm run typecheck:modules`, then the
-real PDF tests in `tests/frontend/test_pdf_reader_browser.py`, the split preview
-journey in `tests/paper/test_paper_preview_browser.py`, and Vite preload tests
-in `tests/visual/test_visual_lazy_paper_styles.py`. IIFE fixtures explicitly
-link component CSS and shared tokens; production Vite owns CSS delivery.
-Rendering/style changes need a real browser; finish with `npm run check:frontend`.
+Run `npm run check:styles`, `npm run typecheck:modules`, co-located Vitest
+suites (`task-observation.test.ts`, `npm run test:unit`), `npm run check:frontend`,
+and `make test-visual` for production Vite CSS/bundle delivery.

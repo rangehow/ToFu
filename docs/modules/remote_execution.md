@@ -19,7 +19,7 @@ the same thing; the tool field keeps the name `device`.
 | Bridge credential resolution | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` |
 | Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `packages/tofu-front-rs/host/src/routes/` |
 | Live command queue, claims, streams and TTLs | `packages/tofu-desktop/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
-| Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server-platform/src/runtime/` |
+| Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server/` |
 | Node ID and attachments per host (shared home directories) | `packages/tofu-node/`, `packages/tofu-node/::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `packages/tofu-front-rs/host/src/routes/` |
 | Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices.rs`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
@@ -28,14 +28,14 @@ the same thing; the tool field keeps the name `device`.
 | Node links: one loop per joined server + local server | `packages/tofu-node/` |
 | Joining: redeem a pairing link, persist the attachment | `packages/tofu-node/`, `packages/tofu-node/` |
 | Agent permission policy | `packages/tofu-node/` |
-| Remote project binding | `packages/tofu-runtime-ops/`, lib/conv_config/ |
+| Remote project binding | `packages/tofu-node/src/commands/`, `packages/tofu-runtime-ops/` |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |
-| Thin Python boundary to the resource fabric | `packages/tofu-runtime-ops/` |
+| Native boundary to the resource fabric | `packages/tofu-runtime-ops/`, `packages/tofu-front-rs/host/src/routes/devices/` |
 | Waits for an offline device (`await_device`) | `packages/tofu-runtime-ops/`, `contracts/device_waits_v1.schema.json` |
-| Remote project execution | `packages/tofu-tasks-handlers/`, agent `_project.py`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler via agent `_paper.py` |
-| Subscription egress routing | `packages/tofu-runtime-ops/`, `egress_preferences.py`, Sidecar `desktop` domain, agent `_egress.py` |
-| Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/`, agent `_adapter.py`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
-| Desktop app launcher, join dialog, role window | `desktop/launcher.py`, `desktop/connect_ui.py`, `desktop/role_window.py` |
+| Remote project execution | `packages/tofu-tasks/`, `packages/tofu-node/src/commands/`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler |
+| Subscription egress routing | `packages/tofu-runtime-ops/src/desktop/`, `packages/tofu-node/src/commands/` |
+| Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/src/desktop/adapter.rs`, `packages/tofu-node/src/commands/codex_login.rs`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
+| Desktop app launcher, join dialog, tray | `packages/tofu-cli/src/desktop_launcher.rs`, `packages/tofu-node/src/tray/` |
 | Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices.rs`, `devices/distribution.rs` |
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
 
@@ -260,7 +260,7 @@ remote-worktree UX but cannot weaken bridge authority.
 
 ## Client execution and connection lifecycle
 
-`packages/tofu-node/` owns link start/stop/restart: the desktop app and the headless CLI (`python -m lib.desktop_agent [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
+`packages/tofu-node/` owns link start/stop/restart: the native desktop app (`tofu-cli` launcher plus this tray) and the headless CLI (`tofu node [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
 
 Rejoining an already-running server replaces only that attachment's worker;
 the join cancellation event belongs to pairing, not link shutdown. If shutdown
@@ -455,7 +455,7 @@ Decision: one node model.
   `<server base>/#tofu-pair=<secret>[&via=<route>]*` and the same pairing as a
   6-digit `code`. The owner pastes the link into the desktop app's "Join a
   server" dialog (tray or control panel) or passes it to
-  `tofu node --join` (or `python -m lib.desktop_agent --join`). The node tries
+  `tofu node --join` (or the tray's "Join a server"). The node tries
   the `via` routes (a reachable direct LAN address: the LAN IP with the port
   the minting request arrived on, never the environment's `PORT`, so a test
   Home never names production) first and the browser-visible base last, and
@@ -532,21 +532,21 @@ builds from the status request are pending Rust integration.
 Stable registry/install-directory, bundle IDs and protocol/config keys preserve
 upgrades. An installer manifest can record `source='built'` and the commit it
 came from (`git_sha`). VERSION alone cannot distinguish a
-rebuilt installer from an earlier one with the same number, so `tofu.spec`
-freezes `BUILD_REVISION` into the bundle
-(`packages/tofu-server-platform/src/runtime/`) and the
+rebuilt installer from an earlier one with the same number, so the native
+bundle staging script (`scripts/stage_native_bundle.sh`) freezes the commit and
+the server embeds `BUILD_REVISION` (`packages/tofu-server/`) and the
 copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
 each native build runs a frozen-runtime smoke before packaging and the smoke
 line names the same revision. The two macOS
 DMGs also require Developer ID signing, notarization, stapling and native
 verification of the final image and its mounted app before promotion (see the
-[desktop release runbook](../../desktop/README.md#macos-release-trust)). The full-app
-spec preserves the `lib/model_info/data` catalog, the `contracts/` directory
-and `frontend/authoring-inputs.json` metadata at their runtime-relative paths,
-and checks source freshness before building. Login startup uses per-user HKCU
-Run, XDG autostart or macOS LaunchAgents via `desktop/autostart.py` and starts
-the desktop app; failed publication preserves the prior entry.
+[desktop release runbook](../../desktop/README.md#macos-release-trust)). The
+native bundle preserves the `contracts/` directory and frontend metadata at
+their runtime-relative paths, and checks source freshness before building.
+Login startup uses per-user HKCU Run, XDG autostart or macOS LaunchAgents via
+`tofu node autostart` and starts the desktop app; failed publication preserves
+the prior entry.
 
 The installer mirror protocol uses github.com for release discovery. The
 `/releases/latest` redirect names the tag, and that release's `SHA256SUMS`
@@ -582,7 +582,7 @@ Decision: as for the [browser bridge](browser_automation.md#bridge-owner-across-
 the API host stays the single owner. At background-service start it publishes
 `<project>/data/desktop-bridge-relay.json` (mode 0600, per-incarnation bearer
 token, removed on stop) over the shared loopback transport
-(`packages/tofu-server-platform/src/runtime/`); the execution host selects it and the
+(`packages/tofu-server/`); the execution host selects it and the
 public verbs of `packages/tofu-runtime-ops/` forward there: `list_agents`,
 `online_agents`, `online_connection`, `is_desktop_agent_connected`,
 `command_active` (liveness judge), `send_desktop_command`,
@@ -718,7 +718,7 @@ Problem: healthy desktop commands were killed by implicit 30/300-second worker t
 
 ## Independent desktop process supervision
 
-Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper-build/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server-platform/src/runtime/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
+Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper-build/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
 
 
 ## Windows command shells

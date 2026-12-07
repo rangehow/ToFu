@@ -426,7 +426,7 @@ override must name a provider inside it and is otherwise refused with 403.
 Slot telemetry filters `get_slots_info()` rows by their explicit
 `owner_user_id` before aggregation. The stores keep their process-wide shape
 and full provider id; a direct in-process caller must pass the slot's
-`key_stats_provider_id()` (`packages/tofu-llm-dispatch/`).
+`key_stats_provider_id()` (`packages/tofu-model-routing/`).
 Alternatives rejected: adding an owner parameter to the JSON store (a second
 authority beside the already owner-prefixed pair key), and accepting a bare
 provider id by prefixing the caller's owner (it would keep an ambiguous write
@@ -518,7 +518,7 @@ Decision: `SlotPool` keeps an exact index of live credentials per key-health nam
 
 Alternatives rejected: a shorter TTL (a staleness knob, still a periodic full walk under the dispatcher lock); invalidating the cache on publication and withdrawal (a full rebuild per route-group mint); a credential set without counts (withdrawing one of several slots sharing a credential would drop a live credential).
 
-Measurement (scratch harness, shared host, fresh processes alternating base/fix, 1,600 live slots in 30 route groups of 53 plus 10 configured, real key admission on an isolated store, 8 CPU-bound threads, one thread doing pinned picks): steady-state picks stayed within noise, p50 0.37–0.39 ms before and 0.39–0.40 ms after (3,000 picks per run, three runs each; p99 about 5.6 ms, one GIL switch interval, in five of the six runs). The pick that paid the 30 s rebuild before took p50 1.8–6.7 ms, mean 17–24 ms and up to 0.4–0.9 s; it no longer exists. `benchmarks/` (four pinned and one unpinned picker, a group minter, 8 CPU-bound threads, 65 s, four alternating runs per tree) cannot resolve the change: its pinned p50 is bimodal on both trees, 0.25–0.29 ms or 0.9–1.2 s (two of four runs slow before, one of four after), and its unpinned picks and group mints take 0.2–1.5 s at p50 on both. Verification: `test_pinned_pick_never_walks_the_live_pool`, `test_key_health_siblings_follow_route_group_mint_and_withdrawal` and `test_key_health_siblings_follow_reload_and_list_edits` in the owning crate's test suite.
+Measurement (scratch harness, shared host, fresh processes alternating base/fix, 1,600 live slots in 30 route groups of 53 plus 10 configured, real key admission on an isolated store, 8 CPU-bound threads, one thread doing pinned picks): steady-state picks stayed within noise, p50 0.37–0.39 ms before and 0.39–0.40 ms after (3,000 picks per run, three runs each; p99 about 5.6 ms, one GIL switch interval, in five of the six runs). The pick that paid the 30 s rebuild before took p50 1.8–6.7 ms, mean 17–24 ms and up to 0.4–0.9 s; it no longer exists. benchmarks/ (retired to git history) (four pinned and one unpinned picker, a group minter, 8 CPU-bound threads, 65 s, four alternating runs per tree) cannot resolve the change: its pinned p50 is bimodal on both trees, 0.25–0.29 ms or 0.9–1.2 s (two of four runs slow before, one of four after), and its unpinned picks and group mints take 0.2–1.5 s at p50 on both. Verification: `test_pinned_pick_never_walks_the_live_pool`, `test_key_health_siblings_follow_route_group_mint_and_withdrawal` and `test_key_health_siblings_follow_reload_and_list_edits` in the owning crate's test suite.
 
 ### Codex model catalogue lifecycle
 
@@ -1344,7 +1344,6 @@ inference identity are covered by the loopback test in
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Use `rg --files tests | rg '(identity|api_key|model_routing|oauth|billing|cost|rate_limit)'`
 to locate renamed focused suites before broadening the gate.

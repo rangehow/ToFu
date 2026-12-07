@@ -19,8 +19,11 @@ import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
 import {
   ApiError,
   installLegacyApiBindings,
+  observeAuthExpired,
   request,
 } from './api/transport';
+import { showAuthExpiredBanner } from './connectivity-banner-host';
+import { inspectSurfaceTree } from './surfaces/provenance';
 import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspacePath } from './application-shell/page-host';
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
@@ -364,6 +367,32 @@ setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.g
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 
+/* Unified Command Palette (⌘K) & Keyboard Shortcuts Help (⌘/): lazy lit-html surfaces (zero startup bytes). */
+const dispatchAppAction = (name: string, ...args: unknown[]): void => {
+  const fn = resolveRegisteredAction(name) ?? resolveRuntimeAction(name) ?? getRuntimeService(name);
+  if (typeof fn === 'function') (fn as (...a: unknown[]) => unknown)(...args);
+};
+let commandPalettePromise: Promise<typeof import('./surfaces/command-palette')> | null = null;
+const openCommandPaletteAction = (): void => {
+  void (commandPalettePromise ??= import('./surfaces/command-palette'))
+    .then((m) => m.openCommandPalette({ lang: () => _i18nLang, invokeAction: dispatchAppAction }))
+    .catch((error: unknown) => console.warn('[command-palette] load failed', error));
+};
+setRuntimeService('openCommandPalette', openCommandPaletteAction);
+registerAction('openCommandPalette', openCommandPaletteAction);
+
+let shortcutsHelpPromise: Promise<typeof import('./surfaces/shortcuts-help')> | null = null;
+const openShortcutsHelpAction = (): void => {
+  void (shortcutsHelpPromise ??= import('./surfaces/shortcuts-help'))
+    .then((m) => m.openShortcutsHelp({
+      lang: () => _i18nLang,
+      onOpenCommandPalette: openCommandPaletteAction,
+    }))
+    .catch((error: unknown) => console.warn('[shortcuts-help] load failed', error));
+};
+setRuntimeService('openShortcutsHelp', openShortcutsHelpAction);
+registerAction('openShortcutsHelp', openShortcutsHelpAction);
+
 // The picker remains authoritative in i18n. Only explicit choices write the
 // owner mirror; startup creates it if absent and never overwrites another device.
 const selectableLanguages = new Set<string>(UI_LANGUAGES.map(language => language.code));
@@ -517,6 +546,47 @@ const installIntentFeaturePreload = (): void => {
   }, { passive: true });
 };
 export function startApplication(): Promise<void> {
+  // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)
+  // and read-only live surface provenance inspector for LLM/CDP debugging.
+  observeAuthExpired(({ status }) => {
+    showAuthExpiredBanner({ reason: `http-${status}` });
+  });
+  window.addEventListener('tofu:push-policy-refused', () => {
+    showAuthExpiredBanner({ reason: 'push-1008' });
+  });
+  const getDiagnosticsSnapshot = () => {
+    const cs = getComputedStyle(document.documentElement);
+    const tokenNames = [
+      '--bg-primary', '--surface-elevated', '--surface-panel',
+      '--text-primary', '--text-secondary', '--accent', '--text-on-accent', '--border',
+    ] as const;
+    const tokens: Record<string, string> = {};
+    for (const name of tokenNames) tokens[name] = cs.getPropertyValue(name).trim();
+    const host = document.getElementById('tofu-connectivity-host');
+    const connectivityBanners = host
+      ? Array.from(host.querySelectorAll<HTMLElement>('.tofu-connectivity-banner')).map((el) => el.id || el.className)
+      : [];
+    const getLatency = getRuntimeService('pushGetLatency') as (() => unknown) | undefined;
+    return {
+      theme: document.documentElement.getAttribute('data-theme') || 'dark',
+      lang: _i18nLang,
+      workspace: workspacePath(),
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      tokens,
+      connectivityBanners,
+      push: typeof getLatency === 'function' ? getLatency() : null,
+      surfaces: inspectSurfaceTree(),
+    };
+  };
+  (window as Window & {
+    __tofuInspect?: {
+      inspectSurfaceTree: typeof inspectSurfaceTree;
+      getDiagnosticsSnapshot: typeof getDiagnosticsSnapshot;
+    };
+  }).__tofuInspect = {
+    inspectSurfaceTree,
+    getDiagnosticsSnapshot,
+  };
   return Promise.resolve(runtimeReady).then(() => {
     installIntentFeaturePreload();
     if (!explicitLanguageChoice) {

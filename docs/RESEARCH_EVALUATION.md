@@ -2,7 +2,7 @@
 
 This is the operational interpretation of the offline comparison owned by
 `packages/tofu-research/`
-and `benchmarks/`.
+and benchmarks/ (retired to git history).
 Scientific evidence, execution authority and recovery remain in
 [Research cycle](RESEARCH_CYCLE.md).
 
@@ -96,6 +96,7 @@ Each arm can additionally declare `efficiency` with the format below. The
 admission vocabulary lives in `quality_comparison.py` (`EFFICIENCY_FORMAT`,
 `EFFICIENCY_METRICS` and the shared comparison), not a second statistics engine.
 
+```json
 {
   "format": "tofu.research-efficiency/v1",
   "measurement_protocol_digest": "<64 lowercase SHA-256 characters>",
@@ -144,6 +145,7 @@ so an automated throughput evaluation cannot silently accept legacy quality-only
 inputs. The report records that requirement; ordinary legacy comparisons remain
 available without it.
 
+```sh
 python3 benchmarks/research_quality_compare.py pairs.json \
   --manifest manifest.json --require-efficiency --output report.json
 ```

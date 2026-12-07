@@ -44,7 +44,7 @@ and bring `frontend/src/main.ts` down to ~601.5 KiB gzip (26.5 KiB headroom
 below the 628 KiB strict ceiling). `diag_collect.js` deliberately stays eager as
 the wedged Android WebView rollback collector. Shell landmarks in `index.html`
 also carry `data-surface` / `data-surface-owner` attributes so
-`designs/ui-lab/` can map any visual finding directly back to its owning
+designs/ui-lab/ (retired to git history) can map any visual finding directly back to its owning
 source file.
 
 **Alternatives rejected:** Adopting React/Vue/Svelte would duplicate build
@@ -449,7 +449,7 @@ Problem: independently maintained artifact files and export CDN literals can
 keep an older renderer after the application dependency is upgraded. Decision:
 `scripts/frontend_vendor_assets.mjs` validates the installed lockfile version,
 captures its renderer, stylesheet and complete referenced font closure, then
-generates the static delivery files and `packages/tofu-server-platform/src/http_transport/`.
+generates the static delivery files and `packages/tofu-front-rs/host/src/routes/http_client.rs`.
 The artifact adapter is authored in `frontend/src/artifacts/`; its static copy
 is generated. Report exports consume the generated versioned CDN URLs and
 SHA-384 integrity values. They still require CDN access or a browser cache.
@@ -457,7 +457,7 @@ SHA-384 integrity values. They still require CDN access or a browser cache.
 `npm run generate:vendor` updates declared outputs; the frontend gate and direct
 build both reject drift. Generation preflights inputs, atomically replaces each
 changed file, publishes metadata last and leaves unowned files alone.
-`packages/tofu-server-platform/src/http_transport/` gives diagnostics exact byte verification without a
+`packages/tofu-front-rs/host/src/routes/http_client.rs` gives diagnostics exact byte verification without a
 Node installation. Size thresholds and separate manually pinned versions were
 rejected because neither proves that the tested dependency is the one served.
 DOMPurify is a runtime dependency because `vendor-runtime.ts` bundles it into
@@ -484,6 +484,7 @@ complete static dependency graph, not a cache or a new runtime retention policy.
 Verify generation/drift, dependency trust handling, actual preview/export math,
 fonts and sandbox isolation through the frontend vendor and browser specs.
 
+```text
 frontend/src/api + core + features + lifecycle
                     │ typed imports
                     ▼
@@ -1324,7 +1325,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   are not new extension points. `languages.json` is also the only list of UI
   languages: picker order, BCP 47 `<html lang>` tags, endonyms, the default
   and the fallback; the server cookie whitelist and i18n digest read it
-  through `packages/tofu-server-platform/src/http_transport/`. Settings shows one native
+  through `packages/tofu-front-rs/host/src/routes/http_client.rs`. Settings shows one native
   language select styled like its neighbouring fields; the i18n owner renders
   its options from the manifest, each led by the endonym and, for the other
   languages, followed by the name in the active UI language from
@@ -1953,7 +1954,7 @@ busy threads each message waited about a switch interval, twice; projecting a 3.
 history took 6.0 s next to two CPU-bound threads while other tasks queued behind the
 process-wide projector lock. Decision: both digests feed hashlib slices below that
 threshold (lib/utils.py `update_holding_gil`); digests and rows stay byte-identical, and the same
-projection took 51 ms (`benchmarks/`). Alternatives: a cheaper
+projection took 51 ms (benchmarks/ (retired to git history)). Alternatives: a cheaper
 non-cryptographic fingerprint changes the retained digest contract; per-task locks would
 stop the queueing but leave every scan as slow.
 Raw archives are lazy blocks on the selected diagnostic Turn. Each block retains one
@@ -2204,6 +2205,7 @@ exact plan command.
 
 ## Build and checks
 
+```bash
 npm run generate:runtime
 npm run generate:styles
 npm run generate:conversation-sync
@@ -3706,3 +3708,26 @@ key is corrected in all seven locales offline; no translation service is used.
 Executable specifications live in `features/devices/views.test.ts` (synthetic peers
 and desktop/narrow viewport parameters) and the Devices store/navigation suites.
 These DOM tests do not establish real-browser layout or actual-device behavior.
+
+## Frontend-Backend Wire Parity, Connectivity UX & LLM Navigation Map (2026-12-07)
+
+**Problem:** End-to-end connection resilience and LLM discoverability had seven silent failure modes:
+1. Rust `native_storage_error_response` omits `error.message` (providing `detail` + `extensions.storageCode`), causing `normalizeErrorEnvelope` to demote 503 storage outages to `"Unknown error"` and miss `storageUnavailableObserver`; RFC 7807 `problem+json` `storage_unavailable` / `database_unavailable` responses were similarly unobserved.
+2. Outer gateway 401/403 bare-string JSON (`{"error":"Unauthorized"}`) was wrapped into `source: 'frontend-legacy'` envelopes, defeating `isGatewayAuthRejection`; non-iOS browsers also received no re-auth UX.
+3. `resolvePath` double-prefixed already-prefixed reverse-proxy subpaths; `paperBuildApi.bytes()` ignored `!response.ok`; `endpoint-registry/ports.ts:failRetriedWrite` bypassed `observeHttpFailure`; `MultiplexedConversationSource` discarded HTTP close codes, letting `conversation-sync.ts` loop forever every 15s on permanent 401/403/404/410 failures; `arxiv-fetch.ts` leaked superseded SSE streams; `boot-splash.ts` polled at a flat 2s interval and broke on 401/403 from `/api/v4/boot`; `push.js` never reconnected on unexpected `1000` close or surfaced `1008` policy refusal.
+4. `backend-availability-monitor.ts` and `storage-availability-monitor.ts` mounted fixed `top: 0` crimson inline-styled bars that overlapped each other and ignored safe-area insets.
+5. `settings_panels` had a 12-vs-13 split-brain between `frontend/src/settings-panels/` and `static/settings_panels/`, `frontend/authoring-inputs.json` still referenced deleted the retired frontend_bundle_canary Python script, and LLMs had no single-hop frontend map or live surface inspector.
+
+**Decision:**
+- Harden `api/errors.ts`, `core/native-bridge.ts`, `api/transport.ts`, `api/endpoint-registry/ports.ts`, `api/paper-build.ts`, `core/conversation-event-multiplexer.ts`, `core/conversation-sync.ts`, `features/paper/arxiv-fetch.ts`, `boot-splash.ts`, and `runtime/sections/push.js` with end-to-end Vitest parity specs (`frontend/src/api/wire-contract-parity.test.ts`).
+- Consolidate connectivity status into one stacked, token-styled, safe-area-aware host (`frontend/src/connectivity-banner-host.ts`, `data-surface="connectivity-status"`) serving backend unavailability, storage recovery, and session-expired banners without overlap.
+- Unify all 25 settings panel fragments under `frontend/src/settings-panels/`, add read-only `window.__tofuInspect.inspectSurfaceTree()` in `application.ts`, fix `authoring-inputs.json` to reference `scripts/frontend_bundle_canary.mjs`, add `scripts/gen_frontend_map.mjs` (`docs/FRONTEND_MAP.md`) + `npm run check:frontend:fast` + `npm run audit:ui`, and add domain `AGENTS.md` maps for `styles/application/` and `runtime/sections/`.
+
+**Alternatives rejected:** Suppressing 401/403 errors globally in `transport.ts` would hide genuine API credential errors (only outer gateway rejections trigger auth-expiry UX); polling indefinitely on 404/410 conversations wastes battery and bandwidth.
+
+**Tracked backend follow-ups (resolved / refined 2026-12-08):**
+- `packages/tofu-front-rs/host/src/routes/non_v4.rs`: `/api/health` intentionally stays non-blocking liveness-only (`storage.ready: true`); `storage-availability-monitor.ts` now exposes `reportUnavailable()` invoked directly on HTTP 503 `storage_unavailable` responses so post-startup storage outages surface immediately without waiting on liveness probes.
+- `packages/tofu-front-rs/host/src/routes/pages.rs`: `css_link_tag` now caches hashed stylesheet tags by `(mtime, file_size)` instead of re-reading and SHA-256 hashing `static/styles.css` synchronously on every `GET /` request.
+- `frontend/src/application.ts`: `window.__tofuInspect.getDiagnosticsSnapshot()` now exposes read-only theme, resolved core tokens, workspace, active connectivity banners, WS push latency, and mounted declarative surfaces in one call; all 7 surfaces under `frontend/src/surfaces/` carry unit specs.
+
+

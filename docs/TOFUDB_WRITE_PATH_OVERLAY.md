@@ -660,7 +660,7 @@ in `overlay_validate_head_versions` and 3.6 s on range witnesses, and 334 of
 runs `TOFU_DB_TOMBSTONE_RECLAIM=1`, under which a range witness whose leaves a
 merge rewrote is refused even when no row in it changed, and the background
 drain publishes a merge about every 1.6 s. At 1,000 agent sessions
-(`benchmarks/agent_storage`, 291.7 of 638 durable writes/s) the tree probes
+(benchmarks/agent_storage (retired to git history), 291.7 of 638 durable writes/s) the tree probes
 cost 1.1 ms per stale commit under the authority mutex (31 s of a 90 s
 window), because merges rewrite the probed pages and every probe misses the
 decoded cache, and reclaim-refused ranges re-executed 3,853 commands serially

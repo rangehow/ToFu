@@ -1,13 +1,19 @@
-//! Persistent JSON-lines connection pool for compiled pure-Rust domain CLIs.
+//! Hybrid in-process and JSON-lines pool for pure-Rust domain engines.
 //!
-//! Dispatches domain-specialized tool calls (`project`, `browser`,
-//! `channels-router`, `knowledge-studio`, `media-studio`, `paper`, `research`,
-//! `orchestration`, `swarm`, `memory`, `scheduler`, `runtime-ops`, `node`,
-//! `mcp-and-tooling`, `compaction`, `oauth`, `model-routing`, `tools`) directly
-//! to their compiled Rust CLI binaries over persistent `<bin> jsonl` stdio
-//! sessions — ZERO in-process Python, ZERO thread-pool capacity caps.
+//! For every domain crate already linked into `tofu-core-rs` (`project`,
+//! `browser`, `channels-router`, `knowledge-studio`, `media-studio`, `paper`,
+//! `research`, `orchestration`, `memory`, `scheduler`, `runtime-ops`,
+//! `compaction`, `oauth`, `model-routing`, `tools`), [`DomainCliPool::call`]
+//! executes **directly in-process** against a per-domain Mutex-guarded RPC
+//! state — zero subprocess spawn, zero stdio pipe roundtrip, zero external
+//! binary installation required.
 //!
-//! Wire protocol (`packages/tofu-*/src/bin/*_cli.rs`):
+//! Only external/unlinked domain binaries (`swarm`, `node`,
+//! `mcp-and-tooling`), or domains explicitly overridden via
+//! `explicit_bins` (e.g., mock CLIs in tests), fall back to persistent
+//! `<bin> jsonl` stdio worker subprocesses.
+//!
+//! External wire protocol (`packages/tofu-*/src/bin/*_cli.rs`):
 //! - Request line: `{"id": <u64>, "op": "<operation>", "payload": {...}}\n`
 //! - Response line: `{"id": <u64>, "ok": true, "result": ...}\n` or
 //!   `{"id": <u64>, "ok": false, "error": "...", "error_type": "..."}\n`
@@ -24,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::command::scrubbed_child_environment;
 use crate::engine::cancel::CancelToken;
@@ -111,6 +117,29 @@ impl DomainKind {
             Self::Node => &["jsonl"],
             _ => &["jsonl"],
         }
+    }
+
+    /// Whether this domain crate is linked directly into `tofu-core-rs` and
+    /// executes in-process by default (unless overridden in `explicit_bins`).
+    pub fn is_in_process(self) -> bool {
+        matches!(
+            self,
+            Self::Project
+                | Self::Browser
+                | Self::ChannelsRouter
+                | Self::KnowledgeStudio
+                | Self::MediaStudio
+                | Self::Paper
+                | Self::Research
+                | Self::Orchestration
+                | Self::Memory
+                | Self::Scheduler
+                | Self::RuntimeOps
+                | Self::Compaction
+                | Self::OAuth
+                | Self::ModelRouting
+                | Self::Tools
+        )
     }
 }
 
@@ -301,17 +330,157 @@ impl Drop for DomainProcess {
     }
 }
 
+fn remote_error_from_map(map: Map<String, Value>) -> DomainCliError {
+    let error_type = map
+        .get("error_type")
+        .or_else(|| map.get("error_kind"))
+        .or_else(|| map.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("DomainError")
+        .to_owned();
+    let message = map
+        .get("error")
+        .or_else(|| map.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("domain CLI operation failed")
+        .to_owned();
+    DomainCliError::Remote {
+        error_type,
+        message,
+    }
+}
+
+enum InProcessEngine {
+    Project(tofu_project::rpc::RpcState),
+    Browser(tofu_browser::rpc::RpcState),
+    ChannelsRouter(tofu_channels_router::RpcEngine),
+    KnowledgeStudio(tofu_knowledge_studio::rpc::RpcState),
+    MediaStudio(tofu_media_studio::rpc::RpcState),
+    Paper(tofu_paper::rpc::RpcState),
+    Research(tofu_research::rpc::RpcState),
+    Orchestration(tofu_orchestration::rpc::RpcEngine),
+    Memory(tofu_memory::rpc::RpcEngine),
+    Scheduler,
+    RuntimeOps(tofu_runtime_ops::rpc::RpcState),
+    Compaction(tofu_compaction::rpc::RpcState),
+    OAuth(tofu_oauth::rpc::RpcState),
+    ModelRouting(tofu_model_routing::rpc::RpcState),
+    Tools(tofu_tools::rpc::RpcState),
+}
+
+impl InProcessEngine {
+    fn new(domain: DomainKind) -> Option<Self> {
+        match domain {
+            DomainKind::Project => Some(Self::Project(tofu_project::rpc::RpcState::new())),
+            DomainKind::Browser => Some(Self::Browser(tofu_browser::rpc::RpcState::new())),
+            DomainKind::ChannelsRouter => {
+                Some(Self::ChannelsRouter(tofu_channels_router::RpcEngine::new()))
+            }
+            DomainKind::KnowledgeStudio => Some(Self::KnowledgeStudio(
+                tofu_knowledge_studio::rpc::RpcState::new(),
+            )),
+            DomainKind::MediaStudio => {
+                Some(Self::MediaStudio(tofu_media_studio::rpc::RpcState::new()))
+            }
+            DomainKind::Paper => Some(Self::Paper(tofu_paper::rpc::RpcState::new())),
+            DomainKind::Research => Some(Self::Research(tofu_research::rpc::RpcState::new())),
+            DomainKind::Orchestration => Some(Self::Orchestration(
+                tofu_orchestration::rpc::RpcEngine::new(),
+            )),
+            DomainKind::Memory => Some(Self::Memory(tofu_memory::rpc::RpcEngine::new())),
+            DomainKind::Scheduler => Some(Self::Scheduler),
+            DomainKind::RuntimeOps => Some(Self::RuntimeOps(tofu_runtime_ops::rpc::RpcState::new())),
+            DomainKind::Compaction => {
+                Some(Self::Compaction(tofu_compaction::rpc::RpcState::new()))
+            }
+            DomainKind::OAuth => Some(Self::OAuth(tofu_oauth::rpc::RpcState::new())),
+            DomainKind::ModelRouting => Some(Self::ModelRouting(
+                tofu_model_routing::rpc::RpcState::new(),
+            )),
+            DomainKind::Tools => Some(Self::Tools(tofu_tools::rpc::RpcState::new())),
+            DomainKind::Swarm | DomainKind::Node | DomainKind::McpTooling => None,
+        }
+    }
+
+    fn dispatch(&mut self, op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+        match self {
+            Self::Project(state) => tofu_project::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::Browser(state) => tofu_browser::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::ChannelsRouter(engine) => {
+                engine
+                    .dispatch(op, payload)
+                    .map_err(|err| DomainCliError::Remote {
+                        error_type: err.error_type,
+                        message: err.message,
+                    })
+            }
+            Self::KnowledgeStudio(state) => {
+                tofu_knowledge_studio::rpc::dispatch_op(state, op, payload)
+                    .map_err(|err| remote_error_from_map(err.to_response_map()))
+            }
+            Self::MediaStudio(state) => tofu_media_studio::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::Paper(state) => tofu_paper::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::Research(state) => tofu_research::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::Orchestration(engine) => {
+                engine
+                    .dispatch(op, payload)
+                    .map_err(|err| DomainCliError::Remote {
+                        error_type: err.kind,
+                        message: err.message,
+                    })
+            }
+            Self::Memory(engine) => {
+                engine
+                    .dispatch(op, payload)
+                    .map_err(|err| DomainCliError::Remote {
+                        error_type: err.kind.to_owned(),
+                        message: err.message,
+                    })
+            }
+            Self::Scheduler => {
+                tofu_scheduler::rpc::dispatch_op(op, payload).map_err(|err| {
+                    DomainCliError::Remote {
+                        error_type: err.error_type.to_owned(),
+                        message: err.message,
+                    }
+                })
+            }
+            Self::RuntimeOps(state) => tofu_runtime_ops::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::Compaction(state) => tofu_compaction::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| DomainCliError::Remote {
+                    error_type: err.error_type.to_owned(),
+                    message: err.message,
+                }),
+            Self::OAuth(state) => tofu_oauth::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::ModelRouting(state) => tofu_model_routing::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+            Self::Tools(state) => tofu_tools::rpc::dispatch_op(state, op, payload)
+                .map_err(|err| remote_error_from_map(err.to_response_map())),
+        }
+    }
+}
+
 /// Demand-driven idle-reuse pool for one domain: concurrent callers check out
 /// an idle worker or spawn a fresh one without holding any lock across stdio
-/// I/O, honoring "hardware never limits work".
+/// I/O, honoring "hardware never limits work", while linked Rust domains run
+/// directly in-process against a persistent `InProcessEngine`.
 struct DomainSlot {
     idle: Mutex<Vec<DomainProcess>>,
+    in_process: Mutex<Option<InProcessEngine>>,
 }
 
 impl Default for DomainSlot {
     fn default() -> Self {
         Self {
             idle: Mutex::new(Vec::new()),
+            in_process: Mutex::new(None),
         }
     }
 }
@@ -349,6 +518,8 @@ impl DomainSlot {
     fn drain_all(&self) {
         let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
+        let mut in_proc = self.in_process.lock().unwrap_or_else(|e| e.into_inner());
+        *in_proc = None;
     }
 }
 
@@ -406,9 +577,7 @@ impl DomainCliPool {
     /// Resolve the executable path for `domain`.
     pub fn resolve_binary(&self, domain: DomainKind) -> Option<PathBuf> {
         if let Some(explicit) = self.explicit_bins.get(&domain) {
-            if explicit.is_file() {
-                return Some(explicit.clone());
-            }
+            return explicit.is_file().then(|| explicit.clone());
         }
         let bin_name = domain.binary_name();
         let pkg_dir = domain.package_dir();
@@ -453,9 +622,14 @@ impl DomainCliPool {
         )
     }
 
-    /// Invoke `op` with `payload` against an idle or freshly spawned worker
-    /// for `domain`, enforcing [`DEFAULT_DOMAIN_CLI_TIMEOUT`] and cancellation.
-    /// Automatically respawns once if a pooled worker died before or during
+    /// Invoke `op` with `payload` for `domain`.
+    ///
+    /// Linked Rust domain crates execute directly in-process against a
+    /// persistent per-domain state unless an explicit binary override was
+    /// registered in `explicit_bins` for `domain`. Unlinked external binaries
+    /// (and explicitly overridden domains) run against an idle or freshly
+    /// spawned worker enforcing [`DEFAULT_DOMAIN_CLI_TIMEOUT`] and cancellation,
+    /// automatically respawning once if a pooled worker died before or during
     /// write/read.
     pub fn call(
         &self,
@@ -478,6 +652,18 @@ impl DomainCliPool {
     ) -> Result<Value, DomainCliError> {
         if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
             return Err(DomainCliError::Cancelled);
+        }
+        let has_explicit_override = self.explicit_bins.contains_key(&domain);
+        if !has_explicit_override && domain.is_in_process() {
+            let slot = self.slot_for(domain);
+            let mut guard = slot.in_process.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
+                return Err(DomainCliError::Cancelled);
+            }
+            let engine = guard.get_or_insert_with(|| {
+                InProcessEngine::new(domain).expect("domain.is_in_process() checked above")
+            });
+            return engine.dispatch(op, payload);
         }
         let bin = self
             .resolve_binary(domain)
@@ -557,7 +743,8 @@ impl DomainCliPool {
         }
     }
 
-    /// Terminate and reap all resident domain CLI child processes.
+    /// Terminate and reap all resident domain CLI child processes and drop
+    /// retained in-process domain states.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let slots: Vec<Arc<DomainSlot>> = {
@@ -652,6 +839,120 @@ done
 
         pool.close();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_linked_domains_execute_in_process_without_binaries() {
+        let pool = DomainCliPool::new(HashMap::new(), Vec::new());
+        let cancel = CancelToken::new();
+
+        let linked_probes: &[(DomainKind, &str)] = &[
+            (DomainKind::Project, "version"),
+            (DomainKind::Browser, "version"),
+            (DomainKind::ChannelsRouter, "ping"),
+            (DomainKind::KnowledgeStudio, "version"),
+            (DomainKind::MediaStudio, "version"),
+            (DomainKind::Paper, "version"),
+            (DomainKind::Research, "version"),
+            (DomainKind::Orchestration, "ping"),
+            (DomainKind::Memory, "ping"),
+            (DomainKind::Scheduler, "ping"),
+            (DomainKind::RuntimeOps, "version"),
+            (DomainKind::Compaction, "version"),
+            (DomainKind::OAuth, "version"),
+            (DomainKind::ModelRouting, "version"),
+            (DomainKind::Tools, "version"),
+        ];
+
+        for &(domain, op) in linked_probes {
+            assert!(domain.is_in_process(), "{domain:?} should be in-process");
+            let res = pool
+                .call(domain, op, &json!({}), &cancel)
+                .unwrap_or_else(|err| panic!("{domain:?}::{op} failed in-process: {err}"));
+            assert!(
+                res.is_object(),
+                "expected JSON object from {domain:?}::{op}, got {res}"
+            );
+        }
+
+        // Unknown op surfaces as Remote error rather than BinaryNotFound.
+        let err = pool
+            .call(DomainKind::Project, "__definitely_unknown_op__", &json!({}), &cancel)
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainCliError::Remote { .. }),
+            "expected Remote error, got {err:?}"
+        );
+
+        pool.close();
+    }
+
+    #[test]
+    fn in_process_state_persists_across_calls_and_honors_cancel_and_close() {
+        let pool = DomainCliPool::new(HashMap::new(), Vec::new());
+        let cancel = CancelToken::new();
+
+        // Stateful handle allocated in tofu-project survives across calls.
+        let compiled = pool
+            .call(
+                DomainKind::Project,
+                "glob_compile",
+                &json!({"glob": "**/*.rs"}),
+                &cancel,
+            )
+            .unwrap();
+        let handle = compiled["handle"]
+            .as_u64()
+            .expect("glob_compile must return handle");
+        let matched = pool
+            .call(
+                DomainKind::Project,
+                "glob_match",
+                &json!({"handle": handle, "path": "src/main.rs"}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(matched, json!(true));
+        let non_match = pool
+            .call(
+                DomainKind::Project,
+                "glob_match",
+                &json!({"handle": handle, "path": "README.md"}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(non_match, json!(false));
+
+        // Cancelled token refuses immediately.
+        let cancelled = CancelToken::new();
+        cancelled.cancel("test_stop");
+        let err = pool
+            .call(DomainKind::Project, "version", &json!({}), &cancelled)
+            .unwrap_err();
+        assert_eq!(err, DomainCliError::Cancelled);
+
+        // Closed pool refuses subsequent calls.
+        pool.close();
+        let err = pool
+            .call(DomainKind::Project, "version", &json!({}), &cancel)
+            .unwrap_err();
+        assert_eq!(err, DomainCliError::Cancelled);
+    }
+
+    #[test]
+    fn unlinked_domains_are_not_in_process_and_report_missing_binary() {
+        let pool = DomainCliPool::new(HashMap::new(), Vec::new());
+        let cancel = CancelToken::new();
+        for domain in [DomainKind::Swarm, DomainKind::Node, DomainKind::McpTooling] {
+            assert!(!domain.is_in_process(), "{domain:?} is not linked in-process");
+            let err = pool
+                .call(domain, "version", &json!({}), &cancel)
+                .unwrap_err();
+            assert!(
+                matches!(err, DomainCliError::BinaryNotFound { domain: d, .. } if d == domain),
+                "expected BinaryNotFound for {domain:?}, got {err:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

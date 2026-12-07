@@ -167,6 +167,7 @@ is `contracts/hope_queue_policy_v1.schema.json`.
 
 ## Verification
 
+```sh
 cargo test --locked --offline --manifest-path packages/tofu-channels-router/Cargo.toml
 make test-project
 make test-server

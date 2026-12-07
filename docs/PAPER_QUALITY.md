@@ -3,7 +3,7 @@
 Authority record for the Track D paper tooling: `packages/tofu-paper/`
 (source/PDF quality gate), `packages/tofu-paper/` (review dossier +
 scaffold builders), `packages/tofu-tools/` (schemas), and
-`packages/tofu-tasks-handlers/` (agent handler: `paper_check`,
+`packages/tofu-tasks/` (agent handler: `paper_check`,
 `paper_review`, `paper_scaffold`). The build-side authority stays in
 [`PAPER_BUILDS.md`](PAPER_BUILDS.md); this document owns everything that
 answers "is the paper ready to submit" rather than "does it compile".

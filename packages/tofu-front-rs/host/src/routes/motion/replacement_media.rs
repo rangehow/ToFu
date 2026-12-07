@@ -1,12 +1,16 @@
 //! Authorized stock, generated image, and configured text-to-video inputs.
 
+#[path = "stock_media.rs"]
+mod stock_media;
+#[path = "t2v_media.rs"]
+mod t2v_media;
+
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, validate_public_fetch_url, OutboundResponse,
 };
 use crate::routes::{llm_live::decode_base64_std, NativeRoutes};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tofu_server_platform::production::{stock_media, t2v_media};
 
 const TASK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;

@@ -1,7 +1,7 @@
 //! Admit an owner's exact retained plan through atomic Turn birth.
 use super::turn_submit::{attended_tenant, meaningful, ordinary_config, protected, AdmissionError};
 use super::*;
-use crate::routes::sha256_hex;
+use crate::routes::{require_principal, sha256_hex};
 use tofu_conversation_sync::command_policy::{
     plan_execute_plan_turn_args, prepare_execute_plan_config, validate_execute_plan_request,
     validate_execute_plan_source, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
@@ -25,7 +25,10 @@ pub(super) async fn execute(
         Ok(owner) => owner,
         Err(response) => return response,
     };
-    let principal = principal.expect("authenticated chat scope");
+    let principal = match require_principal(principal, method, path, request_id) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
     let bad_request = |message| v4_bad_request(method, message, path, request_id);
     let stale = |message| {
         v4_problem_with_code(

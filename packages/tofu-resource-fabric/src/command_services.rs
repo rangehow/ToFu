@@ -140,7 +140,10 @@ impl CommandServices {
         now: f64,
     ) -> io::Result<BTreeSet<ServiceId>> {
         let (http, tcp) = Self::approved_named_protocols(ids, exports, home, consumer, now)?;
-        if let Some(id) = ids.iter().find(|id| !tcp.contains(*id) && !http.contains(*id)) {
+        if let Some(id) = ids
+            .iter()
+            .find(|id| !tcp.contains(*id) && !http.contains(*id))
+        {
             return Err(Self::missing_approval(id, home, consumer));
         }
         Ok(http)
@@ -197,9 +200,13 @@ impl CommandServices {
         } else {
             format!("commands on node {consumer}")
         };
-        io::Error::new(io::ErrorKind::PermissionDenied, format!(
-            "Service {} is not approved for {audience}.", http_service::address(id),
-        ))
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Service {} is not approved for {audience}.",
+                http_service::address(id),
+            ),
+        )
     }
 
     pub fn addresses(&self) -> BTreeMap<&str, String> {

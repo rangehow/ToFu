@@ -7,16 +7,10 @@ license = "MIT"
 description = "First-party media studio engine for slides (PPTD/HTML/SVG/layout QA/patching/authoring/coverage) and motion video (SRT/storyboard/timeline/shot recipes/gates/subtitles/audio cues/FFmpeg graphs)."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_media_studio"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-media-studio-cli"
-path = "src/bin/tofu_media_studio_cli.rs"
 
 [dependencies]
 crc32fast = "1"

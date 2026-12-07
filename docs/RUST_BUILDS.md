@@ -1,7 +1,7 @@
 # Rust builds run locally
 
-Run `make -k test-full` from a source checkout to run the root workspace and
-the standalone runtime suites, continuing after an individual target fails.
+Run `make -k test-full` from a source checkout to run the unified workspace,
+continuing after an individual target fails.
 Run `make contracts-check test-frontend` with the locked Node dependencies
 and Chromium available to verify generated HTTP metadata, browser tests and
 the production Vite graph. `make -k test-all` runs those checks along with the
@@ -9,12 +9,11 @@ Rust suites and TypeScript SDK. `make test-visual` builds a production Vite
 bundle and verifies that it starts in Chromium before publication. The
 Chromium canary checks application readiness and the conversation and folder
 startup requests. The Cargo commands use committed lockfiles and
-offline resolution. On a fresh runner, hydrate each owning manifest with
-`cargo fetch --locked --manifest-path <manifest>` first.
-When a shared path dependency changes its dependencies, refresh the lockfiles
-of its standalone consumers as well. `make check-rust-locks`, also run by
-`make test-full`, resolves all tracked Rust lockfiles for the local host offline
-and reports every failing manifest without compiling.
+offline resolution. On a fresh runner, hydrate the unified workspace with
+`cargo fetch --locked` first. `make check-rust-locks`, also run by
+`make test-full`, verifies the single committed root `Cargo.lock` for the local
+host offline and rejects any per-crate lockfile. CI runs the unified workspace
+in parallel buckets; the split is the workflow, not a second crate list.
 
 The composed server and resident recovery targets (`make test-server` and
 `make test-engine-recovery`) launch several native processes per test. They set
@@ -92,6 +91,7 @@ For reproducible verification use the crate's lockfile; where network use is
 not authorized, also pass `--offline` and report missing dependencies rather
 than fetching them:
 
+```sh
 cd packages/tofu-contracts
 cargo test --locked --offline --test api_contract operations_match_the_endpoint_index
 cargo fmt --check
@@ -247,7 +247,7 @@ of repeating it.
 
 `python3 scripts/ [--json]` lists every Cargo target
 directory under this user's `/tmp/tofu-<uid>-*` placements, `/tmp/*target*`,
-`~/.cache/*target*` and the shared checkout's `packages/`, `benchmarks/` and
+`~/.cache/*target*` and the shared checkout's `packages/`, benchmarks/ (retired to git history) and
 root, plus `CARGO_HOME/registry` and the rustup home, with files, bytes and the
 owning checkout and live cargo/rustc PIDs. DolphinFS bytes are apparent sizes:
 its FUSE mount under-reports `st_blocks`.

@@ -7,15 +7,10 @@ license = "MIT"
 description = "First-party academic paper engine: parsing, BibTeX/arXiv/citation verification, LaTeX/SyncTeX/build diagnostics, PDF fidelity, review/report/podcast/terminology/QA."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_paper"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-paper-cli"
-path = "src/bin/tofu_paper_cli.rs"
 
 [dependencies]
 base64 = "0.22"
@@ -32,7 +27,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

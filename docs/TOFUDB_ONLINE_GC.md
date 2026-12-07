@@ -48,6 +48,7 @@ rebuilding the index adds downtime and another publication lifecycle.
 
 ### Epoch state machine
 
+```
 Idle → Snapshot → Segment lane → Mark → Scan → (first epoch: rotate marks, stop)
      → Confirm → Delete(batches…) → rotate marks → Idle
 ```

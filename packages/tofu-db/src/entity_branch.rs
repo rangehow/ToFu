@@ -59,9 +59,7 @@ use crate::entity::{
     invalid_data, EntityDatabase, EntityKey, Page, RootNode, SnapshotPin, TombstoneReclaim, Tree,
     AUTHORITY_INTERNAL_ID,
 };
-use crate::generated_tofudb_ir::{
-    MAX_ENTITY_INLINE_VALUE_BYTES, MAX_ENTITY_RANGE_ROWS,
-};
+use crate::generated_tofudb_ir::{MAX_ENTITY_INLINE_VALUE_BYTES, MAX_ENTITY_RANGE_ROWS};
 
 /// Dedicated reserved entity namespace holding durable `BranchRecord` entries
 /// under `(AUTHORITY_INTERNAL_ID, AUTHORITY_INTERNAL_ID)`.
@@ -295,9 +293,7 @@ pub enum BranchDiffEntry {
 impl BranchDiffEntry {
     pub fn key(&self) -> &EntityKey {
         match self {
-            Self::Added { key, .. }
-            | Self::Modified { key, .. }
-            | Self::Deleted { key, .. } => key,
+            Self::Added { key, .. } | Self::Modified { key, .. } | Self::Deleted { key, .. } => key,
         }
     }
 }
@@ -429,7 +425,11 @@ impl fmt::Display for BranchError {
             Self::NotFound { branch_id } => write!(f, "branch '{branch_id}' not found"),
             Self::Conflict(err) => fmt::Display::fmt(err, f),
             Self::MergeConflicts(conflicts) => {
-                write!(f, "merge aborted with {} write-write conflict(s)", conflicts.len())
+                write!(
+                    f,
+                    "merge aborted with {} write-write conflict(s)",
+                    conflicts.len()
+                )
             }
             Self::Io(err) => fmt::Display::fmt(err, f),
         }
@@ -1106,11 +1106,10 @@ pub fn create_branch(
         BranchSource::Branch(parent_name) => {
             validate_branch_id(parent_name)?;
             let parent_key = branch_record_key(scope, parent_name)?;
-            let parent = read_branch_record_raw(db, &parent_key)?.ok_or_else(|| {
-                BranchError::NotFound {
+            let parent =
+                read_branch_record_raw(db, &parent_key)?.ok_or_else(|| BranchError::NotFound {
                     branch_id: parent_name.to_owned(),
-                }
-            })?;
+                })?;
             (parent.head_root_block_id, Some(parent.branch_id))
         }
         BranchSource::RootBlock(block_id) => {
@@ -1226,9 +1225,10 @@ pub fn commit_branch_mutations(
     db.merge_overlay_fully()?;
 
     let branch_key = branch_record_key(scope, name)?;
-    let current = read_branch_record_raw(db, &branch_key)?.ok_or_else(|| BranchError::NotFound {
-        branch_id: name.to_owned(),
-    })?;
+    let current =
+        read_branch_record_raw(db, &branch_key)?.ok_or_else(|| BranchError::NotFound {
+            branch_id: name.to_owned(),
+        })?;
     if current.generation != expected_generation {
         return Err(BranchError::Conflict(BranchConflictError {
             branch_id: current.branch_id,
@@ -1272,7 +1272,13 @@ pub fn commit_branch_mutations(
         metadata_json: current.metadata_json,
     };
     let encoded = encode_branch_record(&updated)?;
-    commit_branch_record_update(db, branch_key, Some(encoded), staged_blocks, commit_sequence)?;
+    commit_branch_record_update(
+        db,
+        branch_key,
+        Some(encoded),
+        staged_blocks,
+        commit_sequence,
+    )?;
     Ok(updated)
 }
 
@@ -1291,9 +1297,10 @@ pub fn delete_branch(
     db.merge_overlay_fully()?;
 
     let branch_key = branch_record_key(scope, name)?;
-    let current = read_branch_record_raw(db, &branch_key)?.ok_or_else(|| BranchError::NotFound {
-        branch_id: name.to_owned(),
-    })?;
+    let current =
+        read_branch_record_raw(db, &branch_key)?.ok_or_else(|| BranchError::NotFound {
+            branch_id: name.to_owned(),
+        })?;
     if current.generation != expected_generation {
         return Err(BranchError::Conflict(BranchConflictError {
             branch_id: current.branch_id,
@@ -1747,12 +1754,8 @@ fn diff_tree_roots(
             },
             // Case 1: Identical content-addressed subtree on both sides -> O(1) prune!
             (
-                Some(DiffNode::Subtree {
-                    block_id: l_id, ..
-                }),
-                Some(DiffNode::Subtree {
-                    block_id: r_id, ..
-                }),
+                Some(DiffNode::Subtree { block_id: l_id, .. }),
+                Some(DiffNode::Subtree { block_id: r_id, .. }),
             ) if l_id == r_id => {
                 left_stack.pop();
                 right_stack.pop();
@@ -1812,10 +1815,7 @@ fn diff_tree_roots(
             // Case 3a: Left is Subtree, Right is LeafCursor.
             // If Right's current key lies strictly before Left's subtree lower bound,
             // emit Right without expanding Left so Left stays intact for future pruning.
-            (
-                Some(DiffNode::Subtree { lower: l_lower, .. }),
-                Some(DiffNode::LeafCursor { .. }),
-            ) => {
+            (Some(DiffNode::Subtree { lower: l_lower, .. }), Some(DiffNode::LeafCursor { .. })) => {
                 let right_before_left = l_lower
                     .as_deref()
                     .is_some_and(|l_low| right_stack.last().unwrap().leaf_entry().0 < l_low);
@@ -1842,10 +1842,7 @@ fn diff_tree_roots(
                 }
             }
             // Case 3b: Left is LeafCursor, Right is Subtree.
-            (
-                Some(DiffNode::LeafCursor { .. }),
-                Some(DiffNode::Subtree { lower: r_lower, .. }),
-            ) => {
+            (Some(DiffNode::LeafCursor { .. }), Some(DiffNode::Subtree { lower: r_lower, .. })) => {
                 let left_before_right = r_lower
                     .as_deref()
                     .is_some_and(|r_low| left_stack.last().unwrap().leaf_entry().0 < r_low);
@@ -2386,7 +2383,9 @@ impl EntityDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authority_gc::{AuthorityGarbageCollectionBudget, AuthorityGarbageCollectionSession};
+    use crate::authority_gc::{
+        AuthorityGarbageCollectionBudget, AuthorityGarbageCollectionSession,
+    };
     use crate::entity::{
         visit_entity_page_graph_with_values, visit_entity_page_graphs_once_batched, LeafBatching,
     };
@@ -2472,8 +2471,7 @@ mod tests {
         let vfs = Arc::new(DeterministicVfs::new(None));
         vfs.create_dir(Path::new("/data")).unwrap();
         vfs.sync_directory(Path::new("/")).unwrap();
-        let mut db =
-            EntityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        let mut db = EntityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
         let s = scope(7, 11);
         let key_count = 2_048_u32;
         seed_multi_level_tree(&mut db, s, key_count);
@@ -2621,8 +2619,14 @@ mod tests {
                 Some(format!("branch-{i}-added").into_bytes())
             );
             // Sibling's added key MUST NOT exist here; sibling's deleted key MUST still exist!
-            assert_eq!(view.get(&numbered_key(s, key_count + sibling)).unwrap(), None);
-            assert!(view.get(&numbered_key(s, sibling * 4 + 1)).unwrap().is_some());
+            assert_eq!(
+                view.get(&numbered_key(s, key_count + sibling)).unwrap(),
+                None
+            );
+            assert!(view
+                .get(&numbered_key(s, sibling * 4 + 1))
+                .unwrap()
+                .is_some());
 
             // Verify paginated prefix scan returns exact 2048 live keys (2048 - 1 deleted + 1 added).
             let all = view.scan_prefix("workspace", b"", 5_000).unwrap();
@@ -2678,7 +2682,8 @@ mod tests {
         let mut db = EntityDatabase::initialize(dir.path()).unwrap();
         let s = scope(1, 2);
         let mut tx = db.begin(s.tenant_id, s.owner_id).unwrap();
-        db.put(&mut tx, key(1, 2, "kv", "a"), b"v0".to_vec()).unwrap();
+        db.put(&mut tx, key(1, 2, "kv", "a"), b"v0".to_vec())
+            .unwrap();
         db.commit(tx).unwrap();
 
         let b = create_branch(&mut db, s, "agent-1", BranchSource::LiveMain, None).unwrap();
@@ -2761,9 +2766,14 @@ mod tests {
 
         // 1. Clean disjoint merge + identical convergence
         let dst = create_branch(&mut db, s, "dst-clean", BranchSource::LiveMain, None).unwrap();
-        let src =
-            create_branch(&mut db, s, "src-clean", BranchSource::Branch("dst-clean"), None)
-                .unwrap();
+        let src = create_branch(
+            &mut db,
+            s,
+            "src-clean",
+            BranchSource::Branch("dst-clean"),
+            None,
+        )
+        .unwrap();
 
         let dst = commit_branch_mutations(
             &mut db,
@@ -2824,8 +2834,7 @@ mod tests {
             let dst_name = format!("dst-{suffix}");
             let src_name = format!("src-{suffix}");
             let d = create_branch(db, s, &dst_name, BranchSource::LiveMain, None).unwrap();
-            let c =
-                create_branch(db, s, &src_name, BranchSource::Branch(&dst_name), None).unwrap();
+            let c = create_branch(db, s, &src_name, BranchSource::Branch(&dst_name), None).unwrap();
             let d = commit_branch_mutations(
                 db,
                 s,
@@ -2985,7 +2994,9 @@ mod tests {
         ));
 
         // Same tenant, different owner is ALSO strictly isolated.
-        assert!(get_branch(&db, s1_other_owner, "private").unwrap().is_none());
+        assert!(get_branch(&db, s1_other_owner, "private")
+            .unwrap()
+            .is_none());
 
         // Even when Tenant 1 forks LiveMain (which shares the same physical tree root),
         // Tenant 1 CANNOT read or mutate Tenant 2's keys through its own branch!
@@ -3051,8 +3062,8 @@ mod tests {
             let vfs = Arc::new(DeterministicVfs::new(None));
             vfs.create_dir(Path::new("/data")).unwrap();
             vfs.sync_directory(Path::new("/")).unwrap();
-            let mut db = EntityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone())
-                .unwrap();
+            let mut db =
+                EntityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
             let mut tx = db.begin(s.tenant_id, s.owner_id).unwrap();
             for i in 0..40_u32 {
                 db.put(&mut tx, numbered_key(s, i), vec![(i + 1) as u8; 256])
@@ -3066,61 +3077,64 @@ mod tests {
         // Exhaustively inject ErrorBefore and ShortWrite at EVERY I/O operation
         // for create_branch, commit_branch_mutations, and merge_branch, taking
         // a power-loss snapshot via `fork_durable()` BEFORE dropping the database!
-        let run_fault_matrix = |setup: &dyn Fn(&mut EntityDatabase),
-                                op: &dyn Fn(&mut EntityDatabase) -> Result<(), BranchError>,
-                                verify: &dyn Fn(&EntityDatabase) -> bool| {
-            let (base_vfs, mut base_db) = init_vfs();
-            setup(&mut base_db);
-            base_vfs.arm_fault(None).unwrap();
-            op(&mut base_db).unwrap();
-            let trace = base_vfs.trace().unwrap();
-            let post_vfs = Arc::new(base_vfs.fork_durable().unwrap());
-            drop(base_db);
-            let reopened =
-                EntityDatabase::open_with_vfs(Path::new("/data"), post_vfs).unwrap();
-            assert!(verify(&reopened), "baseline post-op state must be committed");
+        let run_fault_matrix =
+            |setup: &dyn Fn(&mut EntityDatabase),
+             op: &dyn Fn(&mut EntityDatabase) -> Result<(), BranchError>,
+             verify: &dyn Fn(&EntityDatabase) -> bool| {
+                let (base_vfs, mut base_db) = init_vfs();
+                setup(&mut base_db);
+                base_vfs.arm_fault(None).unwrap();
+                op(&mut base_db).unwrap();
+                let trace = base_vfs.trace().unwrap();
+                let post_vfs = Arc::new(base_vfs.fork_durable().unwrap());
+                drop(base_db);
+                let reopened = EntityDatabase::open_with_vfs(Path::new("/data"), post_vfs).unwrap();
+                assert!(
+                    verify(&reopened),
+                    "baseline post-op state must be committed"
+                );
 
-            let mut saw_pre = false;
-            let mut saw_post = false;
-            for (index, operation) in trace.iter().enumerate() {
-                let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Interrupted)];
-                if operation == &Operation::Write {
-                    actions.push(FaultAction::ShortWrite(7));
-                }
-                for action in actions {
-                    let (vfs, mut db) = init_vfs();
-                    setup(&mut db);
-                    vfs.arm_fault(Some(FaultRule {
-                        operation_number: index as u64 + 1,
-                        action,
-                    }))
-                    .unwrap();
-                    let _ = op(&mut db);
-                    // Power-loss snapshot BEFORE drop so destructors cannot rescue unsynced writes.
-                    let crashed = Arc::new(vfs.fork_durable().unwrap());
-                    drop(db);
-                    let recovered =
-                        EntityDatabase::open_with_vfs(Path::new("/data"), crashed).unwrap();
-                    // Verify full entity + branch graph integrity on every recovered image.
-                    visit_entity_page_graph_with_values(
-                        recovered.current_snapshot().root,
-                        |id| recovered.block_store_shared().get(id),
-                        |_, _| Ok(()),
-                        |_, _| Ok(()),
-                    )
-                    .unwrap();
-                    if verify(&recovered) {
-                        saw_post = true;
-                    } else {
-                        saw_pre = true;
+                let mut saw_pre = false;
+                let mut saw_post = false;
+                for (index, operation) in trace.iter().enumerate() {
+                    let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Interrupted)];
+                    if operation == &Operation::Write {
+                        actions.push(FaultAction::ShortWrite(7));
+                    }
+                    for action in actions {
+                        let (vfs, mut db) = init_vfs();
+                        setup(&mut db);
+                        vfs.arm_fault(Some(FaultRule {
+                            operation_number: index as u64 + 1,
+                            action,
+                        }))
+                        .unwrap();
+                        let _ = op(&mut db);
+                        // Power-loss snapshot BEFORE drop so destructors cannot rescue unsynced writes.
+                        let crashed = Arc::new(vfs.fork_durable().unwrap());
+                        drop(db);
+                        let recovered =
+                            EntityDatabase::open_with_vfs(Path::new("/data"), crashed).unwrap();
+                        // Verify full entity + branch graph integrity on every recovered image.
+                        visit_entity_page_graph_with_values(
+                            recovered.current_snapshot().root,
+                            |id| recovered.block_store_shared().get(id),
+                            |_, _| Ok(()),
+                            |_, _| Ok(()),
+                        )
+                        .unwrap();
+                        if verify(&recovered) {
+                            saw_post = true;
+                        } else {
+                            saw_pre = true;
+                        }
                     }
                 }
-            }
-            assert!(
+                assert!(
                 saw_pre && saw_post,
                 "fault matrix must observe both pre-op ({saw_pre}) and post-op ({saw_post}) outcomes"
             );
-        };
+            };
 
         // 1. Fault-inject create_branch
         run_fault_matrix(
@@ -3135,22 +3149,20 @@ mod tests {
                 )?;
                 Ok(())
             },
-            &|db| {
-                match get_branch(db, s, "feat/crash-test").unwrap() {
-                    None => false,
-                    Some(b) => {
-                        assert_eq!(b.generation, 1);
-                        let view = begin_branch_read(db, s, "feat/crash-test").unwrap();
-                        assert_eq!(
-                            view.get(&numbered_key(s, 0)).unwrap(),
-                            Some(vec![1_u8; 256])
-                        );
-                        assert_eq!(
-                            view.get(&numbered_key(s, 39)).unwrap(),
-                            Some(vec![40_u8; 256])
-                        );
-                        true
-                    }
+            &|db| match get_branch(db, s, "feat/crash-test").unwrap() {
+                None => false,
+                Some(b) => {
+                    assert_eq!(b.generation, 1);
+                    let view = begin_branch_read(db, s, "feat/crash-test").unwrap();
+                    assert_eq!(
+                        view.get(&numbered_key(s, 0)).unwrap(),
+                        Some(vec![1_u8; 256])
+                    );
+                    assert_eq!(
+                        view.get(&numbered_key(s, 39)).unwrap(),
+                        Some(vec![40_u8; 256])
+                    );
+                    true
                 }
             },
         );
@@ -3297,10 +3309,7 @@ mod tests {
             s,
             "keep-alive-1",
             b1.generation,
-            vec![BranchMutation::put(
-                numbered_key(s, 9998),
-                vec![0xE1; 1024],
-            )],
+            vec![BranchMutation::put(numbered_key(s, 9998), vec![0xE1; 1024])],
         )
         .unwrap();
         let b2 = commit_branch_mutations(
@@ -3308,10 +3317,7 @@ mod tests {
             s,
             "keep-alive-2",
             b2.generation,
-            vec![BranchMutation::put(
-                numbered_key(s, 9999),
-                vec![0xE2; 1024],
-            )],
+            vec![BranchMutation::put(numbered_key(s, 9999), vec![0xE2; 1024])],
         )
         .unwrap();
         let branch = b1;
@@ -3370,13 +3376,13 @@ mod tests {
         // and deduplicates shared pages.
         let mut online_marked = BTreeSet::new();
         let blocks = db.block_store_shared();
-        let mut read_leaves = |ids: &[BlockId],
-                               visit: &mut dyn FnMut(BlockId, Vec<u8>) -> io::Result<()>| {
-            for &id in ids {
-                visit(id, blocks.get(id)?)?;
-            }
-            Ok(())
-        };
+        let mut read_leaves =
+            |ids: &[BlockId], visit: &mut dyn FnMut(BlockId, Vec<u8>) -> io::Result<()>| {
+                for &id in ids {
+                    visit(id, blocks.get(id)?)?;
+                }
+                Ok(())
+            };
         let mut expanded = || Ok(());
         let walk = visit_entity_page_graphs_once_batched(
             &[db.current_snapshot().root],
@@ -3392,7 +3398,10 @@ mod tests {
             |_, _| Ok(()),
         )
         .unwrap();
-        assert!(walk.skipped_pages > 0, "online GC walk must deduplicate shared branch pages");
+        assert!(
+            walk.skipped_pages > 0,
+            "online GC walk must deduplicate shared branch pages"
+        );
         for &id in orig_pages.iter().chain(branch_head_pages.iter()) {
             assert!(
                 online_marked.contains(&id),
@@ -3502,8 +3511,21 @@ mod tests {
     #[test]
     fn branch_record_codec_rejects_corrupt_and_untrusted_inputs_without_panicking() {
         // Invalid branch names
-        for bad in ["", ".", "..", "/a", "a/", "a//b", "a/../b", "bad space", "bad\0nul"] {
-            assert!(validate_branch_id(bad).is_err(), "expected error for {bad:?}");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/a",
+            "a/",
+            "a//b",
+            "a/../b",
+            "bad space",
+            "bad\0nul",
+        ] {
+            assert!(
+                validate_branch_id(bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
         let too_long = "a".repeat(MAX_BRANCH_ID_BYTES + 1);
         assert!(validate_branch_id(&too_long).is_err());
@@ -3556,15 +3578,22 @@ mod tests {
         }
         db.commit(tx).unwrap();
         let small = create_branch(&mut db, s, "small", BranchSource::LiveMain, None).unwrap();
-        let grown = create_branch(&mut db, s, "grown", BranchSource::Branch("small"), None).unwrap();
+        let grown =
+            create_branch(&mut db, s, "grown", BranchSource::Branch("small"), None).unwrap();
 
         // Grow "grown" to height 2 (600+ keys), delete some original keys (tombstones),
         // modify some, and also delete a non-existent key (tombstone for absent key!).
         let mut muts = Vec::new();
         for i in 5..600_u32 {
-            muts.push(BranchMutation::put(numbered_key(s, i), vec![(i % 250) as u8; 256]));
+            muts.push(BranchMutation::put(
+                numbered_key(s, i),
+                vec![(i % 250) as u8; 256],
+            ));
         }
-        muts.push(BranchMutation::put(numbered_key(s, 2), b"changed-2".to_vec()));
+        muts.push(BranchMutation::put(
+            numbered_key(s, 2),
+            b"changed-2".to_vec(),
+        ));
         muts.push(BranchMutation::delete(numbered_key(s, 3)));
         muts.push(BranchMutation::delete(numbered_key(s, 99999))); // tombstone for never-existing key
         commit_branch_mutations(&mut db, s, "grown", grown.generation, muts).unwrap();
@@ -3696,7 +3725,12 @@ mod tests {
 
         // Nonexistent RootBlock is rejected before persisting any branch record.
         assert!(db
-            .create_branch(s, "bad-root", BranchSource::RootBlock(BlockId([0xAB; 32])), None)
+            .create_branch(
+                s,
+                "bad-root",
+                BranchSource::RootBlock(BlockId([0xAB; 32])),
+                None
+            )
             .is_err());
         assert!(db.get_branch(s, "bad-root").unwrap().is_none());
 
@@ -3759,7 +3793,10 @@ mod tests {
                 s,
                 "from-root",
                 b_root.generation,
-                vec![BranchMutation::put(numbered_key(s, 0), b"root-edit".to_vec())],
+                vec![BranchMutation::put(
+                    numbered_key(s, 0),
+                    b"root-edit".to_vec(),
+                )],
             )
             .unwrap();
         let b_other = db
@@ -3767,7 +3804,10 @@ mod tests {
                 s,
                 "other",
                 b_other.generation,
-                vec![BranchMutation::put(numbered_key(s, 9), b"other-edit".to_vec())],
+                vec![BranchMutation::put(
+                    numbered_key(s, 9),
+                    b"other-edit".to_vec(),
+                )],
             )
             .unwrap();
         let receipt = db

@@ -80,6 +80,7 @@ pub(crate) async fn handle(
     }
 }
 
+#[allow(clippy::result_large_err)] // the error is the projected RFC 7807 response
 fn require_scope<'a>(
     principal: Option<&'a AuthContext>,
     scope: &str,
@@ -286,7 +287,6 @@ pub(super) fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<V
 pub(crate) fn extract_completion_parts(
     protocol: &str,
     raw: &Value,
-    fallback_model: &str,
 ) -> (String, Value, String) {
     if protocol == "anthropic" {
         let mut text = String::new();
@@ -307,7 +307,6 @@ pub(crate) fn extract_completion_parts(
             .and_then(Value::as_str)
             .unwrap_or("stop")
             .to_owned();
-        let _ = fallback_model;
         return (text, usage, finish);
     }
 
@@ -330,7 +329,6 @@ pub(crate) fn extract_completion_parts(
         .get("usage")
         .cloned()
         .unwrap_or_else(|| json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
-    let _ = fallback_model;
     (text, usage, finish)
 }
 
@@ -603,10 +601,10 @@ pub(super) async fn auxiliary_chat_text(
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
         ]);
-        let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
+        let input = crate::llm_wire::responses_outbound::responses_out_messages_to_input(
             messages, &mut Map::new(), &Map::new(), false, false, &Default::default(), false, "auto",
         ).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let mut envelope = tofu_llm::responses_outbound::build_responses_envelope(&json!({
+        let mut envelope = crate::llm_wire::responses_outbound::build_responses_envelope(&json!({
             "body": {"model":target.wire_model,"max_tokens":max_tokens},
             "prof": {},
             "stream": false,
@@ -635,14 +633,14 @@ pub(super) async fn auxiliary_chat_text(
         if body["status"] != "completed" {
             return Err(StatusCode::BAD_GATEWAY);
         }
-        let converted = tofu_llm::responses_inbound::responses_response_to_openai(
+        let converted = crate::llm_wire::responses_inbound::responses_response_to_openai(
             &body, &Default::default(), false, &Default::default(),
         );
         return converted["choices"][0]["message"]["content"]
             .as_str().filter(|text| !text.trim().is_empty())
             .map(str::to_owned).ok_or(StatusCode::BAD_GATEWAY);
     }
-    Ok(extract_completion_parts(&target.protocol, &body, &target.model_id).0)
+    Ok(extract_completion_parts(&target.protocol, &body).0)
 }
 
 fn structured_chat_selection(
@@ -801,8 +799,7 @@ async fn handle_chat_completions(
             return v4_status_problem(method, StatusCode::BAD_GATEWAY, detail, path, request_id);
         }
     };
-    let (content, usage, finish_reason) =
-        extract_completion_parts(&target.protocol, &raw_json, &target.model_id);
+    let (content, usage, finish_reason) = extract_completion_parts(&target.protocol, &raw_json);
     if let Err(error) = journal.checkpoint("done", json!({"content": content, "usage": usage, "finishReason": finish_reason})).await {
         return v4_storage_problem(method, &error, path, request_id, false);
     }
@@ -1252,7 +1249,7 @@ async fn handle_agent_run(
                             match parse_blocking_completion(&target.protocol, &response.body) {
                                 Ok(raw) => {
                                     let (content, usage, finish_reason) =
-                                        extract_completion_parts(&target.protocol, &raw, &target.model_id);
+                                        extract_completion_parts(&target.protocol, &raw);
                                     ("done", json!({"content": content, "usage": usage, "finishReason": finish_reason}))
                                 }
                                 Err(detail) => ("error", json!({"error": detail})),
@@ -1326,8 +1323,7 @@ async fn handle_agent_run(
             return v4_status_problem(method, StatusCode::BAD_GATEWAY, detail, path, request_id);
         }
     };
-    let (content, usage, finish_reason) =
-        extract_completion_parts(&target.protocol, &raw, &target.model_id);
+    let (content, usage, finish_reason) = extract_completion_parts(&target.protocol, &raw);
     if let Err(error) = journal.checkpoint("done", json!({"content": content, "usage": usage, "finishReason": finish_reason})).await {
         return v4_storage_problem(method, &error, path, request_id, false);
     }

@@ -147,7 +147,22 @@ transport sentinel is removed; `ok: false` and nested domain fields survive.
 SSE, binary downloads, empty bodies and native protocols retain their wire.
 
 The always-on v4 surface carries `GET /api/v4/meta` and
-`GET /api/v4/openapi.json`. With the contract at `x-tofu-release-stage: cutover`
+`GET /api/v4/openapi.json`.
+
+### Native project-dispatch DAG operations
+
+`contracts/api_v4.yaml` declares the four owner operations of the
+project-dispatch DAG: `GET /api/v4/projects/topology-board`,
+`POST /api/v4/projects/decisions/{decision_id}/resolve`,
+`POST /api/v4/projects/memos/{memo_id}/rework` and
+`POST /api/v4/projects/directives/{directive_id}/revoke`. They are served
+natively by `packages/tofu-front-rs/host/src/routes/projects.rs` over
+`src/project_dispatch_service.rs`; every mutation is one bounded
+`project.dispatch.commit` head CAS (no second store). The served
+`/api/v4/openapi.json` is the same document and the host test
+`packages/tofu-front-rs/host/tests/project_dispatch_dag.rs::served_openapi_document_declares_the_project_dispatch_endpoints`
+fails if either side drifts. Behaviour and storage layout:
+[`../PROJECT_DISPATCH_DAG.md`](../PROJECT_DISPATCH_DAG.md). With the contract at `x-tofu-release-stage: cutover`
 (`activeByDefault: true`), the entire product surface is served under `/api/v4`,
 each JSON result wrapped in the v4 envelope (see `docs/contracts/API_V4_MIGRATION.md`). `meta`
 uses the v4 success envelope (`data.{apiMajor,schemaVersion,serverBuild,minDesktopBuild,minAndroidBuild}`
@@ -259,6 +274,7 @@ Non-object, mixed, malformed, relative, unwritable, authority-overlapping or bac
 
 ### 2.1 Success
 
+```json
 { "ok": true, "...payload fields merged at top level...": "..." }
 ```
 
@@ -268,11 +284,13 @@ under `data`), because ~200 existing frontend call sites read named fields.
 
 ### 2.2 Error
 
+```json
 { "ok": false, "error": "human readable" , "request_id": "ab12cd-34" }
 ```
 
 or, for typed errors, an envelope object:
 
+```json
 { "ok": false,
   "error": {
     "kind": "ratelimit", "severity": "warning", "retryable": true,
@@ -340,7 +358,7 @@ weakens accounting. Old generic errors are not reclassified from raw text.
 Problem: local tool-schema refusal looked like provider overflow after compaction.
 Decision: `PromptTooLongError(origin='local', reason=...)` retains the existing
 kind and non-retryable policy, with `providerReached: false` and optional
-content-free token counts. The constructor in `packages/tofu-llm/` owns reason
+content-free token counts. The constructor in `packages/tofu-core-rs/` owns reason
 validation; lib/error_envelope/_schema.py owns the additive wire fields.
 Counts are nonnegative JS-safe integers, never booleans or arbitrary text.
 Persistence preserves the evidence; the caller's model/context remain intact.
@@ -500,6 +518,7 @@ The public `attempt.event` ConversationChange is likewise independent of its
 physical replay layout; no reference key enters JSON, SSE, cursors, or generated
 DTOs.
 
+```json
 {
   "version": 1,
   "baseRevision": 41,
@@ -848,10 +867,12 @@ return only opaque references and bounded key hints.
 
 Native chat and agent requests select one of two structured forms:
 
+```json
 {"model":{"creator_id":"openai","model_id":"gpt-x"},
  "routing":{"preferred_provider_id":"provider-a"}}
 ```
 
+```json
 {"model":{"provider_id":"provider-a","offering_id":"pending-offering"}}
 ```
 
@@ -953,6 +974,7 @@ Artificial Analysis is an external, read-only Model enrichment, not a catalog au
 `mcp_tool_summary` is the shared, additive projection used by the per-turn
 context rail:
 
+```json
 {"servers":[{"name":"github","count":26}],"total":26}
 ```
 
@@ -1105,6 +1127,7 @@ writes before code runs
 `PUT /api/v4/project/paths` is the single browser command for selecting one or
 more local project roots:
 
+```json
 {
   "paths": ["/workspace/primary", "/workspace/extra"],
   "readOnlyPaths": ["/workspace/extra"],
@@ -1139,6 +1162,7 @@ lib/conv_config/ remains the only merge-policy authority. A send that needs
 both runtime config and the settings snapshot persisted with its accepted Turn
 uses one additive form of the existing resolver:
 
+```json
 {
   "conv_settings": {"model": "active composer snapshot"},
   "settings_conv_settings": {"model": "stored conversation snapshot"},
@@ -1437,6 +1461,7 @@ unit whose active stage sits on attempt ≥ 2.
 Detail-view shape (list view `GET /api/v4/tasks` carries the same block
 minus `stages`/`stageTotal`/`links`/`artifacts`/`pages`):
 
+```json
 {
   "workUnit": {
     "kind": "slides-deck",
@@ -1504,7 +1529,7 @@ Rules:
   card can render the exact user-facing diagnosis.
 * Tool rounds that ACCEPTED a background job carry the re-attach handle in
   their result meta as `workUnitRef: {taskId, kind}` (see
-  `_PRODUCE_WORK_UNIT_KINDS` in `packages/tofu-tasks-handlers/`),
+  `_PRODUCE_WORK_UNIT_KINDS` in `packages/tofu-tasks/`),
   and their badge speaks the same enum (`queued` fresh, `running` deduped) —
   legacy badges `started`/`joined` are retired.
 ### Swarm status recovery
@@ -1641,6 +1666,7 @@ never reported as empty, a live swarm never as unknown, and a control never as
 absent. Spec:
 the owning crate's test suite (a real second process).
 
+```json
 {
   "swarms": [{"swarm_key": "…", "conv_id": "…",
               "running": 1, "pending": 0, "completed": 0, "agent_count": 1,
@@ -1829,7 +1855,7 @@ integrity. Tests: `test_mobile_connect_security.py`,
 for [browser crash capture](../LOGGING.md#browser-crash-capture); the record
 kind, bounds and both wire shapes live in
 [`client_crash_v1.schema.json`](../../contracts/client_crash_v1.schema.json),
-validated by `packages/tofu-server-platform/src/logging_pkg/`.
+validated by `packages/tofu-server/src/logging.rs`.
 
 - `POST /api/v4/client/crash-report` takes one `clientCrashReport` (JSON) for a
   previous page instance of the calling tab. It answers `{pageInstanceId,
@@ -2056,9 +2082,10 @@ push socket means read this again. `coverage` names, per source, `complete`,
 `unsupported` (this build does not derive it, so keep that source's own read).
 503 `office_facts_stopping` answers while the server shuts down.
 
-`contracts/api_v4.yaml` carries the API-major negotiation operations.
-`contracts/api_v1.yaml` declares the coordination routes and references their
-domain schemas.
+The bootstrap `contracts/api_v4.yaml` carries the API-major negotiation
+operations and the native project-dispatch DAG operations. The front host
+serializes that contract for the raw v4 OpenAPI endpoint.
+`contracts/api_v1.yaml` describes the full HTTP surface.
 Restart approval GET includes diagnostic `preparation` per [`restart_preparation_v1.json`](../../contracts/restart_preparation_v1.json): actual phase, elapsed seconds, optional remaining budget and update time; only the executable restart POST grants acceptance.
 
 Native non-streaming Chat completion responses expose `provider_id` from the

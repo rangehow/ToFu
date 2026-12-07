@@ -503,6 +503,8 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
             tool_calls,
             finish_reason,
             usage,
+        
+            reasoning_blocks: _,
         } => {
             assert_eq!(text, "Checking now.");
             assert_eq!(finish_reason, "tool_calls");
@@ -799,7 +801,8 @@ fn kimi_oauth_keeps_the_saved_device_on_refresh_and_inference() {
         allow_tools: false, model: "fixture-kimi".into(),
         messages: vec![Message::text(Role::User, "fixture")], round: 1,
     }, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(reply, ProviderOutcome::Completed {text, ..} if text == "fixture reply"));
+    assert!(matches!(reply, ProviderOutcome::Completed {text, ..
+    } if text == "fixture reply"));
     listener.join().unwrap();
     let requests = captured.lock().unwrap();
     let [refresh, infer] = requests.as_slice() else { panic!("expected refresh and inference") };
@@ -1042,19 +1045,22 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
 
     // Call 1: primary fails once (count=1 < 2), immediately fails over to secondary.
     let r1 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r1, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"));
+    assert!(matches!(r1, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-secondary"));
     assert_eq!(breaker.state(&primary_key), CircuitState::Closed);
     assert_eq!(primary_reqs.lock().unwrap().len(), 1);
 
     // Call 2: primary fails a 2nd consecutive time -> trips circuit OPEN -> fails over to secondary!
     let r2 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r2, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"));
+    assert!(matches!(r2, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-secondary"));
     assert_eq!(breaker.state(&primary_key), CircuitState::Open);
     assert_eq!(primary_reqs.lock().unwrap().len(), 2);
 
     // Call 3 (within cooldown): primary is SKIPPED completely (still 2 requests!), hits secondary directly!
     let r3 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r3, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"));
+    assert!(matches!(r3, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-secondary"));
     assert_eq!(primary_reqs.lock().unwrap().len(), 2);
     assert_eq!(secondary_reqs.lock().unwrap().len(), 3);
 
@@ -1062,7 +1068,8 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
     clock_ms.fetch_add(35_000, Ordering::SeqCst);
     assert_eq!(breaker.state(&primary_key), CircuitState::HalfOpen);
     let r4 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r4, ProviderOutcome::Completed { ref text, .. } if text == "from-primary"));
+    assert!(matches!(r4, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-primary"));
     assert_eq!(breaker.state(&primary_key), CircuitState::Closed);
 
     s1.join().unwrap();
@@ -1091,6 +1098,8 @@ impl ProviderPort for ScriptedProvider {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
+            
+                reasoning_blocks: Vec::new(),
             }
         } else {
             queue.remove(0)
@@ -1311,18 +1320,24 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
                 }],
                 finish_reason: "tool_calls".into(),
                 usage: json!({"prompt_tokens": 500, "completion_tokens": 50}),
+            
+                reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
                 text: "Summary: inspected big.txt and offloaded full content to artifact.".into(),
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 200, "completion_tokens": 30}),
+            
+                reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
                 text: "Compacted and done.".into(),
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 180, "completion_tokens": 20}),
+            
+                reasoning_blocks: Vec::new(),
             },
         ]),
         seen_requests: Mutex::new(Vec::new()),
@@ -1382,6 +1397,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
             enable_streaming_tool_exec: false,
             emit_round_usage: true,
             approval_gate: None,
+            ledger: None,
             require_action_on_open_work: false,
         },
         &CancelToken::new(),
@@ -1486,12 +1502,16 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
                 ],
                 finish_reason: "tool_calls".into(),
                 usage: json!({"prompt_tokens": 40, "completion_tokens": 20}),
+            
+                reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
                 text: "done".into(),
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 60, "completion_tokens": 10}),
+            
+                reasoning_blocks: Vec::new(),
             },
         ]),
         seen_requests: Mutex::new(Vec::new()),
@@ -1532,6 +1552,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
             enable_streaming_tool_exec: false,
             emit_round_usage: false,
             approval_gate: None,
+            ledger: None,
             require_action_on_open_work: false,
         },
         &CancelToken::new(),
@@ -1593,6 +1614,8 @@ impl ProviderPort for ConcurrentStreamProvider {
                 tool_calls: vec![ro_call, mut_call],
                 finish_reason: "tool_calls".into(),
                 usage: json!({}),
+            
+                reasoning_blocks: Vec::new(),
             }
         } else {
             ProviderOutcome::Completed {
@@ -1600,6 +1623,8 @@ impl ProviderPort for ConcurrentStreamProvider {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
+            
+                reasoning_blocks: Vec::new(),
             }
         }
     }
@@ -1714,6 +1739,7 @@ fn concurrent_streaming_executes_readonly_during_stream_and_barriers_mutating() 
             enable_streaming_tool_exec: true,
             emit_round_usage: false,
             approval_gate: None,
+            ledger: None,
             require_action_on_open_work: false,
         },
         &CancelToken::new(),
@@ -1811,12 +1837,16 @@ fn human_approval_gate_and_ask_human_pause_resume_and_cancel() {
                 ],
                 finish_reason: "tool_calls".into(),
                 usage: json!({}),
+            
+                reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
                 text: "finished".into(),
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
+            
+                reasoning_blocks: Vec::new(),
             },
         ]),
         seen_requests: Mutex::new(Vec::new()),

@@ -222,12 +222,6 @@ pub(crate) async fn handle(
     if path != "/api/v4/usage" && path != "/api/v4/usage/summary" {
         return None;
     }
-    // If Python has processed any proxied API call, its in-memory usage_tracker
-    // may hold unflushed counters for up to 30s; fall through cleanly.
-    if routes.has_proxied_api_traffic() {
-        return None;
-    }
-
     if path == "/api/v4/usage" {
         let days = parse_days(query, 30);
         let requested_key = query_param(query, "key_id")

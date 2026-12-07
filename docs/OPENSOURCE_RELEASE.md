@@ -20,6 +20,7 @@ commit history or require force-pushing `origin/main`.
 - Local development continues normally in isolated lanes (`scripts/` +
   `scripts/`) on local `main`.
 - Publishing a milestone to `github.com/rangehow/ToFu` runs ONE fail-closed command:
+  ```bash
   GITHUB_TOKEN=<scoped_pat> python3 scripts/oss_publish.py --push
   ```
 - Before touching the remote, `scripts/` enforces four hard gates:

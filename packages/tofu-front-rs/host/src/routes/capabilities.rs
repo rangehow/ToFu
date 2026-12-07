@@ -502,3 +502,82 @@ pub async fn handle(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::String(s) => out.push(s.as_str()),
+            Value::Array(items) => {
+                for item in items {
+                    collect_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    collect_strings(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn capabilities_static_advertises_only_live_v4_api_paths() {
+        let doc = capabilities_static_doc();
+        assert_eq!(doc.get("api_version").and_then(Value::as_str), Some("v4"));
+
+        let mut strings = Vec::new();
+        collect_strings(doc, &mut strings);
+        for s in strings {
+            assert!(
+                !s.contains("/api/v1/") && !s.contains("/api/v3/"),
+                "capabilities_static.json must not advertise retired API path: {s}"
+            );
+        }
+
+        let agents = doc
+            .get("agents")
+            .and_then(Value::as_array)
+            .expect("agents array");
+        assert_eq!(agents.len(), 13);
+        for agent in agents {
+            let path = agent
+                .get("path")
+                .and_then(Value::as_str)
+                .expect("agent path");
+            assert!(
+                path.starts_with("/api/v4/"),
+                "agent endpoint must use /api/v4/: {path}"
+            );
+        }
+
+        assert_eq!(
+            doc.pointer("/events/transports/cursor_replay")
+                .and_then(Value::as_str),
+            Some("/api/v4/tasks/<task_id>/events?cursor=N")
+        );
+        assert_eq!(
+            doc.pointer("/events/transports/sse/0")
+                .and_then(Value::as_str),
+            Some("/api/v4/tasks/<task_id>/stream")
+        );
+        assert_eq!(
+            doc.pointer("/extensibility/custom_tools/submit_via")
+                .and_then(Value::as_str),
+            Some("/api/v4/agent/run")
+        );
+        assert_eq!(
+            doc.pointer("/extensibility/custom_tools/result_callback")
+                .and_then(Value::as_str),
+            Some("/api/v4/tasks/{id}/tool_result")
+        );
+        assert_eq!(
+            doc.pointer("/model_routing/endpoint")
+                .and_then(Value::as_str),
+            Some("/api/v4/model-routing")
+        );
+    }
+}

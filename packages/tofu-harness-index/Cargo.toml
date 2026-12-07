@@ -9,13 +9,6 @@ readme = "README.md"
 keywords = ["search", "bm25", "hnsw", "vector", "hybrid"]
 categories = ["algorithms", "database-implementations", "text-processing"]
 
-# Standalone workspace authority so this crate builds, tests, and lints independently.
-[workspace]
-
-# The latency specifications measure the optimized vector and text kernels.
-[profile.test]
-opt-level = 3
-
 [dependencies]
 blake3 = { version = "1", features = ["pure"] }
 serde = { version = "1", features = ["derive"] }

@@ -135,7 +135,7 @@ impl OwnedAttachmentProvider<'_> {
             return None;
         }
         let bytes = self.read_verified_source(&record, projection["sizeBytes"].as_u64()?, reference.digest())?;
-        let mime = tofu_tasks_handlers::conv_message_builder::sniff_image_mime_from_bytes(&bytes)?;
+        let mime = tofu_tasks::message_builder::sniff_image_mime_from_bytes(&bytes)?;
         if projection["mimeType"] != mime {
             return None;
         }
@@ -211,6 +211,6 @@ pub fn load_claimed_knowledge_image(
         data_dir, i64::try_from(owner).ok()?, claim["stored_name"].as_str()?,
     ).ok()?;
     let bytes = read_verified_bytes(file, claim["size_bytes"].as_u64()?, reference.digest())?;
-    let mime = tofu_tasks_handlers::conv_message_builder::sniff_image_mime_from_bytes(&bytes)?;
+    let mime = tofu_tasks::message_builder::sniff_image_mime_from_bytes(&bytes)?;
     (claim["mime_type"] == mime).then(|| MessageImage::verified(reference, mime, bytes))
 }

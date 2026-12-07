@@ -1,6 +1,6 @@
 # Offline portability comparison contracts
 
-Owners: `evaluations/{scenario,models,run,journal,report,__main__}.py`.
+Owners: evaluations/{scenario,models,run,journal,report,__main__}.py (retired to git history).
 Offline specifications: `tests/*.py`.
 
 ## Current scope

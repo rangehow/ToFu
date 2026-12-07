@@ -8,12 +8,14 @@ The full backend API is documented in
 
 ## Start with a configured sidecar
 
+```bash
 pip install tofu-agent
 tofu-agent serve
 ```
 
 Open `http://127.0.0.1:15001/setup`, configure model access, and save. Then:
 
+```bash
 curl http://127.0.0.1:15001/api/v1/agent/run \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: first-run' \
@@ -28,6 +30,7 @@ before choosing between the lightweight runtime and the durable application.
 
 ## Product boundary
 
+```text
 Python caller ── tofu_agent.AgentRuntime ─┐
                                          ├─ transient TaskRuntime
 HTTP caller ── tofu-agent sidecar ────────┘          │
@@ -59,13 +62,14 @@ An eager storage import here otherwise disables the optional repair index after
 a swallowed import failure; treating that failure as an allowed wheel import
 would conceal the broken repair path.
 
-**Ingress affinity initialization — Problem:** ordinary embedded and worker task creation imported Quart solely to discover that no request existed. **Decision:** `manager/_registry.py` queries request affinity when Quart is already loaded. Web requests retain clipped direct keys and reconnectability; background tasks retain conversation-store inheritance and durable birth metadata. Explicit principal/owner validation still precedes every task. **Alternatives considered:** importing the framework on every first task taxes storage-free composition; skipping affinity for all transient tasks loses real request routing metadata. Verify the owning crate's test suite and `benchmarks/`; first-task clocks exclude common imports, and loaded-web/long-residency checks remain separate boundaries.
+**Ingress affinity initialization — Problem:** ordinary embedded and worker task creation imported Quart solely to discover that no request existed. **Decision:** `manager/_registry.py` queries request affinity when Quart is already loaded. Web requests retain clipped direct keys and reconnectability; background tasks retain conversation-store inheritance and durable birth metadata. Explicit principal/owner validation still precedes every task. **Alternatives considered:** importing the framework on every first task taxes storage-free composition; skipping affinity for all transient tasks loses real request routing metadata. Verify the owning crate's test suite and benchmarks/ (retired to git history); first-task clocks exclude common imports, and loaded-web/long-residency checks remain separate boundaries.
 
 ## Python composition
 
 For the shortest embedded call, configure `TOFU_AGENT_MODEL_ROUTING` with the
 complete JSON [v2 access envelope](#model-routing-ownership), then run:
 
+```python
 from tofu_agent import AgentRuntime, ModelRoutingConfig
 
 access = ModelRoutingConfig.from_env(required=True)
@@ -76,6 +80,7 @@ print(result.content)
 
 For explicit execution handles, event cursors and trusted native composition:
 
+```python
 from tofu_agent import AgentRuntime, ModelRoutingConfig, NativeAgentConfiguration
 access = ModelRoutingConfig.from_mapping(model_routing_envelope)
 with AgentRuntime.local(model_routing=access) as runtime:
@@ -109,6 +114,7 @@ stream artifact and either a pinned grammar bundle (0.7+) or a reviewed external
 with an existing routing `access`, the application's already-issued
 `launch_policy`, and an admitted project:
 
+```python
 from tofu_agent import AgentRuntime, NativeRepositoryConfiguration
 repository = NativeRepositoryConfiguration.from_launch_policy(
     # Omit grammar_directory to select the installed pinned bundle.
@@ -271,6 +277,7 @@ owns one process default aggregate; it is not the full app's owner repository.
 
 A minimal managed-default request is:
 
+```http
 POST /api/v1/agent/run
 Authorization: Bearer <TOFU_AGENT_TOKEN>
 Idempotency-Key: <stable caller key>
@@ -434,6 +441,7 @@ missing/invalid-component fallback; no runtime compiler or download is added.
 
 The standalone runtime accepts one complete access envelope:
 
+```json
 {
   "model_routing": {
     "contract_version": "tofu.model-routing/v2",
@@ -577,7 +585,6 @@ Minimum gates for a public runtime change are:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Build from a clean checkout or an isolated setuptools `build_base`; an old
 `build/lib` can leak previously packaged application modules despite current
@@ -679,7 +686,6 @@ isolated setuptools build/egg-info root, then run with the test interpreter:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Each invocation installs just that wheel (`uv pip --target --no-deps --offline`),
 then launches its declared CLI under `-S` outside the checkout against a loopback
@@ -878,7 +884,7 @@ Malformed tool JSON at terminal/EOF and unrepresentable usage fail closed.
 Verify the Python-derived oracle with `scripts/gen_rust_anthropic_oracle.py
 --check` and `cargo test -p tofu-runtime --test anthropic`. Measure the isolated
 kernel by building `--release --example anthropic_stream_cost` and passing that
-binary to `benchmarks/ --native-probe PATH`.
+binary to benchmarks/ --native-probe PATH (retired to git history).
 The routed native CLI supports explicit Chat, Anthropic and core Responses compositions.
 The Anthropic request adapter currently supports text/images, client tools, signed
 thinking and complete replay carriers; unsupported media/policy refuses before
@@ -1217,7 +1223,7 @@ The adapter is fail-fast at its declared admission bound. It validates and seals
 
 ## Pinned native archive client
 
-`packages/tofu-agent-core/` owns regular-file ELF admission, exact digest verification and sealing. `native_process` re-exports the same error types and helper names. Problem: pure installed-library admission imported the full task client and its dataclass construction. Decision: share the existing sealing implementation below that client; installed HTML bindings import this small owner directly and archive inspection only on the archive path. Alternatives: duplicating seal logic risks divergent fault behavior; eager task-client import adds unrelated first-use work. FIFO refusal, path replacement, byte bounds and failure descriptor cleanup retain their original tests.
+`packages/tofu-core-rs/src/engine/` owns regular-file ELF admission, exact digest verification and sealing. `native_process` re-exports the same error types and helper names. Problem: pure installed-library admission imported the full task client and its dataclass construction. Decision: share the existing sealing implementation below that client; installed HTML bindings import this small owner directly and archive inspection only on the archive path. Alternatives: duplicating seal logic risks divergent fault behavior; eager task-client import adds unrelated first-use work. FIFO refusal, path replacement, byte bounds and failure descriptor cleanup retain their original tests.
 
 **Problem:** every host manually verified/extracted an archive and then reopened its binary, adding install-tree lifetime and duplicate inspection work. **Decision:** NativeProcessClient.from_archive(archive=absolute_path, sha256=trusted compressed_archive_digest, application_version=expected_version, principal=..., budget=...) creates a lazy client over the same joined acquisition/image owner. It snapshots bounded compressed bytes privately, checks the supplied pin before parsing, streams member digests and the executable into a sealed image, validates member inventory/version/protocol/target and runs the existing build/session/tool self checks against those exact bytes. Only bounded metadata survives inspection; no member tree is extracted. Acquisition happens after normal configuration admission. Concurrent runs share one image; close joins acquisition/runs before reclaiming it. An archive removed/replaced after acquisition cannot change later executed bytes. Checksums do not authenticate a publisher: the caller supplies a trusted release pin and version; no download, update or default selection occurs.
 
@@ -1291,6 +1297,7 @@ and `readOnlyPaths` selects read-only references. The `project` shorthand maps t
 `projectPath`. Pass these per invocation, derived from the host's own editor,
 checkout, mount or request authorization—not a process-wide current project.
 
+```python
 request = AgentRequest(
     messages=[{"role": "user", "content": "Review the changes"}],
     config={"projectPath": "/mounted/application",
@@ -1471,7 +1478,7 @@ cancellation/ownership application lifespan tests. `system_native_host_close_202
 
 Problem: recovery lost unknown provider usage and admitted another request. Decision: persist optional usageComplete and restore false before model admission, retaining paid lower bounds even without a token cap. Alternatives: zeroing unknown consumption or trusting request config lose authority; live uncapped semantics remain unchanged. Verify system_native_unknown_usage_20261011.json. Public Stop withdraws cancelled presentation frames while the terminal writer commits settled evidence; Continue appends paid rows after the retained prefix without repricing it. Problem: cumulative fee rows were charged again under a fresh executor id. Decision: native producers stamp taskId; native wallet settlement validates the whole token/quote prefix but folds credits only for fresh rows owned by this executor, in one pass without a prefix copy. Legacy invoice rows may acquire missing taskId only from read_accepted_resume_lineage: explicit owned reads verify the transaction-issued _resumeSource, exact current task/attempt/Turn and distinct terminal source before a detached, fully validated prefix replaces live fields. Caller config grants no lineage; missing/same/foreign, superseded or changed provenance refuses before provider entry and retains native billing authority. Alternatives: charging the visible cumulative total duplicates old fees; discarding old rows loses allowance and audit evidence; repricing changes prior debt. Verify system_native_resume_wallet_20261012.json. Checkpoint-resume creation rematerializes retained tool blocks before pending publication, preserving strict readers. Evidence: system_native_public_continuation_20261011.json. Binding precedes Attempt/task publication inside the existing rollback boundary; global default selection remains unqualified. Problem: manual invocation did not wire ordinary HTTP tasks or settle their issued request resources. Decision: borrow the application runtime and existing session/account owners at the shared boundaries. Alternatives: per-task loops/pools, raw request backend fields and success-before-resource-settlement create competing authority. Verify system_native_application_entry_20261011.json.
 
-NativePreparedInvocation is the explicit synchronous worker port for a prepared durable root task. Supply the application host/serving loop, principal, selection/repository, transport/resource profile, callback executor and policies, then bind it internally as task._nativePreparedInvocation. The root owner keeps preparation and common teardown; the native task owns terminal projection and commit, so Python's loop/post-loop tail is skipped after handoff. Native terminal settles the existing ExecutionSession resources before persistence; failed invariants persist failure and reject the successful candidate, without repeated release. This is not a user configuration field or automatic default. Application native_root assembles this port; counted execution prepares the canonical shared account after ROOT config/resume preparation. Use a distinct callback pool when the worker pool has a fixed thread count. Native terminal failure never triggers whole-turn replay; successful history carries the current-run marker. Real root-entry checks cover three protocols, success/failure/owner Stop and durable tool/history outcomes. `benchmarks/` owns warm/cold/CPU/exact-work evidence. Problem: PID sums duplicate vfork address spaces; running kcmp comparisons can race. Decision: `native_root_memory.py` uses separate disposable workers, pidfd-owned pauses, all-thread stop checks and kernel VM identity before RSS/PSS reads. Raw sums remain; denial cannot qualify. Alternative: live heuristic dedup is unproven. Source: [kcmp](https://man7.org/linux/man-pages/man2/kcmp.2.html). Default/recovery and whole-project admission remain pending.
+NativePreparedInvocation is the explicit synchronous worker port for a prepared durable root task. Supply the application host/serving loop, principal, selection/repository, transport/resource profile, callback executor and policies, then bind it internally as task._nativePreparedInvocation. The root owner keeps preparation and common teardown; the native task owns terminal projection and commit, so Python's loop/post-loop tail is skipped after handoff. Native terminal settles the existing ExecutionSession resources before persistence; failed invariants persist failure and reject the successful candidate, without repeated release. This is not a user configuration field or automatic default. Application native_root assembles this port; counted execution prepares the canonical shared account after ROOT config/resume preparation. Use a distinct callback pool when the worker pool has a fixed thread count. Native terminal failure never triggers whole-turn replay; successful history carries the current-run marker. Real root-entry checks cover three protocols, success/failure/owner Stop and durable tool/history outcomes. benchmarks/ (retired to git history) owns warm/cold/CPU/exact-work evidence. Problem: PID sums duplicate vfork address spaces; running kcmp comparisons can race. Decision: `native_root_memory.py` uses separate disposable workers, pidfd-owned pauses, all-thread stop checks and kernel VM identity before RSS/PSS reads. Raw sums remain; denial cannot qualify. Alternative: live heuristic dedup is unproven. Source: [kcmp](https://man7.org/linux/man-pages/man2/kcmp.2.html). Default/recovery and whole-project admission remain pending.
 
 Explicit retain_execution_history adds execution (admitted messages and raw
 verified-round usage) to error/aborted terminal events. Prepared application

@@ -48,6 +48,13 @@ pub struct StorageToolContext<'a> {
     pub conversation_id: &'a str,
     pub task_id: &'a str,
     pub call_id: &'a str,
+    /// Execution frame of the calling agent. Root conversations use 0; a
+    /// sub-agent inherits the `FrameId(k)` returned by `turn.frame.fold`.
+    pub frame_id: u64,
+    /// Optional queue of `(child_frame_id, receipt_text)` deferred until the
+    /// session finishes appending the current `[Assistant, ToolResult]` group
+    /// so `SubFrameReceipt` lands chronologically after the tool batch.
+    pub pending_subframe_folds: Option<&'a std::sync::Mutex<Vec<(u64, String)>>>,
 }
 
 impl StorageToolContext<'_> {
@@ -1228,6 +1235,70 @@ pub(super) fn default_swarm_key(ctx: &StorageToolContext<'_>, args: &Value) -> S
     format!("swarm:{}:{}", ctx.owner_user_id, scope)
 }
 
+/// Fixed history budget used by ledger frame commands issued outside the main
+/// agent loop. The frame transforms themselves do not depend on the model's
+/// exact window; a later main-loop append replaces this estimate.
+const LEDGER_TOOL_B_HIST_TOKENS: u32 = 120_000;
+
+/// Creates the sub-agent's own ledger frame under the caller's frame. Failure
+/// is non-fatal for the swarm record: the agent still runs, but without a
+/// ledger frame it cannot be folded later.
+fn ledger_enter_subframe(ctx: &StorageToolContext<'_>, agent_id: &str) -> Option<u64> {
+    if ctx.client.backend() != tofu_storage_client::StorageBackend::TofuDb {
+        return None;
+    }
+    let command_id = ctx.cmd_id(&format!("ledger-frame-enter-{agent_id}"));
+    let payload = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "conversation_id": ctx.conversation_id,
+        "frame_id": ctx.frame_id,
+        "parent_frame_id": ctx.frame_id,
+        "op": "enter",
+        "b_hist_tokens": LEDGER_TOOL_B_HIST_TOKENS,
+        "created_at_ms": now_unix_ms(),
+    });
+    ctx.client
+        .command(
+            "turn.frame.fold",
+            payload.as_object(),
+            Some(&command_id),
+            None,
+        )
+        .ok()
+        .and_then(|reply| reply.get("frame_id").and_then(Value::as_u64))
+}
+
+/// Folds a finished sub-agent frame into one parent receipt. When invoked
+/// inside a ledger-backed session (`pending_subframe_folds.is_some()`), defers
+/// the `turn.frame.fold` command until after the current tool batch commits so
+/// `SubFrameReceipt` never precedes `[Assistant(tool_call), ToolResult]`.
+fn ledger_fold_subframe(ctx: &StorageToolContext<'_>, frame_id: u64, receipt: &str) {
+    if let Some(pending) = ctx.pending_subframe_folds {
+        let mut guard = pending.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !guard.iter().any(|(existing, _)| *existing == frame_id) {
+            guard.push((frame_id, receipt.to_owned()));
+        }
+        return;
+    }
+    let command_id = ctx.cmd_id(&format!("ledger-frame-fold-{frame_id}"));
+    let payload = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "conversation_id": ctx.conversation_id,
+        "frame_id": ctx.frame_id,
+        "child_frame_id": frame_id,
+        "op": "fold",
+        "receipt_text": receipt,
+        "b_hist_tokens": LEDGER_TOOL_B_HIST_TOKENS,
+        "created_at_ms": now_unix_ms(),
+    });
+    let _ = ctx.client.command(
+        "turn.frame.fold",
+        payload.as_object(),
+        Some(&command_id),
+        None,
+    );
+}
+
 pub fn tool_spawn_agents(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -1347,11 +1418,13 @@ pub fn tool_spawn_agents(
     // 2. Persist each subagent record durably via `swarm.agent.save`.
     let mut spawned = Vec::with_capacity(agent_entries.len());
     for (idx, (agent_id, role, objective)) in agent_entries.into_iter().enumerate() {
+        let frame_id = ledger_enter_subframe(ctx, &agent_id);
         let agent_payload = json!({
             "swarm_key": swarm_key,
             "agent_id": agent_id,
             "role": role,
             "objective": objective,
+            "frame_id": frame_id,
             "status": "pending",
             "rounds_used": 0,
             "messages": [{"role": "user", "content": objective}],
@@ -1371,6 +1444,7 @@ pub fn tool_spawn_agents(
         spawned.push(json!({
             "agent_id": agent_id,
             "role": role,
+            "frame_id": frame_id,
             "status": "pending",
         }));
     }
@@ -1435,12 +1509,31 @@ pub fn tool_get_agent_result(
                             .cloned()
                     })
             });
+        let detail = agent_detail.unwrap_or(Value::Null);
+        if let Some(frame_id) = detail
+            .get("frame_id")
+            .or_else(|| state.get("frame_id"))
+            .and_then(Value::as_u64)
+        {
+            let status = detail
+                .get("status")
+                .or_else(|| state.get("agent").and_then(|agent| agent.get("status")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(status, "completed" | "failed" | "cancelled" | "terminated") {
+                ledger_fold_subframe(
+                    ctx,
+                    frame_id,
+                    &format!("sub-agent {agent_id} settled with status {status}"),
+                );
+            }
+        }
         return ToolRun::Finished {
             output: json!({
                 "swarm_key": swarm_key,
                 "agent_id": agent_id,
                 "state": state,
-                "agent": agent_detail.unwrap_or(Value::Null),
+                "agent": detail,
             })
             .to_string(),
             is_error: false,
@@ -1542,11 +1635,23 @@ pub fn tool_manage_agents(
                     let summary = args.get("summary").and_then(Value::as_str).unwrap_or("");
                     json!({"summary": summary})
                 });
+            let state_payload = json!({ "swarm_key": swarm_key, "agent_id": agent_id });
+            let frame_id = ctx
+                .client
+                .query("swarm.agent.state.get", state_payload.as_object(), None, None)
+                .ok()
+                .and_then(|state| {
+                    state
+                        .get("frame_id")
+                        .or_else(|| state.get("agent").and_then(|agent| agent.get("frame_id")))
+                        .and_then(Value::as_u64)
+                });
             let payload = json!({
                 "swarm_key": swarm_key,
                 "agent_id": agent_id,
                 "role": args.get("role").and_then(Value::as_str).unwrap_or("worker"),
                 "objective": args.get("objective").and_then(Value::as_str).unwrap_or(""),
+                "frame_id": frame_id,
                 "status": status,
                 "rounds_used": args.get("rounds_used").and_then(Value::as_u64).unwrap_or(1),
                 "messages": args.get("messages").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
@@ -1559,17 +1664,28 @@ pub fn tool_manage_agents(
                 .client
                 .command("swarm.agent.save", payload.as_object(), Some(&cmd_id), None)
             {
-                Ok(res) => ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "swarm_key": swarm_key,
-                        "agent_id": agent_id,
-                        "status": status,
-                        "result": res,
-                    })
-                    .to_string(),
-                    is_error: false,
-                },
+                Ok(res) => {
+                    if matches!(status, "completed" | "failed" | "cancelled" | "terminated") {
+                        if let Some(frame_id) = frame_id {
+                            ledger_fold_subframe(
+                                ctx,
+                                frame_id,
+                                &format!("sub-agent {agent_id} settled with status {status}"),
+                            );
+                        }
+                    }
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "swarm_key": swarm_key,
+                            "agent_id": agent_id,
+                            "status": status,
+                            "result": res,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
                 Err(err) => storage_err_run("manage_agents.update", err),
             }
         }
@@ -1786,6 +1902,53 @@ pub fn tool_list_artifacts(
 /// Hard per-call page ceiling for `recall_span`; mirrors the storage owner.
 pub const RECALL_PAGE_MAX_BYTES: usize = 16_384;
 
+/// The exact `turn.ledger.recall_span` request of one tool call. The default
+/// frame is the calling agent's frame, never the root frame: a sub-agent must
+/// not read the parent's spans by accident.
+pub(crate) fn recall_span_request(
+    ctx: &StorageToolContext<'_>,
+    seq_start: u64,
+    seq_end: u64,
+    frame_id: u64,
+    caller_frame_id: u64,
+    byte_offset: u64,
+    keyword_filter: Option<&str>,
+) -> Value {
+    json!({
+        "owner_user_id": ctx.owner_user_id,
+        "conversation_id": ctx.conversation_id,
+        "frame_id": frame_id,
+        "caller_frame_id": caller_frame_id,
+        "seq_start": seq_start,
+        "seq_end": seq_end,
+        "byte_offset": byte_offset,
+        "keyword_filter": keyword_filter,
+    })
+}
+
+/// The exact `turn.rule_board.mutate` command of one tool call, with the
+/// deterministic command id the receipt store replays.
+pub(crate) fn rule_board_request(
+    ctx: &StorageToolContext<'_>,
+    op: &str,
+    key: &str,
+    value: Option<String>,
+) -> (String, Value) {
+    let command_id = ctx.cmd_id("rule_board");
+    (
+        command_id.clone(),
+        json!({
+            "owner_user_id": ctx.owner_user_id,
+            "conversation_id": ctx.conversation_id,
+            "frame_id": ctx.frame_id,
+            "command_id": command_id,
+            "op": op,
+            "key": key,
+            "value": value,
+        }),
+    )
+}
+
 pub fn tool_recall_span(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -1816,7 +1979,7 @@ pub fn tool_recall_span(
     let frame_id = args
         .get("child_frame_id")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(ctx.frame_id);
     let byte_offset = args.get("byte_offset").and_then(Value::as_u64).unwrap_or(0);
     let keyword_filter = args
         .get("keyword_filter")
@@ -1824,15 +1987,15 @@ pub fn tool_recall_span(
         .map(str::trim)
         .filter(|text| !text.is_empty() && text.chars().count() <= 120);
 
-    let request = json!({
-        "owner_user_id": ctx.owner_user_id,
-        "conversation_id": ctx.conversation_id,
-        "frame_id": frame_id,
-        "seq_start": seq_start,
-        "seq_end": seq_end,
-        "byte_offset": byte_offset,
-        "keyword_filter": keyword_filter,
-    });
+    let request = recall_span_request(
+        ctx,
+        seq_start,
+        seq_end,
+        frame_id,
+        ctx.frame_id,
+        byte_offset,
+        keyword_filter,
+    );
     match ctx
         .client
         .query("turn.ledger.recall_span", request.as_object(), None, None)
@@ -1897,15 +2060,7 @@ pub fn tool_rule_board(
         None
     };
 
-    let command_id = ctx.cmd_id("rule_board");
-    let payload = json!({
-        "owner_user_id": ctx.owner_user_id,
-        "conversation_id": ctx.conversation_id,
-        "command_id": command_id.clone(),
-        "op": op,
-        "key": key,
-        "value": value,
-    });
+    let (command_id, payload) = rule_board_request(ctx, op, key, value);
     match ctx.client.command(
         "turn.rule_board.mutate",
         payload.as_object(),

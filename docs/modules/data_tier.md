@@ -29,7 +29,7 @@ owners to the existing performance gates.
 | `packages/tofu-db/` | Supervised Rust authority | CONTROL/WAL engine, owner-scoped semantic operations and resource-budgeted `storage.v2` serving; selection and certification are separate ([native contract](../STORAGE_TOFUDB.md)) |
 | `packages/tofu-storage-client/` | Shared dependency-light policy | Launch-probed recent latency sample window for application and Sidecar metrics |
 | `packages/tofu-storage-client/` | Neutral shared contracts (application, Sidecar, storage-free runs) | Storage errors, JSON admission/encoding, wait-owner state, event residency policy, model-context revision and tool-assembly error types. They import no storage authority, execution runtime, route or browser owner. Historical `lib.agent_core.storage_*` / `model_context_revision` / `tool_errors` paths and `lib.storage.errors` / `protocol.py` re-export the same objects |
-| `packages/tofu-agent-core/` | Execution registry; neutral vocabulary in `packages/tofu-conversation-sync/` | Event/phase string constants are neutral so storage-side Turn projection does not initialize the execution event registry; the registry and typed constructors stay here and re-export the constants |
+| `packages/tofu-core-rs/src/engine/` | Execution registry; neutral vocabulary in `packages/tofu-conversation-sync/` | Event/phase string constants are neutral so storage-side Turn projection does not initialize the execution event registry; the registry and typed constructors stay here and re-export the constants |
 | `packages/tofu-turn-lifecycle/` | Application process | Owner-scoped conversation projections; metadata-first lazy transcript scans with recursive frame splitting and, given a time bound, newest-first message windows for one transcript no response can carry; validated interval-count projection |
 
 | `packages/tofu-turn-lifecycle/` | Application process | Strict owner/revision/rank/byte-cursor validation for bounded diagnostic reads; no projection hydration or physical storage knowledge |
@@ -43,12 +43,13 @@ owners to the existing performance gates.
 | `packages/tofu-sql-authority/`, `logical_shadow.py` | Sidecar only, explicit opt-in | Same-transaction durable logical outbox; asynchronous backend-neutral publisher; private checksummed filesystem sink; publisher health and backpressure |
 | `packages/tofu-sql-authority/` | Offline verifier / future projection worker | Authenticated bounded mutation replay to SQLite/PostgreSQL with an atomic durable checkpoint, ordered projection digests, deterministic canary sampling, explicit fail-closed cutover/rollback evidence |
 | `scripts/` | Explicit stopped-server window | Lease-owned retention, verified compaction, deferred performance-index installation, integrity/parity gates, atomic publication and rollback retention |
-| `packages/tofu-storage-ops/` | Explicit offline migration owner | Bounded pinned SQLite reads, verified identity-bound resume publication, and operator domain import; limits generated from `contracts/tofudb_ir_v1.json`; rollback, remaining domains, and cutover stay separate |
+| `packages/tofu-db/` | Explicit offline migration owner | Bounded pinned SQLite reads, verified identity-bound resume publication, and operator domain import; limits generated from `contracts/tofudb_ir_v1.json`; rollback, remaining domains, and cutover stay separate |
 | `packages/tofu-sql-authority/` | One-shot distributed migration Job | Advisory-lock serialization and forward-only PostgreSQL schema migration; never imported as application startup authority |
 | lib/database_panel/ | Application process | Settings → 数据库 panel: engine status/switch (`.env` + restart), optional native/SQLite Fast Path configuration and actual activation, independent native search-index placement, path discovery, dual-path backup mirror; contract in [STORAGE.md](../STORAGE.md#settings-database-panel) |
 
 ## Dependency direction
 
+```text
 Repository / Service / Plugin
           |
           v

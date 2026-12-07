@@ -564,7 +564,7 @@ prepared packs, full-catalog replacements, source bytes and attempted loose
 writes. Four process-lifetime atomic counters retain 32 bytes and reset at exit;
 preparation counters are not proof that CONTROL publication committed.
 
-`benchmarks/` drives the production event FIFO before
+benchmarks/ (retired to git history) drives the production event FIFO before
 real semantic writes, checks push only after ACK, and delegates running/final
 SIGKILL, exact content/event replay and offline integrity to the retained
 conversation harness. Anchors separately measure FIFO delay, storage ACK,
@@ -656,7 +656,7 @@ markers have native ACK/receive/DOM anchors, and reload renders each once.
 Maximum observed ACK-to-SSE was 214 ms; SSE-to-DOM was 19 ms. Providers are
 synthetic; sustained soak and paid-provider capacity remain uncovered.
 
-Reproduction: `benchmarks/ --reference <frozen-source>`;
+Reproduction: benchmarks/ --reference <frozen-source> (retired to git history);
 `benchmarks/storage_write_pipeline.py --submission-mode queued
 --stream-interval-ms 0`; native-backed visual test
 the owning crate's test suite. Exact source identities,
@@ -885,7 +885,7 @@ are retained locally in `.tofu/evidence/storage-maintenance-preparation-20261027
 
 ### Application retention commands on the command preparation lane (2026-10-29)
 
-**Problem.** The application's retention owner (`packages/tofu-tasks-core/`)
+**Problem.** The application's retention owner (`packages/tofu-tasks/`)
 still sent `turn.sync.prune`, `event.prune` and `turn.events.prune` through the
 exclusive writer path, so their cold index scans and payload decoding ran under
 the authority mutex. Production `authority_hold` lines (holds of at least 1 s)

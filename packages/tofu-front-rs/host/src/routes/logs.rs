@@ -20,6 +20,8 @@
 
 #[path = "client_log_relay.rs"]
 mod client_relay;
+#[path = "log_fingerprint.rs"]
+mod log_fingerprint;
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -30,12 +32,12 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
+use log_fingerprint::{fingerprint_text, incident_fingerprint, replay_log_lines_slice};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use tofu_server_platform::logging_pkg::{fingerprint_text, incident_fingerprint, replay_log_lines_slice};
 
 const VALID_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 const VALID_SORTS: [&str; 3] = ["count", "last_seen", "level"];
@@ -1050,7 +1052,28 @@ pub(crate) async fn handle(
             if text.is_empty() {
                 return Some(v4_bad_request(method, "No text provided", path, request_id));
             }
-            None
+            let noise = detect_log_noise(text);
+            let compressed = noise
+                .as_ref()
+                .and_then(|value| value.get("cleanedText"))
+                .and_then(Value::as_str)
+                .unwrap_or(text);
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "compressed": compressed,
+                    "model": "heuristic",
+                    "originalChars": text.chars().count(),
+                    "compressedChars": compressed.chars().count(),
+                    "ops": noise
+                        .as_ref()
+                        .and_then(|value| value.get("ops"))
+                        .cloned()
+                        .unwrap_or(Value::Array(Vec::new())),
+                }),
+                request_id,
+            ))
         }
         LogsRoute::MessageCost => {
             if let Some(ctx) = principal {
@@ -1547,8 +1570,8 @@ pub(crate) async fn handle(
             } else if let Some(script) = detect_script_from(&chars) {
                 (script, 1.0, "script")
             } else if force_ft || fasttext_backend_enabled() {
-                // Defer to Python's optional Tier-1 fastText model.
-                return None;
+                // No fastText runtime is composed; use the script heuristic.
+                (lang_guess, if lang_guess == "zh" { cjk.min(1.0) } else { latin.min(1.0) }, "heuristic")
             } else if lang_guess == "zh" {
                 ("zh", cjk.min(1.0), "heuristic")
             } else if lang_guess == "en" {

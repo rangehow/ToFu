@@ -20,6 +20,7 @@ experiment. It owns compatibility fields and diagnostic rollups, but delegates
 strategy resolution, assignment, metric extraction, and the final decision to
 the generic capability layer.
 
+```text
 authored definition
   -> resolve installed providers + freeze versions/digests
   -> immutable spec + specDigest

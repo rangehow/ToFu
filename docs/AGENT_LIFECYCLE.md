@@ -217,7 +217,7 @@ from a successful process restart.
   to TTL without naturally occurring matching run and authority evidence.
   Neither diagnostic changes admission or grants input authority.
 - Decision: the conversation-keyed rows remain resumable state. Every settled
-  outcome is also recorded by `packages/tofu-swarm/` as a portable record
+  outcome is also recorded by `packages/tofu-front-rs/host/src/routes/swarm/` as a portable record
   keyed by owner, `swarm_run_id` and agent ID (owner, tenant, conversation,
   run, agent, role, objective, status, final answer, errors, usage and record
   time); the master records it before publishing `<swarm-update>`, which now

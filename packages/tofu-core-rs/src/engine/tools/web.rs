@@ -1258,6 +1258,8 @@ impl SearchCliClient {
         }
         if let Some(root) = repo_hint {
             for rel in [
+                "target/release/tofu-search-cli",
+                "target/debug/tofu-search-cli",
                 "packages/tofu-search/rust/target/release/tofu-search-cli",
                 "packages/tofu-search/rust/target/debug/tofu-search-cli",
             ] {

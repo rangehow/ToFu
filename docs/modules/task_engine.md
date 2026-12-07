@@ -18,12 +18,12 @@ cancellation or crash.
 | One model/tool round, tool effects, settlement, checkpoints | `packages/tofu-core-rs/src/engine/session.rs`, `tools/`, `settlement.rs`, `checkpoint.rs` |
 | Production engine composition over storage and providers | `packages/tofu-core-rs/src/engine/serve.rs` |
 | Composed server execution port and command registry | `packages/tofu-server/src/execution.rs`, `native_execution.rs` |
-| Task domains: prompt, trace, inspector, policies, replay | `packages/tofu-tasks-core/src/` |
-| Handlers, segments, message builder, stream and commit round | `packages/tofu-tasks-handlers/src/` |
-| Context composer, tool dispatch and orchestrator | `packages/tofu-tasks-runtime/src/` |
+| Task domains: prompt, trace, inspector, policies, replay | `packages/tofu-tasks/src/` |
+| Handlers, segments, message builder, stream and commit round | `packages/tofu-tasks/src/` |
+| Context composer, tool dispatch and orchestrator | `packages/tofu-core-rs/src/engine/` |
 | Durable task/Turn/attempt state | `packages/tofu-storage-client/` → `tofu-db` or `tofu-sql-authority` |
 | Turn lifecycle and projection | `packages/tofu-turn-lifecycle/src/` |
-| Execution-session FSM, budget and run contract | `packages/tofu-agent-core/src/session.rs`, `budget.rs`, `run_contract.rs` |
+| Execution-session FSM, budget and run contract | `packages/tofu-core-rs/src/engine/session.rs`, `budget.rs`, `run_contract.rs` |
 
 The public task wire is generated from `contracts/api_v1.yaml`. Event and
 Turn vocabulary is generated from `contracts/events_v1.json` and
@@ -132,6 +132,7 @@ that registry returns a typed refusal; it never fabricates a background id.
 
 ## Verification
 
+```sh
 make test-execution-host
 make test-engine
 make test-server
@@ -140,6 +141,7 @@ make test-contracts
 
 Focused case:
 
+```sh
 cargo test --locked --offline \
   --manifest-path packages/tofu-core-rs/Cargo.toml \
   --test engine_resident_serve <test_name>

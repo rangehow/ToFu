@@ -70,7 +70,7 @@ class SessionManagerSubmitReportTest {
                 .protocol(Protocol.HTTP_1_1)
                 .code(status)
                 .message("capture")
-                .body("{}".toResponseBody("application/json".toMediaType()))
+                .body("""{"data":{"stored":1},"meta":{"requestId":"r1","serverTimeMs":1}}""".toResponseBody("application/json".toMediaType()))
                 .build()
         }
     }
@@ -95,7 +95,7 @@ class SessionManagerSubmitReportTest {
 
         val request = server.request!!
         assertEquals(
-            "https://host.test/proxy/15000/api/v1/mobile/client-report",
+            "https://host.test/proxy/15000/api/v4/mobile/client-report",
             request.url.toString(),
         )
         assertEquals("POST", request.method)

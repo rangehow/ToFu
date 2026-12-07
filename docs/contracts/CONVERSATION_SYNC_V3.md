@@ -111,7 +111,7 @@ channel forces one structural write before later deltas use text-only patches.
 Otherwise a missing block can cause a render gap or a full-snapshot loop.
 
 An admitted Goal phase seals its own live `segments` and `toolRounds` through
-`packages/tofu-agent-core/`, rather than rebuilding streamed history
+`packages/tofu-core-rs/src/engine/`, rather than rebuilding streamed history
 from a bounded completion preview. Recorded reasoning, narration, full results,
 and block identities survive resets and terminal settlement; completion may
 append genuinely new output or extend a cumulative prefix. Occurrences match
@@ -267,6 +267,7 @@ Verify `test_conversation_sync_diagnostic_payload.py`,
 `conversation-activity.test.ts`, alongside Inspector wire/detail and stream
 ownership tests.
 
+```text
 generated command DTO
   → routes/conversation_sync_v3.py
   → ConversationTurnCommandService
@@ -312,8 +313,8 @@ Rejected: full copies (linear writes), mutable state (lost isolation), and
 prototype/event chains (history retention or compaction stalls).
 Specs: `entity-record.test.ts`, `turn-state-sharing.test.ts`, `view-model/selection-deltas.test.ts`;
 browser: the owning crate's test suite.
-Paired offline diagnostics: `benchmarks/`,
-`benchmarks/`, `benchmarks/`.
+Paired offline diagnostics: benchmarks/ (retired to git history),
+benchmarks/ (retired to git history), benchmarks/ (retired to git history).
 Client DOM measurements and shell receipt caching: [rendering performance](../TURN_RENDERING_PERFORMANCE.md); offline reducer clocks alone never admit DOM/startup/I/O latency.
 
 Live patch mirrors share one string. Problem: a live patch carries every
@@ -1578,7 +1579,7 @@ then reuses its exact UTF-8 JSON length plus the compact object wrapper. Existin
 minimum-size, net-savings, ambiguity and active-Turn rules remain unchanged.
 **Alternatives rejected:** TTL snapshots weaken freshness; skipping validation
 weakens integrity; character counts mismeasure escaped/Unicode wire bytes.
-`benchmarks/` compares frozen source with current
+benchmarks/ (retired to git history) compares frozen source with current
 code on synthetic data only. Its component timings exclude production storage,
 HTTP scheduling and durability and are not production latency certification.
 After generated-schema validation, the snapshot HTTP adapter uses compact
@@ -1673,7 +1674,7 @@ still interrupts the reader and releases its exact resources once.
 Alternative considered: coalescing only inside the loop callback leaves the
 loop's own callback queue unbounded; dropping durable changes is unacceptable.
 
-`benchmarks/ --commits 10000` measures this lane offline
+benchmarks/ --commits 10000 (retired to git history) measures this lane offline
 with the observer loop paused, using disposable state and Python allocation
 tracing. On Python 3.12.13, a controlled before/after run scheduled 10,000 → 1
 wake callbacks, with peak traced allocation 2,403,333 → 804 bytes and hint
@@ -2193,7 +2194,7 @@ content is never read, and diagnostic evidence is never rewritten.
 every node; memoizing the walk per event needs a bound and still pays each
 first read; a smaller page moves the same cost into more pages.
 
-Measurement (`benchmarks/`, 300 Turns with
+Measurement (benchmarks/ (retired to git history), 300 Turns with
 24 tool rounds each, 29,100 changes, 206 MB): per 500-change catch-up page
 the walk visited 53,228 values and rebuilt 13,252 containers, 26-28 ms of CPU
 (max 259 ms); after the change 0 and 0, 3-4 ms. One whole-log pass ran

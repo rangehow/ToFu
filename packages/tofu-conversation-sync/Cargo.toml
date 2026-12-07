@@ -7,15 +7,10 @@ license = "MIT"
 description = "First-party conversation-sync engine and CLI."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_conversation_sync"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-conversation-sync-cli"
-path = "src/bin/tofu_conversation_sync_cli.rs"
 
 
 [dependencies]

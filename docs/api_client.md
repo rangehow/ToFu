@@ -8,6 +8,7 @@
 
 ## 1. Request path
 
+```text
 feature / retained UI
   -> retained Api.<domain> method OR generated typed client
   -> frontend/src/api/transport.ts
@@ -36,9 +37,11 @@ schemas or recreate those endpoints in the retained registry.
 
 Prefer the narrowest existing owner:
 
+```ts
 const snapshot = await conversationSyncApi.snapshot(conversationId);
 ```
 
+```js
 const folders = await window.Api.folders.list();
 ```
 
@@ -63,6 +66,7 @@ parsed response body, URL, and exactly one applicable server error channel:
 
 The complete task/domain envelope shape is:
 
+```ts
 {
   kind: string;
   message: string;

@@ -49,7 +49,7 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, now_seconds, parse_json_body, parse_query_pairs, query_param,
-    random_hex, require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
+    random_hex, require_owner_id, require_principal, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
     v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
     RouteStorageError,
@@ -637,7 +637,11 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if let Some(response) = handle_dispatch_dag_endpoints(routes, method, path, query, headers, body, principal, request_id).await {
+    if let Some(response) = handle_dispatch_dag_endpoints(
+        routes, method, path, query, headers, body, principal, request_id,
+    )
+    .await
+    {
         return Some(response);
     }
     let route = match_route(path)?;
@@ -1545,20 +1549,6 @@ pub(crate) async fn coordinator_conversation_id(
     let binding = read_coordination_binding(routes, owner, project_path).await.ok()?;
     (binding.availability == "available" && !binding.conversation_id.is_empty())
         .then_some(binding.conversation_id)
-}
-
-pub(super) async fn registered_folder_project(
-    routes: &NativeRoutes,
-    owner: i64,
-    project_path: &str,
-) -> Result<bool, ProjectRouteError> {
-    if canonical_abs_project_path(project_path).is_err()
-        || normalize_project_path(project_path) != project_path
-    {
-        return Ok(false);
-    }
-    let binding = read_coordination_binding(routes, owner, project_path).await?;
-    Ok(binding.availability == "available")
 }
 
 pub(super) async fn coordinator_turn_scope(
@@ -4403,7 +4393,7 @@ async fn handle_coordination_create(
         let mut get_p = Map::new();
         get_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
         get_p.insert("user_id".to_owned(), Value::from(owner));
-        get_p.insert("include_messages".to_owned(), Value::Bool(false));
+        get_p.insert("derive_messages".to_owned(), Value::Bool(false));
         let mut existing = match routes.query("conversation.get", get_p.clone()).await {
             Ok(v) => v,
             Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
@@ -4524,7 +4514,7 @@ async fn handle_coordination_create(
     let mut check_p = Map::new();
     check_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
     check_p.insert("user_id".to_owned(), Value::from(owner));
-    check_p.insert("include_messages".to_owned(), Value::Bool(false));
+    check_p.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", check_p).await {
         Ok(Value::Null) => {}
         Ok(_) => {
@@ -4852,24 +4842,16 @@ async fn handle_coordination_conversations(
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    // The authority has answered both shapes: a catalog page object and a
-    // bare item array. The conversations list tolerates both; this route must
-    // too, or every read falls through to a missing proxy as HTTP 404.
-    let (items, has_more) = match &page_raw {
-        Value::Array(items) => (items.clone(), false),
-        Value::Object(page_obj) => (
-            page_obj
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            page_obj
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ),
-        _ => (Vec::new(), false),
-    };
+    let page_obj = page_raw.as_object()?;
+    let items = page_obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_more = page_obj
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     // Fetch live busy conversation IDs from worker_job.active.list.
     let mut busy_ids: HashSet<String> = HashSet::new();
@@ -4889,18 +4871,7 @@ async fn handle_coordination_conversations(
     }
 
     let mut rows = Vec::new();
-    for item in &items {
-        // `conversation.list` returns stored documents: the catalog fields
-        // live in each document's `metadata`, exactly as the conversations
-        // list route reads them. Treating the document itself as the row made
-        // every matching project row look sourceless and, before the skip
-        // above, made the route fall through to HTTP 404.
-        let row = item
-            .get("metadata")
-            .and_then(Value::as_object)
-            .or_else(|| item.as_object())
-            .cloned()
-            .unwrap_or_default();
+    for row in &items {
         let settings = row.get("settings").and_then(Value::as_object);
         let archived = py_val_truthy(settings.and_then(|s| s.get("archived")));
         let read_only = py_val_truthy(settings.and_then(|s| s.get("readOnly")));
@@ -4976,11 +4947,7 @@ async fn handle_coordination_conversations(
     }
 
     let next_cursor = if has_more {
-        let last_doc = items.last()?;
-        let last = last_doc
-            .get("metadata")
-            .and_then(Value::as_object)
-            .or_else(|| last_doc.as_object())?;
+        let last = items.last()?;
         let last_ts = last.get("updated_at").and_then(is_strict_int)?;
         let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(prev_ts) = timestamp {
@@ -5237,8 +5204,17 @@ async fn load_committed_history_entries(
         .collect();
         &legacy_keys
     } else {
-        return Ok(None);
+        legacy_keys = board
+            .get("tasks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|task| task.get("id").or_else(|| task.get("taskId")).cloned())
+            .filter(Value::is_string)
+            .collect();
+        &legacy_keys
     };
+
     let prefix = task_history_scope_prefix(
         owner,
         project,
@@ -5246,7 +5222,7 @@ async fn load_committed_history_entries(
         state.binding.revision,
     );
     let mut shown: HashMap<String, Value> = HashMap::new();
-    if !is_legacy {
+    if !is_legacy || conversation_filter.is_none() {
         let mut after = String::new();
         loop {
             let mut lp = Map::new();
@@ -5604,7 +5580,7 @@ async fn handle_coordination_report_links(
     let mut cg = Map::new();
     cg.insert("conv_id".to_owned(), Value::String(coord_id.clone()));
     cg.insert("user_id".to_owned(), Value::from(owner));
-    cg.insert("include_messages".to_owned(), Value::Bool(false));
+    cg.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", cg).await {
         Ok(Value::Object(_)) => {}
         Ok(_) => return v4_forbidden(method, "forbidden", path, request_id),
@@ -5779,11 +5755,10 @@ async fn handle_coordination_progress(
         "bindingRevision".to_owned(),
         Value::from(state.binding.revision),
     );
-    // The head already carries the validated board and its display metadata.
-    // This route used to fall through to the retired Python proxy whenever a
-    // board existed, so every project with a board answered HTTP 404 and the
-    // office source stayed in error. Serve the native head instead: work and
-    // per-task evidence remain omitted, which the schema treats as unknown.
+    // The head already carries the validated board and its display metadata;
+    // `data.board` is the board itself, with commitments/taskKeys/translation
+    // beside it, matching the Python route. `workEvidence` stays explicit so
+    // the office can distinguish unknown evidence from an absent field.
     let head = state.head.as_ref();
     data.insert(
         "board".to_owned(),
@@ -5958,8 +5933,12 @@ async fn handle_coordination_assignments(
             request_id,
         ));
     }
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(resp) => return Some(resp),
+    };
     Some(super::project_workspace::read_assignment_history(
-        routes, method, path, headers, principal.expect("authenticated chat principal"),
+        routes, method, path, headers, auth,
         &query, request_id,
     ).await)
 }
@@ -6148,13 +6127,17 @@ async fn handle_coordination_batches(
         Ok(query) => query,
         Err(error) => return Some(v4_bad_request(method, &error, path, request_id)),
     };
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(resp) => return Some(resp),
+    };
     Some(
         super::project_workspace::read_batch_receipt(
             routes,
             method,
             path,
             headers,
-            principal.expect("authenticated chat principal"),
+            auth,
             &query,
             request_id,
         )
@@ -6333,7 +6316,10 @@ async fn handle_coordination_responsibilities_control(
         Ok(id) => id,
         Err(response) => return Some(*response),
     };
-    let auth = principal.expect("authenticated chat principal");
+    let auth = match require_principal(principal, method, path, request_id) {
+        Ok(auth) => auth,
+        Err(response) => return Some(response),
+    };
     let (project, identity, expected, command) = match parse_resp_command_body(body, headers) {
         Ok(input) => input,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -6743,17 +6729,13 @@ async fn handle_coordination_shared_files_read(
         ));
     }
     let source = entry.get("source").and_then(Value::as_object)?;
-    if source.get("kind").and_then(Value::as_str) != Some("human") {
-        // Candidate files_grant sources validate workspace ownership in Python.
-        return None;
-    }
     let stored_root = stored.get("root").and_then(Value::as_str).unwrap_or("");
     if stored_root != project {
         return Some(v4_forbidden(method, "forbidden", path, request_id));
     }
     let Ok((conv_id, turn_id, proj_rev)) = validate_auth_source(source.get("authorizationSource"))
     else {
-        return None;
+        return Some(v4_forbidden(method, "forbidden", path, request_id));
     };
     if let Err(err) =
         verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
@@ -7009,9 +6991,6 @@ async fn handle_coordination_shared_files_refresh(
             ));
         }
         let source = entry_obj.get("source").and_then(Value::as_object)?;
-        if source.get("kind").and_then(Value::as_str) != Some("human") {
-            return None;
-        }
         let stored_root = stored_clone
             .get("root")
             .and_then(Value::as_str)
@@ -7022,7 +7001,7 @@ async fn handle_coordination_shared_files_refresh(
         let Ok((conv_id, turn_id, proj_rev)) =
             validate_auth_source(source.get("authorizationSource"))
         else {
-            return None;
+            return Some(v4_forbidden(method, "forbidden", path, request_id));
         };
         if let Err(err) =
             verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
@@ -7213,10 +7192,7 @@ async fn handle_coordination_shared_files_register(
             request_id,
         ));
     }
-    if parsed.contains_key("delivery") {
-        // Adopted delivery proofs verify git tree blob SHA via `git cat-file` in Python.
-        return None;
-    }
+    let delivery = parsed.get("delivery").cloned();
     let Ok((conv_id, turn_id, proj_rev)) = validate_auth_source(parsed.get("authorizationSource"))
     else {
         return Some(v4_bad_request(
@@ -7391,6 +7367,12 @@ async fn handle_coordination_shared_files_register(
             ));
         }
         let digest = sha256_hex(&bytes);
+        let source_kind = if delivery.is_some() { "worker" } else { "human" };
+        let checkpoint_sha = delivery
+            .as_ref()
+            .and_then(|value| value.get("checkpointSha"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let entry = json!({
             "id": identity_key,
             "revision": current_expected + 1,
@@ -7399,14 +7381,15 @@ async fn handle_coordination_shared_files_register(
             "digest": digest,
             "byteLength": bytes.len(),
             "source": {
-                "kind": "human",
+                "kind": source_kind,
                 "subject": subject_id,
                 "authorizationSource": parsed.get("authorizationSource").cloned().unwrap_or(Value::Null),
                 "assignmentId": Value::Null,
                 "grantRevision": Value::Null,
                 "taskId": Value::Null,
+                "delivery": delivery,
             },
-            "checkpointSha": Value::Null,
+            "checkpointSha": checkpoint_sha,
             "knowledgeState": "candidate",
             "status": "current",
             "observedDigest": digest,

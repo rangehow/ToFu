@@ -22,7 +22,7 @@ struct Run {
 }
 
 fn sinks() -> (ChunkSink, Box<dyn FnOnce(Value) + Send>, Run) {
-    set_supervisor_program(PathBuf::from(env!("CARGO_BIN_EXE_tofu")));
+    set_supervisor_program(PathBuf::from(env!("CARGO_BIN_EXE_tofu-node")));
     let chunks: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let seen = chunks.clone();
     let on_chunk: ChunkSink = Arc::new(move |stream: &str, data: String| {
@@ -319,7 +319,7 @@ fn sigkill_of_the_owner_retires_every_descendant() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut supervisor = Command::new(env!("CARGO_BIN_EXE_tofu"))
+    let mut supervisor = Command::new(env!("CARGO_BIN_EXE_tofu-node"))
         .args(["node", "__supervise", "/", "argv", "sh", "-c", "sleep 600 & setsid sleep 600 & (setsid sh -c 'sleep 600 & sleep 600' &); echo started; wait"])
         .env(name, value)
         .stdin(owner.stdout.take().unwrap())

@@ -69,6 +69,7 @@ API keys are issued by the admin (Settings → API Keys, or the CLI
 
 ### 2.1 Issuing a key (admin)
 
+```bash
 curl -X POST https://your-tofu/api/v4/keys \
   -H "Authorization: Bearer tofu_admin_…" \
   -H "Content-Type: application/json" \
@@ -111,6 +112,7 @@ once.** After that, only its SHA-256 hash is stored.
 
 Every authenticated response carries:
 
+```
 X-RateLimit-Limit-Requests:      60
 X-RateLimit-Remaining-Requests:  58
 X-RateLimit-Limit-Tokens:        1000000
@@ -159,6 +161,7 @@ storage support.
 
 **Body**
 
+```jsonc
 {
   // Required native identity. Provider preference is separate from identity.
   "model": {"creator_id": "anthropic", "model_id": "claude-opus-4-7"},
@@ -256,7 +259,7 @@ Decision record. Problem: the task ran under a label that is never created,
 yet commands were handed to the background after 60 s and the model was told
 their completion "will be shown in the conversation"; the completion settled
 as undeliverable and the model lost the result. Decision: one marker, written
-only at task creation and read through `packages/tofu-tasks-core/`
+only at task creation and read through `packages/tofu-tasks/`
 by the handoff gate, the tool handlers and tool assembly. Swarm workers inside
 a saved conversation and ordinary conversations are unchanged. Alternatives
 rejected: keying on `_inline_messages` (swarm workers carry it inside a real
@@ -366,6 +369,7 @@ with an effective `responses_profile` of `openai`. See
 
 **Sync response** (`stream:false`):
 
+```jsonc
 {
   "ok": true,
   "id": "chatcmpl-…",
@@ -431,6 +435,7 @@ OpenAI/Anthropic compatibility tests.
 Once you have a `task_id` (from chat completions, paper, translate,
 swarm, etc.), you can drive it uniformly:
 
+```
 GET    /api/v4/tasks                 — list (filter by kind, status)
 GET    /api/v4/tasks/{id}            — current state (event cursor summary only)
 GET    /api/v4/tasks/{id}/events?cursor=N — bounded long-poll cursor replay
@@ -513,6 +518,7 @@ Runtime-derived registry of **this** deployment's models, tools,
 agents, presets, backends, and config schema. Public; no auth needed.
 Use it for client auto-config.
 
+```jsonc
 {
   "ok": true,
   "tofu_version": "1.x.x",
@@ -557,6 +563,7 @@ confirmed in the owner-scoped artifact repository.
 Subscribe a URL to event delivery from the same `PushHub` that powers
 the WebSocket channel.
 
+```bash
 curl -X POST /api/v4/webhooks \
   -H "Authorization: Bearer …" \
   -d '{"url":"https://my.app/hook","channel":"chat","event_types":["done"]}'
@@ -564,6 +571,7 @@ curl -X POST /api/v4/webhooks \
 ```
 
 Every delivered POST includes:
+```
 X-Tofu-Timestamp: 1701000000
 X-Tofu-Signature: v1=<hex hmac-sha256 of "{timestamp}.{body}">
 X-Tofu-Subscription-Id: wh_…
@@ -587,7 +595,7 @@ recovery.
 If you want a single WebSocket multiplexing every channel/task, this
 is the same socket the UI uses. Send `{"action":"subscribe", "channel":"chat", "taskId":"…"}`
 and the server pushes every event for that task. See
-`packages/tofu-agent-core/` for the full protocol
+`packages/tofu-core-rs/src/engine/` for the full protocol
 (`lib.agent_core.push` is the sole PushHub owner).
 
 ### 3.6.1 Streaming event contract — the frontend↔backend sync interface
@@ -598,7 +606,7 @@ and the server pushes every event for that task. See
 > the same events, regardless of transport.
 
 The vocabulary is **declared, versioned, and machine-discoverable**. The
-single source of truth is `packages/tofu-agent-core/`;
+single source of truth is `packages/tofu-core-rs/src/engine/`;
 it is served as the `events` block of `GET /api/v4/capabilities`, so a client
 can auto-configure without hardcoding:
 
@@ -607,6 +615,7 @@ can auto-configure without hardcoding:
 > discipline, how to add a new event type, and the drift guards. Raw
 > `{'type': ...}` dict literals are forbidden.
 
+```jsonc
 GET /api/v4/capabilities
 → { …, "events": {
     "contract_version": 1,
@@ -646,6 +655,7 @@ its spec. The categories and the most important events:
 
 **Minimal consumer** — the only events a basic frontend MUST handle:
 
+```
 state      → render the snapshot (messages, tool rounds)
 delta      → append .content / .thinking to the current assistant message
 phase      → optional: show a status spinner
@@ -771,6 +781,7 @@ an unavailable v2 route cannot fall back to process-global environment keys.
 Submit a headless request against a configured provider. Omit `model` to use
 the owner's configured default, or supply an exact model identity.
 
+```json
 {
   "messages": [{"role": "user", "content": "Summarize these notes"}],
   "model": {"provider_id": "example-provider", "offering_id": "example-offering"},
@@ -891,6 +902,7 @@ A settled run may contain valid partial work and an error at the same time.
 
 A typical model-routing + trajectory key is created with:
 
+```bash
 curl -X POST /api/v4/keys \
   -H "Authorization: Bearer tofu_admin_…" \
   -d '{"name":"trajectory-pipeline",
@@ -909,6 +921,7 @@ unambiguous only when one creator owns that `model_id`; otherwise compatible
 clients add `tofu.creator_id`. Provider preference is carried separately as
 `tofu.preferred_provider_id`, never as a model suffix:
 
+```jsonc
 GET /v1/models
 Authorization: Bearer tofu_live_…
 → {
@@ -932,6 +945,7 @@ When a route returns 403 the response body has top-level
 `missing_scope` / `required_scopes` / `granted_scopes` fields a
 client can branch on:
 
+```jsonc
 HTTP/1.1 403 Forbidden
 {
   "ok": false,
@@ -973,6 +987,7 @@ as a **typed error envelope** — on `task['error']`, in the terminal
 `done` event's `error` field (SSE / WebSocket), and in
 `GET /api/v4/tasks/{id}`. The envelope is the discoverable contract:
 
+```jsonc
 {
   "kind":      "ratelimit",     // closed enum — classify on THIS
   "severity":  "warning",        // "warning" | "error"
@@ -1040,6 +1055,7 @@ Start a topic, SRT, or pre-authored storyboard with
 poll/abort routes and also appears in the generic task registry. Important
 discovery and delivery endpoints:
 
+```text
 GET  /api/v4/motion/status
 GET  /api/v4/motion/shot-recipes
 GET  /api/v4/motion/audio-contract
@@ -1077,6 +1093,7 @@ phone on the same network installs the exact local build — no GitHub
 round-trip, no remote/local divergence. The APK path defaults to the
 in-repo Gradle output; point it elsewhere with `TOFU_ANDROID_APK_PATH`.
 
+```text
 GET /api/v4/mobile/android        — scan-me HTML page (QR + status)
 GET /api/v4/mobile/android/link   — {available, url, tokenEmbedded, qr,
                                     sizeBytes?, modifiedMs?}; ?base=<root>
@@ -1103,6 +1120,7 @@ means no local build exists yet — run `./gradlew assembleRelease` in
 
 ### 4.1 OpenAI SDK
 
+```python
 from openai import OpenAI
 client = OpenAI(api_key="tofu_live_…",
                 base_url="https://your-tofu/v1")
@@ -1182,6 +1200,7 @@ loop duplicates routing, retry and settlement ownership. Verification lives in
 
 ### 4.2 Anthropic SDK
 
+```python
 from anthropic import Anthropic
 client = Anthropic(api_key="tofu_live_…",
                    base_url="https://your-tofu")
@@ -1235,6 +1254,7 @@ top-level `tofu` façade instead of the HTTP API — no socket, no SSE
 re-parsing, and crucially **no vendoring of `lib/` internals**. It calls the
 exact same orchestrator the HTTP route does.
 
+```python
 import tofu
 
 # Blocking turn — mirrors POST /api/v4/chat/completions (stream=false).
@@ -1270,7 +1290,7 @@ caps = tofu.capabilities()   # same payload as GET /api/v4/capabilities
   providers** are HTTP-key-scoped and remain `/api/v4/*`-only. The in-process
   façade is for trusted same-process embedders. Use the HTTP API / `tofu-sdk`
   when you need those.
-* The kernel both surfaces share lives in `packages/tofu-tasks-core/`
+* The kernel both surfaces share lives in `packages/tofu-tasks/`
   (`build_chat_config` / `run_chat_sync` / `run_chat_stream`), so the HTTP
   route and `import tofu` can never drift on how a request becomes a task.
 
@@ -1291,6 +1311,7 @@ API keys cannot collide.
 
 ### 6.1 Generate a code change with the project tools
 
+```bash
 curl -X POST https://your-tofu/api/v4/chat/completions \
   -H "Authorization: Bearer tofu_live_…" \
   -H "Content-Type: application/json" \
@@ -1307,6 +1328,7 @@ curl -X POST https://your-tofu/api/v4/chat/completions \
 
 ### 6.2 Stream a paper report
 
+```bash
 TASK=$(curl -s -X POST /api/v4/agents/paper/report \
   -H "Authorization: Bearer …" \
   -d '{"paper_text":"…","lang":"zh"}' | jq -r .task_id)
@@ -1316,6 +1338,7 @@ curl -N "/api/v4/tasks/$TASK/stream"
 
 ### 6.3 Delegate to a webhook (serverless)
 
+```bash
 # 1. Subscribe
 SUB=$(curl -X POST /api/v4/webhooks \
   -H "Authorization: Bearer …" \
@@ -1331,6 +1354,7 @@ curl -X POST /api/v4/chat/completions \
 
 ### 6.4 Verify a webhook signature (Python)
 
+```python
 import hashlib, hmac
 def verify(secret: str, body: bytes, ts: str, signature: str) -> bool:
     expected = 'v1=' + hmac.new(secret.encode(), f'{ts}.{body.decode()}'.encode(),
@@ -1344,6 +1368,7 @@ def verify(secret: str, body: bytes, ts: str, signature: str) -> bool:
 
 ### 7.1 Per-key usage analytics
 
+```bash
 # Your own usage
 curl -H "Authorization: Bearer tofu_live_…" \
   https://your-tofu/api/v4/usage?days=30

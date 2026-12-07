@@ -107,10 +107,7 @@ thread_local! {
 /// uncompressed. Every other block tries fast Zstd level 1 and stores
 /// compressed only when strictly smaller than raw.
 fn maybe_compress_segment_entry(payload: &[u8]) -> Option<Vec<u8>> {
-    if payload.len() < 128
-        || payload.starts_with(b"TDBHLP01")
-        || payload.starts_with(b"TDBSEG01")
-    {
+    if payload.len() < 128 || payload.starts_with(b"TDBHLP01") || payload.starts_with(b"TDBSEG01") {
         return None;
     }
     let compressed = SEGMENT_COMPRESSOR.with(|cell| {
@@ -131,7 +128,9 @@ fn maybe_compress_segment_entry(payload: &[u8]) -> Option<Vec<u8>> {
 
 fn decompress_segment_entry(stored: &[u8]) -> io::Result<Vec<u8>> {
     if stored.len() <= COMPRESSED_ENTRY_HEADER_BYTES {
-        return Err(invalid_data("compressed payload segment block is truncated"));
+        return Err(invalid_data(
+            "compressed payload segment block is truncated",
+        ));
     }
     let logical_len = u32::from_le_bytes(stored[..4].try_into().unwrap()) as usize;
     if logical_len > MAX_BLOCK_BYTES {
@@ -947,8 +946,7 @@ impl PayloadSegmentStore {
     }
 
     pub fn open_with_vfs(data_dir: &Path, vfs: Arc<dyn Vfs>) -> io::Result<Self> {
-        let loaded_format =
-            crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
+        let loaded_format = crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
         let store_format = crate::store_format::StoreFormatTracker::from_loaded(
             data_dir,
             Arc::clone(&vfs),
@@ -1174,8 +1172,8 @@ impl PayloadSegmentStore {
                 } else {
                     write_buffer.extend_from_slice(&stored_bytes);
                 }
-                let encoded_len = (stored_bytes.len() as u32)
-                    | if compressed { COMPRESSED_LEN_FLAG } else { 0 };
+                let encoded_len =
+                    (stored_bytes.len() as u32) | if compressed { COMPRESSED_LEN_FLAG } else { 0 };
                 entries.push(IndexEntry {
                     block_id,
                     payload_offset,
@@ -4131,16 +4129,25 @@ mod tests {
         .unwrap();
         for (pos, (id, _)) in segment.index_entries().enumerate() {
             assert_eq!(
-                store.read_located(&reference, pos as u32, id).unwrap().unwrap(),
+                store
+                    .read_located(&reference, pos as u32, id)
+                    .unwrap()
+                    .unwrap(),
                 map[&id]
             );
             let located_off = store
                 .located_payload_offset(&reference, pos as u32, id)
                 .unwrap();
             if id == routing_id || id == random_id {
-                assert!(located_off.is_some(), "uncompressed entries keep direct offsets");
+                assert!(
+                    located_off.is_some(),
+                    "uncompressed entries keep direct offsets"
+                );
             } else {
-                assert!(located_off.is_none(), "compressed entries decline raw slice reads");
+                assert!(
+                    located_off.is_none(),
+                    "compressed entries decline raw slice reads"
+                );
             }
         }
         // Corrupting a byte inside a compressed entry fails closed.

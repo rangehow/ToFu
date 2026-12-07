@@ -121,7 +121,6 @@ impl EncodedArrayBuilder {
 }
 
 impl EncodedResponse {
-
     /// Freeze `object` plus one final member `key` whose array items were each
     /// encoded once by `EncodedValue`. The bytes equal the Value encoder's
     /// output for the complete object because `key` sorts after every other

@@ -23,7 +23,7 @@ Entry points: `src/pkce.rs`, `jwt.rs`, `flow_manager.rs`, `accounts.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-oauth/Cargo.toml
+cargo test --locked --offline -p tofu-oauth
 make test-server
 make test-contracts
 ```

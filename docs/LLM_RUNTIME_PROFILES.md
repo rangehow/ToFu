@@ -27,7 +27,7 @@ this policy does not add an independent health or cooldown system.
 
 ## Paired Kimi benchmark paths
 
-`evaluations/` is a benchmark-only, one-request/one-Kimi-call
+evaluations/ (retired to git history) is a benchmark-only, one-request/one-Kimi-call
 Responses adapter, not a provider. It pins the Codex binary, keeps compaction
 client-local, normalizes tools, rejects unknown native types, and records raw
 wall, total proxy CPU, and pure translation CPU separately; compact requests
@@ -49,8 +49,8 @@ is never proxy-adjusted, and failed outer attempts remain in the same ledger.
 
 The classic local-model flow is operator-driven: the user starts vLLM, SGLang,
 Ollama, or llama.cpp and configures its v2 Connection in Settings, or lets
-`packages/tofu-llm-dispatch/` sweep well-known loopback ports.
-`packages/tofu-server-platform/src/local_serve/` adds the managed path: the user supplies a HuggingFace model
+`packages/tofu-model-routing/` sweep well-known loopback ports.
+`packages/tofu-front-rs/host/src/routes/local_serve.rs` adds the managed path: the user supplies a HuggingFace model
 directory or `.gguf` file and the chat agent drives this fixed pipeline through
 the `local_serve_*` tool family:
 
@@ -77,7 +77,7 @@ Ollama's KV lever is `OLLAMA_KV_CACHE_TYPE=q8_0`; llama.cpp uses `--ui-config`.
 Managed servers select available loopback ports and avoid conventional engine
 endpoints. Existing listeners and active/planned ledger endpoints are excluded.
 Installing packages and starting servers cross the approval boundary in
-`packages/tofu-tasks-runtime/src/tool_dispatch/`; every subprocess wait is bounded,
+`packages/tofu-core-rs/src/engine/tools/`; every subprocess wait is bounded,
 and OOM recovery may reduce memory pressure but never a safety property.
 Managed host processes are deliberately personal-mode only. Distributed mode
 fails closed until the host has an owner-aware resource scheduler and ledger;

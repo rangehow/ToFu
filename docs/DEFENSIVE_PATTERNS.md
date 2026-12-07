@@ -13,7 +13,7 @@ raised a second exception while the tool executor was reporting the first.
 The model lost recovery classification, and completed-Future collection could
 also fail while logging that error. Decision: common tool failure projection,
 handler diagnostics and collection logging use the existing pure `text_value`
-formatter from `packages/tofu-server-platform/src/logging_pkg/`. An explicit unprintable
+formatter from `packages/tofu-server/src/logging.rs`. An explicit unprintable
 marker preserves the original type; diagnostic formatting never supplies a new
 replay policy or successful verdict. Handler logs, fingerprints and model feedback
 reuse the same rendered detail. Argument previews retain their existing bound.
@@ -267,7 +267,7 @@ the pass that later loads the directory re-reads the entries it wrote. An
 accepted ordinary attempt whose configuration opens the
 prefetch gate (`_memory_prefetch.accepted_memory_prefetch_roots`) reads its
 roots at acceptance on the context-provider executor
-(`packages/tofu-tasks-core/::prepare_memory_listing`), so a first load
+(`packages/tofu-tasks/::prepare_memory_listing`), so a first load
 overlaps the rest of the start; the listing is process-owned and the task
 holds nothing to release. `memory_list` completions report `listing`
 (`resident`, `persisted` or `walked`) and `snapshotAgeMs` (docs/LOGGING.md).
@@ -536,8 +536,8 @@ mutate the world. Kill, then await exit. Close listeners, subscriptions, and
 notification registries before killing their producers so a completion that
 arrives during teardown stays silent. A worker that cannot be killed
 cooperatively is waited out, never abandoned while still holding task state.
-Anchors: `packages/tofu-agent-core/` (private resource stack
-settlement), `packages/tofu-tasks-runtime/src/tool_dispatch/`
+Anchors: `packages/tofu-core-rs/src/engine/` (private resource stack
+settlement), `packages/tofu-core-rs/src/engine/tools/`
 (`_drain_cancelled_tool_workers`).
 
 Storage comparison phases follow the same boundary in
@@ -652,7 +652,7 @@ Report each from its own observation; never derive one from another's branch,
 and never let a branch that handles one outcome swallow the evidence of
 another. A result that was both slow and cancelled says so; a result that
 timed out is not rewritten into a generic failure. Anchor:
-`packages/tofu-tasks-runtime/src/tool_dispatch/` (`round_entry['status']` carries
+`packages/tofu-core-rs/src/engine/tools/` (`round_entry['status']` carries
 `timeout` / `aborted` / `error` as distinct terminal values).
 
 A command's outcome and its process-group retirement are orthogonal as well:
@@ -670,8 +670,8 @@ dispatch, hook fan-out, and registry notification catch per-callback, log with
 the callback's identity, and continue with the remaining subscribers. The
 inverse is equally required: callbacks that must succeed (durable writes,
 settlement) are not dispatched as fire-and-forget observers; they are awaited
-pipeline steps. Anchor: `packages/tofu-agent-core/` keeps emission separate
-from durability (`packages/tofu-tasks-core/` raises `EventDurabilityError`
+pipeline steps. Anchor: `packages/tofu-core-rs/src/engine/` keeps emission separate
+from durability (`packages/tofu-tasks/` raises `EventDurabilityError`
 instead of observing).
 
 ## Commit wakeups publish after the writer's critical section
@@ -750,7 +750,7 @@ same to any such spawn.
 
 Decision: a self-contained helper (standard library or installed packages
 only) is spawned from `PinnedHelperSource.path()` in
-`packages/tofu-server-platform/src/runtime/`, created at import by the module that
+`packages/tofu-server/`, created at import by the module that
 builds the helper's arguments. The bytes are read once. `path()` returns an
 immutable file named by their SHA-256 under `tofu-pinned-helpers-<uid>` in the
 system temporary directory; the directory is created 0o700 and refused when it
@@ -799,7 +799,7 @@ ImportError ended the task as "Internal error" and broke every later summary
 in that worker until a restart.
 
 Decision: `server.py` (as `__main__`) and `asgi.py` install
-`PinnedImportSource` from `packages/tofu-server-platform/src/runtime/` for the roots
+`PinnedImportSource` from `packages/tofu-server/` for the roots
 they put on `sys.path` (the checkout, the tofu-search source and installed
 first-party distributions served from the checkout, see
 [environment providers](ENVIRONMENT_PROVIDERS.md#installation-and-opt-in)). The finder
@@ -1061,7 +1061,7 @@ recovery authority for detached durability debt.
 Alternatives rejected: assuming a lost ACK means no write, cleaning a claim in
 `adopt`, persisting after push, retaining caller aliases or replacing the
 candidate with a storage-error outcome. Anchor:
-`packages/tofu-agent-core/::finish`; specs: `test_terminal_candidate_retry.py`,
+`packages/tofu-core-rs/src/engine/::finish`; specs: `test_terminal_candidate_retry.py`,
 `test_task_terminal_adoption.py` and the owning crate's test suite.
 
 ## Worker startup transactions
@@ -1159,7 +1159,7 @@ starter per executor would itself be started on the loop thread at every idle
 replacement; more idle carriers is a capacity knob, and bursts still start
 carriers. `resize` and `abandon_task` keep synchronous starts; their callers
 run off the loop. Measurement
-(`benchmarks/`, four streams catching up
+(benchmarks/ (retired to git history), four streams catching up
 3,000 changes each on the production sync pool, three alternating runs per
 arm): 6–7 carrier starts on the loop thread costing 43–113 ms in
 `Thread.start()` became 0; loop lag p99/max went from 12–21/41–54 ms (change-page
@@ -1256,14 +1256,14 @@ landed during the run (`ExecutionSourceChanged`, after which every later test
 of the module met a dead host), and concurrent instances shared
 `<checkout>/data/mcp-bridge-relay.json`, so one instance's shards relayed MCP
 calls to another's servers. Every instance process runs under the benchmark's medium
-injector (`benchmarks/agent_storage/faultfs.c`) over the data root, with
+injector (benchmarks/agent_storage/faultfs.c (retired to git history)) over the data root, with
 DolphinFS's ENOENT for I/O on open-but-unlinked files always on. `make
 test-chaos` is the bounded CI smoke: one instance per xdist worker, every wait
 bounded by the suite's settlement bound or the resident owners' own deadlines.
 
 The injector is an `LD_PRELOAD` library, not a FUSE mount. Its restored source is
 byte-identical to Git commit `14dedece54ed011b2432374e0305239ad3e67781`'s
-`benchmarks/agent_storage/faultfs.c` (SHA-256
+benchmarks/agent_storage/faultfs.c (retired to git history) (SHA-256
 `ae04104672fd6f6b73d836bc0aeaa3cfb4869550e7184b855c62f3f04f8ed316`);
 that commit and this tree carry the same root MIT license. With fault injection
 on, `ChaosInstance.start` refuses a root outside its temporary directory, the
@@ -1320,7 +1320,7 @@ the owning crate's test suite.
 ### Nodes and the node↔Home link
 
 the owning crate's test suite runs real node processes (the one node
-program, `python -m lib.desktop_agent`, on simulated host identities) against
+program, `tofu node`, on simulated host identities) against
 an isolated Home started in the production project topology
 (`ChaosInstance(shared_project=True)`: the manager, API host and execution
 host share one project, the instance's export of the runtime source, so the bridge

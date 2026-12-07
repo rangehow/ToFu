@@ -48,8 +48,8 @@ Bindings are owned by conversation ID, independent of optional catalog lookups;
 `turn-runtime-ingestion.test.ts` covers replacement, reentry and teardown faults.
 `turn-render-observations.ts` owns DOM-commit witnesses and bounded receive clocks;
 `perception-recorder.ts` owns paint observations, receipt queues and retries.
-Verify their shared mount/revision boundary with
-`tests/turn_lifecycle/test_turn_runtime_perception_commit.py`.
+Verify their shared mount/revision boundary with the co-located Vitest suites
+(`npm run test:unit`) and `npm run check:frontend`.
 
 ## Verification
 

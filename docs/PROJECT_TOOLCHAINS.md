@@ -30,6 +30,7 @@ Commit the file: a Worker's isolated checkout carries it, so Workers get the
 same PATH without knowing the project. Example (the knowledge project's
 `texlive2026` + `poppler` is the first migration; install paths elided here):
 
+```json
 {
   "version": 1,
   "toolchains": {
@@ -161,7 +162,6 @@ Portable use from a checkout with its declared Python dependencies:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 For a genuinely new host, bootstrap TeX Live once using the already-provisioned
 persistent `src/install-tl-*` installer and `src/tl.profile` (with `TEXDIR` set to

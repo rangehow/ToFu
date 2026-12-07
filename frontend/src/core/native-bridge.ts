@@ -80,7 +80,16 @@ export function isGatewayAuthRejection(
   envelope: unknown,
   problem: unknown,
 ): boolean {
-  return (status === 401 || status === 403) && envelope == null && problem == null;
+  if (status !== 401 && status !== 403) return false;
+  if (problem != null) return false;
+  if (envelope == null) return true;
+  // normalizeErrorEnvelope wraps bare-string gateway errors like
+  // `{"error":"Unauthorized"}` with `source: 'frontend-legacy'`. Those are NOT
+  // server-authored Tofu envelopes and still signify an outer gateway denial.
+  if (typeof envelope === 'object' && (envelope as { source?: unknown }).source === 'frontend-legacy') {
+    return true;
+  }
+  return false;
 }
 
 function normalizeReason(value: unknown): string {

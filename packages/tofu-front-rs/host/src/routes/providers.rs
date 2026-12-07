@@ -8,12 +8,12 @@
 //! the caller's current roster. Terminal snapshots align cached credential
 //! columns using model routing.
 
-use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth::AuthContext;
 use crate::routes::fernet::{
     mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret, secret_hint,
 };
 use crate::routes::{
-    is_personal_deployment, is_strict_int, now_seconds, parse_json_body, percent_decode_segment,
+    is_strict_int, now_seconds, parse_json_body, percent_decode_segment,
     random_hex, require_owner_id, sha1_hex, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response, v4_not_found,
     v4_storage_problem, NativeRoutes,
@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 const PROBE_SCHEMA_VERSION: i64 = 2;
 pub(super) const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
-const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
+pub(crate) const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
 
 fn match_provider_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/providers/")?;
@@ -394,10 +394,6 @@ pub async fn handle(
         ));
     };
 
-    if routes.has_recent_probe_cells_start() {
-        return None;
-    }
-
     let cache_key = format!("u{owner_user_id}_{provider_id}");
     let safe_hash = &sha1_hex(cache_key.as_bytes())[..16];
     let cache_path = routes
@@ -408,7 +404,14 @@ pub async fn handle(
     let raw_cached = match std::fs::read_to_string(&cache_path) {
         Ok(text) => serde_json::from_str::<Value>(&text).ok(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+        Err(_) => {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({ "status": "none" }),
+                request_id,
+            ))
+        }
     };
 
     let Some(Value::Object(cached_obj)) = raw_cached else {
@@ -658,6 +661,82 @@ async fn handle_reveal_credential_secret(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// One sealed model-routing credential staged before its aggregate commit.
+pub(crate) struct StagedModelRoutingSecret {
+    pub reference: String,
+    pub key_hint: String,
+}
+
+/// Seal and persist one plaintext credential under a fresh `mrs_` reference.
+/// Callers commit the aggregate afterwards and delete the reference if the
+/// commit is refused.
+pub(crate) async fn stage_model_routing_secret(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    secret_val: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<StagedModelRoutingSecret, Response<BoxBody>> {
+    let rand_ref = match random_hex(16) {
+        Ok(hash) => hash,
+        Err(message) => return Err(v4_internal_error(method, &message, path, request_id)),
+    };
+    let new_ref = format!("mrs_{rand_ref}");
+    let key_hint = secret_hint(secret_val);
+    let config_dir = routes.config_dir();
+    let seal_ref = new_ref.clone();
+    let seal_val = secret_val.to_owned();
+    let ciphertext = match tokio::task::spawn_blocking(move || {
+        seal_bound_secret(
+            &config_dir,
+            &seal_val,
+            MODEL_ROUTING_SECRET_PURPOSE,
+            owner_user_id,
+            &seal_ref,
+        )
+    })
+    .await
+    {
+        Ok(Ok(ciphertext)) => ciphertext,
+        Ok(Err(message)) => return Err(v4_internal_error(method, &message, path, request_id)),
+        Err(error) => {
+            return Err(v4_internal_error(
+                method,
+                &error.to_string(),
+                path,
+                request_id,
+            ))
+        }
+    };
+    let suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+    let mut put = Map::new();
+    put.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    put.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
+    put.insert(
+        "secret_reference".to_owned(),
+        Value::String(new_ref.clone()),
+    );
+    put.insert("ciphertext".to_owned(), Value::String(ciphertext));
+    put.insert("key_hint".to_owned(), Value::String(key_hint.clone()));
+    put.insert("updated_at".to_owned(), Value::from(now_seconds()));
+    if let Err(error) = routes
+        .command(
+            "model_routing.secret.put",
+            put,
+            Some(format!("model_routing.secret.put:{new_ref}:{suffix}")),
+        )
+        .await
+    {
+        return Err(v4_storage_problem(method, &error, path, request_id, false));
+    }
+    Ok(StagedModelRoutingSecret {
+        reference: new_ref,
+        key_hint,
+    })
+}
+
 async fn handle_replace_credential_secret(
     routes: &NativeRoutes,
     method: &Method,
@@ -676,12 +755,6 @@ async fn handle_replace_credential_secret(
             request_id,
         ));
     };
-    // Python's LLMDispatcher stat-polls `model_routing_secrets.<uid>.stamp` for
-    // personal user id 1; fall through for non-personal multi-user owners so
-    // Python's in-process dispatcher reload runs directly.
-    if !is_personal_deployment() || owner_user_id != PERSONAL_USER_ID {
-        return None;
-    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -784,58 +857,22 @@ async fn handle_replace_credential_secret(
             .unwrap_or("")
             .to_owned()
     };
-    let rand_ref = match random_hex(16) {
-        Ok(h) => h,
-        Err(msg) => return Some(v4_internal_error(method, &msg, path, request_id)),
-    };
-    let new_ref = format!("mrs_{rand_ref}");
-    let key_hint = secret_hint(&secret_val);
-    let config_dir = routes.config_dir();
-    let seal_ref = new_ref.clone();
-    let seal_val = secret_val.clone();
-    let ciphertext = match tokio::task::spawn_blocking(move || {
-        seal_bound_secret(
-            &config_dir,
-            &seal_val,
-            MODEL_ROUTING_SECRET_PURPOSE,
-            owner_user_id,
-            &seal_ref,
-        )
-    })
+    let staged = match stage_model_routing_secret(
+        routes,
+        owner_user_id,
+        &tenant_id,
+        &secret_val,
+        method,
+        path,
+        request_id,
+    )
     .await
     {
-        Ok(Ok(ct)) => ct,
-        Ok(Err(msg)) => return Some(v4_internal_error(method, &msg, path, request_id)),
-        Err(err) => {
-            return Some(v4_internal_error(
-                method,
-                &err.to_string(),
-                path,
-                request_id,
-            ))
-        }
+        Ok(staged) => staged,
+        Err(response) => return Some(response),
     };
-    let put_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
-    let mut put_sec = Map::new();
-    put_sec.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-    put_sec.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
-    put_sec.insert(
-        "secret_reference".to_owned(),
-        Value::String(new_ref.clone()),
-    );
-    put_sec.insert("ciphertext".to_owned(), Value::String(ciphertext));
-    put_sec.insert("key_hint".to_owned(), Value::String(key_hint.clone()));
-    put_sec.insert("updated_at".to_owned(), Value::from(now_seconds()));
-    if let Err(err) = routes
-        .command(
-            "model_routing.secret.put",
-            put_sec,
-            Some(format!("model_routing.secret.put:{new_ref}:{put_suffix}")),
-        )
-        .await
-    {
-        return Some(v4_storage_problem(method, &err, path, request_id, false));
-    }
+    let new_ref = staged.reference;
+    let key_hint = staged.key_hint;
 
     if let Some(creds) = doc.get_mut("credentials").and_then(Value::as_array_mut) {
         for row in creds.iter_mut() {

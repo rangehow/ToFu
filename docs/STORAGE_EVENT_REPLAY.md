@@ -312,7 +312,7 @@ corruption. Existing payload and snapshot-dependency integrity checks remain.
 Readers must confirm the exact contract and compare stamps before and after a
 multi-page read; mismatch means discard its completeness/latestness claim.
 The source guard is a primitive; selected omitted-history loading and delta
-replay belong to `packages/tofu-tasks-core/`, under the
+replay belong to `packages/tofu-tasks/`, under the
 bounded continuation contract in [RESOURCE_CONTROL.md](RESOURCE_CONTROL.md).
 
 Alternatives: count/base/next alone admits retention ABA; an authority-wide

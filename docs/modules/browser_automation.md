@@ -14,7 +14,7 @@
 | Protocol and capability contract | `packages/tofu-browser/src/protocol.rs`, extension manifest/background |
 | Native page commands and tool dispatch | `packages/tofu-browser/src/page.rs`, `packages/tofu-core-rs/src/engine/tools/browser.rs` |
 | Read-deny and write-grant policy | `packages/tofu-browser/`, Sidecar browser operations |
-| Browser diagnostics and bounded logs | `packages/tofu-browser/`, durable-sink `packages/tofu-server-platform/src/logging_pkg/` |
+| Browser diagnostics and bounded logs | `packages/tofu-browser/`, durable-sink `packages/tofu-server/src/logging.rs` |
 | Content target/receipt authority | `packages/tofu-browser/`, `packages/tofu-browser/` |
 | Page media inventory (`browser_read_page(mode="media")`) and media download targets | `packages/tofu-browser/`, `packages/tofu-browser/` |
 | Embedded page data islands (JSON scripts, RSC flight streams, inline-assigned globals) | `packages/tofu-browser/` |
@@ -1268,7 +1268,6 @@ Use the ownership table above to locate the source. Policy/protocol changes requ
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Site workflows admit independent owner/device requests on demand. Foreach expands all source results unless the caller explicitly supplies a result limit; it has no fixed step/item quota or two-worker waves. Independent reads use owned pages and demand-driven workers by default. Explicit caller concurrency/serial choices and declared site pacing remain. Cancellation/deadline failure fences remaining work, joins started workers and closes every owned page while preserving completed result receipts. Login capture deduplicates each owner/device/domain during its probe and worker lifetime, with no global or owner count quota. Cooldowns expire by time rather than evicting still-live routes when another request arrives.
 

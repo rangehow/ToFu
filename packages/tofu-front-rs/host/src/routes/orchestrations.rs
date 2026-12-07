@@ -22,7 +22,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_personal_deployment, is_split_execution, is_strict_int, json_bytes_response, optional_bool,
+    is_personal_deployment, is_strict_int, json_bytes_response, optional_bool,
     optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
@@ -94,7 +94,7 @@ enum OrchRoute {
     TaskEvents(String),
     TaskAbort(String),
     TaskResume(String),
-    RunPoll,
+    RunPoll(String),
     RunAbort(String),
     RunHumanApprove,
     RunHumanInput,
@@ -130,8 +130,7 @@ fn match_route(path: &str) -> Option<OrchRoute> {
             if raw_task_id.is_empty() {
                 return None;
             }
-            let _ = percent_decode_segment(raw_task_id)?;
-            Some(OrchRoute::RunPoll)
+            Some(OrchRoute::RunPoll(percent_decode_segment(raw_task_id)?))
         }
         ["run", "abort", raw_task_id] => {
             if raw_task_id.is_empty() {
@@ -279,17 +278,32 @@ pub(crate) async fn handle(
             }
             handle_resume_task(routes, &run_id, method, path, principal, request_id).await
         }
-        OrchRoute::RunPoll => {
+        OrchRoute::RunPoll(run_id) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
+            };
+            let tenant = tenant_id_str(principal);
+            let mut payload = boundary_payload(owner_id, &tenant);
+            payload.insert("run_id".to_owned(), Value::String(run_id));
+            match routes.query("orchestration.run.get", payload).await {
+                Ok(Value::Object(row)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({ "run": Value::Object(row) }),
+                    request_id,
+                )),
+                Ok(_) => Some(v4_not_found(method, "not_found", path, request_id)),
+                Err(error) => Some(crate::routes::v4_storage_problem(
+                    method,
+                    &error,
+                    path,
+                    request_id,
+                    false,
+                )),
             }
-            if routes.has_recent_orch_run_start() {
-                return None;
-            }
-            Some(v4_not_found(method, "not_found", path, request_id))
         }
         OrchRoute::RunAbort(task_id) => {
             if *method != Method::POST {
@@ -299,7 +313,7 @@ pub(crate) async fn handle(
                 return Some(v4_unauthorized(method, path, request_id));
             }
             if routes.has_recent_orch_run_start() || !is_personal_deployment() {
-                return None;
+                return Some(orchestration_runtime_unavailable(method, path, request_id));
             }
             let mutation = orch_mutation_envelope(
                 "abort_run",
@@ -1636,6 +1650,21 @@ async fn handle_resume_task(
     ))
 }
 
+fn orchestration_runtime_unavailable(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    crate::routes::v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "orchestration_runtime_unavailable",
+        "This orchestration action needs the resident flow runner",
+        path,
+        request_id,
+    )
+}
+
 async fn handle_run_human_approve(
     routes: &NativeRoutes,
     method: &Method,
@@ -1682,10 +1711,6 @@ async fn handle_run_human_approve(
             )
             .await,
         );
-    }
-    if is_split_execution() || routes.has_recent_orch_run_start() || routes.has_execution_activity()
-    {
-        return None;
     }
     let mutation = orch_mutation_envelope(
         "approve_gate",
@@ -1761,10 +1786,6 @@ async fn handle_run_human_input(
             )
             .await,
         );
-    }
-    if is_split_execution() || routes.has_recent_orch_run_start() || routes.has_execution_activity()
-    {
-        return None;
     }
     let mutation = orch_mutation_envelope(
         "input_gate",
@@ -2343,7 +2364,12 @@ async fn handle_delete_task(
     };
 
     if run.get("status").and_then(Value::as_str) == Some("paused") {
-        return None;
+        return Some(v4_conflict(
+            method,
+            "Resume the run before deleting it",
+            path,
+            request_id,
+        ));
     }
 
     let status = run

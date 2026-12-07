@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 
 pub const PERSONAL_USER_ID: i64 = 1;
 pub const ADMIN_SCOPE: &str = "admin";
+/// Audit identity for the packaged app's in-process desktop node. It has no
+/// credential row; only the desktop poll boundary accepts its process token.
+pub const PROCESS_AGENT_KEY_ID: &str = "process:desktop-agent";
 
 /// Closed scope vocabulary. A route asking for an unknown scope is a
 /// programming error at registration time.
@@ -139,6 +142,11 @@ impl AuthContext {
     pub fn is_authenticated(&self) -> bool {
         !self.key_id.is_empty() || self.via_open_mode
     }
+
+    /// The packaged app's own node, admitted only by the process capability.
+    pub fn is_process_agent(&self) -> bool {
+        self.key_id == PROCESS_AGENT_KEY_ID
+    }
 }
 
 fn decimal_digit(character: char) -> Option<u32> {
@@ -208,6 +216,22 @@ pub fn local_admin_context() -> AuthContext {
         rate_limit_rpm: 0,
         rate_limit_tpd: 0,
         via_open_mode: true,
+        owner_user_id: Some(PERSONAL_USER_ID),
+        account_user_id: String::new(),
+        tenant_id: None,
+    }
+}
+
+/// The packaged app's in-process node identity. Scope is limited to the
+/// desktop bridge; it is never an admin or open-mode principal.
+pub fn process_agent_context() -> AuthContext {
+    AuthContext {
+        key_id: PROCESS_AGENT_KEY_ID.to_string(),
+        name: "in-process desktop agent".to_string(),
+        scopes: BTreeSet::from(["agents:bridge".to_string()]),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: false,
         owner_user_id: Some(PERSONAL_USER_ID),
         account_user_id: String::new(),
         tenant_id: None,

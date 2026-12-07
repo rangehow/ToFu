@@ -210,7 +210,7 @@ placeholder has id 0; a stored LOCAL row, which is optional, has another).
 - **Running-work signal.** `GET /health/quiescence` (`routes/common.py`), the
   server's process-wide running-task count for lifecycle owners: the same
   judge as the update-restart guard, busy when its registry fails, and public
-  on the local kernel (`/health/*`). Schedules: `GET /api/v1/scheduler/tasks`
+  on the local kernel (`/health/*`). Schedules: `GET /api/v4/scheduler/tasks`
   (enabled tasks only). Both are native calls with `Authorization: Bearer`.
   They are read on events (front, visibility, toggle, kernel state) and,
   only while the user is away from This phone and the kernel is Ready, at the

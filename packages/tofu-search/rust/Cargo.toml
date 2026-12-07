@@ -7,10 +7,6 @@ license = "MIT"
 description = "Async Rust search, HTTP fetch, readability extraction, safety guard, and stdio MCP runtime for tofu-search"
 publish = false
 
-# Standalone like packages/tofu-db: the search distribution builds from its own
-# directory and never joins a monorepo Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_search_native"
 crate-type = ["rlib"]
@@ -48,7 +44,3 @@ encoding_rs = "0.8"
 futures-util = { version = "0.3", optional = true }
 percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

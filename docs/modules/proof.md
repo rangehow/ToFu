@@ -10,9 +10,9 @@ lib/proof/ owns proof-carrying deliverables: read-only assembly of a
 content-addressed evidence bundle for one owned task, and verification of
 submitted bundles. It produces no new facts and owns no write path; every
 adapter reads an existing authority — the terminal task snapshot
-(`packages/tofu-tasks-core/`), the per-attempt Turn Trace
+(`packages/tofu-tasks/`), the per-attempt Turn Trace
 (`packages/tofu-turn-lifecycle/`), Request Inspector request rounds
-(`packages/tofu-tasks-core/`) — or settlement file-receipt
+(`packages/tofu-tasks/`) — or settlement file-receipt
 metadata. A bundle proves an execution trail exists, is consistent, and is
 untampered; deliverable correctness stays with its own reviewers and tests.
 

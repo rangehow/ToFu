@@ -7,16 +7,10 @@ license = "MIT"
 description = "First-party channels and router engine: channel models, protocol codec, outbox state machine, quotes, delivery rendering, platform normalizers, router digest/portfolio/forwarding/delegation/watchdog/proactive/office facts."
 publish = false
 
-# Standalone workspace: never joins the root Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_channels_router"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-channels-router-cli"
-path = "src/bin/tofu_channels_router_cli.rs"
 
 [features]
 native-outbox = ["dep:tofu-storage-client"]
@@ -43,7 +37,3 @@ tofu-db = { path = "../tofu-db", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

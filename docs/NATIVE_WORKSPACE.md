@@ -33,6 +33,7 @@ The prototype is rejected if committed or WIP bytes do not survive reopening, if
 
 ## Verification
 
+```sh
 cargo test --manifest-path packages/tofu-workspace/Cargo.toml
 ```
 

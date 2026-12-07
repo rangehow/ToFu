@@ -19,6 +19,7 @@ pub mod locality;
 pub mod metadata_migration;
 pub mod migration;
 pub mod model_defaults;
+pub mod model_info;
 pub mod native_route;
 pub mod offering;
 pub mod probe;

@@ -12,15 +12,15 @@ state, durable Turns or the browser renderer.
 
 | Concern | Owner |
 |---|---|
-| Chat / Anthropic / Responses request and stream wire | `packages/tofu-llm/src/` |
-| SSE framing, translation, accumulation and stream watchdog | `packages/tofu-llm/src/` |
-| Error classification and learned request repair | `packages/tofu-llm/src/` |
-| Reasoning / encrypted-state compilation and replay | `packages/tofu-llm/src/`, `packages/tofu-core-rs/src/engine/provider_adapters.rs` |
-| Dispatch planning, slot scoring, retry and quota | `packages/tofu-llm-dispatch/src/` |
+| Chat / Anthropic / Responses request and stream wire | `packages/tofu-core-rs/src/` |
+| SSE framing, translation, accumulation and stream watchdog | `packages/tofu-core-rs/src/` |
+| Error classification and learned request repair | `packages/tofu-core-rs/src/` |
+| Reasoning / encrypted-state compilation and replay | `packages/tofu-core-rs/src/`, `packages/tofu-core-rs/src/engine/provider_adapters.rs` |
+| Dispatch planning, slot scoring, retry and quota | `packages/tofu-model-routing/src/` |
 | Model routing, candidate compiler and route snapshot | `packages/tofu-model-routing/src/` |
 | Provider credentials, subscriptions and OAuth accounts | `packages/tofu-oauth/src/`, `packages/tofu-front-rs/host/src/routes/*` |
 | Resident provider round composition | `packages/tofu-core-rs/src/engine/provider_wire.rs`, `provider_routing.rs`, `stream/` |
-| Model registry data and media facts | `packages/tofu-mcp-and-tooling/src/model_info/`, retained `lib/model_info/` data |
+| Model registry data and media facts | `lib/model_info/`, retained `lib/model_info/` data |
 | Outbound HTTP policy | `packages/tofu-storage-client/` only for storage; provider transport uses the shared network authority |
 
 The wire contract is `contracts/api_v1.yaml` plus
@@ -138,6 +138,7 @@ events the engine used; it does not reconstruct a second request.
 
 ## Verification
 
+```sh
 cargo test --locked --offline --manifest-path packages/tofu-llm/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-llm-dispatch/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-model-routing/Cargo.toml

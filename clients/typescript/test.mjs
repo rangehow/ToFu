@@ -48,12 +48,15 @@ function success(body, status = 200) {
     { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+let lastChosenOption = null;
 const requests = [];
 const fetchImpl = async (url, init = {}) => {
-  const path = new URL(String(url)).pathname;
+  const parsedUrl = new URL(String(url));
+  const path = parsedUrl.pathname;
+  const search = parsedUrl.search;
   const body = init.body ? JSON.parse(String(init.body)) : null;
   const headers = new Headers(init.headers || {});
-  requests.push({ path, body, headers });
+  requests.push({ path, search, body, headers });
 
   assert.equal(headers.get('Authorization'), 'Bearer sidecar-token');
   if (path === '/api/v4/agent/run' && body.async === true) {
@@ -81,6 +84,118 @@ const fetchImpl = async (url, init = {}) => {
       + 'id: 1\ndata: {"type":"done","finishReason":"stop"}\n\n',
       { headers: { 'Content-Type': 'text/event-stream' } },
     );
+  }
+  if (path === '/api/v4/projects/topology-board') {
+    return success({
+      ok: true,
+      topology: {
+        dagRevision: 2,
+        saturation: {
+          runningOrVerifyingCount: 1, maxParallelSlots: 2, saturationPct: 50,
+          readyWaitingQuotaCount: 0, waitingDepsCount: 0, waitingRedlineCount: 1,
+          isolatedWorktreesActive: 0, succeededCount: 0, failedCount: 0,
+        },
+        waves: [{ waveIndex: 0, nodes: [] }],
+      },
+      activeRedlineInbox: [{
+        decisionId: 'dec:0123456789abcdef0123456789abcdef',
+        ownerId: 1,
+        projectPath: '/workspace/p1',
+        coordinatorConvId: 'conv-c1',
+        taskNodeId: 'n1',
+        category: 'destructive_data_delete',
+        redlineEvidence: 'DROP COLUMN x (irreversible)',
+        questionTitle: 'Drop?',
+        options: [
+          { optionId: 'keep', label: 'Keep', impactSummary: 'Safe' },
+          { optionId: 'drop', label: 'Drop', impactSummary: 'Frees space' },
+        ],
+        timeoutFallback: { mode: 'skip_as_safe_noop', fallback_note: 'Kept' },
+        expectedDagRevision: 2,
+        contextSha256: 'ctx',
+        createdAtMs: 1,
+        state: { state: 'pending_owner', expires_at_ms: 2, presenter_surface: 'studio_unified_inbox' },
+      }],
+      optimisticMemos: [],
+      recentDirectives: [],
+      projectPath: '/workspace/p1',
+      dagRevision: 2,
+      contextSha256: 'a'.repeat(64),
+    });
+  }
+  if (path === '/api/v4/projects/decisions/dec:0123456789abcdef0123456789abcdef/resolve') {
+    return success({
+      ok: true,
+      decision: {
+        decisionId: 'dec:0123456789abcdef0123456789abcdef',
+        ownerId: 1,
+        projectPath: '/workspace/p1',
+        coordinatorConvId: 'conv-c1',
+        taskNodeId: 'n1',
+        category: 'destructive_data_delete',
+        redlineEvidence: 'DROP COLUMN x (irreversible)',
+        questionTitle: 'Drop?',
+        options: [
+          { optionId: 'keep', label: 'Keep', impactSummary: 'Safe' },
+          { optionId: 'drop', label: 'Drop', impactSummary: 'Frees space' },
+        ],
+        timeoutFallback: { mode: 'skip_as_safe_noop', fallback_note: 'Kept' },
+        expectedDagRevision: 2,
+        contextSha256: 'ctx',
+        createdAtMs: 1,
+        state: { state: 'resolved_by_owner', chosen_option_id: lastChosenOption, resolved_at_ms: 3 },
+      },
+      topology: {
+        dagRevision: 2,
+        saturation: {
+          runningOrVerifyingCount: 1, maxParallelSlots: 2, saturationPct: 50,
+          readyWaitingQuotaCount: 0, waitingDepsCount: 0, waitingRedlineCount: 0,
+          isolatedWorktreesActive: 0, succeededCount: 0, failedCount: 0,
+        },
+        waves: [],
+      },
+      effects: { spawnCommands: [], abortCommands: [], coordinatorWake: null },
+    });
+  }
+  if (path === '/api/v4/projects/memos/memo:0123456789abcdef01234567/rework') {
+    return success({
+      ok: true,
+      directive: {
+        directiveId: 'dir:0123456789abcdef0123456789abcdef',
+        ownerId: 1,
+        sourceRouterConvId: 'conv-r0',
+        sourceTurnId: 'turn-1',
+        targetProjectPath: '/workspace/p1',
+        cleanObjective: 'Switch card layout to Spacious',
+        constraints: [],
+        originKind: { kind: 'optimistic_memo_rework', memo_id: 'memo:0123456789abcdef01234567' },
+        createdAtMs: 4,
+        revokedAtMs: null,
+        revokeReason: null,
+      },
+      memo: undefined,
+      projectPath: '/workspace/p1',
+    });
+  }
+  if (path === '/api/v4/projects/directives/dir:0123456789abcdef0123456789abcdef/revoke') {
+    return success({
+      ok: true,
+      receipt: { action: 'directive_revoked', directive_id: 'dir:0123456789abcdef0123456789abcdef' },
+      directive: {
+        directiveId: 'dir:0123456789abcdef0123456789abcdef',
+        ownerId: 1,
+        sourceRouterConvId: 'conv-r0',
+        sourceTurnId: 'turn-1',
+        targetProjectPath: '/workspace/p1',
+        cleanObjective: 'Work',
+        constraints: [],
+        originKind: { kind: 'global_router_triage' },
+        createdAtMs: 1,
+        revokedAtMs: 5,
+        revokeReason: 'owner changed direction',
+      },
+      projectPath: '/workspace/p1',
+    });
   }
   throw new Error(`unexpected request: ${path}`);
 };
@@ -152,6 +267,42 @@ await assert.rejects(
     messages: [{ role: 'user', content: 'fail' }],
   }, { maxRetries: 0 }),
   error => error instanceof TofuError && error.body === 'plain upstream failure',
+);
+
+
+const board = await client.projectDispatch.topologyBoard('/workspace/p1');
+assert.equal(board.topology.saturation.saturationPct, 50);
+assert.equal(board.activeRedlineInbox.length, 1);
+assert.equal(board.activeRedlineInbox[0].decisionId, 'dec:0123456789abcdef0123456789abcdef');
+assert.equal(requests.at(-1).path, '/api/v4/projects/topology-board');
+assert.equal(board.contextSha256, 'a'.repeat(64));
+
+lastChosenOption = 'keep';
+const resolved = await client.projectDispatch.resolveDecision(
+  '/workspace/p1', 'dec:0123456789abcdef0123456789abcdef', 'keep');
+assert.equal(resolved.decision.state.state, 'resolved_by_owner');
+assert.equal(requests.at(-1).body.chosenOptionId, 'keep');
+assert.ok(requests.at(-1).path.endsWith('/resolve'));
+assert.equal(requests.at(-1).search, `?project_path=${encodeURIComponent('/workspace/p1')}`);
+
+const rework = await client.projectDispatch.reworkMemo(
+  '/workspace/p1', 'memo:0123456789abcdef01234567', 'spacious', 'conv-r0');
+assert.equal(rework.directive.cleanObjective, 'Switch card layout to Spacious');
+assert.equal(requests.at(-1).body.chosenOptionId, 'spacious');
+assert.equal(requests.at(-1).body.sourceRouterConvId, 'conv-r0');
+
+const revoked = await client.projectDispatch.revokeDirective(
+  '/workspace/p1', 'dir:0123456789abcdef0123456789abcdef', 'owner changed direction');
+assert.equal(revoked.receipt.action, 'directive_revoked');
+assert.equal(requests.at(-1).body.reason, 'owner changed direction');
+
+const untrusted = new Tofu({
+  baseUrl: 'https://tofu.example',
+  fetchImpl: async () => success({ ok: true, topology: {}, activeRedlineInbox: [] }),
+});
+await assert.rejects(
+  untrusted.projectDispatch.topologyBoard('/workspace/p1'),
+  /Project dispatch DTO requires|Topology board/,
 );
 
 console.log('TypeScript SDK contract: ok');

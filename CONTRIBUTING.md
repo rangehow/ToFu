@@ -7,8 +7,8 @@ small verification loops.
 ## Start here
 
 1. Read [AGENTS.md](AGENTS.md).
-2. Use [docs/README.md](docs/README.md) to find the domain owner and contract.
-3. Inspect one bounded batch with `rg`/`rg --files`; do not dump the repository.
+2. Use [docs/README.md](docs/README.md) and [docs/PACKAGE_MAP.md](docs/PACKAGE_MAP.md) to find the domain owner and contract.
+3. Inspect one bounded batch with `rg`/`rg --files` (or `git ls-files`/`git grep`); do not dump the repository.
 4. Run the smallest test that describes the behavior before editing.
 
 Contracts and domain maps are authoritative. README files explain entry points;
@@ -50,10 +50,10 @@ Never hand-edit generated artifacts. Edit their source and run the owner:
 | i18n contract, language module, locale delivery JSON | `frontend/src/i18n/languages.json`, `frontend/src/i18n/locales/` | `npm run generate:i18n` |
 | Note presentation registry | system-note source modules | `npm run generate:note-presentation` |
 | Vendor browser assets | `scripts/frontend_vendor_assets.mjs` | `npm run generate:vendor` |
-| Rust HTTP/event types, endpoint index, wire fixtures, event TypeScript | `contracts/api_v1.yaml`, `contracts/events_v1.json`, `contracts/conversation_sync_v3.yaml` | `make contracts` |
+| Rust/TS/Kotlin/Swift/C/JSON contract artifacts & golden fixtures (153 files) | `contracts/` | `make contracts` |
 | `docs/PACKAGE_MAP.md` | `packages/**/Cargo.toml` | `make package-map` |
-| `docs/crate_guides_baseline.json` | current crates without an owner guide | `make package-map-baseline` |
-| `docs/stale_paths_baseline.json` | current stale-path report | `make docs-paths-baseline` |
+| `docs/crate_guides_baseline.json` | crates without an owner guide | `make package-map-baseline` |
+| `docs/stale_paths_baseline.json` | stale-path report | `make docs-paths-baseline` |
 
 Checks use the corresponding `check:*` command or `make contracts-check` /
 `make package-map-check` / `make docs-paths-check` and fail on stale output.
@@ -61,8 +61,8 @@ Checks use the corresponding `check:*` command or `make contracts-check` /
 Generated Rust lives beside its consumer as
 `packages/*/src/generated_*.rs` (or `*_generated.rs` where the name predates
 the convention) and is produced by `tofu-xtask`, which passes its output
-through the resolved `rustfmt` before writing. Do not patch a generated Rust
-file or its TypeScript consumer by hand.
+through `rustfmt` before writing. Do not patch a generated Rust file or its
+TypeScript consumer by hand.
 
 Product copy is authored only in the source locales
 (`frontend/src/i18n/locales/{zh,en}.json`). After adding or editing source
@@ -94,55 +94,60 @@ semantics. Git history is the incident archive.
 
 ## Test ladder
 
+All 50 first-party crates (49 under `packages/` plus `plugins/tofu-trading`)
+live in one unified root Cargo workspace (`Cargo.toml` + `Cargo.lock`):
+
 ```bash
-# Quick check for the root Cargo workspace
+# Quick check for core workspace crates
 make test
 
 # Smallest relevant test in its owning crate
-cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml \
-  --test engine_resident_serve
+cargo test --locked --offline -p tofu-core-rs --test engine_resident_serve
 
-# Current generated frontend graph
+# Current generated frontend graph & unit tests
 npm run check:frontend
+npm run test:unit
 
-# Native HTTP and process recovery
+# Native HTTP, storage, and process recovery suites
 make -k test-api
+make -k test-storage
 make -k test-chaos
-make test-frontend
 
-# Root workspace and standalone runtime owners
-make -k test-full
+# Formatting, lints, workspace locks, docs/maps/contracts, and full workspace tests
+make ci
 ```
 
-The root Cargo workspace excludes the standalone server, front host,
-execution host, engine, storage authorities and native project tooling.
-`make test-native` includes these owners. `make -k` continues independent
-targets after a failure and still returns a failing exit status.
-Use the owning crate's Cargo command for case-level debugging. Follow the
-local verification policy in [docs/RUST_BUILDS.md](docs/RUST_BUILDS.md).
+`make -k` continues independent targets after a failure and still returns a
+failing exit status. Use `cargo test --locked --offline -p <crate>` for
+case-level debugging. Follow the local verification policy in
+[docs/RUST_BUILDS.md](docs/RUST_BUILDS.md).
 
-## Documentation lifecycle
-
-`docs/README.md` and `docs/catalog.json` provide navigation. Documentation
-changes have no automatic catalog, length, link, prose, or generated-index gate.
-
-Problem: editorial checks blocked unrelated implementation work. Decision:
-remove documentation checks from local commands, CI, and tests. Retaining the
-checks with larger limits or non-blocking CI steps was rejected because it
-keeps the same maintenance machinery. Runtime behavior, machine-readable
-contracts, packaging, and security remain covered by their owning tests.
+## Documentation lifecycle & automated hygiene gates
 
 Documentation describes the running system. Completed plans, audit snapshots,
 incident reports, migration diaries, and duplicated tutorials are deleted after
 their still-valid invariants move into an authority document. Git history is
 the archive.
 
+Three lightweight structural gates run in `make ci` (no subjective prose or
+length policing):
+
+- `make package-map-check` — verifies `docs/PACKAGE_MAP.md` matches live
+  `packages/**/Cargo.toml` manifests, every first-party crate has an owner guide,
+  and every `pub mod` in remaining mixed-tail crates is named in its `AGENTS.md`.
+- `make docs-paths-check` — verifies backticked repository paths in `docs/**/*.md`
+  and all tracked `AGENTS.md` files resolve to tracked files/directories, every
+  scanned Markdown file has balanced code fences, and `docs/catalog.json` has
+  no missing or duplicate entries.
+- `make contracts-check` — verifies all 153 generated contract artifacts match
+  their machine-readable sources under `contracts/`.
+
 ## Before handoff
 
 - Relevant focused tests pass.
-- Generated artifacts and contracts are current.
+- Generated artifacts and contracts are current (`make contracts-check`).
+- `make package-map-check` and `make docs-paths-check` pass cleanly.
 - No second authority or hidden compatibility branch was introduced.
 - Error, cancellation, idempotency, ownership, and rollback behavior remain
   explicit and tested.
-- Documentation links pass and stale documents were deleted.
 - The final report distinguishes verified results from any unrun broad gate.

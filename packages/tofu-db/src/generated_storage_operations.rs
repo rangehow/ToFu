@@ -2,9 +2,9 @@
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
-pub const STORAGE_OPERATION_COUNT: usize = 396;
+pub const STORAGE_OPERATION_COUNT: usize = 404;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "f7f8cb6dcca904fbd0a42684bef44107189512605f50c4de228a585a52f33547";
+    "5578a787ff8296a9e1dac449dac51c4ad6a88334f0c731e58cc3425950d00595";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -3236,6 +3236,33 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
         owner_scope: StorageOwnerScope::HandlerEnforced,
     },
     StorageOperationMetadata {
+        name: "turn.compaction.load_slice",
+        domain: "turns",
+        kind: StorageOperationKind::Query,
+        receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "turn.compaction.seal_episode",
+        domain: "turns",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "turn.compaction.seal_era",
+        domain: "turns",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
         name: "turn.context.read",
         domain: "turns",
         kind: StorageOperationKind::Query,
@@ -3308,6 +3335,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
         owner_scope: StorageOwnerScope::HandlerEnforced,
     },
     StorageOperationMetadata {
+        name: "turn.frame.fold",
+        domain: "turns",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
         name: "turn.get",
         domain: "turns",
         kind: StorageOperationKind::Query,
@@ -3318,6 +3354,33 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
     },
     StorageOperationMetadata {
         name: "turn.image.get",
+        domain: "turns",
+        kind: StorageOperationKind::Query,
+        receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "turn.ledger.append_group",
+        domain: "turns",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "turn.ledger.compile_view",
+        domain: "turns",
+        kind: StorageOperationKind::Query,
+        receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "turn.ledger.recall_span",
         domain: "turns",
         kind: StorageOperationKind::Query,
         receipt_required: false,
@@ -3420,6 +3483,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
         domain: "turns",
         kind: StorageOperationKind::Query,
         receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "turn.rule_board.mutate",
+        domain: "turns",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
         receipt_when_true: None,
         transaction_timeout_millis: None,
         owner_scope: StorageOwnerScope::HandlerEnforced,

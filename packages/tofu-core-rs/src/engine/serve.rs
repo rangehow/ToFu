@@ -41,6 +41,10 @@ use super::context::{
     DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
+use super::ledger_runtime::{
+    ClientCompactionStorage, CompactionSummarizer, LedgerStorageConfig,
+    ProviderCompactionSummarizer, ResidentCompactionWorker, StorageLedgerPort,
+};
 use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
 use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
 use super::ports::{ProviderPort, ToolPort};
@@ -62,7 +66,8 @@ use super::resident::{
 };
 use super::scratch::{ScratchBinding, ScratchRoot};
 use super::session::{
-    run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
+    run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
+    AUTO_TURN_RETRY_MAX,
 };
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
@@ -73,8 +78,8 @@ use super::storage_v2::{
     StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
-    DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
-    SearchCliClient, SearchProviderKind, WebToolConfig, ARTIFACT_NAMESPACE,
+    DomainCliPool, McpHostClient, ProductionToolPort, SearchCliClient, SearchProviderKind,
+    WebToolConfig, ARTIFACT_NAMESPACE,
 };
 use super::types::{Message, MessageImage, MessageVideo, Role, ToolCall};
 
@@ -131,9 +136,13 @@ pub struct ServeConfig {
     pub mcp_host_bin: Option<PathBuf>,
     pub search_cli_bin: Option<PathBuf>,
     pub search_endpoint: Option<String>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub pyhost_bin: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub pyhost_worker: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub pyhost_python: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub allow_plugins: Vec<String>,
     pub worker_id: Option<String>,
     pub service_id: Option<String>,
@@ -1663,12 +1672,124 @@ struct ServeContext {
     web_config: WebToolConfig,
     search_cli: Option<Arc<SearchCliClient>>,
     domain_cli: Arc<DomainCliPool>,
-    pyhost: Option<Arc<PyHostClient>>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
     scratch: Option<ScratchBinding>,
     #[cfg(target_os = "linux")]
     skill_transfer_scratch: std::sync::OnceLock<Result<ScratchRoot, String>>,
+    compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
     shutdown: Arc<AtomicBool>,
+}
+
+impl ServeContext {
+    fn shared_compaction_pool(&self) -> &Arc<ResidentCompactionWorker> {
+        self.compaction_pool.get_or_init(|| {
+            ResidentCompactionWorker::new_shared(Arc::new(ClientCompactionStorage::new(
+                Arc::clone(&self.client),
+            )))
+        })
+    }
+
+    fn build_compaction_summarizer(
+        &self,
+        attempt_config: &Map<String, Value>,
+        provider: &ResidentStreamingProvider,
+        model: &str,
+        trace_id: &str,
+    ) -> Option<Arc<dyn CompactionSummarizer>> {
+        let tenant = self
+            .client
+            .tenant_id()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let config_dir = if self.data_root.join("config").is_dir() {
+            self.data_root.join("config")
+        } else {
+            self.data_root.clone()
+        };
+        let resolver =
+            StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
+                .with_oauth_manager(Arc::clone(&self.oauth_manager));
+        let explicit_model = attempt_config
+            .get("compactionModel")
+            .or_else(|| attempt_config.get("compaction_model"))
+            .or_else(|| attempt_config.get("summaryModel"))
+            .or_else(|| attempt_config.get("summary_model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_cheap = if let Some(explicit) = explicit_model {
+            let lookup = RouteLookup {
+                tenant_id: tenant.clone(),
+                ..RouteLookup::for_model(self.owner_user_id, explicit)
+            };
+            resolver
+                .resolve_all(&lookup)
+                .ok()
+                .filter(|routes| !routes.is_empty())
+                .map(|routes| (explicit.to_owned(), routes))
+        } else {
+            resolver
+                .resolve_cheap_compaction_routes(self.owner_user_id, &tenant)
+                .ok()
+                .flatten()
+        };
+        let (summary_model, targets) = if let Some((cheap_model, routes)) = resolved_cheap {
+            let targets = routes
+                .into_iter()
+                .map(|route| {
+                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                    WireEndpointTarget::from_resolved(route, cap)
+                })
+                .collect::<Vec<_>>();
+            (cheap_model, targets)
+        } else {
+            let fallback_targets: Vec<WireEndpointTarget> = provider
+                .routes
+                .get(model)?
+                .iter()
+                .map(|target| {
+                    let mut cloned = target.clone();
+                    cloned.max_tokens = cloned.max_tokens.min(2048);
+                    cloned
+                })
+                .collect();
+            if fallback_targets.is_empty() {
+                return None;
+            }
+            (model.to_owned(), fallback_targets)
+        };
+        let summary_provider = Arc::new(ResilientStreamingProvider {
+            routes: HashMap::from([(summary_model.clone(), targets)]),
+            transport: Arc::clone(&self.transport),
+            retry: RetryBackoffConfig {
+                max_retries_per_endpoint: 0,
+                max_total_attempts: 1,
+                ..RetryBackoffConfig::default()
+            },
+            temperature: None,
+            tools: None,
+            // Background L2/L3 JSON sealing never enables reasoning/thinking.
+            reasoning: None,
+            lineage: provider.lineage.clone(),
+            working_dir: provider.working_dir.clone(),
+            trace_id: format!("{trace_id}-ledger-compaction"),
+            sleep_fn: None,
+            circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
+        });
+        let owner = self.owner_user_id;
+        let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+            .with_usage_hook(Arc::new(move |used_model, usage| {
+                let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let completion = usage
+                    .get("completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                eprintln!(
+                    "tofu-engine serve: ledger compaction usage owner={owner} model={used_model} prompt_tokens={prompt} completion_tokens={completion}"
+                );
+            }));
+        Some(Arc::new(summarizer))
+    }
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -2004,7 +2125,7 @@ fn load_initial_messages(
         let mut images = Vec::new();
         let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
-            use tofu_tasks_handlers::conv_message_builder::{
+            use tofu_tasks::message_builder::{
                 format_conversation_references, format_reply_quotes,
             };
             if !content.is_empty() {
@@ -3602,6 +3723,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.data_root.clone()));
 
+    let frame_id = attempt_config
+        .get("frameId")
+        .or_else(|| attempt_config.get("frame_id"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let mut tools = ProductionToolPort::new(
         workspace_dir,
         ctx.owner_user_id,
@@ -3610,9 +3736,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         ctx.mcp_client.clone(),
     )
     .with_storage(Arc::clone(&ctx.client), conversation_id)
+    .with_frame_id(frame_id)
     .with_web(turn_web_cfg, ctx.search_cli.clone())
-    .with_domain_cli(Arc::clone(&ctx.domain_cli))
-    .with_pyhost(ctx.pyhost.clone());
+    .with_domain_cli(Arc::clone(&ctx.domain_cli));
     #[cfg(unix)]
     if let Some(tenant) = working_fact_scope {
         tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
@@ -3775,6 +3901,57 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         Some("project_coordinator_l1" | "global_router")
     ) || attempt_config.get("dagCoordinatorWake") == Some(&Value::Bool(true));
 
+    let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
+        && !conversation_id.is_empty()
+        && consultation.is_none()
+        && file_worker.is_none()
+        && !planner
+        && !staged_automation_agent
+        && configured_window.is_none();
+    let ledger_runtime_handles = if ledger_eligible {
+        let tool_tokens = estimate_tool_schemas_tokens(
+            attempt_config
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
+        );
+        let explicit_policy = attempt_config
+            .get("ledgerPolicy")
+            .or_else(|| attempt_config.get("ledger_policy"))
+            .and_then(Value::as_str);
+        let session_role = attempt_config
+            .get("sessionRole")
+            .or_else(|| attempt_config.get("session_role"))
+            .and_then(Value::as_str);
+        let is_autopilot = require_action_on_open_work
+            || attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true)
+            || attempt_config.get("goalRunId").is_some();
+        let has_tools = attempt_config
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(|tools| !tools.is_empty());
+        let ledger_cfg = LedgerStorageConfig::select(
+            context_window,
+            max_output_tokens,
+            tool_tokens,
+            explicit_policy,
+            session_role,
+            frame_id,
+            is_autopilot,
+            has_tools,
+        );
+        let ledger_port = StorageLedgerPort::new(Arc::clone(&ctx.client), ledger_cfg.clone());
+        let compaction_handle = ctx
+            .build_compaction_summarizer(&attempt_config, &provider, &model, task_id)
+            .map(|summarizer| {
+                ctx.shared_compaction_pool()
+                    .scoped_handle(summarizer, None, ledger_cfg)
+            });
+        Some((ledger_port, compaction_handle))
+    } else {
+        None
+    };
+
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
@@ -3784,6 +3961,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
+        ledger: None,
         require_action_on_open_work,
     };
 
@@ -3857,6 +4035,21 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                 resumed_accepted_model: Some(model),
                                 auto_turn_retry_max,
                             };
+                            let adopted_runtime_opts = RuntimeOptions {
+                                ledger: ledger_runtime_handles.as_ref().map(|(port, worker)| {
+                                    LedgerBinding {
+                                        port,
+                                        worker: worker
+                                            .as_deref()
+                                            .map(|w| w as &dyn super::ports::CompactionWorkerPort),
+                                        conversation_id: conversation_id.to_owned(),
+                                        frame_id,
+                                        append_initial: false,
+                                        cold_resume: true,
+                                    }
+                                }),
+                                ..runtime_opts
+                            };
                             Ok(run_with_runtime(
                                 &session_cfg,
                                 adopted.messages,
@@ -3869,7 +4062,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     redactor: ctx.redactor.as_ref(),
                                     pause: &pause,
                                 },
-                                &runtime_opts,
+                                &adopted_runtime_opts,
                                 &cancel,
                             ))
                         }
@@ -3989,10 +4182,25 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         view.scheduled_request_id().map(str::to_owned),
                                     )
                                 });
+                                let use_ledger =
+                                    working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
                                     scheduled_summary: scheduled_scope.as_ref().map(
                                         |scope| scope as &dyn super::context::ScheduledSummarySource,
                                     ),
+                                    ledger: use_ledger
+                                        .then_some(ledger_runtime_handles.as_ref())
+                                        .flatten()
+                                        .map(|(port, worker)| LedgerBinding {
+                                            port,
+                                            worker: worker
+                                                .as_deref()
+                                                .map(|w| w as &dyn super::ports::CompactionWorkerPort),
+                                            conversation_id: conversation_id.to_owned(),
+                                            frame_id,
+                                            append_initial: true,
+                                            cold_resume: false,
+                                        }),
                                     ..runtime_opts
                                 };
                                 store.working_view = working_view;
@@ -4419,14 +4627,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         SecretKeySource::ConfigDir(config_dir),
     );
     let domain_cli = DomainCliPool::discover_default(Some(&config.data_root));
-    let pyhost = PyHostClientConfig::discover(
-        config.pyhost_bin.as_deref(),
-        config.pyhost_worker.as_deref(),
-        config.pyhost_python.as_deref(),
-        Some(config.data_root.clone()),
-        config.allow_plugins.clone(),
-    )
-    .map(PyHostClient::new);
 
     let registry = ActiveTurnRegistry::new();
     let handler = match compute_self_binary_fingerprint() {
@@ -4748,7 +4948,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         web_config,
         search_cli: search_cli.clone(),
         domain_cli: Arc::clone(&domain_cli),
-        pyhost: pyhost.clone(),
         browser,
         scratch: match ScratchRoot::open(&config.data_root) {
             Ok(root) => Some(ScratchBinding::Ready(Arc::new(root))),
@@ -4764,6 +4963,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         },
         #[cfg(target_os = "linux")]
         skill_transfer_scratch: std::sync::OnceLock::new(),
+        compaction_pool: std::sync::OnceLock::new(),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -4923,9 +5123,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         scli.close();
     }
     domain_cli.close();
-    if let Some(ref pyh) = pyhost {
-        pyh.close();
-    }
     control_server.close();
 
     if let Some(ref state_path) = config.state_file {

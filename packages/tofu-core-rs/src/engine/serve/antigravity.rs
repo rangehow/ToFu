@@ -14,7 +14,7 @@ use tofu_conversation_sync::execution_identity::{
     has_external_runtime_antigravity_admission, IdentityContract,
 };
 use tofu_oauth::antigravity;
-use tofu_tasks_core::runtime_and_workspace::{
+use tofu_tasks::external_runtime::{
     check_external_runtime_interactive_only, extract_turn_prompt_and_handoff,
     map_external_runtime_error,
 };

@@ -45,6 +45,26 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let local = listener.local_addr().map_err(ServerError::Bind)?;
     let mut composition = composition;
     composition.listen = local;
+    match composition.host.bootstrap_personal_admin_key().await {
+        Ok(Some(token)) => {
+            let url = local_login_url(local, &token);
+            println!("\u{1f511} Personal admin key minted (first boot)");
+            println!("   Token: {token}");
+            println!("   Open : {url}");
+            logger.info(
+                "server.bootstrap.personal_admin_key",
+                &[
+                    ("minted", "true".to_owned()),
+                    ("tokenFile", "data/config/.first_run_token".to_owned()),
+                ],
+            );
+        }
+        Ok(None) => {}
+        Err(error) => logger.warn(
+            "server.bootstrap.personal_admin_key",
+            &[("minted", "false".to_owned()), ("error", error)],
+        ),
+    }
     composition.lifecycle.transition(LifecycleState::Ready);
 
     let report = composition.boot_report();
@@ -175,6 +195,16 @@ pub fn run_check(config: ServerConfig, logger: Arc<Logger>) -> Result<BootReport
     Ok(report)
 }
 
+fn local_login_url(listen: std::net::SocketAddr, token: &str) -> String {
+    let host = match listen.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_owned(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+    };
+    format!("http://{host}:{}/?token={token}", listen.port())
+}
+
 /// Wait for a process termination request. SIGTERM is the supervisor's normal
 /// path; Ctrl-C is the interactive equivalent.
 async fn shutdown_signal() {
@@ -190,4 +220,23 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_login_url_names_a_reachable_loopback_host() {
+        let wildcard: std::net::SocketAddr = "0.0.0.0:15000".parse().unwrap();
+        assert_eq!(
+            local_login_url(wildcard, "tofu_admin_abc"),
+            "http://127.0.0.1:15000/?token=tofu_admin_abc"
+        );
+        let ipv6: std::net::SocketAddr = "[::]:15000".parse().unwrap();
+        assert_eq!(
+            local_login_url(ipv6, "tofu_admin_abc"),
+            "http://[::1]:15000/?token=tofu_admin_abc"
+        );
+    }
 }

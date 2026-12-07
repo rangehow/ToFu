@@ -26,8 +26,8 @@ its backdrop. Hosts style the stage classes themselves (`36-lead-office.css`,
 
 `office-character.ts` maps free-form roles to eight character models.
 
-`testing/vite.config.mjs` and `testing/office-runtime.html` serve the stage to
-`tests/frontend/test_lead_office_scene_browser.py`.
+`testing/vite.config.mjs` and `testing/office-runtime.html` host the local
+stage harness.
 
 Verify: `node --test frontend/src/features/office-game/testing/*.test.cjs`, the
-lead-office and world vitest suites, then `npm run typecheck`.
+lead-office and world Vitest suites (`npm run test:unit`), then `npm run typecheck`.

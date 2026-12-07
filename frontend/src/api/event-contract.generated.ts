@@ -3702,6 +3702,247 @@ export interface OfficeFactPushFrame {
   blocking?: boolean;
 }
 
+/** Ordering wake hint emitted by ConversationWakeBroker when a conversation commits a newer sequence (contracts/conversation_sync_v3.yaml ConversationInvalidation). Carries no lineage and never resumes replay; clients reconcile through Conversation Sync v3. (push channel `notify`, task `conversation-id`) */
+export interface ConversationInvalidatedPushFrame {
+  type: 'conversation.invalidated';
+  /** Always 'tofu.conversation-sync.invalidation/v1'. */
+  contract: string;
+  /** Invalidated conversation id. */
+  conversationId: string;
+  /** Opaque committed-sequence hint used only to suppress redundant reads. */
+  cursorHint: string;
+  /** Owner user id; the browser frame-ownership check is mandatory. */
+  userId: string | number;
+}
+
+/** Swarm auto-continue dispatched a follow-up task for the owning conversation; browser attaches runtime observation. (push channel `swarm`, task `conversation-id`) */
+export interface SwarmAutocontinueStartedPushFrame {
+  type: 'swarm_autocontinue_started';
+  /** Owning conversation id. */
+  convId: string;
+  /** Newly dispatched follow-up task id. */
+  newTaskId: string;
+}
+
+/** Lifecycle wake hint: a swarm run started for a conversation; triggers background-activity refresh. (push channel `swarm`, task `conversation-id`) */
+export interface SwarmStartedPushFrame {
+  type: 'swarm_started';
+  /** Swarm run or session task id. */
+  swarmId?: string;
+  /** Owning conversation id (legacy alias). */
+  convId?: string;
+  /** Canonical owning conversation id. */
+  conversationId?: string;
+}
+
+/** Lifecycle wake hint: a swarm run completed for a conversation; triggers background-activity refresh. (push channel `swarm`, task `conversation-id`) */
+export interface SwarmCompletePushFrame {
+  type: 'swarm_complete';
+  /** Swarm run or session task id. */
+  swarmId?: string;
+  /** Owning conversation id (legacy alias). */
+  convId?: string;
+  /** Canonical owning conversation id. */
+  conversationId?: string;
+  /** Terminal swarm status. */
+  status?: string;
+}
+
+/** Manual compaction started streaming a live summary preview for the conversation. (push channel `compaction`, task `conversation-id`) */
+export interface SummaryStartPushFrame {
+  type: 'summary_start';
+  /** Optional compaction archive id allocated for this run. */
+  archiveId?: number | string | null;
+}
+
+/** Incremental text chunk of a manual compaction summary preview. (push channel `compaction`, task `conversation-id`) */
+export interface SummaryDeltaPushFrame {
+  type: 'summary_delta';
+  /** Incremental summary text chunk. */
+  text: string;
+  /** Optional compaction archive id allocated for this run. */
+  archiveId?: number | string | null;
+}
+
+/** Manual compaction finished and committed its summary archive; authoritative hydration happens over HTTP. (push channel `compaction`, task `conversation-id`) */
+export interface SummaryDonePushFrame {
+  type: 'summary_done';
+  /** Committed compaction archive id. */
+  archiveId?: number | string | null;
+  /** Estimated token count before compaction. */
+  tokensBefore?: number;
+  /** Estimated token count after compaction. */
+  tokensAfter?: number;
+  /** Token accounting method label (e.g. 'estimated'). */
+  tokenCountKind?: string;
+  /** Message count before compaction. */
+  msgsBefore?: number;
+  /** Message count after compaction. */
+  msgsAfter?: number;
+  /** Percentage token reduction achieved. */
+  reductionPct?: number;
+  /** Structured compaction receipt object. */
+  receipt?: Record<string, unknown>;
+}
+
+/** Manual compaction failed or aborted before committing; conversation remains intact. (push channel `compaction`, task `conversation-id`) */
+export interface SummaryFailedPushFrame {
+  type: 'summary_failed';
+  /** Optional compaction archive id. */
+  archiveId?: number | string | null;
+  /** Machine-readable failure or abort outcome reason. */
+  reason?: string;
+  /** Structured failure/abort compaction receipt. */
+  receipt?: Record<string, unknown>;
+}
+
+/** Project Brain committed a new event sequence for a project; clients refresh project brain and coordination projections over HTTP. (push channel `project`, task `project-key`) */
+export interface ProjectBrainChangedPushFrame {
+  type: 'project_brain_changed';
+  /** Committed monotonic Project Brain sequence number. */
+  projectSequence: number;
+  /** Normalized project key. */
+  projectKey?: string;
+}
+
+/** Advisory wake hint that concurrent project activity touched overlapping file paths. (push channel `project`, task `project-key`) */
+export interface PathOverlapPushFrame {
+  type: 'path_overlap';
+  /** Normalized project key. */
+  projectKey?: string;
+  /** Overlapping repository-relative paths. */
+  paths?: unknown[];
+  /** Conversation that triggered the overlap hint. */
+  conversationId?: string;
+}
+
+/** Project integration workspace state changed; clients re-read integration status over HTTP. (push channel `project`, task `project-key`) */
+export interface IntegrationPushFrame {
+  type: 'integration';
+  /** Normalized root path of the affected project. */
+  projectPath: string;
+  /** Optional normalized project key. */
+  projectKey?: string;
+}
+
+/** Wake hint: an owner timer was created, updated, progressed, fired, or cancelled; clients refresh timer lists over HTTP. (push channel `timer`, task `*`) */
+export interface TimerChangedPushFrame {
+  type: 'timer_changed';
+  /** Kind of timer mutation (e.g. created, updated, progress, fired, cancelled). */
+  change?: string;
+}
+
+/** In-progress translation preview update for a turn or thinking segment. (push channel `translate`, task `task-id`) */
+export interface RunningPushFrame {
+  type: 'running';
+  /** Always 'running'. */
+  status: string;
+  /** Owning conversation id. */
+  convId: string;
+  /** Target turn id. */
+  turnId: string;
+  /** Target message id. */
+  msgId?: string;
+  /** Translated field name (e.g. 'translatedContent'). */
+  field?: string;
+  /** Progress indicator kind (e.g. 'in_progress'). */
+  statusKind?: string;
+  /** Partial translated text keyed by segment/round key. */
+  partialByRound?: Record<string, unknown>;
+}
+
+/** Translation task completed or settled as a no-op; clients hydrate the durable translated turn over HTTP. (push channel `translate`, task `task-id`) */
+export interface DonePushFrame {
+  type: 'done';
+  /** Always 'done'. */
+  status: string;
+  /** Owning conversation id. */
+  convId: string;
+  /** Target turn id. */
+  turnId: string;
+  /** Target message id. */
+  msgId?: string;
+  /** Translated field name (e.g. 'translatedContent'). */
+  field?: string;
+  /** Translation model id (or 'skipped' on no-op). */
+  model?: string | null;
+  /** True when source text was already in the target language. */
+  noop?: boolean;
+  /** Optional no-op reason (e.g. 'already_target'). */
+  reason?: string;
+}
+
+/** Translation task failed; clients clear active translation progress and surface the failure. (push channel `translate`, task `task-id`) */
+export interface ErrorPushFrame {
+  type: 'error';
+  /** Always 'error'. */
+  status: string;
+  /** Owning conversation id. */
+  convId: string;
+  /** Target turn id. */
+  turnId: string;
+  /** Target message id. */
+  msgId?: string;
+  /** Translated field name. */
+  field?: string;
+  /** Failure summary string or structured error envelope. */
+  error?: string | Record<string, unknown>;
+  /** Optional human-readable error message. */
+  message?: string;
+}
+
+/** Translation task was aborted/cancelled before completion. (push channel `translate`, task `task-id`) */
+export interface AbortedPushFrame {
+  type: 'aborted';
+  /** Always 'aborted'. */
+  status: string;
+  /** Owning conversation id. */
+  convId: string;
+  /** Target turn id. */
+  turnId: string;
+  /** Target message id. */
+  msgId?: string;
+  /** Translated field name. */
+  field?: string;
+}
+
+/** Per-stage progress update for a running self-update apply task. (push channel `update`, task `task-id`) */
+export interface StagePushFrame {
+  type: 'stage';
+  /** Update stepper stage name. */
+  stage: string;
+  /** Stage status ('active', 'done', or 'error'). */
+  status: string;
+  /** Optional stage detail text. */
+  detail?: string;
+  /** Optional determinate completion percentage (0-100). */
+  pct?: number | null;
+  /** Optional bytes or items completed. */
+  loaded?: number | null;
+  /** Optional total bytes or items. */
+  total?: number | null;
+  /** Optional formatted transfer speed. */
+  speed?: string | null;
+}
+
+/** Terminal success receipt emitted by POST /api/v4/update/apply background runner. (push channel `update`, task `task-id`) */
+export interface UpdateDonePushFrame {
+  type: 'update.done';
+  /** Always 'done'. */
+  status: string;
+  /** Git pull or dry-run output text. */
+  detail?: string;
+}
+
+/** Terminal failure receipt emitted by POST /api/v4/update/apply background runner. (push channel `update`, task `task-id`) */
+export interface UpdateErrorPushFrame {
+  type: 'update.error';
+  /** Always 'error'. */
+  status: string;
+  /** Failure diagnostic text. */
+  detail?: string;
+}
+
 /** Declared owner-scoped push-hub frames. */
 export type ContractedPushFrame =
   ConvChangedPushFrame |
@@ -3710,7 +3951,26 @@ export type ContractedPushFrame =
   ModelRoutingChangedPushFrame |
   DevicesChangedPushFrame |
   CodexResetOfferUpdatedPushFrame |
-  OfficeFactPushFrame;
+  OfficeFactPushFrame |
+  ConversationInvalidatedPushFrame |
+  SwarmAutocontinueStartedPushFrame |
+  SwarmStartedPushFrame |
+  SwarmCompletePushFrame |
+  SummaryStartPushFrame |
+  SummaryDeltaPushFrame |
+  SummaryDonePushFrame |
+  SummaryFailedPushFrame |
+  ProjectBrainChangedPushFrame |
+  PathOverlapPushFrame |
+  IntegrationPushFrame |
+  TimerChangedPushFrame |
+  RunningPushFrame |
+  DonePushFrame |
+  ErrorPushFrame |
+  AbortedPushFrame |
+  StagePushFrame |
+  UpdateDonePushFrame |
+  UpdateErrorPushFrame;
 
 /** Wire `type` tags of every declared push frame. */
 export const CONTRACTED_PUSH_FRAME_TYPES = [
@@ -3721,4 +3981,23 @@ export const CONTRACTED_PUSH_FRAME_TYPES = [
   'devices.changed',
   'codex.reset_offer.updated',
   'office.fact',
+  'conversation.invalidated',
+  'swarm_autocontinue_started',
+  'swarm_started',
+  'swarm_complete',
+  'summary_start',
+  'summary_delta',
+  'summary_done',
+  'summary_failed',
+  'project_brain_changed',
+  'path_overlap',
+  'integration',
+  'timer_changed',
+  'running',
+  'done',
+  'error',
+  'aborted',
+  'stage',
+  'update.done',
+  'update.error',
 ] as const satisfies readonly ContractedPushFrame['type'][];

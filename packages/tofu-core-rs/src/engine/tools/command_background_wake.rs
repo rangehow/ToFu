@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
-use tofu_tasks_core::runtime_and_workspace::uuidv5_namespace_url;
+use tofu_tasks::background::uuidv5_namespace_url;
 
 use crate::engine::storage_v2::read_attempt;
 use crate::engine::types::{Message, Role};

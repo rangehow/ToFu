@@ -149,7 +149,7 @@ The previous corrections were tuned knobs that ignored the serving model: a
 round (cold for every task, so for every restart and resumed attempt), and a
 1.5x slack on a down-only provider anchor.
 
-**Decision.** `lib/token_counter/` measures every request in
+**Decision.** `packages/tofu-runtime/src/token_rank_counter.rs` measures every request in
 the serving model's units, and every window comparison uses that measurement:
 
 - `provider_count`: the provider-reported prompt tokens of the owner's previous
@@ -254,7 +254,7 @@ was incorrectly treated as if it bounded all messages despite cache protection
 and reasoning replay.
 
 **Decision.** Both pooled and request-scoped Slots carry the smaller declared
-Model/Offering window. `packages/tofu-llm-dispatch/` resolves only within
+Model/Offering window. `packages/tofu-model-routing/` resolves only within
 an execution pin or explicit owner, conservatively intersecting matching route
 candidates; the selected slot remains authoritative on retry/fallback. Learned
 provider/wire shrink can reduce the declared window, never expand an Offering
@@ -911,7 +911,7 @@ preview (lossy, a second transcript authority).
 Media does not suppress the witness. Image references in the snapshot
 (`/api/images/`, `tofu-media:`, remote URLs) are resolved again at dispatch;
 captured bytes restore only when `retained_images_reproducible`
-(`packages/tofu-tasks-core/`) proves each payload equals one in the fresh
+(`packages/tofu-tasks/`) proves each payload equals one in the fresh
 authoritative projection or the bytes a source recorded on the same message
 resolves to now for this owner. A deleted or replaced source refuses as
 `media_unavailable`; unprojected attachment refs and provider-native media

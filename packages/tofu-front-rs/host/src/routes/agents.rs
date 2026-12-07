@@ -16,7 +16,6 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
@@ -285,26 +284,6 @@ fn format_memory_matches(relevant: &[&Map<String, Value>], top_k: usize) -> Stri
     redact_memory_secrets(&parts.join("\n"))
 }
 
-fn dir_has_legacy_skills(project_root: &Path, data_dir: &Path) -> bool {
-    if data_dir.join("memories").join("global").is_dir() {
-        // Also guard against unmigrated project `.tofu/skills/*.md`
-    }
-    let proj_legacy = project_root.join(".tofu").join("skills");
-    if proj_legacy.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&proj_legacy) {
-            if entries.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x == "md")
-            }) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub fn claims_mutation(method: &Method, path: &str) -> bool {
     if *method != Method::POST {
         return false;
@@ -418,9 +397,7 @@ pub async fn handle(
 
     let data_dir = routes.data_dir();
     let project_root = routes.project_root();
-    if dir_has_legacy_skills(&project_root, &data_dir) {
-        return None;
-    }
+    crate::routes::memory::run_storage_migrations(&data_dir, &project_root);
 
     // Load eligible flat memories (global + project) using `routes::memory` loader.
     let memories = crate::routes::memory::load_eligible_flat_memories(routes, None)?;

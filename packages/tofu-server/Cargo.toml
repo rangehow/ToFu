@@ -7,10 +7,6 @@ license = "MIT"
 description = "Rust-only server composition: one process that mounts the native HTTP front, storage-backed routes, SSE/push wake owners, and explicit execution/lifecycle ports without a Python backend"
 publish = false
 
-# Standalone like the sibling front-door, storage-client and engine crates:
-# own lock and build authority. Never joins the root Cargo workspace.
-[workspace]
-
 [[bin]]
 name = "tofu-server"
 path = "src/bin/tofu_server.rs"
@@ -31,7 +27,7 @@ fs2 = "0.4"
 http = "1"
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "fs", "io-util"] }
 tofu-core-rs = { path = "../tofu-core-rs" }
@@ -45,11 +41,11 @@ sha2 = "0.10"
 tofu-browser = { path = "../tofu-browser" }
 tofu-media-studio = { path = "../tofu-media-studio" }
 tofu-compaction = { path = "../tofu-compaction" }
-tofu-tasks-core = { path = "../tofu-tasks-core" }
+tofu-tasks = { path = "../tofu-tasks" }
 tofu-project = { path = "../tofu-project" }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
-tempfile = "=3.27.0"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"
@@ -70,7 +66,3 @@ tofu-db = { path = "../tofu-db", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "thin"

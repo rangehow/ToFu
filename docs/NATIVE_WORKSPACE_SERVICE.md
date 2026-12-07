@@ -48,5 +48,6 @@ production lane or application speedup.
 
 Verify with:
 
+```sh
 cargo test --locked --manifest-path packages/tofu-workspace/Cargo.toml
 ```

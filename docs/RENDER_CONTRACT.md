@@ -173,6 +173,7 @@ come from the owning server contract.
 
 ## Verification
 
+```sh
 npm run check:frontend
 npm run test:unit -- frontend/src/conversation
 npm run typecheck:modules

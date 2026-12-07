@@ -198,9 +198,40 @@ pub fn catalog() -> Vec<CatalogEntry> {
         .collect()
 }
 
+/// Catalog operations owned end-to-end by the native TofuDB authority. The
+/// unified context ledger (`docs/CONTEXT_COMPACTION.md`) writes versioned
+/// native documents and an in-transaction inverted index; the SQL sidecar owns
+/// no table or transaction for it, so it never shared these semantics.
+///
+/// The declaration is a gate, not an escape hatch: a new unported operation
+/// still fails `catalog_tests`, and implementing one of these on SQL requires
+/// deleting its row here in the same change.
+pub const NATIVE_ONLY_OPERATIONS: &[(&str, &str)] = &[
+    ("turn.compaction.load_slice", "unified native context ledger"),
+    ("turn.compaction.seal_episode", "unified native context ledger"),
+    ("turn.compaction.seal_era", "unified native context ledger"),
+    ("turn.frame.fold", "unified native context ledger"),
+    ("turn.ledger.append_group", "unified native context ledger"),
+    ("turn.ledger.compile_view", "unified native context ledger"),
+    ("turn.ledger.recall_span", "unified native context ledger"),
+    ("turn.rule_board.mutate", "unified native context ledger"),
+];
+
+pub fn native_only_operation(name: &str) -> Option<&'static str> {
+    NATIVE_ONLY_OPERATIONS
+        .iter()
+        .find(|(operation, _)| *operation == name)
+        .map(|(_, owner)| *owner)
+}
+
 pub fn unported_operations() -> Vec<String> {
     let registered = registry();
-    catalog().into_iter().map(|(name, ..)| name).filter(|name| !registered.contains_key(name.as_str())).collect()
+    catalog()
+        .into_iter()
+        .map(|(name, ..)| name)
+        .filter(|name| !registered.contains_key(name.as_str()))
+        .filter(|name| native_only_operation(name).is_none())
+        .collect()
 }
 
 #[cfg(test)]
@@ -213,8 +244,22 @@ mod catalog_tests {
             .into_iter()
             .map(|(name, kind, receipt, when, timeout)| (name, (kind, receipt, when, timeout)))
             .collect();
-        assert_eq!(registry().len(), catalog.len(), "every authored operation must be ported");
+        assert_eq!(
+            registry().len() + NATIVE_ONLY_OPERATIONS.len(),
+            catalog.len(),
+            "every authored operation must be ported on SQL or declared native-only"
+        );
         assert!(unported_operations().is_empty(), "missing operations: {:?}", unported_operations());
+        for (name, owner) in NATIVE_ONLY_OPERATIONS {
+            assert!(
+                catalog.contains_key(*name),
+                "native-only operation {name} ({owner}) is absent from the authored catalog"
+            );
+            assert!(
+                !registry().contains_key(*name),
+                "native-only operation {name} is now registered on SQL; remove its declaration"
+            );
+        }
         for (name, spec) in registry() {
             let (kind, receipt, when, timeout) =
                 catalog.get(*name).unwrap_or_else(|| panic!("{name} is registered but absent from the catalog"));

@@ -158,10 +158,21 @@ function _applyModelUI(modelId) {
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
-    if (!modelBadge) return;
-    if (isThinking && depth !== 'off') {
-      modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
-    } else modelBadge.textContent = shortName;
+    if (modelBadge) {
+      if (isThinking && depth !== 'off') {
+        modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
+      } else modelBadge.textContent = shortName;
+    }
+    const effortBadge = document.getElementById("presetEffortBadge");
+    if (effortBadge) {
+      if (isThinking && depth && depth !== 'off') {
+        effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+        effortBadge.hidden = false;
+      } else {
+        effortBadge.textContent = '';
+        effortBadge.hidden = true;
+      }
+    }
   };
   if (_lastAppliedModelId === _modelPaintKey && _lastAppliedIsThinking === isThinking) {
     _updateDepthButtons(depth);
@@ -488,6 +499,16 @@ function selectThinkingDepth(depth) {
       modelBadge.innerHTML = `${shortName} &middot; ${_DEPTH_ICONS[depth] || _DEPTH_ICON_FALLBACK} ${THINKING_DEPTH_LABELS[depth] || depth}`;
     }
   }
+  const effortBadge = document.getElementById("presetEffortBadge");
+  if (effortBadge) {
+    if (depth && depth !== 'off') {
+      effortBadge.textContent = THINKING_DEPTH_LABELS[depth] || depth;
+      effortBadge.hidden = false;
+    } else {
+      effortBadge.textContent = '';
+      effortBadge.hidden = true;
+    }
+  }
   const toggle = document.getElementById("presetToggle");
   if (toggle) {
     const iconEl = toggle.querySelector(".ps-icon");
@@ -511,6 +532,7 @@ function selectThinkingDepth(depth) {
 
   catch (e) { debugLog(`[selectThinkingDepth] localStorage save failed: ${e.message}`, 'error'); }
 }
+runtimeScope.selectThinkingDepth = selectThinkingDepth;
 
 // Narrow retained adapter; remove with the remaining composer model UI migration.
 const _thinkingDepthSlider = createThinkingDepthSlider({
@@ -1093,7 +1115,15 @@ function _startBuildWatch() {
       reportFailure: error => console.warn('[InputAreaGeometry]', error) },
     shortcuts: {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
+      openCommandPalette: () => runtimeScope.openCommandPalette?.(),
+      openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
+      openSettings: () => runtimeScope.openSettings?.(),
+      toggleSidebar: () => toggleSidebar(),
       closeApply: closeApplyModal, closePreview,
+      closeMemory: () => runtimeScope.closeMemoryModal?.(),
+      closeUpdate: () => runtimeScope.closeUpdateDialog?.(),
+      closeSysPrompt: () => runtimeScope.closeSysPromptModal?.(),
+      closeProjectBrain: () => runtimeScope.closeProjectBrain?.(),
       closeSettings: () => runtimeScope.closeSettings(), closeProject: () => runtimeScope.closeProjectModal(),
       closeBrowserExtension: () => runtimeScope.closeBrowserExtensionModal(), closeDailyReport: () => runtimeScope.closeDailyReport(),
     },

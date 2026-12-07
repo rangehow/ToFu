@@ -83,6 +83,7 @@ would contaminate public artifacts and add startup dependencies.
 
 Platform integration uses the independently installed stdio MCP entry point:
 
+```sh
 python -m pip install './packages/tofu-environments[mcp]'
 tofu-environments-mcp --factory deployment.environments:binding
 ```
@@ -93,6 +94,7 @@ internal provider's floors (`tofu-environments>=0.2`, `tofu-mtsso-auth>=0.3`)
 also keep an older installed release from satisfying it. Install a provider
 together with the in-repo packages it needs, for example the Hope provider:
 
+```sh
 python -m pip install ./packages/tofu-environments ./packages/tofu-mtsso-auth \
   './bundles/meituan/environment-provider[official-auth]'
 ```
@@ -107,7 +109,7 @@ installed on 2026-10-11, beside a tofu-environments 0.1.0 copy without
 `capacity` or `configured_compute_providers`.
 
 **Decision:** installation stays the opt-in; the checkout that boots Tofu
-supplies the code. `packages/tofu-server-platform/src/runtime/` declares the
+supplies the code. `packages/tofu-server/` declares the
 first-party distributions that import application modules
 (`CHECKOUT_DISTRIBUTIONS`: tofu-environments, tofu-meituan-environments). For
 each one installed in the interpreter, `server.py` puts its member directory
@@ -227,6 +229,7 @@ operating systems can inject a runner with equivalent cancellation/process clean
 
 Create a separately installable package declaring:
 
+```toml
 [project.entry-points."tofu.environment_providers"]
 my_platform = "my_package:provider_factory"
 ```
@@ -276,7 +279,6 @@ Focused validation:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 These tests include real host storage restart/CAS, exact approval receipts,
 concurrent claims, checkpoint failures, process timeout and changed-context rejection.
@@ -565,7 +567,7 @@ runtime times the attempts.
 
 ## Benchmark batch launcher
 
-`evaluations/platform_jobs/` packages the committed Harbor runner through the
+evaluations/platform_jobs/ (retired to git history) packages the committed Harbor runner through the
 public JobService contract. Its request schema pins dataset/task/engine/source
 identity and budgets; Git object proofs validate exported source without .git.
 The worker runs doctor before model dispatch and retains failed trial evidence.

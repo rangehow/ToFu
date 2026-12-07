@@ -222,7 +222,7 @@ refuses both local bases as `speedup-insufficient`: fsync 963-1,481 µs
 durable against 8,879-284,394 µs on `md0`, and 733-834 µs against
 2,185-2,272 µs on the overlay, although local lookups take 2-3 µs against
 264-301 µs. Paired scratch runs of
-`benchmarks/` agree (p50 over two rounds, DolphinFS /
+benchmarks/ (retired to git history) agree (p50 over two rounds, DolphinFS /
 `md0` / overlay): 4 KiB append+fdatasync 0.77 / 8-21 / 2.2 ms, cold random
 4 KiB read 0.19 / 8-13 / 0.56 ms, open+read+close 0.7 ms / 10 µs / 16 µs.
 Neither local volume is a safe primary: `/tmp` is emptied at every container

@@ -406,7 +406,12 @@ fn evaluate_router_stall(payload: &Value) -> Value {
                 let newest = b.get("newest_stall_at").and_then(Value::as_i64);
                 let fresh_after_turn = newest.is_some_and(|n| settled_at.is_none_or(|s| n > s));
                 let stranded_idle = running_workers == 0 && !latest_from_watchdog;
-                board_stalled = fresh_after_turn || stranded_idle;
+                // If a previous watchdog wake settled without starting any worker
+                // while ready/stalled tasks remain open, keep flagging the stall
+                // rather than silently stranding the board forever.
+                let watchdog_failed_to_start_work =
+                    running_workers == 0 && latest_from_watchdog && settled_at.is_some();
+                board_stalled = fresh_after_turn || stranded_idle || watchdog_failed_to_start_work;
             }
         }
     }

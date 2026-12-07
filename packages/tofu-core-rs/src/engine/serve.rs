@@ -3668,6 +3668,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let require_action_on_open_work = matches!(
+        attempt_config.get("sessionRole").and_then(Value::as_str),
+        Some("project_coordinator_l1" | "global_router")
+    ) || attempt_config.get("dagCoordinatorWake") == Some(&Value::Bool(true));
+
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
@@ -3677,6 +3682,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
+        require_action_on_open_work,
     };
 
     let pause_cancel = cancel.clone();

@@ -84,6 +84,16 @@ exact passages, facets, coverage gaps and official-source provenance; the Pi
 output is a compiled content view with source URLs. The Exa free tier can
 change, and this is not a leadership claim.
 
+`runs/2026-12-07-free-depth-paired-highlight-stop/` keeps the shared-highlight
+run: both arms 12/12, 0 errors, $0; Tofu mean 4,706 ms, Pi mean 2,714 ms. The
+same `EvidencePage` coverage function now stops candidate reads as soon as all
+facets are covered, standalone links no longer count as coverage, official
+routing no longer gates readable candidates, and Exa MCP supplies result text
+when a free row has no content. This cut the self-hosted mean from 9,748 ms to
+4,706 ms without losing a fact. Databricks is below the Pi arm's
+time; HKO is 1.4 s slower; WCAG and EU still take longer. The content lane is a free-tier hosted
+dependency, not a mandatory paid API.
+
 ## Limits
 
 - Literal substring presence is not semantic entailment, answer correctness or

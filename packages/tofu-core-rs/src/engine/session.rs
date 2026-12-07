@@ -115,6 +115,9 @@ pub struct RuntimeOptions<'a> {
     pub emit_round_usage: bool,
     /// Optional human-approval gate checked before mutating tool entry.
     pub approval_gate: Option<&'a dyn ApprovalGatePort>,
+    /// When true (e.g., Coordinator / Lead turns), nudge prose-only replies
+    /// that promise dispatch/delegation without issuing any tool call.
+    pub require_action_on_open_work: bool,
 }
 
 /// One settled tool call as the loop recorded it.
@@ -410,6 +413,7 @@ impl Loop<'_> {
                             pending_human_guidance: false,
                             nudges_used: self.stall_nudges,
                             round_num: i64::from(round),
+                            require_action_on_open_work: self.runtime.require_action_on_open_work,
                         });
                         if let StallDecision::Nudge(nudge) = decision {
                             canonical_text_retry = false;

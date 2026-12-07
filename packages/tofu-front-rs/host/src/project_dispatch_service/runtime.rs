@@ -3,12 +3,15 @@
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_dag(
     routes: &NativeRoutes,
     owner: i64,
     project: &str,
     expected: u64,
     resume_paused: bool,
+    reconcile: bool,
+    source_directive_id: Option<String>,
     specs: &[NodeInputSpec],
     command_id: &str,
 ) -> Result<Value, DispatchError> {
@@ -30,10 +33,17 @@ pub(crate) async fn admit_dag(
             "Supply at least one node and a frozen model for each node".into(),
         ));
     }
-    let compiled =
-        compile_dag_plan(revision, None, specs.to_vec()).map_err(DispatchError::Invalid)?;
+    let compiled = compile_dag_plan(revision, source_directive_id.clone(), specs.to_vec())
+        .map_err(DispatchError::Invalid)?;
     let id = format!("rev:{revision:08}");
-    let issuance = json!({"commandId": command_id, "revision": revision, "specs": specs, "resumePaused": resume_paused});
+    let issuance = json!({
+        "commandId": command_id,
+        "revision": revision,
+        "specs": specs,
+        "resumePaused": resume_paused,
+        "reconcile": reconcile,
+        "sourceDirectiveId": source_directive_id,
+    });
     if let Some((_, prior)) = read_document(routes, owner, project, "dag_revisions", &id).await? {
         if prior.get("issuance") == Some(&issuance) {
             return Ok(json!({"dagRevision": revision, "replayed": true}));
@@ -72,33 +82,48 @@ pub(crate) async fn admit_dag(
                     "Active DAG revision changed".into(),
                 ));
             }
-            if snapshot
-                .active_nodes()
+            let active = snapshot.active_nodes();
+            let has_unsettled = active
                 .values()
-                .any(|node| !node.state.is_terminal())
-            {
-                return Err(DispatchError::Conflict(
-                    "Active project work is still settling".into(),
-                ));
-            }
-            let mut nodes = compiled.clone();
-            let spawns = pump_ready_frontier(project, &mut nodes, usize::MAX, now);
+                .any(|node| !node.state.is_settled_or_poisoned());
+            let (nodes, effects) = if has_unsettled {
+                if !reconcile {
+                    return Err(DispatchError::Conflict(
+                        "Active project work is still settling".into(),
+                    ));
+                }
+                reconcile_dag_revision(
+                    project,
+                    &active,
+                    revision,
+                    source_directive_id.clone(),
+                    specs.to_vec(),
+                    usize::MAX,
+                    now,
+                )
+                .map_err(DispatchError::Invalid)?
+            } else {
+                let mut nodes = compiled.clone();
+                let spawns = pump_ready_frontier(project, &mut nodes, usize::MAX, now);
+                (
+                    nodes,
+                    TransitionEffects {
+                        spawn_commands: spawns,
+                        ..idle()
+                    },
+                )
+            };
             let ids = nodes.keys().cloned().collect();
             snapshot.nodes.extend(nodes);
             snapshot.set_dag_head_with_nodes(revision, 0, ids, now);
+            snapshot.head_state.remove(DELIVERED_WAKES_KEY);
             snapshot.extra_changes.push(doc_change(
                 "dag_revisions",
                 &id,
                 0,
                 json!({"issuance": issuance}),
             )?);
-            Ok((
-                (),
-                TransitionEffects {
-                    spawn_commands: spawns,
-                    ..idle()
-                },
-            ))
+            Ok(((), effects))
         },
         None,
     )
@@ -170,33 +195,174 @@ pub async fn settle_dag_worker(
         detail,
     } = completion;
     let now = now_millis();
-    commit_dag_transition_with_effects(routes, owner, project, routes.dispatch_effects(), |snapshot| {
-        let Some(node) = snapshot.nodes.get(node_id).filter(|node|
-            snapshot.dag_revision == dag_revision && node.dag_revision == dag_revision) else {
-            return Ok(((), idle()));
-        };
-        if !matches!(&node.state, TaskNodeState::Running { worker_conv_id, attempt_id: active, .. }
-            if worker_conv_id == conversation_id && active == attempt_id)
-        {
-            return Ok(((), idle()));
-        }
-        let mut active = snapshot.active_nodes();
-        let effects = if success {
-            let checks_needed = !node.acceptance_checks.is_empty() || !node.write_scopes.is_empty();
-            on_worker_code_complete(&mut active, node_id, checkpoint_sha.clone(), now).map_err(DispatchError::Invalid)?;
-            if checks_needed {
-                idle()
+    let (verify_cmd, _, _) = commit_dag_transition_with_effects(
+        routes,
+        owner,
+        project,
+        routes.dispatch_effects(),
+        |snapshot| {
+            let Some(node) = snapshot.nodes.get(node_id).filter(|node| {
+                snapshot.dag_revision == dag_revision && node.dag_revision == dag_revision
+            }) else {
+                return Ok((None, idle()));
+            };
+            if !matches!(&node.state, TaskNodeState::Running { worker_conv_id, attempt_id: active, .. }
+                if worker_conv_id == conversation_id && active == attempt_id)
+            {
+                return Ok((None, idle()));
+            }
+            let write_scopes = node.write_scopes.clone();
+            let acceptance_checks = node.acceptance_checks.clone();
+            let mut active = snapshot.active_nodes();
+            let (verify_cmd, effects) = if success {
+                let checks_needed = !acceptance_checks.is_empty() || !write_scopes.is_empty();
+                on_worker_code_complete(&mut active, node_id, checkpoint_sha.clone(), now)
+                    .map_err(DispatchError::Invalid)?;
+                if checks_needed {
+                    (
+                        Some(VerifyNodeCommand {
+                            dag_revision,
+                            node_id: node_id.to_owned(),
+                            worker_conv_id: conversation_id.to_owned(),
+                            checkpoint_sha: checkpoint_sha.clone(),
+                            write_scopes,
+                            acceptance_checks,
+                        }),
+                        idle(),
+                    )
+                } else {
+                    (
+                        None,
+                        on_worker_verified_success(
+                            project,
+                            dag_revision,
+                            &mut active,
+                            node_id,
+                            conversation_id.into(),
+                            None,
+                            usize::MAX,
+                            now,
+                        )
+                        .map_err(DispatchError::Invalid)?,
+                    )
+                }
             } else {
-                on_worker_verified_success(project, dag_revision, &mut active, node_id, conversation_id.into(), None, usize::MAX, now)
-                    .map_err(DispatchError::Invalid)?
+                (
+                    None,
+                    on_worker_verification_failed(
+                        project,
+                        dag_revision,
+                        &mut active,
+                        node_id,
+                        "worker_failed".into(),
+                        detail.into(),
+                        usize::MAX,
+                        now,
+                    )
+                    .map_err(DispatchError::Invalid)?,
+                )
+            };
+            snapshot.nodes.extend(active);
+            Ok((verify_cmd, effects))
+        },
+        None,
+    )
+    .await?;
+
+    if let Some(cmd) = verify_cmd {
+        let auto_outcome = if let Some(port) = routes.dispatch_effects() {
+            let project_owned = project.to_owned();
+            let cmd_clone = cmd.clone();
+            match tokio::task::spawn_blocking(move || {
+                port.verify_node(owner, &project_owned, &cmd_clone)
+            })
+            .await
+            {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "tofu-front-host: auto-verification error for node {}: {err}",
+                        cmd.node_id
+                    );
+                    None
+                }
+                Err(err) => {
+                    eprintln!(
+                        "tofu-front-host: auto-verification task failed for node {}: {err}",
+                        cmd.node_id
+                    );
+                    None
+                }
             }
         } else {
-            on_worker_verification_failed(project, dag_revision, &mut active, node_id, "worker_failed".into(),
-                detail.into(), usize::MAX, now).map_err(DispatchError::Invalid)?
+            None
         };
-        snapshot.nodes.extend(active);
-        Ok(((), effects))
-    }, None).await?;
+
+        if let Some(outcome) = auto_outcome {
+            let receipt = VerificationReceipt {
+                dag_revision: cmd.dag_revision,
+                node_id: cmd.node_id,
+                worker_conversation_id: cmd.worker_conv_id,
+                checkpoint_sha: cmd.checkpoint_sha,
+                landed_sha: outcome.landed_sha,
+                passed: outcome.passed,
+                evidence: outcome.evidence,
+            };
+            let _ = verify_dag_node(routes, owner, project, receipt).await?;
+        } else {
+            // No automatic verifier resolved this node (e.g., semantic acceptance
+            // checks): wake the Coordinator immediately instead of leaving the
+            // node stranded in Verifying.
+            let wake_node_id = cmd.node_id.clone();
+            let wake_worker = cmd.worker_conv_id.clone();
+            let wake_checkpoint = cmd.checkpoint_sha.clone();
+            let _ = commit_dag_transition_with_effects(
+                routes,
+                owner,
+                project,
+                routes.dispatch_effects(),
+                |snapshot| {
+                    let still_verifying = snapshot
+                        .nodes
+                        .get(&wake_node_id)
+                        .filter(|node| {
+                            node.dag_revision == dag_revision
+                                && snapshot.dag_revision == dag_revision
+                        })
+                        .is_some_and(|node| {
+                            matches!(
+                                &node.state,
+                                TaskNodeState::Verifying {
+                                    worker_conv_id,
+                                    checkpoint_sha,
+                                    ..
+                                } if worker_conv_id == &wake_worker
+                                    && checkpoint_sha == &wake_checkpoint
+                            )
+                        });
+                    if !still_verifying {
+                        return Ok(((), idle()));
+                    }
+                    Ok((
+                        (),
+                        TransitionEffects {
+                            coordinator_wake: Some(
+                                CoordinatorWakeSignal::NodeAwaitingVerification {
+                                    dag_revision,
+                                    node_id: wake_node_id.clone(),
+                                    worker_conv_id: wake_worker.clone(),
+                                    checkpoint_sha: wake_checkpoint.clone(),
+                                },
+                            ),
+                            ..idle()
+                        },
+                    ))
+                },
+                None,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -219,7 +385,7 @@ pub(super) fn refresh_liveness_index(snapshot: &mut DispatchSnapshot) {
         || snapshot
             .nodes
             .values()
-            .any(|node| node.dag_revision == revision && !node.state.is_terminal())
+            .any(|node| node.dag_revision == revision && !node.state.is_settled_or_poisoned())
         || snapshot.decisions.values().any(|decision| {
             decision.expected_dag_revision == revision
                 && matches!(decision.state, DecisionLifecycleState::PendingOwner { .. })
@@ -302,7 +468,10 @@ pub(super) async fn replay_effects(
         if effects.coordinator_wake.as_ref().is_some_and(|wake| {
             let revision = match wake {
                 CoordinatorWakeSignal::DagAllTerminal { dag_revision, .. }
-                | CoordinatorWakeSignal::NodeExhaustedRetries { dag_revision, .. } => *dag_revision,
+                | CoordinatorWakeSignal::NodeExhaustedRetries { dag_revision, .. }
+                | CoordinatorWakeSignal::NodeAwaitingVerification { dag_revision, .. } => {
+                    *dag_revision
+                }
             };
             revision != snapshot.dag_revision
         }) {

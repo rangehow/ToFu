@@ -5,8 +5,16 @@
 //! readers share. It is not a durable store: task/event persistence goes
 //! through the composed `DurableStore` and `EventSink` ports.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 use serde_json::Value;
 use tofu_core_rs::engine::cancel::CancelToken;
@@ -121,6 +129,7 @@ pub struct TaskControl {
     changed: Condvar,
     steers: Mutex<SteerQueue>,
     events: Mutex<Vec<Value>>,
+    last_activity_at_ms: AtomicU64,
 }
 
 impl TaskControl {
@@ -136,7 +145,17 @@ impl TaskControl {
             changed: Condvar::new(),
             steers: Mutex::new(SteerQueue::default()),
             events: Mutex::new(Vec::new()),
+            last_activity_at_ms: AtomicU64::new(now_unix_ms()),
         })
+    }
+
+    pub fn last_activity_at_ms(&self) -> u64 {
+        self.last_activity_at_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_at_ms
+            .store(now_unix_ms(), Ordering::Relaxed);
     }
 
     pub fn identity(&self) -> &TaskIdentity {
@@ -288,6 +307,7 @@ impl TaskControl {
     }
 
     pub fn record_event(&self, event: &Value) {
+        self.touch_activity();
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())

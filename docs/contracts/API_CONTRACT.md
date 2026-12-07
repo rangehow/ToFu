@@ -1204,8 +1204,11 @@ An ordinary submission may carry the composer's bounded `folderId` and the
 conversation's `autoTranslate` preference. Both are presentation metadata:
 the folder is persisted through resolved conversation settings, and
 `autoTranslate` never selects a different execution owner merely because the
-message contains CJK text. Caller-supplied tools, `_explicitToolSchemas` and
-`providerRoute` retain their separate admission rule.
+message contains CJK text. Browser-supplied `tools`, `_explicitToolSchemas`
+and `providerRoute` are ignored rather than forwarded: the resident owner
+rebuilds the Turn config from the server-owned whitelist, so a stale local
+tool preference cannot block an ordinary message. Project, worker, flow and
+plan bindings retain their separate admission rules.
 
 Ordinary text submissions accept `replyQuotes` as an array of strings.
 The submitted Turn keeps the message text and quoted excerpts separately.

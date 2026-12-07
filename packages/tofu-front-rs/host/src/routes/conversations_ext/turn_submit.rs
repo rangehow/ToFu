@@ -480,20 +480,11 @@ pub(super) async fn submit(
         .and_then(Value::as_object);
     // `autoTranslate` is a presentation preference, not an execution owner:
     // the submitted turn keeps the user's text and the conversation's setting.
-    // Refusing CJK input here made every ordinary Chinese message a 501 while
-    // the identical preference was already accepted on resume/regenerate.
-    if [
-        "tools",
-        "_explicitToolSchemas",
-        "providerRoute",
-    ]
-    .iter()
-    .any(|key| config.get(*key).is_some_and(meaningful))
-    {
-        return unsupported(
-            "Project, agent and specialized Turns require their declared admission owner",
-        );
-    }
+    // Browser-supplied tool lists and provider routes are likewise not
+    // execution authority: `ordinary_config` rebuilds the turn config from
+    // the server-owned whitelist, so a stale local tool preference must not
+    // block every ordinary message. Project, worker, flow and plan bindings
+    // keep their separate admission checks below.
     let document = match load_conversation_meta(routes, owner, conversation_id, false).await {
         Ok(document) => document,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1001,6 +992,35 @@ mod tests {
             writes[0].1["input_projection"]["content"],
             "你好，先检查发送链路"
         );
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn stale_browser_tool_preferences_do_not_block_an_ordinary_send() {
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!(
+            "tofu-turn-submit-tools-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["config"]["tools"] = json!({"run_command": true});
+        body["config"]["_explicitToolSchemas"] = json!([{"name": "run_command"}]);
+        body["config"]["providerRoute"] = json!({"provider_id": "stale"});
+        let (status, response) = request(&routes, "new-conversation", "chat", None, body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        let config = &writes[0].1["config"];
+        assert!(config.get("tools").is_none());
+        assert!(config.get("_explicitToolSchemas").is_none());
+        assert!(config.get("providerRoute").is_none());
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);
     }

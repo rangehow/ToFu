@@ -98,40 +98,51 @@ if [ ! -x "$REL/tofu-server" ]; then
     mv -f "$REL/tofu-server.new" "$REL/tofu-server"
 fi
 
-python3 - "$REL/manifest.json" "$SHA" "$SOURCE_REVISION" "$PROJECT" "$BIN" "$SOURCE_CLEAN" "$MANAGER_SHA" <<'PY'
-import json
-import os
-import subprocess
-import sys
-import time
+node - "$REL/manifest.json" "$SHA" "$SOURCE_REVISION" "$PROJECT" "$BIN" "$SOURCE_CLEAN" "$MANAGER_SHA" <<'NODE'
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
 
-manifest, sha, revision, project, binary, source_clean, manager_sha = sys.argv[1:8]
-if source_clean == "1":
-    dirty = False
-else:
-    try:
-        dirty = bool(subprocess.check_output(
-            ["git", "-C", project, "status", "--porcelain", "--untracked-files=no"],
-            text=True,
-        ).strip())
-    except Exception:
-        dirty = None
-document = {
-    "sha256": sha,
-    "sourceRevision": revision or None,
-    "sourceDirty": dirty,
-    "binary": binary,
-    "publishedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    "builtAt": time.strftime(
-        "%Y-%m-%dT%H:%M:%S%z", time.localtime(os.path.getmtime(binary))
-    ),
+const [manifest, sha, revision, project, binary, sourceClean, managerSha] = process.argv.slice(2);
+let dirty;
+if (sourceClean === "1") {
+  dirty = false;
+} else {
+  try {
+    const out = execFileSync(
+      "git",
+      ["-C", project, "status", "--porcelain", "--untracked-files=no"],
+      { encoding: "utf8" },
+    );
+    dirty = out.trim().length > 0;
+  } catch {
+    dirty = null;
+  }
 }
-if manager_sha:
-    document["managerSha256"] = manager_sha
-with open(manifest, "w", encoding="utf-8") as handle:
-    json.dump(document, handle, indent=2, sort_keys=True)
-    handle.write("\n")
-PY
+
+function formatLocalIso(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMin);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    + `${sign}${pad(Math.floor(absMin / 60))}${pad(absMin % 60)}`;
+}
+
+const document = {
+  binary,
+  builtAt: formatLocalIso(new Date(fs.statSync(binary).mtimeMs)),
+  ...(managerSha ? { managerSha256: managerSha } : {}),
+  publishedAt: formatLocalIso(new Date()),
+  sha256: sha,
+  sourceDirty: dirty,
+  sourceRevision: revision || null,
+};
+const sorted = Object.fromEntries(
+  Object.keys(document).sort().map((key) => [key, document[key]]),
+);
+fs.writeFileSync(manifest, `${JSON.stringify(sorted, null, 2)}\n`, "utf8");
+NODE
 
 if [ -n "$MANAGER_BIN" ]; then
     MANAGER_REL="$ROOT/manager/$MANAGER_SHA"
@@ -154,12 +165,12 @@ if [ "$RESTART" -eq 0 ]; then
 fi
 
 encoded_project() {
-    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PROJECT"
+    node -e 'process.stdout.write(encodeURIComponent(process.argv[1]).replace(/[!\x27()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()) + "\n")' "$PROJECT"
 }
 
 restart_manager() {
     local payload
-    payload="$(python3 -c 'import json, sys; print(json.dumps({"projectPath": sys.argv[1], "source": "release-server"}))' "$PROJECT")"
+    payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }) + "\n")' "$PROJECT")"
     curl -fsS -m 180 -X POST "$SUPERVISOR/restart" \
         -H 'content-type: application/json' \
         --data-binary "$payload" >/dev/null
@@ -177,14 +188,14 @@ wait_for_binary() {
     while [ "$SECONDS" -lt "$deadline" ]; do
         body="$(curl -fsS -m 5 "$SERVER/api/health" 2>/dev/null || true)"
         if [ -n "$body" ]; then
-            digest="$(python3 -c '
-import json, sys
-try:
-    payload = json.loads(sys.argv[1])
-except Exception:
-    raise SystemExit(1)
-fingerprint = payload.get("codeFingerprint") or {}
-print(fingerprint.get("digest") or "")
+            digest="$(node -e '
+try {
+  const payload = JSON.parse(process.argv[1]);
+  const fingerprint = (payload && payload.codeFingerprint) || {};
+  process.stdout.write((fingerprint.digest || "") + "\n");
+} catch {
+  process.exit(1);
+}
 ' "$body" 2>/dev/null || true)"
             if [ "$digest" = "$expected" ]; then
                 return 0

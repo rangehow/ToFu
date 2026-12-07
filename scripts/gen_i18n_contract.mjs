@@ -6,7 +6,7 @@
  * `languages.json` declares the selectable languages, the source locales that
  * developers author with one shared key set, and the fallback locale. Source
  * locales are the only key and placeholder authority. Every other locale is a
- * derived translation (scripts/translate_i18n_locales.py). A derived entry is
+ * derived translation (`frontend/src/i18n/locales/*.json`). A derived entry is
  * usable when its key exists in the sources and its placeholders are safe to
  * render: only placeholders the sources define, every placeholder all sources
  * share, and none more often than the sources use it (some call sites replace
@@ -38,7 +38,7 @@ const languageCodePattern = /^[a-z]{2,3}$/;
 const languageTagPattern = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 const keyPattern = /^[A-Za-z0-9_.-]+$/;
 const placeholderPattern = /\{([A-Za-z0-9_]+)\}/g;
-const translationCommand = 'python3 scripts/translate_i18n_locales.py --model <translator> --review-model <reviewer>';
+const translationRemediation = 'update the derived locale files in frontend/src/i18n/locales/ and run: npm run generate:i18n';
 
 function relativeToRepository(value) {
   return path.relative(repositoryRoot, value).split(path.sep).join('/');
@@ -93,7 +93,7 @@ async function readLocale(language) {
     source = await fs.readFile(filePath, 'utf8');
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
-    throw new Error(`${relativeToRepository(filePath)} is missing; create it with: ${translationCommand}`);
+    throw new Error(`${relativeToRepository(filePath)} is missing; ${translationRemediation}`);
   }
   let messages;
   try {
@@ -355,7 +355,7 @@ export async function generateI18nContract({ check = false } = {}) {
       );
     }
     if (derivedProblems.length) {
-      problems.push(...derivedProblems, `translate them with: ${translationCommand}`);
+      problems.push(...derivedProblems, translationRemediation);
     }
     if (problems.length) throw new Error(problems.join('\n'));
   }
@@ -383,7 +383,7 @@ async function main() {
     process.stderr.write(`warning: ${problem}; the fallback locale fills these entries\n`);
   }
   if (result.derivedProblems.length) {
-    process.stderr.write(`warning: translate them with: ${translationCommand}\n`);
+    process.stderr.write(`warning: ${translationRemediation}\n`);
   }
   process.stdout.write(
     `i18n contract ${result.changed ? 'generated' : 'verified'} `

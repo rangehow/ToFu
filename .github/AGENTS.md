@@ -22,12 +22,11 @@ Runtime and deployment semantics remain with their source modules and contracts.
 
 ## Verification
 
-Run the repository test that owns the changed workflow, such as
-`tests/desktop/test_desktop_build_workflow.py`, `tests/server/test_mobile_client_apk_url.py`,
-or `tests/desktop_dist/test_installer_parity.py`. Inspect the rendered YAML diff and run the
-same repository script invoked by the affected job when locally available.
+Run the Rust and frontend verification gates that own the changed workflow:
+- `make ci` (formatting, Cargo lock check, package map, docs paths, contracts, and workspace tests)
+- `cargo test --locked --offline -p tofu-runtime-ops` for desktop packaging and operational release tooling
+- `npm run check:frontend` for frontend bundle, contract, and Node test gates
 
-`scripts/verification_scope.py` selects incremental or full CI qualification;
-`ci.yml` runs the shared candidate verifier and validates required job results.
-Scope and aggregation contracts live in `docs/TESTING_STRATEGY.md`; verify
-`tests/meta/test_ci_verification_scope.py` and `test_ci_results.py`.
+Inspect the rendered YAML diff and run the same repository script invoked by the
+affected job when locally available. Scope and aggregation contracts live in
+`docs/TESTING_STRATEGY.md`.

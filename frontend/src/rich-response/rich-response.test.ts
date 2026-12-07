@@ -126,7 +126,7 @@ describe('mounted lifecycle',()=>{
   });
 });
 
-import timelineFixture from '../../../designs/ui-gallery/live-photo-timeline.fixture.json';
+import timelineFixture from './live-photo-timeline.fixture.json';
 function timing(): any { return structuredClone(timelineFixture); }
 describe('native timing diagrams', () => {
   it('draws adjacent capture intervals on one track with complete semantic evidence', () => {

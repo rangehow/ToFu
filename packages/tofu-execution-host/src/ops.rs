@@ -193,6 +193,7 @@ pub struct TaskSnapshot {
     pub terminal: Option<crate::SessionReport>,
     pub queued_steers: usize,
     pub published_events: usize,
+    pub last_activity_at_ms: u64,
 }
 
 /// The single resident-execution boundary.

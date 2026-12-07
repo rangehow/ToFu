@@ -7,7 +7,7 @@ use reqwest::{Request, RequestBuilder, Response};
 use serde_json::{json, Value};
 use tofu_search_native::host_search::strict_saved_skip_domains;
 use tofu_search_native::http_fetch::{
-    RuntimeConfig, SearchHttpTransport, SearchRequest, SearchRuntime,
+    RuntimeConfig, SearchHttpTransport, SearchRequest, SearchResponse, SearchRuntime,
 };
 use tofu_search_native::json_lite;
 
@@ -70,23 +70,45 @@ impl ManagedSearch {
             strict_saved_skip_domains(&settings).map_err(|_| policy_error())?;
         config.safety.block_private_addresses = true;
         config.safety.allow_private_hosts.clear();
+        let fallback_config = config.clone();
         let runtime = SearchRuntime::with_transport(config, self.network.clone())
             .map_err(|_| CallError::Error("Web search transport could not start".into()))?;
-        let result = runtime
-            .web_search(&SearchRequest {
-                query: query.into(),
-                freshness: params["freshness"].as_str().unwrap_or_default().into(),
-                max_results: params["max_results"].as_i64().unwrap_or(6).clamp(1, 20) as usize,
-                content_budget_chars: params["content_budget_chars"]
-                    .as_u64()
-                    .map(|n| n.clamp(256, 200_000) as usize),
-                // This transport is for search provider requests. Candidate pages
-                // use the separate public or owner-browser read tool.
-                fetch_pages: false,
-                fetch_tool_name: "web_fetch".into(),
-                ..SearchRequest::default()
-            })
-            .await;
+        let request = SearchRequest {
+            query: query.into(),
+            freshness: params["freshness"].as_str().unwrap_or_default().into(),
+            max_results: params["max_results"].as_i64().unwrap_or(6).clamp(1, 20) as usize,
+            content_budget_chars: params["content_budget_chars"]
+                .as_u64()
+                .map(|n| n.clamp(256, 200_000) as usize),
+            // This transport is for search provider requests. Candidate pages
+            // use the separate public or owner-browser read tool.
+            fetch_pages: false,
+            fetch_tool_name: "web_fetch".into(),
+            ..SearchRequest::default()
+        };
+        let mut result = runtime.web_search(&request).await;
+
+        // The shared route authority may have no configured route for a
+        // keyless engine (Mwmbl currently returns RoutesExhausted). Search is
+        // the one place where a loopback operator proxy is an admitted direct
+        // route, so retry through the ordinary HTTP client before accepting
+        // an empty result set. Keep whichever response delivered more rows.
+        let transport_unreachable = result
+            .diagnostics
+            .engine_errors
+            .values()
+            .any(|error| error.contains("network_error"));
+        if transport_unreachable {
+            if let Ok(direct) = SearchRuntime::new(fallback_config) {
+                let retry = direct.web_search(&request).await;
+                let score = |response: &SearchResponse| {
+                    response.results.len() + response.diagnostics.unverified_candidates.len()
+                };
+                if score(&retry) > score(&result) {
+                    result = retry;
+                }
+            }
+        }
         let results: Vec<Value> = result
             .results
             .iter()

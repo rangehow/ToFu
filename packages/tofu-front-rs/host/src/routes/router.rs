@@ -41,7 +41,6 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::OnceLock;
 
 mod office_reports;
 pub(super) use office_reports::OfficeReports;
@@ -741,24 +740,38 @@ async fn handle_set_worker_model(
         ));
     }
     let tenant_id = tenant_id_str(principal);
-    for key in ["workerModel", "fastWorkerModel", "reviewerModel"] {
-        let Some(val) = parsed.get(key).filter(|value| !value.is_null()) else {
+    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (req_key, setting_key) in [
+        ("workerModel", "workerModel"),
+        ("fastWorkerModel", "fastWorkerModel"),
+        ("reviewerModel", "reviewerModel"),
+    ] {
+        let Some(val) = parsed.get(req_key) else {
             continue;
         };
-        let Some(model_id) = val.as_str().map(str::trim).filter(|value| !value.is_empty()) else {
+        if val.is_null() {
+            updates.push((setting_key, None));
+            continue;
+        }
+        let Some(raw_model) = val.as_str() else {
             return Some(v4_bad_request(
                 method,
-                &format!("{key} must be a model id"),
+                &format!("{req_key} must be a model id or null"),
                 path,
                 request_id,
             ));
         };
+        let model_id = raw_model.trim();
+        if model_id.is_empty() {
+            updates.push((setting_key, None));
+            continue;
+        }
         match owner_catalog_has_model(routes, owner_id, &tenant_id, model_id).await {
-            Ok(true) => {}
+            Ok(true) => updates.push((setting_key, Some(model_id.to_owned()))),
             Ok(false) => {
                 return Some(v4_bad_request(
                     method,
-                    &format!("Unknown model for {key}: {model_id}"),
+                    &format!("Unknown model for {req_key}: {model_id}"),
                     path,
                     request_id,
                 ))
@@ -785,17 +798,6 @@ async fn handle_set_worker_model(
         ));
     }
     let conv_id = binding.conversation_id.as_str();
-
-    let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
-    for (req_key, setting_key) in [
-        ("workerModel", "workerModel"),
-        ("fastWorkerModel", "fastWorkerModel"),
-        ("reviewerModel", "reviewerModel"),
-    ] {
-        if parsed.contains_key(req_key) {
-            updates.push((setting_key, None));
-        }
-    }
     if let Some(raw_depth) = parsed.get("workerThinkingDepth") {
         if raw_depth.is_null() || raw_depth.as_str() == Some("") {
             updates.push(("workerThinkingDepth", None));
@@ -1826,71 +1828,6 @@ fn action_needs_boot_identity(record: &Map<String, Value>) -> bool {
         .is_some_and(f64::is_finite)
 }
 
-fn process_boot_ts() -> f64 {
-    static BOOT_TS: OnceLock<f64> = OnceLock::new();
-    *BOOT_TS.get_or_init(now_seconds)
-}
-
-fn process_boot_id() -> &'static str {
-    static BOOT_ID: OnceLock<String> = OnceLock::new();
-    BOOT_ID.get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", now_millis())))
-}
-
-/// Project the persisted manager restart outcome for a `restarting` action.
-/// The manager's state file is the sole authority for restart settlement; the
-/// current process generation proves a completed handover.
-fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Value {
-    let accepted = record.get("acceptedAt").cloned().unwrap_or(Value::Null);
-    let state = std::fs::read_to_string(routes.data_dir().join("server-manager-state.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .unwrap_or(Value::Null);
-    let mut outcome = state
-        .get("lastRestart")
-        .cloned()
-        .unwrap_or(Value::Null);
-    if let (Some(obj), Some(ready)) = (outcome.as_object_mut(), state.get("workerReadyLoggedAt")) {
-        obj.insert("workerReadyLoggedAt".to_owned(), ready.clone());
-    }
-    let served = outcome
-        .get("outcome")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind == "spawned")
-        && outcome
-            .get("workerReadyLoggedAt")
-            .and_then(Value::as_f64)
-            .zip(outcome.get("settledAt").and_then(Value::as_f64))
-            .is_some_and(|(ready, settled)| ready >= settled);
-    tofu_core_lib::ops_state::la_observed_restart(
-        &accepted,
-        &outcome,
-        process_boot_ts(),
-        process_boot_id(),
-        served,
-    )
-}
-
-/// Apply an observed restart settlement to a stored action record.
-fn settle_observed_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Map<String, Value> {
-    let mut out = record.clone();
-    if !action_needs_boot_identity(record) {
-        return out;
-    }
-    if let Value::Object(observed) = observed_delegated_action(routes, record) {
-        if let Some(status) = observed.get("status").cloned() {
-            out.insert("status".to_owned(), status);
-        }
-        out.insert(
-            "code".to_owned(),
-            observed.get("code").cloned().unwrap_or(Value::Null),
-        );
-        if let Some(detail) = observed.get("detail").cloned() {
-            out.insert("detail".to_owned(), detail);
-        }
-    }
-    out
-}
-
 fn requested_at_f64(record: &Map<String, Value>) -> f64 {
     record
         .get("requestedAt")
@@ -1965,7 +1902,10 @@ async fn handle_owner_delegation(
             if obj.get("owner").and_then(is_strict_int) != Some(owner_id) {
                 continue;
             }
-            actions.push(settle_observed_action(routes, obj));
+            if action_needs_boot_identity(obj) {
+                return None;
+            }
+            actions.push(obj.clone());
         }
     }
     actions.sort_by(|a, b| {
@@ -2030,14 +1970,8 @@ async fn handle_watchdog_ensure(
         }
     };
     if binding.availability != "available" {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "watchdog_unavailable",
-            "The watchdog workspace is not provisioned for this router home",
-            path,
-            request_id,
-        ));
+        // Creating the Watchdog workspace/conversation requires Python git-home provisioning.
+        return None;
     }
     let state = match read_watchdog_state_value(routes, owner_id, &binding).await {
         Ok(s) => s,
@@ -2237,6 +2171,32 @@ async fn handle_owner_delegation_post(
         (provenance, None)
     };
 
+    // Check existing approvals document for any restarting action that requires boot_identity.
+    let pre_doc = match read_approvals_doc(routes) {
+        Ok(d) => d,
+        Err(detail) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                &detail,
+                path,
+                request_id,
+            ));
+        }
+    };
+    if let Some(raw_actions) = pre_doc.get("delegatedActions").and_then(Value::as_array) {
+        for item in raw_actions {
+            if let Some(obj) = item.as_object() {
+                if obj.get("owner").and_then(is_strict_int) == Some(owner_id)
+                    && action_needs_boot_identity(obj)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
     let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
     let now = now_seconds();
     let owner_key = owner_id.to_string();
@@ -2371,7 +2331,7 @@ async fn handle_owner_delegation_post(
         for item in raw_actions {
             if let Some(obj) = item.as_object() {
                 if obj.get("owner").and_then(is_strict_int) == Some(owner_id) {
-                    actions.push(settle_observed_action(routes, obj));
+                    actions.push(obj.clone());
                 }
             }
         }
@@ -2585,7 +2545,10 @@ async fn handle_owner_delegation_history(
                 continue;
             }
         }
-        pre_status.push(settle_observed_action(routes, &rec));
+        if action_needs_boot_identity(&rec) {
+            return None;
+        }
+        pre_status.push(rec);
     }
 
     let mut actions: Vec<Map<String, Value>> = pre_status
@@ -3081,27 +3044,8 @@ async fn handle_set_session_model(
 
     if let Some(ref target_model) = requested_model {
         if target_model != &previous {
-            match owner_catalog_has_model(
-                routes,
-                owner_id,
-                &tenant_id_str(principal),
-                target_model,
-            )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Some(v4_bad_request(
-                        method,
-                        &format!("Unknown session model: {target_model}"),
-                        path,
-                        request_id,
-                    ))
-                }
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false))
-                }
-            }
+            // New non-null model requires full owner model-catalog route admission in Python.
+            return None;
         }
     } else if !previous.is_empty() {
         // Clear `modelOverride` via settings CAS.
@@ -3816,21 +3760,6 @@ async fn handle_confirm_default(
     )
 }
 
-fn router_provisioning_unavailable(
-    method: &Method,
-    path: &str,
-    request_id: &str,
-) -> Response<BoxBody> {
-    v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "router_provisioning_unavailable",
-        "Router provisioning needs the native project coordinator runtime",
-        path,
-        request_id,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_router_ensure(
     routes: &NativeRoutes,
@@ -3861,20 +3790,15 @@ async fn handle_router_ensure(
         }
     };
     if binding.availability != "available" {
-        return Some(router_provisioning_unavailable(method, path, request_id));
+        return None;
     }
     let wd_loc = watchdog_location(routes, owner_id);
     let wd_binding = match read_coordination_binding(routes, owner_id, &wd_loc).await {
         Ok(b) => b,
-        Err(BindingError::BadRequest(msg)) => {
-            return Some(v4_bad_request(method, &msg, path, request_id));
-        }
-        Err(BindingError::Storage(err)) => {
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
+        Err(_) => return None,
     };
     if wd_binding.availability != "available" {
-        return Some(router_provisioning_unavailable(method, path, request_id));
+        return None;
     }
     Some(handle_router_state(routes, &Method::GET, path, headers, principal, request_id).await)
 }

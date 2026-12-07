@@ -15,12 +15,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -119,6 +121,7 @@ pub enum DomainCliError {
     Io(String),
     Protocol(String),
     Remote { error_type: String, message: String },
+    Timeout(Duration),
     Cancelled,
 }
 
@@ -135,6 +138,11 @@ impl std::fmt::Display for DomainCliError {
                 error_type,
                 message,
             } => write!(f, "{error_type}: {message}"),
+            Self::Timeout(limit) => write!(
+                f,
+                "domain CLI request timed out after {}s",
+                limit.as_secs()
+            ),
             Self::Cancelled => write!(f, "domain CLI request cancelled"),
         }
     }
@@ -145,7 +153,8 @@ impl std::error::Error for DomainCliError {}
 struct DomainProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<io::Result<String>>,
+    _reader: JoinHandle<()>,
 }
 
 impl DomainProcess {
@@ -168,10 +177,33 @@ impl DomainProcess {
             .stdout
             .take()
             .ok_or_else(|| DomainCliError::Spawn("missing child stdout".into()))?;
+        let (tx, lines) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("tofu-domain-cli-stdout".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| DomainCliError::Spawn(format!("spawn stdout reader: {err}")))?;
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines,
+            _reader: reader,
         })
     }
 
@@ -179,7 +211,14 @@ impl DomainProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn roundtrip(&mut self, id: u64, op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    fn roundtrip(
+        &mut self,
+        id: u64,
+        op: &str,
+        payload: &Value,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Value, DomainCliError> {
         let req = json!({
             "id": id,
             "op": op,
@@ -193,14 +232,35 @@ impl DomainProcess {
             .and_then(|_| self.stdin.flush())
             .map_err(|err| DomainCliError::Io(format!("write failed: {err}")))?;
 
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut line)
-            .map_err(|err| DomainCliError::Io(format!("read failed: {err}")))?;
-        if n == 0 {
-            return Err(DomainCliError::Io("unexpected EOF from domain CLI".into()));
-        }
+        let deadline = Instant::now() + timeout;
+        let line = loop {
+            if cancel.is_cancelled() {
+                self.shutdown();
+                return Err(DomainCliError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                self.shutdown();
+                return Err(DomainCliError::Timeout(timeout));
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            match self.lines.recv_timeout(slice) {
+                Ok(Ok(line)) => break line,
+                Ok(Err(err)) => {
+                    self.shutdown();
+                    return Err(DomainCliError::Io(format!("read failed: {err}")));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.shutdown();
+                    return Err(DomainCliError::Io(
+                        "unexpected EOF from domain CLI".into(),
+                    ));
+                }
+            }
+        };
         let parsed: Value = serde_json::from_str(line.trim()).map_err(|err| {
             DomainCliError::Protocol(format!(
                 "invalid JSON response from domain CLI: {err}: {}",
@@ -241,15 +301,54 @@ impl Drop for DomainProcess {
     }
 }
 
+/// Demand-driven idle-reuse pool for one domain: concurrent callers check out
+/// an idle worker or spawn a fresh one without holding any lock across stdio
+/// I/O, honoring "hardware never limits work".
 struct DomainSlot {
-    process: Mutex<Option<DomainProcess>>,
+    idle: Mutex<Vec<DomainProcess>>,
 }
 
 impl Default for DomainSlot {
     fn default() -> Self {
         Self {
-            process: Mutex::new(None),
+            idle: Mutex::new(Vec::new()),
         }
+    }
+}
+
+impl DomainSlot {
+    fn checkout_or_spawn(
+        &self,
+        bin: &Path,
+        subcommand: &[&str],
+    ) -> Result<DomainProcess, DomainCliError> {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(mut proc) = guard.pop() {
+            if proc.is_alive() {
+                return Ok(proc);
+            }
+        }
+        drop(guard);
+        DomainProcess::spawn(bin, subcommand)
+    }
+
+    fn checkin(&self, mut proc: DomainProcess, closed: &AtomicBool) {
+        if closed.load(Ordering::SeqCst) || !proc.is_alive() {
+            drop(proc);
+            return;
+        }
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if closed.load(Ordering::SeqCst) {
+            drop(guard);
+            drop(proc);
+            return;
+        }
+        guard.push(proc);
+    }
+
+    fn drain_all(&self) {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
     }
 }
 
@@ -354,13 +453,27 @@ impl DomainCliPool {
         )
     }
 
-    /// Invoke `op` with `payload` against the persistent worker for `domain`.
-    /// Automatically respawns once if the worker died before or during write/read.
+    /// Invoke `op` with `payload` against an idle or freshly spawned worker
+    /// for `domain`, enforcing [`DEFAULT_DOMAIN_CLI_TIMEOUT`] and cancellation.
+    /// Automatically respawns once if a pooled worker died before or during
+    /// write/read.
     pub fn call(
         &self,
         domain: DomainKind,
         op: &str,
         payload: &Value,
+        cancel: &CancelToken,
+    ) -> Result<Value, DomainCliError> {
+        self.call_with_timeout(domain, op, payload, DEFAULT_DOMAIN_CLI_TIMEOUT, cancel)
+    }
+
+    /// Invoke `op` with an explicit timeout ceiling and cancellation token.
+    pub fn call_with_timeout(
+        &self,
+        domain: DomainKind,
+        op: &str,
+        payload: &Value,
+        timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<Value, DomainCliError> {
         if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
@@ -375,31 +488,34 @@ impl DomainCliPool {
         let slot = self.slot_for(domain);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
-        let mut proc_guard = slot.process.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
             if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
                 return Err(DomainCliError::Cancelled);
             }
-            let needs_spawn = match proc_guard.as_mut() {
-                Some(p) => !p.is_alive(),
-                None => true,
-            };
-            if needs_spawn {
-                *proc_guard = Some(DomainProcess::spawn(&bin, domain.jsonl_subcommand())?);
-            }
-            let proc_ref = proc_guard.as_mut().expect("spawned above");
-            match proc_ref.roundtrip(id, op, payload) {
-                Ok(result) => return Ok(result),
-                Err(DomainCliError::Io(msg)) if attempt == 0 => {
-                    // Worker crashed or closed pipe: reap and retry once on a fresh worker.
-                    *proc_guard = None;
-                    let _ = msg;
+            let mut proc = slot.checkout_or_spawn(&bin, domain.jsonl_subcommand())?;
+            match proc.roundtrip(id, op, payload, timeout, cancel) {
+                Ok(result) => {
+                    slot.checkin(proc, &self.closed);
+                    return Ok(result);
+                }
+                Err(DomainCliError::Io(_)) if attempt == 0 => {
+                    // Worker crashed or closed pipe: discard and retry once on a fresh worker.
+                    drop(proc);
                     continue;
                 }
+                Err(DomainCliError::Remote {
+                    error_type,
+                    message,
+                }) => {
+                    // Application-level domain error: the child itself is still healthy.
+                    slot.checkin(proc, &self.closed);
+                    return Err(DomainCliError::Remote {
+                        error_type,
+                        message,
+                    });
+                }
                 Err(err) => {
-                    if matches!(err, DomainCliError::Io(_) | DomainCliError::Protocol(_)) {
-                        *proc_guard = None;
-                    }
+                    drop(proc);
                     return Err(err);
                 }
             }
@@ -449,10 +565,7 @@ impl DomainCliPool {
             guard.drain().map(|(_, s)| s).collect()
         };
         for slot in slots {
-            let mut guard = slot.process.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut proc) = guard.take() {
-                proc.shutdown();
-            }
+            slot.drain_all();
         }
     }
 }
@@ -536,6 +649,70 @@ done
             .call(DomainKind::Project, "nope", &json!({}), &cancel)
             .unwrap_err();
         assert!(matches!(err, DomainCliError::Remote { .. }));
+
+        pool.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_enforces_timeout_and_runs_concurrent_calls_in_parallel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(100);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-domain-cli-timeout-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-slow-cli.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"op":"hang"'*)
+      sleep 30
+      ;;
+    *'"op":"sleep_short"'*)
+      sleep 0.15
+      printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+      ;;
+  esac
+done
+"#;
+        fs::write(&fake_cli, script).unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut bins = HashMap::new();
+        bins.insert(DomainKind::Project, fake_cli);
+        let pool = DomainCliPool::new(bins, Vec::new());
+        let cancel = CancelToken::new();
+
+        // 1. Timeout kills hung worker promptly instead of blocking forever.
+        let started = Instant::now();
+        let err = pool
+            .call_with_timeout(
+                DomainKind::Project,
+                "hang",
+                &json!({}),
+                Duration::from_millis(120),
+                &cancel,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DomainCliError::Timeout(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // 2. Two concurrent calls execute on separate pooled workers without serializing.
+        let p1 = Arc::clone(&pool);
+        let p2 = Arc::clone(&pool);
+        let c1 = cancel.clone();
+        let c2 = cancel.clone();
+        let h1 = std::thread::spawn(move || p1.call(DomainKind::Project, "sleep_short", &json!({}), &c1));
+        let h2 = std::thread::spawn(move || p2.call(DomainKind::Project, "sleep_short", &json!({}), &c2));
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        assert_ne!(r1["pid"], r2["pid"]);
 
         pool.close();
         let _ = fs::remove_dir_all(&dir);

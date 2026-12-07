@@ -34,7 +34,10 @@ use sha2::{Digest, Sha256};
 
 use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
-use super::context::{enforce_context_before_round, ContextBudgetConfig, ContextEnforcement};
+use super::context::{
+    enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
+    ContextBudgetConfig, ContextEnforcement, DEFAULT_MAX_INLINE_TOOL_CHARS,
+};
 use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
 use super::events::Emitter;
@@ -103,6 +106,8 @@ pub struct RuntimeOptions<'a> {
     pub context_budget: Option<ContextBudgetConfig>,
     /// Fenced owner's summary at an eligible plain-text model boundary.
     pub scheduled_summary: Option<&'a dyn ScheduledSummarySource>,
+    /// Durable artifact offloader for oversized tool results (`tool_compacted`).
+    pub artifact_offloader: Option<&'a dyn ArtifactOffloadPort>,
     /// Repair & schema-validate malformed tool arguments before effect entry.
     pub enable_tool_input_repair: bool,
     /// Optional per-tool JSON schemas used for argument coercion & validation.
@@ -118,6 +123,9 @@ pub struct RuntimeOptions<'a> {
     /// appended and every request is compiled from the four-layer view; the
     /// legacy in-memory history still feeds checkpoints and recovery.
     pub ledger: Option<LedgerBinding<'a>>,
+    /// When true (e.g., Coordinator / Lead turns), nudge prose-only replies
+    /// that promise dispatch/delegation without issuing any tool call.
+    pub require_action_on_open_work: bool,
 }
 
 pub struct LedgerBinding<'a> {
@@ -437,6 +445,7 @@ impl Loop<'_> {
                             pending_human_guidance: false,
                             nudges_used: self.stall_nudges,
                             round_num: i64::from(round),
+                            require_action_on_open_work: self.runtime.require_action_on_open_work,
                         });
                         if let StallDecision::Nudge(nudge) = decision {
                             canonical_text_retry = false;
@@ -1526,7 +1535,39 @@ impl Loop<'_> {
                 (projected.1, true)
             }
         };
-        let result = redact_tool_content(self.ports.redactor, owner, &result);
+        let mut result = redact_tool_content(self.ports.redactor, owner, &result);
+        if let Some(offloader) = self.runtime.artifact_offloader {
+            let max_inline = self
+                .runtime
+                .context_budget
+                .as_ref()
+                .map_or(DEFAULT_MAX_INLINE_TOOL_CHARS, |c| c.max_inline_tool_chars);
+            if let Some(notice) = maybe_offload_large_tool_result(
+                Some(offloader),
+                &call.id,
+                &call.name,
+                &result,
+                max_inline,
+            ) {
+                self.emit(
+                    "tool_compacted",
+                    json!({
+                        "toolCallId": call.id,
+                        "roundNum": i64::from(round),
+                        "toolName": call.name,
+                        "compactionLayer": "L1",
+                        "compactedFromChars": notice.original_chars as i64,
+                        "compactedToChars": notice.compacted_chars as i64,
+                        "toolTokens": notice.compacted_tokens as i64,
+                        "compactedContent": notice.preview,
+                    }),
+                );
+                self.ports.tools.stage_offloaded_result(
+                    round, &call, &notice.artifact_id, &result, &notice.preview,
+                );
+                result = notice.preview;
+            }
+        }
         if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,

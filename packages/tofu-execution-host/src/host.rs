@@ -43,6 +43,7 @@ struct SettledTask {
     attempt_id: String,
     status: TaskStatus,
     report: SessionReport,
+    last_activity_at_ms: u64,
 }
 
 type SettlementObserver = dyn Fn(&StartRequest, &SessionReport) + Send + Sync;
@@ -436,6 +437,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                             attempt_id: thread_attempt,
                             status: report.status(),
                             report,
+                            last_activity_at_ms: thread_control.last_activity_at_ms(),
                         },
                     );
                 }
@@ -602,6 +604,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                 terminal: entry.control.report(),
                 queued_steers: entry.control.queued_steers(),
                 published_events: entry.control.event_count(),
+                last_activity_at_ms: entry.control.last_activity_at_ms(),
             });
         }
         drop(active);
@@ -614,6 +617,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                 terminal: Some(entry.report.clone()),
                 queued_steers: 0,
                 published_events: entry.report.published_events,
+                last_activity_at_ms: entry.last_activity_at_ms,
             }),
             _ => Err(HostError::TaskNotFound {
                 task_id: task_id.to_owned(),

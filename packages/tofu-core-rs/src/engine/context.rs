@@ -36,8 +36,31 @@ use super::types::{Message, ProviderOutcome, Role};
 
 /// Default inline character limit before a tool result is offloaded to an artifact.
 pub const DEFAULT_MAX_INLINE_TOOL_CHARS: usize = 24_000;
+/// Head & tail characters retained in-context after offloading a large tool output.
+const OFFLOAD_HEAD_CHARS: usize = 1_500;
+const OFFLOAD_TAIL_CHARS: usize = 800;
 /// L1 preview char cap when projecting older tool results during compaction planning.
 const L1_OLD_TOOL_PREVIEW_CHARS: usize = 1_200;
+
+/// Port for durably offloading oversized tool results to owner-scoped artifacts.
+pub trait ArtifactOffloadPort: Send + Sync {
+    fn offload_tool_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Result<String, String>;
+}
+
+/// Metadata emitted when an oversized tool output was offloaded to an artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOffloadNotice {
+    pub artifact_id: String,
+    pub original_chars: usize,
+    pub compacted_chars: usize,
+    pub compacted_tokens: u64,
+    pub preview: String,
+}
 
 /// Configuration enabling automatic context budget enforcement and compaction
 /// inside [`super::session::run`].
@@ -127,6 +150,45 @@ pub fn estimate_tool_schemas_tokens(tools: Option<&[Value]>) -> u64 {
         .iter()
         .map(|t| estimate_text_tokens(&t.to_string()) + 6)
         .sum()
+}
+
+/// Offload oversized tool output through `offloader`, returning a compact
+/// head+tail preview referencing the durable `artifact_id`.
+pub fn maybe_offload_large_tool_result(
+    offloader: Option<&dyn ArtifactOffloadPort>,
+    tool_call_id: &str,
+    tool_name: &str,
+    content: &str,
+    max_inline_chars: usize,
+) -> Option<ToolOffloadNotice> {
+    let limit = max_inline_chars.max(2_048);
+    let char_count = content.chars().count();
+    if char_count <= limit {
+        return None;
+    }
+    let artifact_id = offloader?
+        .offload_tool_result(tool_call_id, tool_name, content)
+        .ok()?;
+    let head: String = content.chars().take(OFFLOAD_HEAD_CHARS).collect();
+    let tail: String = content
+        .chars()
+        .skip(char_count.saturating_sub(OFFLOAD_TAIL_CHARS))
+        .collect();
+    let omitted = char_count.saturating_sub(OFFLOAD_HEAD_CHARS + OFFLOAD_TAIL_CHARS);
+    let preview = format!(
+        "{head}\n\n[... {omitted} characters offloaded to durable artifact {artifact_id:?} \
+         (total {char_count} chars). Call `read_artifact` with {{\"artifact_id\": \"{artifact_id}\"}} \
+         to inspect the full output. ...]\n\n{tail}"
+    );
+    let compacted_chars = preview.chars().count();
+    let compacted_tokens = estimate_text_tokens(&preview);
+    Some(ToolOffloadNotice {
+        artifact_id,
+        original_chars: char_count,
+        compacted_chars,
+        compacted_tokens,
+        preview,
+    })
 }
 
 /// Split `messages` into `(prefix_end, summary_end)` aligned strictly to

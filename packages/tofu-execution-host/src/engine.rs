@@ -165,15 +165,21 @@ impl SessionLauncher for CoreSessionLauncher {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         });
+        let require_action_on_open_work = matches!(
+            task.context.get("sessionRole").and_then(Value::as_str),
+            Some("project_coordinator_l1" | "global_router")
+        ) || task.context.get("dagCoordinatorWake") == Some(&Value::Bool(true));
         let runtime = RuntimeOptions {
             context_budget: None,
             scheduled_summary: None,
+            artifact_offloader: None,
             enable_tool_input_repair: true,
             tool_schemas: None,
-            enable_streaming_tool_exec: false,
+            enable_streaming_tool_exec: true,
             emit_round_usage: true,
             approval_gate: None,
             ledger,
+            require_action_on_open_work,
         };
         let outcome = run_with_runtime(
             &config,

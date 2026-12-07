@@ -474,7 +474,7 @@ async fn handle_dispatch_dag_endpoints(
             return Some(v4_not_found(method, "Available project coordinator not found", path, request_id));
         }
         let parsed = match parse_json_body(body, headers, false, false,
-            Some(&["expectedDagRevision", "nodes", "resumePaused"])) {
+            Some(&["expectedDagRevision", "nodes", "resumePaused", "reconcile", "sourceDirectiveId"])) {
             Ok(parsed) => parsed,
             Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
         };
@@ -488,7 +488,25 @@ async fn handle_dispatch_dag_endpoints(
                 "nodes, expectedDagRevision and Idempotency-Key are required", path, request_id));
         };
         let resume = parsed.get("resumePaused") == Some(&Value::Bool(true));
-        let result = service::admit_dag(routes, owner, &project, expected, resume, &specs, key).await;
+        let reconcile = parsed.get("reconcile") == Some(&Value::Bool(true));
+        let source_directive_id = parsed
+            .get("sourceDirectiveId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let result = service::admit_dag(
+            routes,
+            owner,
+            &project,
+            expected,
+            resume,
+            reconcile,
+            source_directive_id,
+            &specs,
+            key,
+        )
+        .await;
         return Some(match result {
             Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
             Err(error) => dispatch_error_response(method, &error, path, request_id),

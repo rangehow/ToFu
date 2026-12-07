@@ -67,24 +67,22 @@ permissions and billing decisions with the operator.
 
 ## Recorded paired run (2026-12-07)
 
-`runs/2026-12-07-free-depth-paired/` keeps both raw JSONL sets and the paired
-report. Tofu used the live Rust harness at `depth=deep`; Pi used
-`pi-web-access` 0.48.0's MCP server with no keys, `web_search`,
-`numResults=6`, `includeContent=true` and the default `auto` chain (Exa MCP
-answered). Both used the same proxy and made no model call.
+`runs/2026-12-07-free-depth-paired/` keeps the first run: Tofu 11/12, Pi 12/12,
+Tofu mean 9,867 ms, Pi mean 2,714 ms. Tofu's gap was WCAG 2.5.8, where every
+free engine was unavailable or irrelevant (Bing unrelated, Brave/Marginalia
+429, DuckDuckGo 202, Mwmbl no shared route, Wikipedia only the overview).
 
-Pi returned 12/12 literal facts and Tofu returned 11/12, both with 0 errors and
-$0 declared cost. Pi's mean tool time was 2,714 ms; Tofu's was 9,867 ms. Tofu's
-one gap is WCAG 2.5.8, where every free engine was unavailable or irrelevant
-(Bing returned an unrelated batch, Brave and Marginalia 429, DuckDuckGo 202,
-Mwmbl had no shared-network route, and Wikipedia supplied only the overview).
-The hosted Exa arm found the W3C page. That is both a real latency advantage
-and a real availability difference on this cohort, not a passage-extraction
-difference. Tofu's dossier adds exact passages, facets, coverage gaps and
-official-source provenance; the Pi output is a compiled content view with
-source URLs. The six frozen cases do not test the capabilities where those
-differences matter, and the Exa free tier can change. Do not turn this run into
-a leadership claim.
+`runs/2026-12-07-free-depth-paired-exa-fallback/` keeps the fallback run: both
+arms 12/12, 0 errors, $0; Tofu mean 9,748 ms, Pi mean 2,714 ms. The managed
+search now retries a keyless engine through the ordinary HTTP client when the
+shared route authority has no route (fixing Mwmbl), and calls keyless Exa MCP
+only when no self-hosted engine produced an established row. WCAG reaches 2/2
+and 10/10 coverage. Accuracy is matched on this cohort; the hosted content path
+is still much faster because Tofu reads multiple self-hosted pages for exact
+passages while Pi's Exa MCP returns content in one call. Tofu's dossier adds
+exact passages, facets, coverage gaps and official-source provenance; the Pi
+output is a compiled content view with source URLs. The Exa free tier can
+change, and this is not a leadership claim.
 
 ## Limits
 

@@ -102,6 +102,32 @@ Chinese to Bing's `zh-HK` market instead of `zh-CN`. A loopback HTTP proxy now
 resolves destination names inside the tunnel, so the system resolver's poisoned
 Wikipedia answers no longer turn a reachable page into a timeout.
 
+## Recorded run (2026-12-07): Exa/Mwmbl fallback
+
+The following change keeps the self-hosted engines as the default, but adds two
+fallbacks. First, the managed search retries through the ordinary HTTP client
+when the shared route authority has no route for a keyless engine; this fixes
+Mwmbl's `RoutesExhausted`. Second, if no self-hosted engine produced an
+established row, the native search calls the keyless Exa MCP `web_search_exa`
+tool and admits its result text as provider content. Explicit engine selections
+never use the fallback.
+
+| Case | Question area | Wall ms | Sources | Coverage | Named facts present |
+|---|---|---:|---:|---|---|
+| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 10,806 | 8 | 10/10 | 2/2 |
+| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 9,932 | 5 | 7/9 | 2/2 |
+| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 8,864 | 14 | 8/9 | 2/2 |
+| `hko-typhoon` | Hong Kong Observatory signal names/directions | 9,200 | 6 | 15/19 | 2/2 |
+| `eu-data-act` | EU Data Act Article 50 dates | 9,809 | 35 | 8/8 | 2/2 |
+| `databricks-university` | Databricks university recruiting audiences | 9,878 | 7 | 6/6 | 2/2 |
+
+All six cases return both named facts: 12/12, 0 errors, 9.7 s mean. WCAG now
+reads 8 sources and reaches 10/10 coverage; the W3C "Understanding SC 2.5.8"
+page supplies the missing 24 by 24 CSS pixel passage. The fallback is not the
+primary lane, so the successful cases are still slower than Pi: Tofu spends
+most of its time reading self-hosted pages for exact passages, while Pi's Exa
+MCP returns content in one hosted call.
+
 ## Paired free arm: Pi (2026-12-07)
 
 Pi Coding Agent 1.8.0 with `pi-web-access` 0.48.0, Node 22.23.5, no API keys,
@@ -120,17 +146,16 @@ process; the timer covers the tool call only. Raw records:
 | `eu-data-act` | 2/2 | 1/1 | 3,538 | no |
 | `databricks-university` | 2/2 | 1/1 | 2,918 | no |
 
-Paired totals: Pi returned 12/12 literal facts; Tofu returned 11/12, both with
-0 errors and $0 declared search cost. Pi's mean was 2.7 s versus Tofu's 9.9 s
-on this manifest. This is not a leaderboard. Exa is a hosted index with its own
-availability, rate limits and retention policy; Tofu's arm is a self-hosted
-multi-engine evidence pipeline with official-source routing, exact passages,
-coverage gaps and an owner-scoped archive. The six cases were selected before
-the Pi arm existed and do not discriminate those capabilities or anti-bot
-behavior. They do show that a zero-key hosted index is now a credible free
-baseline, and that Tofu cannot claim superiority from this cohort. The one
-fact gap is the WCAG engine-availability failure described above, not a
-difference in passage extraction.
+Paired totals: both arms returned 12/12 literal facts with 0 errors and $0
+declared search cost. Pi's mean was 2.7 s versus Tofu's 9.7 s on this manifest.
+This is not a leaderboard. Exa is a hosted index with its own availability,
+rate limits and retention policy; Tofu's arm is a self-hosted multi-engine
+evidence pipeline with official-source routing, exact passages, coverage gaps
+and an owner-scoped archive, plus the same free Exa MCP tier only as a
+fallback. The six cases were selected before the Pi arm existed and do not
+discriminate those capabilities or anti-bot behavior. They show that accuracy
+is now matched on this cohort, but the hosted content path is still much
+faster; Tofu cannot claim a speed advantage.
 
 ## What the cases exposed and changed
 

@@ -383,19 +383,25 @@ impl<'a> FileWorker<'a> {
 }
 
 impl ToolPort for FileWorker<'_> {
-    fn effect_class(&self, _: &str) -> EffectClass {
-        EffectClass::Mutating
+    fn effect_class(&self, name: &str) -> EffectClass {
+        if name == "read_files" {
+            EffectClass::ReadOnly
+        } else {
+            EffectClass::Mutating
+        }
     }
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
-        let mut calls = self.tools.lock().unwrap_or_else(|error| error.into_inner());
-        if cancel.is_cancelled() {
-            return ToolRun::Cancelled { entered: false };
-        }
-        if !calls.insert(call.id.clone()) {
-            return ToolRun::RefusedBeforeEntry {
-                reason: "A project file call was already entered".into(),
-            };
+        {
+            let mut calls = self.tools.lock().unwrap_or_else(|error| error.into_inner());
+            if cancel.is_cancelled() {
+                return ToolRun::Cancelled { entered: false };
+            }
+            if !calls.insert(call.id.clone()) {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "A project file call was already entered".into(),
+                };
+            }
         }
         let entered = self.effect(
             Effect::EnterTool {

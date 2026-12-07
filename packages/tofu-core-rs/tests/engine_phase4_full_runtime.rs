@@ -46,6 +46,7 @@ use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tofu_core_rs::engine::cancel::CancelToken;
+use tofu_core_rs::engine::context::{ArtifactOffloadPort, ContextBudgetConfig};
 use tofu_core_rs::engine::memory_store::MemoryStore;
 use tofu_core_rs::engine::oauth::{
     OAuthHttpResponse, OAuthProviderKind, OAuthRefreshTransport, OAuthTokenManager,
@@ -157,7 +158,6 @@ impl IsolatedTofuDb {
         Arc::new(client)
     }
 
-    #[allow(dead_code)]
     fn write_storage_config(&self, path: &Path) {
         let token_hex: String = AUTH_SECRET.iter().map(|b| format!("{b:02x}")).collect();
         fs::write(
@@ -374,7 +374,6 @@ fn put_routing_secret(client: &StorageV2Client, secret_ref: &str, key_b64: &[u8]
         .unwrap();
 }
 
-#[allow(dead_code)]
 fn create_turn_pair(
     client: &StorageV2Client,
     conv_id: &str,
@@ -504,7 +503,8 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
             tool_calls,
             finish_reason,
             usage,
-            ..
+        
+            reasoning_blocks: _,
         } => {
             assert_eq!(text, "Checking now.");
             assert_eq!(finish_reason, "tool_calls");
@@ -801,7 +801,8 @@ fn kimi_oauth_keeps_the_saved_device_on_refresh_and_inference() {
         allow_tools: false, model: "fixture-kimi".into(),
         messages: vec![Message::text(Role::User, "fixture")], round: 1,
     }, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(reply, ProviderOutcome::Completed {text, ..} if text == "fixture reply"));
+    assert!(matches!(reply, ProviderOutcome::Completed {text, ..
+    } if text == "fixture reply"));
     listener.join().unwrap();
     let requests = captured.lock().unwrap();
     let [refresh, infer] = requests.as_slice() else { panic!("expected refresh and inference") };
@@ -1044,19 +1045,22 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
 
     // Call 1: primary fails once (count=1 < 2), immediately fails over to secondary.
     let r1 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r1, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"));
+    assert!(matches!(r1, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-secondary"));
     assert_eq!(breaker.state(&primary_key), CircuitState::Closed);
     assert_eq!(primary_reqs.lock().unwrap().len(), 1);
 
     // Call 2: primary fails a 2nd consecutive time -> trips circuit OPEN -> fails over to secondary!
     let r2 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r2, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"));
+    assert!(matches!(r2, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-secondary"));
     assert_eq!(breaker.state(&primary_key), CircuitState::Open);
     assert_eq!(primary_reqs.lock().unwrap().len(), 2);
 
     // Call 3 (within cooldown): primary is SKIPPED completely (still 2 requests!), hits secondary directly!
     let r3 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r3, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"));
+    assert!(matches!(r3, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-secondary"));
     assert_eq!(primary_reqs.lock().unwrap().len(), 2);
     assert_eq!(secondary_reqs.lock().unwrap().len(), 3);
 
@@ -1064,7 +1068,8 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
     clock_ms.fetch_add(35_000, Ordering::SeqCst);
     assert_eq!(breaker.state(&primary_key), CircuitState::HalfOpen);
     let r4 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(r4, ProviderOutcome::Completed { ref text, .. } if text == "from-primary"));
+    assert!(matches!(r4, ProviderOutcome::Completed { ref text, ..
+    } if text == "from-primary"));
     assert_eq!(breaker.state(&primary_key), CircuitState::Closed);
 
     s1.join().unwrap();
@@ -1093,6 +1098,7 @@ impl ProviderPort for ScriptedProvider {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
+            
                 reasoning_blocks: Vec::new(),
             }
         } else {
@@ -1116,7 +1122,46 @@ impl ProviderPort for ScriptedProvider {
     }
 }
 
-#[allow(dead_code)]
+struct TestStorageOffloader {
+    client: Arc<StorageV2Client>,
+    conversation_id: String,
+    seq: AtomicU64,
+}
+
+impl ArtifactOffloadPort for TestStorageOffloader {
+    fn offload_tool_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let idx = self.seq.fetch_add(1, Ordering::Relaxed);
+        let key = format!("offload-{tool_name}-{tool_call_id}-{idx}");
+        let storage_key = format!("{}:{key}", self.conversation_id);
+        let payload = json!({
+            "namespace": ARTIFACT_NAMESPACE,
+            "key": storage_key,
+            "value": {
+                "key": key,
+                "owner_user_id": OWNER_ID,
+                "conversation_id": self.conversation_id,
+                "content": content,
+                "tags": ["tool_offload"],
+                "updated_at_ms": now_unix_ms(),
+            }
+        });
+        self.client
+            .command(
+                "record.put",
+                payload.as_object(),
+                Some(&format!("test-offload-{idx}")),
+                None,
+            )
+            .map_err(|e| e.message)?;
+        Ok(key)
+    }
+}
+
 struct SimpleProjection {
     seq: AtomicU64,
     rev: AtomicU64,
@@ -1158,7 +1203,6 @@ impl StorageProjection for SimpleProjection {
     }
 }
 
-#[allow(dead_code)]
 struct DummyRequeue;
 impl SteerRequeue for DummyRequeue {
     fn confirm(
@@ -1183,6 +1227,249 @@ impl EventSink for CollectSink {
     fn publish(&self, event: &Value) {
         self.0.lock().unwrap().push(event.clone());
     }
+}
+
+#[test]
+fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
+    let dir = unique_test_dir("context");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let big_file = format!("HEAD-MARKER-{}TAIL-MARKER", "Z".repeat(14_000));
+    fs::write(ws.join("big.txt"), &big_file).unwrap();
+
+    // Seed conversation, turn, and attempt in real tofu-db via `turn.create_pair`.
+    let conv_id = "conv-ctx-1";
+    let (turn_id, attempt_id) = create_turn_pair(
+        &client,
+        conv_id,
+        "Read big.txt now.",
+        json!({"model": "claude-sonnet-4"}),
+        "pair-ctx-1",
+    );
+    let task_id = format!("conversation-attempt:{attempt_id}");
+    // Dispatch, claim, and start the attempt so StorageV2DurableStore has a real live running attempt!
+    dispatch_attempt_worker(
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        now_unix_ms(),
+        "dispatch-ctx-1",
+    )
+    .unwrap();
+    let job = claim_next_worker_job(
+        &client,
+        "test-ctx-worker",
+        &["conversation-attempt"],
+        now_unix_ms(),
+        60_000,
+        "claim-ctx-1",
+    )
+    .unwrap();
+    let claim = WorkerClaim::from_job_document(&job, "test-ctx-worker").unwrap();
+    start_attempt(
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        &task_id,
+        &claim,
+        None,
+        "start-ctx-1",
+    )
+    .unwrap();
+
+    let identity = StorageIdentity {
+        owner_user_id: OWNER_ID,
+        conversation_id: conv_id.into(),
+        task_id: task_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: attempt_id.clone(),
+    };
+    let turn_doc = read_turn_record(&client, OWNER_ID, conv_id, &turn_id).unwrap();
+    let base_rev = turn_doc["projectionRevision"].as_u64().unwrap_or(0);
+    let store = StorageV2DurableStore::new(
+        Arc::clone(&client),
+        identity,
+        CheckpointArchive {
+            archive_id: format!("ckpt-{attempt_id}"),
+            created_at_ms: now_unix_ms(),
+        },
+        Arc::new(SimpleProjection {
+            seq: AtomicU64::new(1),
+            rev: AtomicU64::new(base_rev),
+        }),
+        Arc::new(DummyRequeue),
+    )
+    .unwrap()
+    .with_publication_fence(claim.to_json(), None);
+
+    // Provider sequence:
+    // 1. Round 1 -> calls `read_file` on big.txt (triggers L1 offload to subagent_artifact_v1!).
+    // 2. Round 2 preflight exceeds tight context_window -> summary request returns compact summary!
+    // 3. Round 2 actual -> settles final answer with usage!
+    let provider = ScriptedProvider {
+        responses: Mutex::new(vec![
+            ProviderOutcome::Completed {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "tc-big".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "big.txt"}).to_string(),
+                }],
+                finish_reason: "tool_calls".into(),
+                usage: json!({"prompt_tokens": 500, "completion_tokens": 50}),
+            
+                reasoning_blocks: Vec::new(),
+            },
+            ProviderOutcome::Completed {
+                text: "Summary: inspected big.txt and offloaded full content to artifact.".into(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".into(),
+                usage: json!({"prompt_tokens": 200, "completion_tokens": 30}),
+            
+                reasoning_blocks: Vec::new(),
+            },
+            ProviderOutcome::Completed {
+                text: "Compacted and done.".into(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".into(),
+                usage: json!({"prompt_tokens": 180, "completion_tokens": 20}),
+            
+                reasoning_blocks: Vec::new(),
+            },
+        ]),
+        seen_requests: Mutex::new(Vec::new()),
+    };
+
+    let tools = ProductionToolPort::new(ws.clone(), OWNER_ID, &task_id, None, None)
+        .with_storage(Arc::clone(&client), conv_id);
+    let offloader = TestStorageOffloader {
+        client: Arc::clone(&client),
+        conversation_id: conv_id.into(),
+        seq: AtomicU64::new(1),
+    };
+    let sink = CollectSink(Mutex::new(Vec::new()));
+    let mut ctx_cfg = ContextBudgetConfig::new(conv_id, 1800, 200);
+    ctx_cfg.max_inline_tool_chars = 3000;
+
+    let opening = "Keep the original reports for the audit.";
+    let initial_messages = vec![
+        Message::text(Role::System, "System prompt."),
+        Message::text(Role::User, opening),
+        // Pressure comes from foldable reply history. The original owner
+        // request must still fit after L1 offloading and L2 adoption.
+        Message::text(
+            Role::Assistant,
+            format!("Older reply: {}", "fact ".repeat(690)),
+        ),
+        Message::text(Role::User, "Read big.txt now."),
+    ];
+
+    let outcome = run_with_runtime(
+        &SessionConfig {
+            task_id: task_id.clone(),
+            attempt_id,
+            turn_id,
+            owner_user_id: OWNER_ID,
+            primary_model: "claude-sonnet-4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        },
+        initial_messages,
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &NoopRedactor,
+            pause: &|_| {},
+        },
+        &RuntimeOptions {
+            context_budget: Some(ctx_cfg),
+            scheduled_summary: None,
+            artifact_offloader: Some(&offloader),
+            enable_tool_input_repair: true,
+            tool_schemas: Some(&tools.tool_schemas),
+            enable_streaming_tool_exec: false,
+            emit_round_usage: true,
+            approval_gate: None,
+            ledger: None,
+            require_action_on_open_work: false,
+        },
+        &CancelToken::new(),
+    );
+
+    assert_eq!(outcome.kind, TerminalKind::Done);
+    assert!(outcome.terminal_committed);
+    assert_eq!(
+        outcome.content,
+        "Compacted and done.",
+        "finish={:?}, provider requests={}",
+        outcome.finish_reason,
+        provider.seen_requests.lock().unwrap().len(),
+    );
+    let seen = provider.seen_requests.lock().unwrap();
+    assert_eq!(seen.iter().map(|request| request.allow_tools).collect::<Vec<_>>(), [true, false, true]);
+    assert!(seen[2].messages.iter().any(|message| {
+        message.content.contains("<retained_user_messages>") && message.content.contains(opening)
+    }));
+    drop(seen);
+
+    // Verify `tool_compacted` was emitted and the full artifact is retrievable via `read_artifact`!
+    let compacted_ev = outcome
+        .events
+        .iter()
+        .find(|e| e["type"] == "tool_compacted")
+        .expect("expected tool_compacted event");
+    assert_eq!(compacted_ev["compactionLayer"], "L1");
+    let preview = compacted_ev["compactedContent"].as_str().unwrap();
+    assert!(preview.contains("HEAD-MARKER-"));
+    assert!(preview.contains("TAIL-MARKER"));
+    assert!(preview.contains("offload-read_file-tc-big-1"));
+
+    let read_back = tools.run(
+        &ToolCall {
+            id: "check-art".into(),
+            name: "read_artifact".into(),
+            arguments: json!({"artifact_id": "offload-read_file-tc-big-1"}).to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match read_back {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            assert!(output.contains("HEAD-MARKER-"));
+            assert!(output.contains("TAIL-MARKER"));
+        }
+        other => panic!("unexpected read_artifact result: {other:?}"),
+    }
+
+    // Verify L2 compaction emitted `compaction` + `compaction_done` AND persisted archive to tofu-db!
+    assert!(outcome.events.iter().any(|e| e["type"] == "compaction"));
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| e["type"] == "compaction_done"));
+    assert!(outcome.events.iter().any(|e| e["type"] == "round_usage"));
+    assert_eq!(outcome.usage_totals.rounds, 3);
+    assert_eq!(outcome.usage_totals.input_tokens, 880);
+    assert_eq!(outcome.usage_totals.output_tokens, 100);
+    assert!(outcome.usage_totals.estimated_cost_usd > 0.0);
+
+    let archives = list_compaction_archives(&client, OWNER_ID, conv_id).unwrap();
+    let archive_rows = archives
+        .as_array()
+        .or_else(|| archives.get("archives").and_then(Value::as_array))
+        .expect("archives array");
+    assert!(
+        archive_rows.iter().any(|row| row["trigger"] == "window"),
+        "expected window compaction archive in tofu-db: {archives}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // ── 6. Tool-input JSON repair & schema rejection before mutating intent ──────
@@ -1214,6 +1501,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
                 ],
                 finish_reason: "tool_calls".into(),
                 usage: json!({"prompt_tokens": 40, "completion_tokens": 20}),
+            
                 reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
@@ -1221,6 +1509,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 60, "completion_tokens": 10}),
+            
                 reasoning_blocks: Vec::new(),
             },
         ]),
@@ -1256,12 +1545,14 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
         &RuntimeOptions {
             context_budget: None,
             scheduled_summary: None,
+            artifact_offloader: None,
             enable_tool_input_repair: true,
             tool_schemas: Some(&schemas),
             enable_streaming_tool_exec: false,
             emit_round_usage: false,
             approval_gate: None,
             ledger: None,
+            require_action_on_open_work: false,
         },
         &CancelToken::new(),
     );
@@ -1322,6 +1613,7 @@ impl ProviderPort for ConcurrentStreamProvider {
                 tool_calls: vec![ro_call, mut_call],
                 finish_reason: "tool_calls".into(),
                 usage: json!({}),
+            
                 reasoning_blocks: Vec::new(),
             }
         } else {
@@ -1330,6 +1622,7 @@ impl ProviderPort for ConcurrentStreamProvider {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
+            
                 reasoning_blocks: Vec::new(),
             }
         }
@@ -1439,12 +1732,14 @@ fn concurrent_streaming_executes_readonly_during_stream_and_barriers_mutating() 
         &RuntimeOptions {
             context_budget: None,
             scheduled_summary: None,
+            artifact_offloader: None,
             enable_tool_input_repair: true,
             tool_schemas: None,
             enable_streaming_tool_exec: true,
             emit_round_usage: false,
             approval_gate: None,
             ledger: None,
+            require_action_on_open_work: false,
         },
         &CancelToken::new(),
     );
@@ -1541,6 +1836,7 @@ fn human_approval_gate_and_ask_human_pause_resume_and_cancel() {
                 ],
                 finish_reason: "tool_calls".into(),
                 usage: json!({}),
+            
                 reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
@@ -1548,6 +1844,7 @@ fn human_approval_gate_and_ask_human_pause_resume_and_cancel() {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
+            
                 reasoning_blocks: Vec::new(),
             },
         ]),

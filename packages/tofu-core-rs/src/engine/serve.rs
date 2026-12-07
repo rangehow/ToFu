@@ -37,7 +37,8 @@ use crate::wire::Protocol;
 
 use super::cancel::CancelToken;
 use super::context::{
-    estimate_tool_schemas_tokens, ContextBudgetConfig, DEFAULT_MAX_INLINE_TOOL_CHARS,
+    estimate_tool_schemas_tokens, ArtifactOffloadPort, ContextBudgetConfig,
+    DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
 use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
@@ -73,7 +74,7 @@ use super::storage_v2::{
 };
 use super::tools::{
     DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
-    SearchCliClient, SearchProviderKind, WebToolConfig,
+    SearchCliClient, SearchProviderKind, WebToolConfig, ARTIFACT_NAMESPACE,
 };
 use super::types::{Message, MessageImage, MessageVideo, Role, ToolCall};
 
@@ -1212,6 +1213,64 @@ impl EventSink for ConversationWakeSink {
 
 /// Offloads oversized tool outputs directly to owner-scoped `subagent_artifact_v1`
 /// records readable via `read_artifact`.
+struct StorageArtifactOffloader {
+    client: Arc<StorageV2Client>,
+    owner_user_id: u64,
+    conversation_id: String,
+    task_id: String,
+    attempt_id: String,
+    seq: AtomicU64,
+}
+
+impl ArtifactOffloadPort for StorageArtifactOffloader {
+    fn offload_tool_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let idx = self.seq.fetch_add(1, Ordering::Relaxed);
+        let content_digest = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let identity = json!([self.task_id, tool_name, tool_call_id, idx, content_digest]);
+        let artifact_key = format!("tool-{:x}", Sha256::digest(
+            serde_json::to_vec(&identity).expect("native tool archive identity")
+        ));
+        let scoped = !self.conversation_id.is_empty();
+        let mut payload = if scoped {
+            let mut payload = tofu_contracts::tool_archive_records::request(
+                self.owner_user_id, &self.conversation_id, &artifact_key,
+            );
+            payload.insert("expected_version".into(), 0.into());
+            payload
+        } else {
+            Map::from_iter([
+                ("namespace".into(), ARTIFACT_NAMESPACE.into()),
+                ("key".into(), format!("global:{artifact_key}").into()),
+            ])
+        };
+        payload.insert("value".into(), json!({
+            "key": artifact_key,
+            "owner_user_id": self.owner_user_id,
+            "conversation_id": self.conversation_id,
+            "tool_name": tool_name,
+            "tool_call_id": tool_call_id,
+            "task_id": self.task_id,
+            "content_sha256": content_digest,
+            "content": content,
+            "tags": ["tool_offload", tool_name],
+            "updated_at_ms": now_unix_ms(),
+        }));
+        let cmd_id = format!("artifact-offload:{}:{artifact_key}", self.attempt_id);
+        let receipt = self.client
+            .command("record.put", Some(&payload), Some(&cmd_id), None)
+            .map_err(|err| err.message)?;
+        if scoped && receipt["version"] != 1 {
+            return Err("The tool archive write was not acknowledged".into());
+        }
+        Ok(artifact_key)
+    }
+}
+
 /// Interactive human-approval gate backed by `PendingHumanGateRegistry` and
 /// `ActiveTurnRegistry` (`command_control_v1` `guidance_answer`).
 struct ResidentApprovalGate {
@@ -3541,6 +3600,14 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         }).collect::<HashMap<_, _>>()
     });
 
+    let offloader = StorageArtifactOffloader {
+        client: Arc::clone(&ctx.client),
+        owner_user_id: ctx.owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        task_id: task_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        seq: AtomicU64::new(1),
+    };
     let wake_sink = ConversationWakeSink::new(
         Arc::clone(&ctx.client),
         ctx.owner_user_id,
@@ -3601,15 +3668,22 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let require_action_on_open_work = matches!(
+        attempt_config.get("sessionRole").and_then(Value::as_str),
+        Some("project_coordinator_l1" | "global_router")
+    ) || attempt_config.get("dagCoordinatorWake") == Some(&Value::Bool(true));
+
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
+        artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
         tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
         ledger: None,
+        require_action_on_open_work,
     };
 
     let pause_cancel = cancel.clone();

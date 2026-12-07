@@ -1427,7 +1427,20 @@ async fn archive_drains_an_admitted_dag_and_fences_new_work() {
         .await
         .unwrap();
     }
-    assert_eq!(port.calls().len(), 2);
+    let spawn_calls = port
+        .calls()
+        .into_iter()
+        .filter(|(kind, _)| kind == "spawn")
+        .count();
+    let wake_calls = port
+        .calls()
+        .into_iter()
+        .filter(|(kind, _)| kind == "wake")
+        .count();
+    assert_eq!(spawn_calls, 2);
+    // Semantic acceptance check on `next` wakes the Coordinator instead of
+    // leaving the node stranded in Verifying.
+    assert_eq!(wake_calls, 1);
     let verification = call(&routes, Method::POST, "/api/v4/projects/dags/verify", query, &json!({
         "dagRevision":1,"nodeId":"next",
         "workerConversationId":store.doc(7, PROJECT, "task_nodes", "next").0["state"]["worker_conv_id"],
@@ -1558,4 +1571,79 @@ async fn recovery_replays_committed_spawn_under_its_original_attempt_identity() 
     .await
     .unwrap();
     assert_eq!(port.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn reconcile_flag_extends_running_dag_and_wait_failed_upstream_unblocks_next_dag() {
+    let store = DispatchStore::new();
+    store.seed_coordinator(7, PROJECT, "conv-l1");
+    let (routes, port) = routes_with_effects(Arc::clone(&store));
+    let query = Some("project_path=%2Fworkspace%2Fproj-alpha");
+    let dag = "/api/v4/projects/dags";
+
+    let plan1 = json!({
+        "expectedDagRevision": 0,
+        "nodes": [
+            {"nodeId": "root", "title": "Root", "promptSpec": "Do root", "model": "fixture", "maxRetries": 0},
+            {"nodeId": "leaf", "title": "Leaf", "promptSpec": "Do leaf", "model": "fixture", "dependsOn": ["root"], "allowBarrierDep": true}
+        ],
+    });
+    assert_eq!(call(&routes, Method::POST, dag, query, &plan1).await.status, StatusCode::OK);
+
+    let plan_reconcile = json!({
+        "expectedDagRevision": 1,
+        "reconcile": true,
+        "nodes": [
+            {"nodeId": "root", "title": "Root", "promptSpec": "Do root", "model": "fixture", "maxRetries": 0},
+            {"nodeId": "leaf", "title": "Leaf", "promptSpec": "Do leaf", "model": "fixture", "dependsOn": ["root"], "allowBarrierDep": true},
+            {"nodeId": "side", "title": "Side", "promptSpec": "Run in parallel", "model": "fixture"}
+        ],
+    });
+    let res = call(&routes, Method::POST, dag, query, &plan_reconcile).await;
+    assert_eq!(res.status, StatusCode::OK);
+    let spawns: Vec<_> = port.calls().into_iter().filter(|(k, _)| k == "spawn").collect();
+    assert_eq!(spawns.len(), 2);
+
+    let (root_doc, _) = store.doc(7, PROJECT, "task_nodes", "root");
+    project_dispatch_service::settle_dag_worker(
+        &routes,
+        7,
+        PROJECT,
+        project_dispatch_service::WorkerCompletion {
+            dag_revision: 2,
+            node_id: "root",
+            conversation_id: root_doc["state"]["worker_conv_id"].as_str().unwrap(),
+            attempt_id: root_doc["state"]["attempt_id"].as_str().unwrap(),
+            success: false,
+            checkpoint_sha: None,
+            detail: "compile error",
+        },
+    )
+    .await
+    .unwrap();
+    let (side_doc, _) = store.doc(7, PROJECT, "task_nodes", "side");
+    project_dispatch_service::settle_dag_worker(
+        &routes,
+        7,
+        PROJECT,
+        project_dispatch_service::WorkerCompletion {
+            dag_revision: 2,
+            node_id: "side",
+            conversation_id: side_doc["state"]["worker_conv_id"].as_str().unwrap(),
+            attempt_id: side_doc["state"]["attempt_id"].as_str().unwrap(),
+            success: true,
+            checkpoint_sha: None,
+            detail: "",
+        },
+    )
+    .await
+    .unwrap();
+
+    let fresh = json!({
+        "expectedDagRevision": 2,
+        "nodes": [
+            {"nodeId": "retry_root", "title": "Retry", "promptSpec": "Fixed approach", "model": "fixture"}
+        ],
+    });
+    assert_eq!(call(&routes, Method::POST, dag, query, &fresh).await.status, StatusCode::OK);
 }

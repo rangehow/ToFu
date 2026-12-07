@@ -82,24 +82,22 @@ claim passages with exact offsets. Sources:
 [pi-web-access](https://github.com/nicobailon/pi-web-access).
 
 **Measured Pi free arm (2026-12-07).** `pi-web-access` 0.48.0's MCP server with
-no API keys answered all six frozen free-depth cases through Exa MCP. A single
+no API keys answered the twelve-case v2 cohort through Exa MCP. A single
 `web_search` per case with `numResults=6` and `includeContent=true` returned
-12/12 literal facts, 1/1 authority host per case, 0 errors, declared cost $0 and
-a mean tool time of 2,714 ms. Tofu's self-hosted arm also returned 12/12 facts
-with 0 errors and $0, at 4,706 ms mean, after adding a direct-client retry for
-Mwmbl, a keyless Exa MCP content supplement when a free row has no text, and a
-shared facet-coverage stop that cancels remaining page reads. The hosted arm is
-still faster, but the gap is now 2.0 s rather than 7.0 s. The self-hosted arm
-carries coverage and official-source routing that this manifest does not score.
-The free tier is a third-party dependency and can change. Raw records:
-`evaluations/search_quality/runs/2026-12-07-free-depth-paired-highlight-stop/`.
+24/24 literal facts, 11/12 authority-host hints, 0 errors, declared cost $0 and
+a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 10/12 host hints, 0
+errors and $0 at 3,017 ms mean; the v1 subset is 12/12 facts and 6/6 hosts at
+3,063 ms versus Pi 2,714 ms. Ten of twelve cases are at or below Pi's time. The
+outliers are the Exa free-tier rate limit: the self-hosted wave and official
+chain still complete, but slower. Raw records:
+`evaluations/search_quality/runs/2026-12-07-free-depth-v2/`.
 
-**Partially implemented (2026-12-07).** Keyless Exa MCP (`web_search_exa`) is a
-content supplement when a free discovery row has no text; it returns result
-text that the evidence pass can use without another read. It is not the primary
-ranking, and explicit engine selections never use it. The same coverage
-function stops self-hosted page reads and official enrichment once every facet
-has an exact passage. A latency-first hosted
+**Partially implemented (2026-12-07).** Keyless Exa MCP (`web_search_exa`) runs
+beside free discovery. Free content wins when it is ready; otherwise the
+content lane answers and the slow free wave is cancelled. It is a content
+supplement, not the ranking authority, and explicit engine selections never use
+it. The same coverage function stops self-hosted page reads and official
+enrichment once every facet has an exact passage. A latency-first hosted
 lane that becomes the primary path for deployments with a BYOK/gateway
 provider is still a decision candidate. The native wave already has the
 probe/early-settle policy. Keep the free/no-key path as the default. Do not

@@ -364,7 +364,14 @@ impl GoalError {
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
         match self {
-            Self::Fallthrough => None,
+            Self::Fallthrough => Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "goal_linked",
+                "Unlink the goal before editing it",
+                path,
+                request_id,
+            )),
             Self::LinkChanged => Some(v4_problem_with_code(
                 method,
                 StatusCode::CONFLICT,
@@ -1616,6 +1623,7 @@ async fn handle_linkable_requests(
             let mut conv_payload = Map::new();
             conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
             conv_payload.insert("user_id".to_owned(), Value::from(owner));
+            conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
             let conv = match routes.query("conversation.get", conv_payload).await {
                 Ok(Value::Object(conv)) => conv,
                 Ok(Value::Null) => continue,

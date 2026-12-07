@@ -313,15 +313,8 @@ impl AuthGate {
         }
     }
 
-    /// Whether open mode grants this peer the application shell at `/`.
-    ///
-    /// The shell path is static, not a generated API operation, so the gate
-    /// cannot decide it through [`authz::operation_for`]. In open mode every
-    /// allowed peer may load the shell; API calls still pass through the
-    /// ordinary operation/scope decision. Private modes never use this grant.
-    pub fn open_mode_grants_shell(&self, peer: SocketAddr) -> bool {
-        self.mode == AuthMode::Open
-            && (self.open_allow_remote || address_is_loopback(peer))
+    pub fn mode(&self) -> AuthMode {
+        self.mode
     }
 
     async fn authorize_bridge(
@@ -422,6 +415,33 @@ impl AuthGate {
         peer: SocketAddr,
         host: &str,
     ) -> GateDecision {
+        // `/` and `/index.html` are the authenticated SPA shell, not a
+        // published API operation. They still accept a bearer, cookie or
+        // first-link `?token=` credential; open mode keeps its loopback grant.
+        if matches!(path, "/" | "/index.html")
+            && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+        {
+            let candidate = select_credential(headers, query);
+            let has_token = candidate.source != Source::None && !candidate.token.is_empty();
+            if has_token {
+                let validator = Arc::clone(&self.validator);
+                let token = candidate.token.clone();
+                return match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
+                    Ok(Ok(Some(context))) => GateDecision::Allow(Some(context)),
+                    Ok(Ok(None)) => GateDecision::Unauthorized,
+                    Ok(Err(AuthError::Storage(code))) => GateDecision::Unavailable { code },
+                    Ok(Err(_)) => GateDecision::Unauthorized,
+                    Err(_) => GateDecision::Unavailable {
+                        code: "validator_task_failed".to_string(),
+                    },
+                };
+            }
+            if self.mode == AuthMode::Open && (self.open_allow_remote || address_is_loopback(peer))
+            {
+                return GateDecision::Allow(Some(local_admin_context()));
+            }
+            return GateDecision::Unauthorized;
+        }
         let Some(operation) = authz::operation_for(method, path) else {
             return if authz::path_has_any_operation(path) {
                 GateDecision::MethodNotAllowed
@@ -903,25 +923,6 @@ mod tests {
             "tenant_id": null
         }))
         .is_ok());
-    }
-
-    #[test]
-    fn open_mode_shell_grant_follows_mode_and_peer_policy() {
-        let validator = || {
-            Arc::new(FakeValidator {
-                token: "tofu_live_valid".to_string(),
-                result: Ok(None),
-            }) as Arc<dyn CredentialValidator>
-        };
-        let open = AuthGate::with_policy(validator(), AuthMode::Open, false);
-        assert!(open.open_mode_grants_shell(peer()));
-        assert!(!open
-            .open_mode_grants_shell(SocketAddr::from(([192, 168, 1, 7], 50000))));
-        let open_remote = AuthGate::with_policy(validator(), AuthMode::Open, true);
-        assert!(open_remote
-            .open_mode_grants_shell(SocketAddr::from(([192, 168, 1, 7], 50000))));
-        let private = AuthGate::with_policy(validator(), AuthMode::Private, true);
-        assert!(!private.open_mode_grants_shell(peer()));
     }
 }
 

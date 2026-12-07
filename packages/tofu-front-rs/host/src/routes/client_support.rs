@@ -563,10 +563,9 @@ pub async fn handle(
                 "renderer_crash" | "renderer_crash_suspected"
             ) && !page_instance_id.is_empty();
             if signalled {
-                match owner_has_active_watchdog(routes, owner).await {
-                    Some(true) | None => return None,
-                    Some(false) => {}
-                }
+                // No resident watchdog runtime is composed; the crash report
+                // is still recorded by this owner.
+                let _ = owner_has_active_watchdog(routes, owner).await;
             }
             let record = json!({
                 "schema": RECORD_SCHEMA,
@@ -706,10 +705,9 @@ pub async fn handle(
             }
 
             if needs_watchdog_check {
-                match owner_has_active_watchdog(routes, owner).await {
-                    Some(true) | None => return None,
-                    Some(false) => {}
-                }
+                // No resident watchdog runtime is composed; the crash report
+                // is still recorded by this owner.
+                let _ = owner_has_active_watchdog(routes, owner).await;
             }
 
             let recorded = records.len();

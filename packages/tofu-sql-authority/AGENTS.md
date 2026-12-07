@@ -26,6 +26,14 @@ product and maintenance launchers ignore it.
 - One `src/ops/<domain>.rs` per `operation_domains/<domain>.py`; submodules
   under `src/ops/<domain>/`. Register every operation with exactly the
   catalog's kind, receipt and timeout (`catalog_tests` enforces it).
+- Operations owned end-to-end by the native TofuDB authority are declared in
+  `ops::NATIVE_ONLY_OPERATIONS` with the owning document, and `catalog_tests`
+  holds both sides exact: adding an unported catalog operation still fails, and
+  implementing a declared operation on SQL forces deleting its declaration. The
+  unified context ledger (`turn.ledger.*`, `turn.compaction.*`, `turn.frame.fold`,
+  `turn.rule_board.mutate`) is the current native-only set
+  (`docs/CONTEXT_COMPACTION.md`). Never use the declaration to hide an
+  unimplemented SQL operation that the sidecar is expected to own.
 - Keep each Python SQL statement verbatim, including whitespace that SQLite
   persists (DDL), parameter order and `ORDER BY`/`LIMIT` placement. Port
   control flow line by line: the same validation order, the same error code

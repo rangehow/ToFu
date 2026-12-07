@@ -39,6 +39,7 @@ fn answer(text: &str) -> ProviderOutcome {
         tool_calls: Vec::new(),
         finish_reason: "stop".into(),
         usage: json!({}),
+        reasoning_blocks: Vec::new(),
     }
 }
 
@@ -55,6 +56,7 @@ fn calls(names: &[(&str, &str)]) -> ProviderOutcome {
             .collect(),
         finish_reason: "tool_calls".into(),
         usage: json!({}),
+        reasoning_blocks: Vec::new(),
     }
 }
 

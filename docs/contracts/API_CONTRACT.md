@@ -147,7 +147,22 @@ transport sentinel is removed; `ok: false` and nested domain fields survive.
 SSE, binary downloads, empty bodies and native protocols retain their wire.
 
 The always-on v4 surface carries `GET /api/v4/meta` and
-`GET /api/v4/openapi.json`. With the contract at `x-tofu-release-stage: cutover`
+`GET /api/v4/openapi.json`.
+
+### Native project-dispatch DAG operations
+
+`contracts/api_v4.yaml` declares the four owner operations of the
+project-dispatch DAG: `GET /api/v4/projects/topology-board`,
+`POST /api/v4/projects/decisions/{decision_id}/resolve`,
+`POST /api/v4/projects/memos/{memo_id}/rework` and
+`POST /api/v4/projects/directives/{directive_id}/revoke`. They are served
+natively by `packages/tofu-front-rs/host/src/routes/projects.rs` over
+`src/project_dispatch_service.rs`; every mutation is one bounded
+`project.dispatch.commit` head CAS (no second store). The served
+`/api/v4/openapi.json` is the same document and the host test
+`packages/tofu-front-rs/host/tests/project_dispatch_dag.rs::served_openapi_document_declares_the_project_dispatch_endpoints`
+fails if either side drifts. Behaviour and storage layout:
+[`../PROJECT_DISPATCH_DAG.md`](../PROJECT_DISPATCH_DAG.md). With the contract at `x-tofu-release-stage: cutover`
 (`activeByDefault: true`), the entire product surface is served under `/api/v4`,
 each JSON result wrapped in the v4 envelope (see `docs/contracts/API_V4_MIGRATION.md`). `meta`
 uses the v4 success envelope (`data.{apiMajor,schemaVersion,serverBuild,minDesktopBuild,minAndroidBuild}`
@@ -2044,9 +2059,10 @@ push socket means read this again. `coverage` names, per source, `complete`,
 `unsupported` (this build does not derive it, so keep that source's own read).
 503 `office_facts_stopping` answers while the server shuts down.
 
-`contracts/api_v4.yaml` carries the API-major negotiation operations.
-`contracts/api_v1.yaml` declares the coordination routes and references their
-domain schemas.
+The bootstrap `contracts/api_v4.yaml` carries the API-major negotiation
+operations and the native project-dispatch DAG operations. The front host
+serializes that contract for the raw v4 OpenAPI endpoint.
+`contracts/api_v1.yaml` describes the full HTTP surface.
 Restart approval GET includes diagnostic `preparation` per [`restart_preparation_v1.json`](../../contracts/restart_preparation_v1.json): actual phase, elapsed seconds, optional remaining budget and update time; only the executable restart POST grants acceptance.
 
 Native non-streaming Chat completion responses expose `provider_id` from the

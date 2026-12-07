@@ -31,7 +31,7 @@ mod round_receipt;
 use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
 use crate::routes::{
-    is_split_execution, parse_json_body, percent_decode_segment, query_param, require_owner_id,
+    parse_json_body, percent_decode_segment, query_param, require_owner_id,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found,
     v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
@@ -425,16 +425,34 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
+            };
+            let mut rows = routes
+                .task_execution()
+                .map(|port| port.snapshot_tasks(owner_id))
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default();
+            let kind = query_param(query, "kind").unwrap_or_default();
+            let status = query_param(query, "status").unwrap_or_default();
+            if !kind.is_empty() {
+                rows.retain(|row| row.get("kind").and_then(Value::as_str) == Some(kind.as_str()));
             }
-            if is_split_execution() || routes.has_execution_activity() {
-                return None;
+            if !status.is_empty() {
+                rows.retain(|row| {
+                    row.get("status").and_then(Value::as_str) == Some(status.as_str())
+                });
             }
+            let total = rows.len();
+            let limit = query_param(query, "limit")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 500);
+            rows.truncate(limit);
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &json!({ "tasks": [], "total": 0 }),
+                &json!({ "tasks": rows, "total": total }),
                 request_id,
             ))
         }
@@ -1652,7 +1670,15 @@ async fn handle_get_task(
     };
     let Ok(snapshot) = DurableSnapshot::from_record(task_id, owner, &record, updated_at_ms, bounds)
     else {
-        return None;
+        return Some(v4_problem(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "task_snapshot_invalid",
+            "Invalid task snapshot",
+            "The stored task snapshot is malformed",
+            path,
+            request_id,
+        ));
     };
     let snapshot = apply_turn_projection(routes, snapshot).await;
     Some(v4_conditional_read_response(
@@ -1929,7 +1955,15 @@ async fn handle_task_events(
     let Ok(mut snapshot) =
         DurableSnapshot::from_record(task_id, owner, &record, updated_at_ms, bounds)
     else {
-        return None;
+        return Some(v4_problem(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "task_snapshot_invalid",
+            "Invalid task snapshot",
+            "The stored task snapshot is malformed",
+            path,
+            request_id,
+        ));
     };
 
     if !snapshot.is_terminal() && !snapshot.conv_id.is_empty() {
@@ -2147,7 +2181,15 @@ async fn read_task_event_page(
         let Ok(full_snap) =
             DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
         else {
-            return None;
+            return Some(v4_problem(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "task_snapshot_invalid",
+                "Invalid task snapshot",
+                "The stored task snapshot is malformed",
+                path,
+                request_id,
+            ));
         };
         let full_snap = if retired_conv {
             apply_turn_projection(routes, full_snap).await
@@ -4541,6 +4583,15 @@ mod execution_port_tests {
                 .push((owner_user_id, task_id.to_owned()));
             Ok(json!({"aborted": true, "taskId": task_id}))
         }
+
+        fn snapshot_tasks(&self, owner_user_id: i64) -> Value {
+            json!([{
+                "id": "native-task",
+                "kind": "native-turn",
+                "status": "running",
+                "owner": owner_user_id,
+            }])
+        }
     }
 
     fn principal() -> AuthContext {
@@ -4614,6 +4665,25 @@ mod execution_port_tests {
             port.aborted.lock().unwrap().as_slice(),
             &[(7, "native-task".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn task_list_serves_the_resident_snapshot() {
+        let port = Arc::new(RecordingPort::default());
+        let routes = routes(Arc::clone(&port));
+        let response = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/tasks",
+            Some("status=running&limit=10"),
+            &HeaderMap::new(),
+            b"",
+            Some(&principal()),
+            "req-list",
+        )
+        .await
+        .expect("list is a native route");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

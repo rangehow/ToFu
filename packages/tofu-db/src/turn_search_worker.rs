@@ -328,7 +328,10 @@ fn process_conversation_index(
     Ok(ConversationIndexOutcome::Completed)
 }
 
-fn stopped(metrics: &mut TurnSearchWorkerMetrics, pages: &ScopePages<'_>) -> ConversationIndexOutcome {
+fn stopped(
+    metrics: &mut TurnSearchWorkerMetrics,
+    pages: &ScopePages<'_>,
+) -> ConversationIndexOutcome {
     metrics.source_pages = metrics.source_pages.saturating_add(pages.flushed as u64);
     ConversationIndexOutcome::Stopped
 }
@@ -2385,7 +2388,10 @@ mod tests {
             fn metadata(&self, path: &std::path::Path) -> io::Result<crate::vfs::FileKind> {
                 self.inner.metadata(path)
             }
-            fn read_directory(&self, path: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
+            fn read_directory(
+                &self,
+                path: &std::path::Path,
+            ) -> io::Result<Vec<std::path::PathBuf>> {
                 self.inner.read_directory(path)
             }
             fn read_directory_bounded(
@@ -2411,8 +2417,12 @@ mod tests {
         }
 
         let auth_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        auth_inner.create_dir(std::path::Path::new("/auth")).unwrap();
-        auth_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        auth_inner
+            .create_dir(std::path::Path::new("/auth"))
+            .unwrap();
+        auth_inner
+            .sync_directory(std::path::Path::new("/"))
+            .unwrap();
         let auth_syncs = Arc::new(AtomicU64::new(0));
         let auth_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
             inner: Arc::clone(&auth_inner),
@@ -2420,8 +2430,12 @@ mod tests {
         });
 
         let proj_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
-        proj_inner.create_dir(std::path::Path::new("/proj")).unwrap();
-        proj_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        proj_inner
+            .create_dir(std::path::Path::new("/proj"))
+            .unwrap();
+        proj_inner
+            .sync_directory(std::path::Path::new("/"))
+            .unwrap();
         let proj_syncs = Arc::new(AtomicU64::new(0));
         let proj_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
             inner: Arc::clone(&proj_inner),

@@ -85,6 +85,7 @@ impl ProviderPort for OfflinePorts<'_> {
             tool_calls: vec![call],
             finish_reason: "tool_calls".into(),
             usage: json!({}),
+            reasoning_blocks: Vec::new(),
         }
     }
 }
@@ -208,6 +209,7 @@ impl ProviderPort for ContinueOfflinePorts<'_> {
             tool_calls: Vec::new(),
             finish_reason: "stop".into(),
             usage: json!({}),
+            reasoning_blocks: Vec::new(),
         }
     }
 }

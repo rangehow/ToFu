@@ -354,6 +354,7 @@ pub(crate) fn execute(
                 tool_calls,
                 finish_reason,
                 usage,
+                reasoning_blocks: _,
             },
         ) => {
             let quote = price

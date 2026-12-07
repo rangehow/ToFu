@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value};
 
-use super::span_ledger::{ReasoningBlock, SeqNo, SpanRecord, SpanRole, ToolCallSpec};
+use super::span_ledger::{LineageKey, ReasoningBlock, SeqNo, SpanRecord, SpanRole, ToolCallSpec};
 
 pub const USER_ASSISTANT_STUB_THRESHOLD_BYTES: usize = 2048;
 pub const TOOL_RESULT_STUB_THRESHOLD_BYTES: usize = 768;
@@ -56,6 +56,61 @@ pub fn calibrated_token_count(text: &str) -> u32 {
     let ascii_tok = ascii_chars.div_ceil(4);
     let non_ascii_tok = (non_ascii_chars * 3).div_ceil(2);
     (ascii_tok + non_ascii_tok).max(1).min(u32::MAX as u64) as u32
+}
+
+/// Strict same-resource coverage key for a tool result. An errored call or a
+/// partial read (line range, offset, page, …) is never lineage: tombstoning
+/// it would hide unrelated evidence behind a "superseded" receipt.
+pub fn derive_lineage_key(tool_name: &str, call_args_json: &str, is_error: bool) -> LineageKey {
+    if is_error {
+        return LineageKey::None;
+    }
+    let Ok(Value::Object(args)) = serde_json::from_str::<Value>(call_args_json) else {
+        return LineageKey::None;
+    };
+    const SLICE_KEYS: &[&str] = &[
+        "offset",
+        "limit",
+        "start_line",
+        "end_line",
+        "line_start",
+        "line_end",
+        "line_range",
+        "byte_offset",
+        "page",
+    ];
+    let is_partial = SLICE_KEYS
+        .iter()
+        .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+    let normalized_path = ["path", "file_path", "filepath", "target_file"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str))
+        .map(|path| path.trim().trim_start_matches("./").to_owned())
+        .filter(|path| !path.is_empty());
+
+    match tool_name {
+        "read_file" | "write_file" if !is_partial => match normalized_path {
+            Some(path) => LineageKey::FileFullRead {
+                normalized_path: path,
+            },
+            None => LineageKey::None,
+        },
+        "list_dir" | "list_files" if !is_partial => match normalized_path {
+            Some(path) => LineageKey::DirectorySnapshot {
+                normalized_path: path,
+            },
+            None => LineageKey::None,
+        },
+        "subagent_status" | "research_status" => args
+            .get("agent_id")
+            .or_else(|| args.get("target_id"))
+            .and_then(Value::as_str)
+            .map(|id| LineageKey::StatusPoll {
+                target_id: id.trim().to_owned(),
+            })
+            .unwrap_or(LineageKey::None),
+        _ => LineageKey::None,
+    }
 }
 
 const PRESERVED_META_KEYS: &[&str] = &[

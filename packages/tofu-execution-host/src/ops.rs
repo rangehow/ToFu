@@ -212,11 +212,7 @@ pub trait ExecutionHostPort: Send + Sync {
 
     fn submit_event(&self, request: EventRequest) -> Result<Value, crate::HostError>;
 
-    fn status(
-        &self,
-        owner_user_id: u64,
-        task_id: &str,
-    ) -> Result<TaskSnapshot, crate::HostError>;
+    fn status(&self, owner_user_id: u64, task_id: &str) -> Result<TaskSnapshot, crate::HostError>;
 
     /// Cancel every active task with `reason` and join their threads. Returns
     /// the number of tasks that were still active. New starts are refused

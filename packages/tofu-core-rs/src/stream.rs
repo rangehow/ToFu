@@ -493,6 +493,7 @@ struct Accumulator {
     content: String,
     thinking: String,
     signature: String,
+    redacted_thinking: String,
     tool_calls: BTreeMap<usize, Map<String, Value>>,
     finish_reason: Option<String>,
     usage: Option<Map<String, Value>>,
@@ -519,6 +520,7 @@ impl Accumulator {
             content: String::new(),
             thinking: String::new(),
             signature: String::new(),
+            redacted_thinking: String::new(),
             tool_calls: BTreeMap::new(),
             finish_reason: None,
             usage: None,
@@ -756,6 +758,11 @@ impl Accumulator {
         match delta.get("thinking_signature").filter(|v| truthy(Some(v))) {
             None => {}
             Some(Value::String(signature)) => self.signature.push_str(signature),
+            Some(_) => self.malformed += 1,
+        }
+        match delta.get("redacted_thinking").filter(|v| truthy(Some(v))) {
+            None => {}
+            Some(Value::String(data)) => self.redacted_thinking.push_str(data),
             Some(_) => self.malformed += 1,
         }
         if delta.contains_key("content") && !role_thinking {
@@ -1114,6 +1121,9 @@ impl Accumulator {
         }
         if !self.signature.is_empty() {
             message.insert("thinking_signature".into(), json!(self.signature));
+        }
+        if !self.redacted_thinking.is_empty() {
+            message.insert("redacted_thinking".into(), json!(self.redacted_thinking));
         }
         if tool_calls.is_empty() {
             message.insert("content".into(), json!(self.content));

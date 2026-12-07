@@ -260,7 +260,10 @@ impl ApiStoragePort for Wave4MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
-            "model_routing.get" => Ok(json!({"document": {"offerings": []}})),
+            "model_routing.get" => Ok(json!({"document": {
+                "offerings": [],
+                "models": [{"creator_id": "anthropic", "model_id": "claude-sonnet-4-5"}],
+            }})),
             "billing.wallet.get" => {
                 let uid_str = payload
                     .get("user_id")
@@ -2334,7 +2337,7 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Non-null workerModel dynamically falls through to Python model admission.
+    // Non-null workerModel is admitted against the owner's catalog natively.
     let wm_ft = send_req(
         server.addr,
         "POST",
@@ -2350,8 +2353,8 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     )
     .await;
     assert_eq!(wm_ft.status, 200);
-    assert_eq!(wm_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wm_ft.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 7: Projects (11 writes), Automations (4 writes) & Tasks (2 reads) ──

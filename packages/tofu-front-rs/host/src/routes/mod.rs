@@ -83,6 +83,7 @@ pub mod plan_quota_network;
 mod oauth_codex_store;
 mod oauth_device;
 pub mod oauth_ext;
+pub mod oauth_local_tokens;
 pub mod optimizer;
 pub mod orchestrations;
 pub mod orchestrations_ext;
@@ -332,8 +333,6 @@ impl ApiStoragePort for StorageV2ApiPort {
 
 const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
 const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
-const PROBE_CELLS_START_WINDOW_MS: u64 = 300_000;
-const OAUTH_FLOW_LIVENESS_WINDOW_MS: u64 = 1_800_000;
 const PAPER_TASK_LIVENESS_WINDOW_MS: u64 = 3_600_000;
 const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 
@@ -927,19 +926,6 @@ impl NativeRoutes {
             .store(now_millis().max(0) as u64, Ordering::Relaxed);
     }
 
-    pub(crate) fn has_recent_probe_cells_start(&self) -> bool {
-        let last = self.last_probe_cells_start_ms.load(Ordering::Relaxed);
-        if last == 0 {
-            return false;
-        }
-        let now = now_millis().max(0) as u64;
-        now.saturating_sub(last) <= PROBE_CELLS_START_WINDOW_MS
-    }
-
-    pub(crate) fn has_ever_seen_desktop_poll(&self) -> bool {
-        self.last_desktop_poll_ms.load(Ordering::Relaxed) != 0
-    }
-
     pub fn note_vlm_parse_start(&self) {
         self.last_vlm_parse_start_ms
             .store(now_millis().max(1) as u64, Ordering::Relaxed);
@@ -950,13 +936,7 @@ impl NativeRoutes {
             .store(now_millis().max(1) as u64, Ordering::Relaxed);
     }
 
-    pub(crate) fn has_recent_oauth_accounts_command(&self) -> bool {
-        let last = self.last_oauth_accounts_cmd_ms.load(Ordering::Relaxed);
-        if last == 0 {
-            return false;
-        }
-        (now_millis().max(0) as u64).saturating_sub(last) <= OAUTH_FLOW_LIVENESS_WINDOW_MS
-    }
+
 
     pub fn note_database_migration_mutation(&self) {
         self.last_db_migration_mutation_ms
@@ -1068,10 +1048,6 @@ impl NativeRoutes {
     pub fn note_proxied_api_traffic(&self) {
         self.last_proxied_api_traffic_ms
             .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_proxied_api_traffic(&self) -> bool {
-        self.last_proxied_api_traffic_ms.load(Ordering::Relaxed) != 0
     }
 
     pub(crate) fn notify_devices_changed(&self, owner_user_id: i64) {

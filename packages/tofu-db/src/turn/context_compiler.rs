@@ -3,14 +3,59 @@
 //! Layer 1 is the system prompt, Layer 2 the append-only archive (cold marker,
 //! eras, episodes), Layer 3 the anchored rule board, and Layer 4 the live
 //! stream (L1 skeletons/tombstones followed by the L0 verbatim tail). The
-//! function performs no I/O and never mutates the ledger.
+//! function performs no I/O and never mutates the ledger, so
+//! `turn.ledger.compile_view` stays a pure read (P99 below 1 ms).
+//!
+//! `CompileMode::ColdHandoff` is the external read-only export view: it reads
+//! the newest archived state and degrades every live span to L1. Restarting a
+//! conversation in the same ledger never uses it: `turn.frame.fold` with
+//! `settle_cold_resume` aligns the frame first, then every round uses
+//! `CompileMode::Normal` so the prompt prefix extends monotonically.
 
 use serde::{Deserialize, Serialize};
 
 use super::reconcile_watermarks::{resolve_span_render_mode, SpanRenderMode};
 use super::span_ledger::{
-    EpisodeBlock, EraBlock, FrameMeta, ReasoningBlock, RuleBoard, SpanRecord, SpanRole,
+    EpisodeBlock, EraBlock, FrameMeta, ReasoningBlock, RuleBoard, SeqNo, SpanRecord, SpanRole,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompileMode {
+    Normal,
+    ColdHandoff,
+}
+
+/// The index bounds one compile may read. `Normal` reads only committed
+/// projections; a staged-but-unprojected seal must not shrink the view before
+/// its transaction commits. `ColdHandoff` reads `latest_*` because it writes
+/// nothing and is not a resumable state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerQueryBounds {
+    pub era_id_gt: u64,
+    pub era_id_lte: u64,
+    pub episode_id_gt: u64,
+    pub episode_end_seq_lte: SeqNo,
+    pub active_span_seq_gt: SeqNo,
+}
+
+pub fn select_query_bounds(meta: &FrameMeta, mode: CompileMode) -> LedgerQueryBounds {
+    match mode {
+        CompileMode::Normal => LedgerQueryBounds {
+            era_id_gt: meta.evicted_era_upto,
+            era_id_lte: meta.projected_era_id_upto,
+            episode_id_gt: meta.projected_era_covered_ep,
+            episode_end_seq_lte: meta.projected_sealed_seq,
+            active_span_seq_gt: meta.projected_sealed_seq,
+        },
+        CompileMode::ColdHandoff => LedgerQueryBounds {
+            era_id_gt: meta.evicted_era_upto,
+            era_id_lte: meta.latest_era_id,
+            episode_id_gt: meta.latest_era_covered_ep,
+            episode_end_seq_lte: meta.latest_sealed_seq,
+            active_span_seq_gt: meta.latest_sealed_seq,
+        },
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireToolCall {
@@ -20,6 +65,7 @@ pub struct WireToolCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireMessage {
     System {
         content: String,
@@ -95,6 +141,7 @@ fn mark_last_breakpoint(messages: &mut [WireMessage]) {
 /// watermarks, frozen tombstones and staged archive blocks arrive as inputs.
 pub fn compile_view_readonly(
     system_prompt: &str,
+    mode: CompileMode,
     meta: &FrameMeta,
     rule_board: &RuleBoard,
     active_eras: &[EraBlock],
@@ -169,17 +216,21 @@ pub fn compile_view_readonly(
         });
     }
 
-    // Layer 3: anchored rules, after the archive and before the live stream.
-    let mut rules_buf = String::new();
-    for (key, entry) in &rule_board.entries {
-        if entry.updated_at_revision <= meta.anchored_rule_revision {
-            if let Some(value) = &entry.active_value {
-                let _ =
-                    std::fmt::Write::write_fmt(&mut rules_buf, format_args!("- {key} = {value}\n"));
-            }
+    // Layer 3: long-term rules. Normal reads only the snapshot frozen by the
+    // last sweep; ColdHandoff (export) reads the live board.
+    let live_rules;
+    let rules_map = match mode {
+        CompileMode::Normal => &meta.anchored_rules_snapshot,
+        CompileMode::ColdHandoff => {
+            live_rules = rule_board.active_snapshot();
+            &live_rules
         }
-    }
-    if !rules_buf.is_empty() {
+    };
+    if !rules_map.is_empty() {
+        let mut rules_buf = String::new();
+        for (key, value) in rules_map {
+            let _ = std::fmt::Write::write_fmt(&mut rules_buf, format_args!("- {key} = {value}\n"));
+        }
         messages.push(WireMessage::User {
             content: format!("<long_term_rules>\n{rules_buf}</long_term_rules>"),
             is_meta: true,
@@ -188,16 +239,32 @@ pub fn compile_view_readonly(
     }
 
     // Layer 4: L1 skeletons/tombstones followed by the L0 verbatim stream.
-    let last_l1_seq = active_spans
+    // Reasoning signatures of the current turn must survive even when a span
+    // is forced into a stub: Anthropic/Gemini refuse a tool continuation whose
+    // earlier thinking block lost its signature (HTTP 400).
+    let last_user_wire_seq = active_spans
         .iter()
-        .rfind(|span| span.turn_group_id < meta.saved_l0_start_group)
-        .map(|span| span.seq_no);
+        .rfind(|span| matches!(span.role, SpanRole::User | SpanRole::SubFrameReceipt { .. }))
+        .map(|span| span.seq_no)
+        .unwrap_or(0);
+
+    let last_l1_seq = match mode {
+        CompileMode::Normal => active_spans
+            .iter()
+            .rfind(|span| span.turn_group_id < meta.saved_l0_start_group)
+            .map(|span| span.seq_no),
+        CompileMode::ColdHandoff => None,
+    };
 
     for span in active_spans {
-        let mode = resolve_span_render_mode(meta, span.turn_group_id, span.seq_no);
-        let is_verbatim = mode == SpanRenderMode::L0Verbatim;
+        let base_mode = resolve_span_render_mode(meta, span.turn_group_id, span.seq_no);
+        let render_mode = match (mode, base_mode) {
+            (CompileMode::ColdHandoff, SpanRenderMode::L0Verbatim) => SpanRenderMode::L1Stub,
+            (_, resolved) => resolved,
+        };
+        let is_verbatim = render_mode == SpanRenderMode::L0Verbatim;
 
-        let rendered_body = match mode {
+        let rendered_body = match render_mode {
             SpanRenderMode::L0Verbatim => match &span.l0_recalled_attachment {
                 Some(attachment) if !attachment.is_empty() => {
                     format!("{}\n\n{attachment}", span.content_text)
@@ -235,11 +302,8 @@ pub fn compile_view_readonly(
                 cache_breakpoint: is_l1_end,
             }),
             SpanRole::Assistant => {
-                let wire_reasoning = if is_verbatim {
-                    span.reasoning_blocks.clone()
-                } else {
-                    Vec::new()
-                };
+                let keep_reasoning = is_verbatim
+                    || (mode == CompileMode::Normal && span.seq_no > last_user_wire_seq);
                 let wire_calls = span
                     .tool_calls
                     .iter()
@@ -255,7 +319,11 @@ pub fn compile_view_readonly(
                     .collect();
 
                 messages.push(WireMessage::Assistant {
-                    reasoning_blocks: wire_reasoning,
+                    reasoning_blocks: if keep_reasoning {
+                        span.reasoning_blocks.clone()
+                    } else {
+                        Vec::new()
+                    },
                     content: rendered_body,
                     tool_calls: wire_calls,
                     cache_breakpoint: is_l1_end,

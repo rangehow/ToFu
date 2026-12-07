@@ -208,8 +208,7 @@ impl Page {
                 let mut prev_key_start = 0usize;
                 let mut prev_key_len = 0usize;
                 for index in 0..count {
-                    let (prefix, suffix) =
-                        key_lengths(bytes, &mut offset, prev_key_len, version)?;
+                    let (prefix, suffix) = key_lengths(bytes, &mut offset, prev_key_len, version)?;
                     let value_len = read_u16(bytes, &mut offset)?;
                     let commit_version =
                         u64::from_le_bytes(take(bytes, &mut offset, 8)?.try_into().unwrap());
@@ -267,8 +266,7 @@ impl Page {
                 let mut prev_key_start = 0usize;
                 let mut prev_key_len = 0usize;
                 for index in 0..count {
-                    let (prefix, suffix) =
-                        key_lengths(bytes, &mut offset, prev_key_len, version)?;
+                    let (prefix, suffix) = key_lengths(bytes, &mut offset, prev_key_len, version)?;
                     let key_len = prefix + suffix;
                     expand_size(&mut expanded, 34 + key_len)?;
                     let suffix_bytes = take(bytes, &mut offset, suffix)?;

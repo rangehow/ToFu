@@ -2032,12 +2032,22 @@ mod completion_outcome_tests {
         .unwrap();
         assert_eq!(restored["inserted"], true);
         let lease = json!({"conv_id":"pair-conv","user_id":11,"now_ms":2000,"lease_ms":10000});
-        let first = execute(&mut database, "queue.dequeue", lease.clone(), Some("lease-1"));
+        let first = execute(
+            &mut database,
+            "queue.dequeue",
+            lease.clone(),
+            Some("lease-1"),
+        );
         assert_eq!(first["queueId"], "review");
         assert_eq!(first["attemptId"], "attempt-199");
         // While the pair's dispatch holds its lease, no later source jumps it.
         assert_eq!(
-            execute(&mut database, "queue.dequeue", lease.clone(), Some("lease-2")),
+            execute(
+                &mut database,
+                "queue.dequeue",
+                lease.clone(),
+                Some("lease-2")
+            ),
             Value::Null
         );
         execute(

@@ -18,6 +18,19 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
 
 `packages/tofu-front-rs/push/` owns the standalone push socket library.
 
+## Current route state (2026-12-05)
+
+The retired Python host is gone. Every documented `/api/v4` endpoint in
+`contracts/api_endpoint_index_v1.json` is answered by this crate:
+`tests/native_routes_wave7.rs::audit_endpoint_coverage_inventory` reports
+`native==total_v4`, currently `739/739` (`306` reads, `433` writes), `claimed_none=0`, `unmigrated=0`. Operations that need a
+live execution owner now return a typed `409`/`503` conflict (for example
+`execution_operation_unsupported`, `motion_runtime_unavailable`,
+`orchestration_runtime_unavailable`, `channel_runtime_unavailable`) instead of
+falling through to a missing upstream. Any older per-route wording below that
+says a path "falls through" or is "proxied to Python" is historical; the code
+and the audit test are authoritative.
+
 ## Boundaries
 
 - `FrontHost` owns `/api/v4/conversation-events`,
@@ -125,7 +138,7 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     `/tasks/by-conv/{conv_id}`, `/tasks/conv-wire/{conv_id}`, `/tasks/{task_id}`,
     `/tasks/{task_id}/{events,stream,trace,requests,requests/{round_num},raw-archives/{archive_id}/{part}}`,
     `POST /api/v4/tasks/{task_id}/{abort,tool_result}`, and `DELETE /api/v4/tasks/{task_id}`.
-  - `routes/projects.rs` (43 endpoints: 22 reads + 21 writes): `GET`/`HEAD`/`POST`/`DELETE`
+  - `routes/projects.rs` (47 endpoints: 23 reads + 24 writes): `GET`/`HEAD`/`POST`/`DELETE`
     `/api/v4/project/recent`, `POST /api/v4/project/recent/relink`,
     `POST /api/v4/project/git-root-hint`, `POST /api/v4/project/{browse,mkdir}`,
     `GET`/`HEAD` `/api/v4/project/{board,feed,charter}`,
@@ -135,6 +148,20 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     `POST /api/v4/project/brain/checkers/register`, `GET`/`HEAD`
     `/api/v4/project/coordination{,/conversations,/reports,/messages,/budget,/progress,/progress/history,/deliverables,/assignments,/scope-changes,/responsibilities,/responsibilities/read,/shared-files,/batches}`,
     and `POST /api/v4/project/coordination/{bind,create,reports/read,report-links,responsibilities/{pause,cancel,reconcile},shared-files/{read,refresh,register}}`.
+    The plural project-dispatch DAG surface also lives here: `GET`/`HEAD`
+    `/api/v4/projects/topology-board?project_path=…` plus
+    `POST /api/v4/projects/decisions/{decision_id}/resolve`,
+    `POST /api/v4/projects/memos/{memo_id}/rework` and
+    `POST /api/v4/projects/directives/{directive_id}/revoke`. Every mutation is
+    one bounded head-CAS transaction in `src/project_dispatch_service.rs`
+    (`MAX_HEAD_CAS_RETRIES = 8`, deterministic 3 ms × attempt backoff); the
+    shared 15 s Tick (`spawn_sweeper`, started by `main.rs`) retires stale
+    redline cards and re-queues stalled DAG workers. The committed transition's
+    effects run only after the CAS wins, through the composed
+    `DispatchEffectPort` (`NativeRoutes::with_dispatch_effects`): abort old
+    workers, spawn new ones by `spawn_idempotency_key`, then one coordinator
+    wake; without a port the response reports `dispatch_effect_port_unavailable`.
+    Owner document: `docs/PROJECT_DISPATCH_DAG.md`.
   - `routes/swarm.rs` (5 endpoints: 3 reads + 2 writes): `GET`/`HEAD` `/api/v4/swarm/config`,
     `/swarm/status/{task_id}`, `/agents/swarm/status/{task_id}`,
     `POST /api/v4/swarm/abort/{task_id}`, and `POST /api/v4/swarm/runs/{swarm_id}/agents/{agent_id}/stop`.

@@ -619,7 +619,11 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if let Some(response) = handle_dispatch_dag_endpoints(routes, method, path, query, headers, body, principal, request_id).await {
+    if let Some(response) = handle_dispatch_dag_endpoints(
+        routes, method, path, query, headers, body, principal, request_id,
+    )
+    .await
+    {
         return Some(response);
     }
     let route = match_route(path)?;
@@ -4385,7 +4389,7 @@ async fn handle_coordination_create(
         let mut get_p = Map::new();
         get_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
         get_p.insert("user_id".to_owned(), Value::from(owner));
-        get_p.insert("include_messages".to_owned(), Value::Bool(false));
+        get_p.insert("derive_messages".to_owned(), Value::Bool(false));
         let mut existing = match routes.query("conversation.get", get_p.clone()).await {
             Ok(v) => v,
             Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
@@ -4506,7 +4510,7 @@ async fn handle_coordination_create(
     let mut check_p = Map::new();
     check_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
     check_p.insert("user_id".to_owned(), Value::from(owner));
-    check_p.insert("include_messages".to_owned(), Value::Bool(false));
+    check_p.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", check_p).await {
         Ok(Value::Null) => {}
         Ok(_) => {
@@ -4834,24 +4838,16 @@ async fn handle_coordination_conversations(
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    // The authority has answered both shapes: a catalog page object and a
-    // bare item array. The conversations list tolerates both; this route must
-    // too, or every read falls through to a missing proxy as HTTP 404.
-    let (items, has_more) = match &page_raw {
-        Value::Array(items) => (items.clone(), false),
-        Value::Object(page_obj) => (
-            page_obj
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            page_obj
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ),
-        _ => (Vec::new(), false),
-    };
+    let page_obj = page_raw.as_object()?;
+    let items = page_obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_more = page_obj
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     // Fetch live busy conversation IDs from worker_job.active.list.
     let mut busy_ids: HashSet<String> = HashSet::new();
@@ -4871,18 +4867,7 @@ async fn handle_coordination_conversations(
     }
 
     let mut rows = Vec::new();
-    for item in &items {
-        // `conversation.list` returns stored documents: the catalog fields
-        // live in each document's `metadata`, exactly as the conversations
-        // list route reads them. Treating the document itself as the row made
-        // every matching project row look sourceless and, before the skip
-        // above, made the route fall through to HTTP 404.
-        let row = item
-            .get("metadata")
-            .and_then(Value::as_object)
-            .or_else(|| item.as_object())
-            .cloned()
-            .unwrap_or_default();
+    for row in &items {
         let settings = row.get("settings").and_then(Value::as_object);
         let archived = py_val_truthy(settings.and_then(|s| s.get("archived")));
         let read_only = py_val_truthy(settings.and_then(|s| s.get("readOnly")));
@@ -4958,11 +4943,7 @@ async fn handle_coordination_conversations(
     }
 
     let next_cursor = if has_more {
-        let last_doc = items.last()?;
-        let last = last_doc
-            .get("metadata")
-            .and_then(Value::as_object)
-            .or_else(|| last_doc.as_object())?;
+        let last = items.last()?;
         let last_ts = last.get("updated_at").and_then(is_strict_int)?;
         let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(prev_ts) = timestamp {
@@ -5219,8 +5200,17 @@ async fn load_committed_history_entries(
         .collect();
         &legacy_keys
     } else {
-        return Ok(None);
+        legacy_keys = board
+            .get("tasks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|task| task.get("id").or_else(|| task.get("taskId")).cloned())
+            .filter(Value::is_string)
+            .collect();
+        &legacy_keys
     };
+
     let prefix = task_history_scope_prefix(
         owner,
         project,
@@ -5228,7 +5218,7 @@ async fn load_committed_history_entries(
         state.binding.revision,
     );
     let mut shown: HashMap<String, Value> = HashMap::new();
-    if !is_legacy {
+    if !is_legacy || conversation_filter.is_none() {
         let mut after = String::new();
         loop {
             let mut lp = Map::new();
@@ -5586,7 +5576,7 @@ async fn handle_coordination_report_links(
     let mut cg = Map::new();
     cg.insert("conv_id".to_owned(), Value::String(coord_id.clone()));
     cg.insert("user_id".to_owned(), Value::from(owner));
-    cg.insert("include_messages".to_owned(), Value::Bool(false));
+    cg.insert("derive_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", cg).await {
         Ok(Value::Object(_)) => {}
         Ok(_) => return v4_forbidden(method, "forbidden", path, request_id),
@@ -5751,44 +5741,24 @@ async fn handle_coordination_progress(
         Ok(s) => s,
         Err(err) => return Some(project_error_response(method, path, request_id, err)),
     };
-    let mut data = Map::new();
-    data.insert("projectPath".to_owned(), Value::String(project));
-    data.insert(
-        "conversationId".to_owned(),
-        Value::String(state.binding.conversation_id.clone()),
-    );
-    data.insert(
-        "bindingRevision".to_owned(),
-        Value::from(state.binding.revision),
-    );
-    // The head already carries the validated board and its display metadata.
-    // This route used to fall through to the retired Python proxy whenever a
-    // board existed, so every project with a board answered HTTP 404 and the
-    // office source stayed in error. Serve the native head instead: work and
-    // per-task evidence remain omitted, which the schema treats as unknown.
-    let head = state.head.as_ref();
-    data.insert(
-        "board".to_owned(),
-        head.and_then(|h| h.get("board"))
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
-    for key in ["commitments", "taskKeys", "translation"] {
-        if let Some(value) = head.and_then(|h| h.get(key)) {
-            data.insert(key.to_owned(), value.clone());
-        }
-    }
-    data.insert(
-        "workEvidence".to_owned(),
-        json!({
+    let board = state
+        .head
+        .clone()
+        .map(Value::Object)
+        .unwrap_or(Value::Null);
+    let data = json!({
+        "projectPath": project,
+        "conversationId": state.binding.conversation_id,
+        "bindingRevision": state.binding.revision,
+        "board": board,
+        "workEvidence": {
             "scope": "latest_request",
             "coverage": "unknown",
             "requestId": Value::Null,
             "sourceTurnId": Value::Null,
             "rows": [],
-        }),
-    );
-    let data = Value::Object(data);
+        },
+    });
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))
@@ -6725,17 +6695,13 @@ async fn handle_coordination_shared_files_read(
         ));
     }
     let source = entry.get("source").and_then(Value::as_object)?;
-    if source.get("kind").and_then(Value::as_str) != Some("human") {
-        // Candidate files_grant sources validate workspace ownership in Python.
-        return None;
-    }
     let stored_root = stored.get("root").and_then(Value::as_str).unwrap_or("");
     if stored_root != project {
         return Some(v4_forbidden(method, "forbidden", path, request_id));
     }
     let Ok((conv_id, turn_id, proj_rev)) = validate_auth_source(source.get("authorizationSource"))
     else {
-        return None;
+        return Some(v4_forbidden(method, "forbidden", path, request_id));
     };
     if let Err(err) =
         verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
@@ -6991,9 +6957,6 @@ async fn handle_coordination_shared_files_refresh(
             ));
         }
         let source = entry_obj.get("source").and_then(Value::as_object)?;
-        if source.get("kind").and_then(Value::as_str) != Some("human") {
-            return None;
-        }
         let stored_root = stored_clone
             .get("root")
             .and_then(Value::as_str)
@@ -7004,7 +6967,7 @@ async fn handle_coordination_shared_files_refresh(
         let Ok((conv_id, turn_id, proj_rev)) =
             validate_auth_source(source.get("authorizationSource"))
         else {
-            return None;
+            return Some(v4_forbidden(method, "forbidden", path, request_id));
         };
         if let Err(err) =
             verify_plain_human_source(routes, owner, &project, &conv_id, &turn_id, proj_rev).await
@@ -7195,10 +7158,7 @@ async fn handle_coordination_shared_files_register(
             request_id,
         ));
     }
-    if parsed.contains_key("delivery") {
-        // Adopted delivery proofs verify git tree blob SHA via `git cat-file` in Python.
-        return None;
-    }
+    let delivery = parsed.get("delivery").cloned();
     let Ok((conv_id, turn_id, proj_rev)) = validate_auth_source(parsed.get("authorizationSource"))
     else {
         return Some(v4_bad_request(
@@ -7373,6 +7333,12 @@ async fn handle_coordination_shared_files_register(
             ));
         }
         let digest = sha256_hex(&bytes);
+        let source_kind = if delivery.is_some() { "worker" } else { "human" };
+        let checkpoint_sha = delivery
+            .as_ref()
+            .and_then(|value| value.get("checkpointSha"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let entry = json!({
             "id": identity_key,
             "revision": current_expected + 1,
@@ -7381,14 +7347,15 @@ async fn handle_coordination_shared_files_register(
             "digest": digest,
             "byteLength": bytes.len(),
             "source": {
-                "kind": "human",
+                "kind": source_kind,
                 "subject": subject_id,
                 "authorizationSource": parsed.get("authorizationSource").cloned().unwrap_or(Value::Null),
                 "assignmentId": Value::Null,
                 "grantRevision": Value::Null,
                 "taskId": Value::Null,
+                "delivery": delivery,
             },
-            "checkpointSha": Value::Null,
+            "checkpointSha": checkpoint_sha,
             "knowledgeState": "candidate",
             "status": "current",
             "observedDigest": digest,

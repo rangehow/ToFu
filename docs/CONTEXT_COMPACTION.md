@@ -29,15 +29,58 @@ boundaries, legal JSON arguments, diagnostic windows and the exact
 Anthropic/Gemini reasoning signatures; the write-time reconciler freezes
 tombstones once and caps the compiled view at four cache breakpoints.
 
-**Status (2026-12-04):** the pure ledger, reconciler, compiler and seal codec
-are implemented and test-covered (28 ledger tests, 7 seal tests). The seven
-`turn.ledger.*` / `turn.compaction.*` / `turn.rule_board.*` / `turn.frame.*`
-storage.v2 operations and the engine/host wiring are **not** registered yet, so
-the legacy compaction paths remain authoritative for production and the new
-tools stay off the advertised tool surface. The next change registers the
-operations in `storage_operations_v1.json` / `tofudb_ir_v1.json`, dispatches
-them in the native authority, and then switches `session.rs` and the Python
-bridge to the shared ledger.
+**Status (2026-12-04):** the unified ledger is now the authoritative context
+path for the native engine and the SQL/native authorities.
+
+- **Contracts:** eight owner-scoped operations are registered in
+  `contracts/storage_operations_v1.json` and `contracts/tofudb_ir_v1.json`:
+  `turn.ledger.append_group`, `turn.ledger.compile_view`,
+  `turn.compaction.load_slice`, `turn.compaction.seal_episode`,
+  `turn.compaction.seal_era`, `turn.rule_board.mutate`,
+  `turn.ledger.recall_span` and `turn.frame.fold`.
+- **SQL sidecar:** the eight operations are declared native-only in
+  `tofu_sql_authority::ops::NATIVE_ONLY_OPERATIONS`; the SQL catalog gate keeps
+  the declaration exact (a new unported operation still fails, and implementing
+  one requires deleting its declaration). They are owned by the native ledger,
+  not by a second SQL implementation.
+- **Storage:** `packages/tofu-db/src/turn/ledger_ops.rs` implements them over
+  versioned documents plus an inline span-metadata projection. The append
+  transaction derives lineage/L1 fields, writes the ledger's own inverted
+  index, binds passive recall, reconciles watermarks and persists any
+  synchronous deterministic archive before commit. Compilation is a pure read
+  with no reverse scan; `select_query_bounds` separates `Normal` from
+  `ColdHandoff`. Seals are CAS-fenced and degrade to
+  `fallback_deterministic: true`. The conversation-search projection is a
+  separate authority, so the append marks its existing dirty row in the same
+  transaction (`search_dirty::mark`) for asynchronous reindexing; real-time
+  passive recall reads the ledger's own same-transaction term index, never a
+  half-committed cross-store row.
+- **Engine:** `packages/tofu-core-rs/src/engine/ports.rs` exposes
+  `ContextLedgerPort` / `CompactionWorkerPort`; `session.rs` appends each
+  committed round, compiles the next request view and settles cold resume.
+  `provider_wire.rs` passes Anthropic/Gemini reasoning signatures, never puts a
+  breakpoint on an empty text block, and caps the global Anthropic
+  `cache_control` count at four. The retired `ArtifactOffloadPort` and
+  `read_tool_artifact` public tool are gone; only the hidden compatibility
+  shim remains.
+- **Host:** `packages/tofu-execution-host/src/compaction_worker.rs` owns the
+  two-thread single-flight worker: it seals the server's `actual_seq_end`
+  right edge, retries a validated `ProviderCompactionSummarizer` summary twice,
+  then seals deterministically; a stale CAS is dropped. The production
+  `NativeEnginePortsFactory` binds that summarizer to the task's already
+  resolved provider route, so no second route authority is created.
+  `StorageLedgerPort` is the engine's storage adapter.
+- **Migration and sub-frames:** `turn.frame.fold(op="settle_cold_resume")`
+  imports a legacy `working_facts_v1` document into the frame's `RuleBoard`
+  once and anchors it; the Swarm spawn/complete/result tools call
+  `turn.frame.fold(op="enter"/"fold")` so a sub-agent owns its own frame and
+  folds into one parent receipt.
+
+The legacy `continuity` / `handoff` / `receipt` schemas are deprecated for new
+writes; an old snapshot is read as `EpisodeBlock #0` with
+`covered_seq_range = (0, 0)`. Existing Python-only policy notes below describe
+historical mechanisms and do not run in the current tree.
+
 
 **Alternatives rejected:** keep two offload thresholds (cache and diagnostic
 behavior diverge), compile from a moving summary at read time (write/read

@@ -705,9 +705,9 @@ impl TurnSearchProjection {
         source: uuid::Uuid,
         authority_activation: Option<uuid::Uuid>,
     ) -> io::Result<(uuid::Uuid, bool)> {
-        let result =
-            self.writable()?
-                .prepare_owner(tenant, owner, source, authority_activation);
+        let result = self
+            .writable()?
+            .prepare_owner(tenant, owner, source, authority_activation);
         self.sync_published_admission();
         result
     }

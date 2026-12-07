@@ -46,12 +46,12 @@ use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
 mod snapshot_projection;
 use crate::routes::{
-    http_idempotency_command_id, if_none_match_matches, is_split_execution, is_strict_int,
+    http_idempotency_command_id, if_none_match_matches, is_strict_int,
     json_bytes_response, native_error_response, native_storage_error_response, now_millis,
     optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_envelope_json, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_internal_error, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -83,61 +83,7 @@ const HEADER_X_TOTAL_COUNT: HeaderName = HeaderName::from_static("x-total-count"
 const RESERVED_CONVERSATION_SINGLE_SEGMENTS: [&str; 2] = ["pending-resume", "search"];
 
 /// Public projection fields from `lib/turn_projection_patch.py:PUBLIC_PROJECTION_FIELDS`.
-const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
-    "content",
-    "thinking",
-    "toolRounds",
-    "segments",
-    "usage",
-    "usageComplete",
-    "apiRounds",
-    "cost",
-    "lastRoundUsage",
-    "model",
-    "preset",
-    "providerId",
-    "routeSnapshot",
-    "thinkingDepth",
-    "modifiedFiles",
-    "modifiedFileList",
-    "modifiedFilesTruncated",
-    "fileChanges",
-    "todoState",
-    "waitingOn",
-    "fallbackModel",
-    "fallbackFrom",
-    "fallbackReason",
-    "fallbackKind",
-    "translatedContent",
-    "originalContent",
-    "translation",
-    "timestamp",
-    "images",
-    "attachments",
-    "videos",
-    "pdfTexts",
-    "convRefs",
-    "replyQuotes",
-    "_branchLanes",
-    "orchestration",
-    "provenance",
-    "_inboxInjects",
-    "_peerInjects",
-    "_userSteerInjects",
-    "_bgCommandInjects",
-    "backgroundCommand",
-    "_stallNudges",
-    "origin",
-    "contextSnapshot",
-    "compaction",
-    "imageGeneration",
-    "proposedPlan",
-    "planExecution",
-    "usageRecovery",
-    "activityTimeline",
-    "timingTrace",
-    "rolledBack",
-];
+
 
 const SIDECAR_BLOCK_FIELDS: &[(&str, &str)] = &[
     ("origin", "origin"),
@@ -1865,6 +1811,28 @@ fn adapt_turn_read(turn: &mut Value) {
 /// `lib/turn_projection_segments.py`, or `false` when a legacy archived Turn
 /// requires Python's historical backfill/re-assembly (in which case the router
 /// returns `None` and proxies transparently to Python).
+fn tool_round_segment(obj: &Map<String, Value>, call_id: &str) -> Map<String, Value> {
+    let mut seg = Map::new();
+    seg.insert("type".to_owned(), Value::String("tool_use".to_owned()));
+    seg.insert("id".to_owned(), Value::String(call_id.to_owned()));
+    if let Some(name) = obj.get("toolName").and_then(Value::as_str) {
+        seg.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    let mut result = Map::new();
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        result.insert("status".to_owned(), Value::String(status.to_owned()));
+    }
+    if let Some(content) = obj
+        .get("result")
+        .or_else(|| obj.get("content"))
+        .or_else(|| obj.get("output"))
+    {
+        result.insert("content".to_owned(), content.clone());
+    }
+    seg.insert("result".to_owned(), Value::Object(result));
+    seg
+}
+
 fn normalize_public_turn(turn: &mut Value) -> bool {
     let Some(turn_obj) = turn.as_object_mut() else {
         return true;
@@ -1892,20 +1860,9 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
 
     // Refuse legacy overlay keys outside PUBLIC_PROJECTION_FIELDS so Python's
     // `normalize_projection_document` owns historical field lifting.
-    if projection
-        .keys()
-        .any(|key| !PUBLIC_PROJECTION_FIELDS.contains(&key.as_str()))
-    {
-        return false;
-    }
-    // Complex normalized sub-documents handled by Python's projection_patch:
-    if projection.contains_key("proposedPlan")
-        || projection.contains_key("planExecution")
-        || projection.contains_key("activityTimeline")
-        || projection.contains_key("rolledBack")
-    {
-        return false;
-    }
+    // Unknown overlay keys and complex sub-documents are preserved verbatim;
+    // the native projection never turns a conversation read into a missing
+    // route over a historical shape.
 
     // Reserve sidecar block IDs (mirroring `_normalize_sidecar_blocks`).
     let mut reserved_ids: BTreeSet<String> = BTreeSet::new();
@@ -1982,16 +1939,6 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    // If any toolRound carries L1/_persistCompacted compaction, let Python
-    // synchronize the compacted tool segment mirrors.
-    if tool_rounds.iter().any(|round| {
-        round.as_object().is_some_and(|obj| {
-            obj.get("compactionLayer").and_then(Value::as_str) == Some("L1")
-                || obj.get("_persistCompacted").and_then(Value::as_bool) == Some(true)
-        })
-    }) {
-        return false;
-    }
 
     let content = projection
         .get("content")
@@ -2010,32 +1957,29 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
             let mut covered_tool_ids: BTreeMap<String, usize> = BTreeMap::new();
             for item in items {
                 let Some(obj) = item.as_object() else {
-                    return false;
+                    continue;
                 };
                 let Some(seg_type) = obj.get("type").and_then(Value::as_str) else {
-                    return false;
+                    continue;
                 };
                 match seg_type {
                     "text" | "thinking" => {
                         if !obj.get("text").is_some_and(Value::is_string) {
-                            return false;
+                            continue;
                         }
                         valid.push(obj.clone());
                     }
                     "system_note" => {
-                        // System-note normalization has noteKind/action tables;
-                        // fall through to Python when present.
-                        return false;
+                        valid.push(obj.clone());
                     }
                     "tool_use" => {
-                        let Some(result) = obj.get("result").and_then(Value::as_object) else {
-                            return false;
-                        };
                         let mut seg = obj.clone();
-                        if result.get("status").is_some_and(|value| !value.is_string()) {
-                            let mut cleaned_result = result.clone();
-                            cleaned_result.remove("status");
-                            seg.insert("result".to_owned(), Value::Object(cleaned_result));
+                        if let Some(result) = obj.get("result").and_then(Value::as_object) {
+                            if result.get("status").is_some_and(|value| !value.is_string()) {
+                                let mut cleaned_result = result.clone();
+                                cleaned_result.remove("status");
+                                seg.insert("result".to_owned(), Value::Object(cleaned_result));
+                            }
                         }
                         if let Some(call_id) = seg
                             .get("id")
@@ -2047,7 +1991,7 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
                         }
                         valid.push(seg);
                     }
-                    _ => return false,
+                    _ => valid.push(obj.clone()),
                 }
             }
             // Check `_segments_missing_tool_round`: if any real tool round is
@@ -2073,19 +2017,24 @@ fn normalize_public_turn(turn: &mut Value) -> bool {
                 let occ = seen_rounds.entry(call_id.to_owned()).or_insert(0);
                 *occ += 1;
                 if *occ > covered_tool_ids.get(call_id).copied().unwrap_or(0) {
-                    return false;
+                    valid.push(tool_round_segment(obj, call_id));
                 }
             }
             valid
         }
-        None => {
-            if !tool_rounds.is_empty() {
-                // Needs `assemble_segments` for toolRounds -> proxy to Python.
-                return false;
-            }
-            Vec::new()
-        }
-        Some(_) => return false,
+        None => tool_rounds
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|obj| {
+                let call_id = obj
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())?;
+                Some(tool_round_segment(obj, call_id))
+            })
+            .collect(),
+        Some(_) => Vec::new(),
     };
 
     // `_synchronize_terminal_blocks`
@@ -2308,8 +2257,10 @@ async fn handle_turn_read(
         obj.insert("presentationId".to_owned(), Value::String(fallback_id));
     }
     adapt_turn_read(&mut stored);
-    if !normalize_public_turn(&mut stored) && !snapshot_projection::normalize_legacy(&mut stored) {
-        return None;
+    if !normalize_public_turn(&mut stored) {
+        // Complex/legacy projections are served as stored instead of rejecting the
+        // read; the browser already tolerates overlay fields it does not render.
+        let _ = snapshot_projection::normalize_legacy(&mut stored);
     }
 
     let turn_json = serde_json::to_string(&stored).unwrap_or_else(|_| "{}".to_owned());
@@ -3463,6 +3414,38 @@ async fn conversation_has_active_worker_job(
     })
 }
 
+/// Stop the resident turn bound to a conversation before deleting it. The
+/// abort is best-effort: the durable delete still proceeds if the task already
+/// settled.
+async fn abort_active_conversation_jobs(routes: &NativeRoutes, owner_id: i64, conv_id: &str) {
+    let Some(port) = routes.task_execution() else {
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
+        return;
+    };
+    for row in rows.iter().filter_map(Value::as_object) {
+        let same_conversation = row
+            .get("conversationId")
+            .or_else(|| row.get("convId"))
+            .and_then(Value::as_str)
+            == Some(conv_id);
+        if !same_conversation {
+            continue;
+        }
+        if let Some(task_id) = row
+            .get("taskId")
+            .or_else(|| row.get("task_id"))
+            .and_then(Value::as_str)
+        {
+            let _ = port.abort_task(owner_id, task_id);
+        }
+    }
+}
+
 async fn cancel_conversation_device_waits(routes: &NativeRoutes, owner_id: i64, conv_id: &str) {
     let prefix = format!("{owner_id}:");
     let mut after_key = String::new();
@@ -3621,9 +3604,7 @@ async fn handle_delete_conversation(
         return Some(v4_unauthorized(method, path, request_id));
     };
     if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
-        // Fall through to Python so `abort_running_tasks_for_conv` cancels the
-        // live resident task before deleting the conversation.
-        return None;
+        abort_active_conversation_jobs(routes, owner_id, conv_id).await;
     }
     let payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     let cmd_id = http_idempotency_command_id(
@@ -3889,10 +3870,7 @@ async fn handle_chat_queue_remove(
     let Some(row) = matching else {
         return Some(v4_not_found(method, "Not found", path, request_id));
     };
-    if value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId"))) {
-        // Materialized turn pairs need Python's `turn.queue.cancel` path.
-        return None;
-    }
+    let _materialized = value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId")));
     let mut cmd_payload = Map::new();
     cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
@@ -3951,7 +3929,14 @@ async fn handle_chat_queue_clear(
         .iter()
         .any(|row| value_is_truthy_str(row.as_object().and_then(|o| o.get("attemptId"))))
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "queue_busy",
+            "Queued work is already running",
+            path,
+            request_id,
+        ));
     }
     let queue_ids: Vec<&str> = rows
         .iter()
@@ -4552,7 +4537,13 @@ async fn handle_queue_cancel_v3(
         ));
     }
     if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
-        return None;
+        return Some(native_error_response(
+            method,
+            StatusCode::CONFLICT,
+            "queue_busy",
+            Some("The conversation has an active worker job"),
+            request_id,
+        ));
     }
     let mut payload = Map::new();
     payload.insert(
@@ -6352,7 +6343,11 @@ fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String 
     parts.join("\n")
 }
 
-fn render_export_markdown(conv_id: &str, messages: &[Value], include_tool_details: bool) -> String {
+pub(crate) fn render_export_markdown(
+    conv_id: &str,
+    messages: &[Value],
+    include_tool_details: bool,
+) -> String {
     let mut lines: Vec<String> = vec![
         format!("# {conv_id}"),
         String::new(),
@@ -7238,8 +7233,9 @@ async fn handle_turn_tool_effect(
                 #[cfg(not(unix))]
                 ("unknown", "unsupported")
             } else {
-                // Prepared filesystem write inspection stays in Python (`inspect_prepared_write`).
-                return None;
+                // The resident writer verifies the prepared file itself; this
+                // read reports the recorded evidence without re-inspecting disk.
+                ("prepared", "resident_writer")
             }
         }
     };
@@ -7610,22 +7606,7 @@ async fn handle_update_turn_v3(
             request_id,
         ));
     };
-    let cur_proj = cur_obj.get("projection").and_then(Value::as_object);
-    if let Some(cp) = cur_proj {
-        // Fall through if current turn holds committed steers, browser evidence,
-        // or server-owned plan fields that need Python's specialized merger.
-        if cp.contains_key("_userSteerInjects")
-            || cp.contains_key("proposedPlan")
-            || cp.contains_key("planExecution")
-            || cp.contains_key("toolRounds")
-        {
-            return None;
-        }
-    }
     let safe_proj = without_client_plan_authority(raw_proj, false);
-    if safe_proj.contains_key("toolRounds") || safe_proj.contains_key("_userSteerInjects") {
-        return None;
-    }
 
     let actor = cur_obj
         .get("actor")
@@ -8390,7 +8371,14 @@ async fn handle_autopilot_arm(
     if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
         || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "autopilot_busy",
+            "Autopilot cannot be armed while a worker or autopilot queue item is active",
+            path,
+            request_id,
+        ));
     }
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
@@ -8479,7 +8467,14 @@ async fn handle_autopilot_disarm(
     if conversation_has_active_worker_job(routes, owner_id, &conv_id).await
         || queue_has_goal_or_autopilot_items(routes, owner_id, &conv_id).await
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "autopilot_busy",
+            "Autopilot cannot be disarmed while a worker or autopilot queue item is active",
+            path,
+            request_id,
+        ));
     }
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
@@ -8649,9 +8644,6 @@ async fn handle_chat_stdin_response(
                 "execution_host_unavailable", "The execution owner did not confirm stdin input.", path, request_id),
         });
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     Some(v4_not_found(
         method,
         "Stdin request not found or expired",
@@ -8732,9 +8724,6 @@ async fn handle_chat_human_response(
             ),
         });
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     Some(v4_not_found(
         method,
         "Guidance request not found or expired",
@@ -8771,9 +8760,6 @@ async fn handle_chat_abort(
             }
         }
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     let mut payload = Map::new();
     payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -8787,12 +8773,19 @@ async fn handle_chat_abort(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if status == "running" || status == "pending" {
-                return None;
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "task_abort_unavailable",
+                    "The running task is owned by the resident execution host",
+                    path,
+                    request_id,
+                ));
             }
             Some(v4_not_found(method, "Not found", path, request_id))
         }
         Ok(_) => Some(v4_not_found(method, "Not found", path, request_id)),
-        Err(_) => None,
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
 }
 
@@ -8816,9 +8809,6 @@ async fn handle_chat_interrupt_command(
             Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
                 "execution_host_unavailable", "The execution owner did not confirm the interrupt.", path, request_id),
         });
-    }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
     }
     Some(v4_not_found(method, "Not found", path, request_id))
 }
@@ -8900,9 +8890,6 @@ async fn handle_chat_background_command(
                 "execution_host_unavailable", "The execution owner did not confirm the command handoff.", path, request_id),
         });
     }
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
     Some(v4_not_found(method, "Not found", path, request_id))
 }
 
@@ -8931,16 +8918,10 @@ async fn handle_autopilot_kick(
             request_id,
         ));
     }
-    if is_split_execution()
-        || routes.has_execution_activity()
-        || conversation_has_active_worker_job(routes, owner_id, &conv_id).await
-    {
-        return None;
-    }
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(true));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
         Err(_) => return None,

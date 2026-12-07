@@ -1642,17 +1642,22 @@ async fn handle_login(
         ));
     }
     let password_record_digest = sqlite_owner.map(|_| sha256_hex(stored_hash.as_bytes()));
-    let pw_owned = password;
+    let pw_owned = password.clone();
     let hash_owned = stored_hash.to_owned();
-    let verified = tokio::task::spawn_blocking(move || {
-        if let Some(hash) = hash_owned.strip_prefix("bcrypt$") {
-            bcrypt::verify(pw_owned.as_bytes(), hash).unwrap_or(false)
-        } else {
+    let verified = if let Some(legacy_hash) = hash_owned.strip_prefix("bcrypt$") {
+        let hash = legacy_hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            bcrypt::verify(&pw_owned, &hash).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        tokio::task::spawn_blocking(move || {
             verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
-        }
-    })
-    .await
-    .unwrap_or(false);
+        })
+        .await
+        .unwrap_or(false)
+    };
     if !verified {
         return Some(v4_problem_with_code(
             method,

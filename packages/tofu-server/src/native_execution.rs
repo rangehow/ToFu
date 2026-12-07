@@ -23,7 +23,7 @@ use tofu_execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
 use tofu_execution_host::{
-    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, Role,
+    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::auth::AuthContext;
@@ -1749,6 +1749,13 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
+    fn snapshot_tasks(&self, owner_user_id: i64) -> Value {
+        let Ok(owner_user_id) = u64::try_from(owner_user_id) else {
+            return json!([]);
+        };
+        self.host.snapshot_owned(owner_user_id)
+    }
+
     fn remove_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
         let owner = u64::try_from(owner_user_id)
             .map_err(|_| TaskExecutionFailure::not_found(task_id))?;
@@ -1982,17 +1989,55 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             .get("tool_call_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if !matches!(object.get("reasoning_blocks"), None | Some(Value::Null))
-            && !object["reasoning_blocks"].as_array().is_some_and(Vec::is_empty)
-            || ["cache_breakpoint", "is_meta"].iter().any(|field| {
-                !matches!(object.get(*field), None | Some(Value::Null | Value::Bool(false)))
-            })
-        {
-            return Err(invalid("messages", "This engine does not support message reasoning metadata."));
-        }
+        let reasoning_blocks = match object.get("reasoning_blocks") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .map(|block| {
+                    let block = block.as_object().ok_or_else(|| {
+                        invalid(
+                            "messages",
+                            &format!("message {index} reasoning block must be an object"),
+                        )
+                    })?;
+                    Ok(ReasoningBlock {
+                        text: block.get("text").and_then(Value::as_str).map(str::to_owned),
+                        signature: block
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        redacted_data: block
+                            .get("redacted_data")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        provider_hint: block
+                            .get("provider_hint")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                })
+                .collect::<Result<Vec<_>, TaskExecutionFailure>>()?,
+            Some(_) => {
+                return Err(invalid(
+                    "messages",
+                    &format!("message {index} reasoning_blocks must be an array"),
+                ))
+            }
+        };
+        let cache_breakpoint = object
+            .get("cache_breakpoint")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_meta = object
+            .get("is_meta")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut message = Message::text(role, content);
         message.tool_calls = tool_calls;
         message.tool_call_id = tool_call_id;
+        message.reasoning_blocks = reasoning_blocks;
+        message.cache_breakpoint = cache_breakpoint;
+        message.is_meta = is_meta;
         messages.push(message);
     }
     Ok(messages)
@@ -2559,13 +2604,10 @@ mod tests {
     }
 
     #[test]
-    fn native_message_ingress_rejects_unavailable_reasoning_metadata() {
-        assert!(parse_messages(&json!({"messages":[{"role":"user","content":"hello","reasoning_blocks":[]}]})).is_ok());
-        for extra in [json!({"reasoning_blocks":[{"signature":"must-survive"}]}), json!({"cache_breakpoint":true}), json!({"is_meta":true})] {
-            let mut message = json!({"role":"user","content":"hello"});
-            message.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            assert!(parse_messages(&json!({"messages":[message]})).is_err());
-        }
+    fn native_message_ingress_keeps_reasoning_metadata() {
+        let input = json!({"messages":[{"role":"assistant","content":"hello", "reasoning_blocks":[{"signature":"must-survive"}]}]});
+        let messages = parse_messages(&input).unwrap();
+        assert_eq!(messages[0].reasoning_blocks[0].signature.as_deref(), Some("must-survive"));
     }
 
     #[test]

@@ -32,12 +32,12 @@ pub use subtitle_task::{
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_personal_deployment, parse_json_body, percent_decode_segment, query_param, require_owner_id,
+    parse_json_body, percent_decode_segment, query_param, require_owner_id,
     serve_conditional_file, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_not_found, v4_unauthorized, NativeRoutes,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -92,8 +92,8 @@ enum MotionRoute {
     ShotRecipes,
     AudioContract,
     StartVideo,
-    PollTask,
-    AbortTask,
+    PollTask(String),
+    AbortTask(String),
     VideoFile { task_id: String },
     Scenes { task_id: String },
     SceneFile { task_id: String, scene_id: String },
@@ -123,15 +123,13 @@ fn match_route(path: &str) -> Option<MotionRoute> {
     }
     if raw_task == "poll" {
         if !tail.is_empty() && !tail.contains('/') {
-            let _ = percent_decode_segment(tail)?;
-            return Some(MotionRoute::PollTask);
+            return Some(MotionRoute::PollTask(percent_decode_segment(tail)?));
         }
         return None;
     }
     if raw_task == "abort" {
         if !tail.is_empty() && !tail.contains('/') {
-            let _ = percent_decode_segment(tail)?;
-            return Some(MotionRoute::AbortTask);
+            return Some(MotionRoute::AbortTask(percent_decode_segment(tail)?));
         }
         return None;
     }
@@ -169,7 +167,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             match_route(path),
             Some(
                 MotionRoute::StartVideo
-                    | MotionRoute::AbortTask
+                    | MotionRoute::AbortTask(_)
                     | MotionRoute::SceneRegen { .. }
                     | MotionRoute::SceneEdit { .. }
                     | MotionRoute::SceneRevert { .. }
@@ -204,7 +202,6 @@ fn names_owned_motion_artifact(path: &str, file: &str) -> bool {
 
 enum WorkdirCheck {
     NotFound,
-    Fallthrough,
     Owned(PathBuf),
 }
 
@@ -228,9 +225,9 @@ fn motion_tenant_matches(routes: &NativeRoutes, task: &str, tenant: &str, manife
         && routes.motion_subtitle_tasks.as_ref().and_then(|runtime| runtime.initial_tenant(tenant)) == recorded
 }
 
-fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64, tenant: &str) -> WorkdirCheck {
+fn owned_motion_job(routes: &NativeRoutes, task_id: &str, owner_id: i64, tenant: &str) -> Option<(PathBuf, Value)> {
     if !valid_motion_job_id(task_id) {
-        return WorkdirCheck::NotFound;
+        return None;
     }
     let workdir = routes
         .data_dir()
@@ -238,14 +235,14 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64,
         .join("jobs")
         .join(task_id);
     if !std::fs::symlink_metadata(&workdir).is_ok_and(|metadata| metadata.is_dir()) {
-        return WorkdirCheck::NotFound;
+        return None;
     }
     let manifest_path = workdir.join("job.json");
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
-        return WorkdirCheck::Fallthrough;
+        return None;
     };
     let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
-        return WorkdirCheck::NotFound;
+        return None;
     };
     let manifest_uid = match manifest.get("user_id") {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
@@ -254,15 +251,19 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64,
     };
     let manifest = Value::Object(manifest);
     if manifest_uid != owner_id || !motion_tenant_matches(routes, task_id, tenant, &manifest) {
-        return WorkdirCheck::NotFound;
+        return None;
     }
+    Some((workdir, manifest))
+}
+
+fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64, tenant: &str) -> WorkdirCheck {
+    let Some((workdir, manifest)) = owned_motion_job(routes, task_id, owner_id, tenant) else {
+        return WorkdirCheck::NotFound;
+    };
     if (task_id.starts_with(INITIAL_TASK_PREFIX) || manifest["film_publication_version"] == 1)
         && !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
     {
         return WorkdirCheck::NotFound;
-    }
-    if manifest.get("state").and_then(Value::as_str) == Some("running") {
-        return WorkdirCheck::Fallthrough;
     }
     WorkdirCheck::Owned(workdir)
 }
@@ -285,32 +286,9 @@ fn check_disk_revision_parent(
     {
         return RevisionParentCheck::ReadyFallthrough;
     }
-    if !valid_motion_job_id(task_id) {
-        return RevisionParentCheck::NotFound;
-    }
-    let workdir = routes
-        .data_dir()
-        .join("motion_video")
-        .join("jobs")
-        .join(task_id);
-    if !std::fs::symlink_metadata(&workdir).is_ok_and(|metadata| metadata.is_dir()) {
-        return RevisionParentCheck::NotFound;
-    }
-    let manifest_path = workdir.join("job.json");
-    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+    let Some((_, manifest)) = owned_motion_job(routes, task_id, owner_id, tenant) else {
         return RevisionParentCheck::NotFound;
     };
-    let Ok(manifest @ Value::Object(_)) = serde_json::from_str::<Value>(&text) else {
-        return RevisionParentCheck::NotFound;
-    };
-    let manifest_uid = match manifest.get("user_id") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    };
-    if manifest_uid != owner_id || !motion_tenant_matches(routes, task_id, tenant, &manifest) {
-        return RevisionParentCheck::NotFound;
-    }
     let state = manifest.get("state").and_then(Value::as_str).unwrap_or("");
     if state != "done" && state != "degraded" {
         return RevisionParentCheck::NotDone;
@@ -492,7 +470,7 @@ pub(crate) async fn handle(
         MotionRoute::Status
         | MotionRoute::ShotRecipes
         | MotionRoute::AudioContract
-        | MotionRoute::PollTask
+        | MotionRoute::PollTask(_)
         | MotionRoute::VideoFile { .. }
         | MotionRoute::Scenes { .. }
         | MotionRoute::SceneFile { .. } => {
@@ -501,7 +479,7 @@ pub(crate) async fn handle(
             }
         }
         MotionRoute::StartVideo
-        | MotionRoute::AbortTask
+        | MotionRoute::AbortTask(_)
         | MotionRoute::SceneRegen { .. }
         | MotionRoute::SceneEdit { .. }
         | MotionRoute::SceneRevert { .. }
@@ -938,17 +916,26 @@ pub(crate) async fn handle(
             audio_contract_value(),
             request_id,
         )),
-        MotionRoute::PollTask => {
-            if routes.has_recent_motion_start() {
-                return None;
-            }
-            Some(v4_not_found(method, "not_found", path, request_id))
+        MotionRoute::PollTask(task_id) => {
+            let Some((_, job)) = owned_motion_job(routes, &task_id, owner_id, motion_tenant) else {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            };
+            Some(v4_json_response(
+                method, StatusCode::OK, &json!({"taskId": task_id, "job": job}), request_id,
+            ))
         }
-        MotionRoute::AbortTask => {
-            if routes.has_recent_motion_start() || !is_personal_deployment() {
-                return None;
+        MotionRoute::AbortTask(task_id) => {
+            if owned_motion_job(routes, &task_id, owner_id, motion_tenant).is_none() {
+                return Some(v4_not_found(method, "not_found", path, request_id));
             }
-            Some(v4_not_found(method, "not_found", path, request_id))
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "motion_runtime_unavailable",
+                "Aborting a motion job needs the native motion runtime",
+                path,
+                request_id,
+            ))
         }
         MotionRoute::VideoFile { task_id } => {
             let part = query_param(query, "part")
@@ -967,7 +954,6 @@ pub(crate) async fn handle(
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
-                WorkdirCheck::Fallthrough => return None,
                 WorkdirCheck::Owned(dir) => dir,
             };
             let file = workdir.join(filename);
@@ -994,7 +980,6 @@ pub(crate) async fn handle(
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
-                WorkdirCheck::Fallthrough => return None,
                 WorkdirCheck::Owned(dir) => dir,
             };
             let scenes_file = workdir.join("scenes.json");
@@ -1005,7 +990,7 @@ pub(crate) async fn handle(
                 return Some(v4_not_found(method, "scenes_not_ready", path, request_id));
             };
             let Ok(Value::Array(scenes)) = serde_json::from_str::<Value>(&text) else {
-                return None;
+                return Some(v4_not_found(method, "scenes_not_ready", path, request_id));
             };
             let mut out = Vec::with_capacity(scenes.len());
             for sc in scenes {
@@ -1060,7 +1045,6 @@ pub(crate) async fn handle(
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
-                WorkdirCheck::Fallthrough => return None,
                 WorkdirCheck::Owned(dir) => dir,
             };
             let file = workdir
@@ -1195,20 +1179,6 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            match check_disk_revision_parent(routes, &task_id, owner_id, motion_tenant) {
-                RevisionParentCheck::NotFound => {
-                    return Some(v4_not_found(method, "not_found", path, request_id));
-                }
-                RevisionParentCheck::NotDone => {
-                    return Some(v4_bad_request(
-                        method,
-                        "job must be done before revising a scene",
-                        path,
-                        request_id,
-                    ));
-                }
-                RevisionParentCheck::ReadyFallthrough => {}
-            }
             let mut unknown: Vec<&str> = style
                 .keys()
                 .map(String::as_str)
@@ -1231,7 +1201,25 @@ pub(crate) async fn handle(
                 ));
             }
             let Some(runtime) = routes.motion_subtitle_tasks.clone() else {
-                return None;
+                return match check_disk_revision_parent(routes, &task_id, owner_id, motion_tenant) {
+                    RevisionParentCheck::NotFound => {
+                        Some(v4_not_found(method, "not_found", path, request_id))
+                    }
+                    RevisionParentCheck::NotDone => Some(v4_bad_request(
+                        method,
+                        "job must be done before revising a scene",
+                        path,
+                        request_id,
+                    )),
+                    RevisionParentCheck::ReadyFallthrough => Some(v4_problem_with_code(
+                        method,
+                        StatusCode::CONFLICT,
+                        "motion_runtime_unavailable",
+                        "Subtitle styling needs the native motion runtime",
+                        path,
+                        request_id,
+                    )),
+                };
             };
             let tenant = motion_tenant.to_owned();
             let style = Value::Object(style.clone());

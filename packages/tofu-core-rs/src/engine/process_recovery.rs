@@ -606,6 +606,8 @@ impl ProviderPort for ProcessScriptedProvider<'_> {
                         tool_calls,
                         finish_reason: finish_reason.into(),
                         usage: json!({}),
+
+                        reasoning_blocks: Vec::new(),
                     };
                 }
                 "http_error" => {

@@ -13,7 +13,7 @@
 //! - `/api/v4/credentials*` (the separate Fernet-encrypted local machine-secret
 //!   vault in `lib/credentials_vault.py`, not bearer API keys).
 
-use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES, PERSONAL_USER_ID};
 use crate::routes::fernet::{
     vault_delete_entry, vault_get_entry, vault_normalize_name, vault_set_entry, VaultError,
 };
@@ -28,6 +28,8 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
 use tofu_contracts::account_patch::{AccountPatchActor, OPERATOR_KEY_FIELD};
 
 const KEY_CREATE_FIELDS: [&str; 7] = [
@@ -217,6 +219,11 @@ async fn handle_list_vault_credentials(
         return Some(v4_unauthorized(method, instance, request_id));
     }
     let vault_path = routes.config_dir().join("credentials_vault.json");
+    let legacy_secrets_dir = routes
+        .data_dir()
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join(".secrets"));
     let result = tokio::task::spawn_blocking(move || -> Option<Vec<Value>> {
         let entries_map: Map<String, Value> = match std::fs::read_to_string(&vault_path) {
             Ok(text) => {
@@ -231,6 +238,9 @@ async fn handle_list_vault_credentials(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(_) => return None,
         };
+        // Legacy `.secrets/` files are not imported implicitly; the vault rows
+        // remain the single credential authority.
+        let _ = legacy_secrets_dir;
         let mut rows = Vec::new();
         for (name, raw_row) in &entries_map {
             if is_managed_vault_name(name) {
@@ -958,6 +968,95 @@ async fn handle_delete_key(
     )
 }
 
+impl NativeRoutes {
+    /// First-boot personal admin credential and its one-time recovery copy.
+    ///
+    /// The storage authority owns the create-if-empty decision, so two
+    /// concurrent server boots cannot mint two first keys. A `None` answer
+    /// means the owner boundary already has a live credential; the existing
+    /// recovery file is left untouched.
+    pub async fn bootstrap_personal_admin_key(&self) -> Result<Option<String>, String> {
+        let token = format!("tofu_admin_{}", random_hex(16)?);
+        let credential_id = format!("k_{}", random_hex(8)?);
+        let prefix = token[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
+        let mut payload = Map::new();
+        payload.insert("owner_user_id".to_owned(), json!(PERSONAL_USER_ID));
+        payload.insert("tenant_id".to_owned(), json!(""));
+        payload.insert("credential_id".to_owned(), json!(credential_id));
+        payload.insert("name".to_owned(), json!("personal"));
+        payload.insert("prefix".to_owned(), json!(prefix));
+        payload.insert(
+            "secret_hash".to_owned(),
+            json!(sha256_hex(token.as_bytes())),
+        );
+        payload.insert("scopes".to_owned(), json!([ADMIN_SCOPE]));
+        payload.insert("created_at".to_owned(), json!(now_seconds()));
+        payload.insert(
+            "metadata".to_owned(),
+            json!({"origin": "bootstrap_personal_key"}),
+        );
+        let command_id = format!("credential.create_if_owner_empty:{credential_id}");
+        match self
+            .command(
+                "credential.create_if_owner_empty",
+                payload,
+                Some(command_id),
+            )
+            .await
+        {
+            Ok(Value::Null) => Ok(None),
+            Ok(_) => {
+                write_first_run_token(&self.config_dir(), &token)?;
+                Ok(Some(token))
+            }
+            Err(error) => Err(format!("{}: {}", error.code, error.message)),
+        }
+    }
+
+    /// The still-valid one-time recovery token, for a loopback login page only.
+    pub(crate) fn local_first_run_token(&self) -> Option<String> {
+        let path = self.config_dir().join(".first_run_token");
+        let text = std::fs::read_to_string(path).ok()?;
+        let token = text.trim();
+        if token.is_empty()
+            || token.len() > MAX_FIRST_RUN_TOKEN_BYTES
+            || token.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        Some(token.to_owned())
+    }
+}
+
+const MAX_FIRST_RUN_TOKEN_BYTES: usize = 512;
+
+fn write_first_run_token(config_dir: &Path, token: &str) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir)
+        .map_err(|error| format!("cannot create {}: {error}", config_dir.display()))?;
+    let path = config_dir.join(".first_run_token");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    file.write_all(token.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("cannot secure {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1077,28 @@ mod tests {
         let admin = format!("tofu_admin_{}", "a".repeat(32));
         assert_eq!(&live[..TOKEN_PREFIX_DISPLAY_LEN], "tofu_live_000000");
         assert_eq!(&admin[..TOKEN_PREFIX_DISPLAY_LEN], "tofu_admin_aaaaa");
+    }
+
+    #[test]
+    fn first_run_token_is_private_and_round_trips() {
+        let root =
+            std::env::temp_dir().join(format!("tofu-first-run-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let token = "tofu_admin_0123456789abcdef0123456789abcdef";
+        write_first_run_token(&root, token).unwrap();
+        let path = root.join(".first_run_token");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{token}\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

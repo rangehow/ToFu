@@ -33,9 +33,7 @@ mod generation_dictionary;
 #[path = "turn_search_query.rs"]
 mod query;
 pub use query::ConversationSearchPage;
-pub(crate) use query::{
-    search_page_with_coverage_in_database, ConversationSearchPageWithCoverage,
-};
+pub(crate) use query::{search_page_with_coverage_in_database, ConversationSearchPageWithCoverage};
 
 const HEADER_NAMESPACE: &str = "search_header_v1";
 const ACTIVE_NAMESPACE: &str = "search_active_v1";
@@ -557,6 +555,7 @@ fn reserved_header_bytes(encoded_bytes: usize, id_bytes: usize) -> io::Result<u6
         })
 }
 
+#[allow(clippy::large_enum_variant)]
 enum HeaderBloomPrecheck<'a> {
     Rejected {
         updated_at_ms: u64,
@@ -1390,10 +1389,7 @@ fn owner_indexing_in_db(
     transaction: &mut AuthorityTransaction,
 ) -> io::Result<bool> {
     let stored_key = key(transaction, USAGE_NAMESPACE, b"indexing")?;
-    Ok(database
-        .entity_get(transaction, &stored_key)?
-        .as_deref()
-        != Some(&[0]))
+    Ok(database.entity_get(transaction, &stored_key)?.as_deref() != Some(&[0]))
 }
 
 fn load_text_in_db(
@@ -4794,5 +4790,5 @@ mod shutdown_checkpoint_tests {
 }
 
 // Public runtime owns capacity admission and retryable deferred opening.
-pub use crate::turn_search_runtime::TurnSearchProjection;
 pub(crate) use crate::turn_search_runtime::PublishedSearchView;
+pub use crate::turn_search_runtime::TurnSearchProjection;

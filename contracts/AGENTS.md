@@ -22,8 +22,12 @@ Authority by API surface:
 - **events**: `events_v1.json` is canonical for stream events, phases and push
   frames. The retained event and storage generators were retired with the
   Python tooling. `make contracts-check` validates the HTTP outputs.
-- **storage operations**: `storage_operations_v1.json` is authored; the sidecar
-  registry implements it (`gen_storage_operation_catalog.py` checks).
+- **storage operations**: `storage_operations_v1.json` is authored. Since the
+  storage catalog generator was retired on 2026-12-04, an edit must update the
+  derived `packages/tofu-db/src/generated_storage_operations.rs` in the same
+  change and keep `operationCount`/`operationsSha256` exact (canonical JSON:
+  sorted keys, UTF-8, no spaces). The native executor in
+  `packages/tofu-db/src/semantic_executor.rs` is the implementation authority.
 - **environment knobs**: `config_knobs_v1.json` is the complete inventory of
   env configuration reads. Adding or renaming an env read requires updating
   it via `python3 scripts/check_config_knobs.py --rescan` in the same change;

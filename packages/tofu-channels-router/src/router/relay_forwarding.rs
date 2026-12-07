@@ -1112,8 +1112,126 @@ Router."
             Ok(json!({ "next_step": next_step }))
         }
         "bounce_undelivered" => Ok(bounce_undelivered_payload(payload)),
+        "writeback_plan" => Ok(project_relay_writeback_plan(payload)?),
+        "guard_no_router_wake" => {
+            guard_no_router_session_wake(payload)?;
+            Ok(json!({ "wake_router_turn": false, "router_steer": Value::Null }))
+        }
         _ => Err(RpcError::unknown_op(format!("router.forwarding.{sub_op}"))),
     }
+}
+
+/// The physical policy line for project relays. Kept as a constant so tests,
+/// callers and documentation cannot drift apart.
+pub const RELAY_WAKE_POLICY: &str = "Project questions/reports are single-source durable writes plus light office.fact events. They never steer, inject into, or start a Global Router turn; the Global Router reads materialized state only when the owner speaks.";
+
+/// Build the deterministic writeback plan for one project relay. The returned
+/// plan contains the single durable destination and the lightweight
+/// `office.fact` event, and it carries no wake/steer instruction at all: there
+/// is no field a caller could set to resurrect the double-report loop.
+fn project_relay_writeback_plan(payload: &Value) -> Result<Value, RpcError> {
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::value("relay kind is required"))?;
+    let project_path = payload
+        .get("project_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::value("project_path is required"))?;
+    let turn_id = payload
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RpcError::value("turn_id is required"))?;
+    let coordinator_id = payload
+        .get("coordinator_conv_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match kind {
+        "question" => {
+            let decision_id = payload
+                .get("decision_id")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("dec:"))
+                .ok_or_else(|| {
+                    RpcError::value(
+                        "a project question must be routed through the decision gate and carry its dec: id",
+                    )
+                })?;
+            Ok(json!({
+                "persist": {
+                    "collection": "decisions",
+                    "id": decision_id,
+                    "single_source": true,
+                },
+                "office_facts": [{
+                    "fact": "decision",
+                    "key": format!("decision:{decision_id}"),
+                    "conversationId": coordinator_id,
+                    "projectPath": project_path,
+                    "decisionId": decision_id,
+                    "turnId": turn_id,
+                    "state": "pending_owner",
+                }],
+                "router_steer": Value::Null,
+                "wake_router_turn": false,
+                "wake_policy": RELAY_WAKE_POLICY,
+            }))
+        }
+        "report" => {
+            let key = format!("report:{coordinator_id}:{turn_id}");
+            Ok(json!({
+                "persist": {
+                    "collection": "coordinator_reports",
+                    "id": key,
+                    "single_source": true,
+                },
+                "office_facts": [{
+                    "fact": "report",
+                    "key": key,
+                    "conversationId": coordinator_id,
+                    "projectPath": project_path,
+                    "source": "coordinator_report",
+                    "turnId": turn_id,
+                }],
+                "router_steer": Value::Null,
+                "wake_router_turn": false,
+                "wake_policy": RELAY_WAKE_POLICY,
+            }))
+        }
+        other => Err(RpcError::value(format!(
+            "unknown relay kind '{other}'; expected question or report"
+        ))),
+    }
+}
+
+/// Hard guard for any caller that still asks to wake or steer the Global
+/// Router session because of a project relay. The answer is always "no":
+/// project relays are handled inside the project; the Global Router is woken
+/// only by a real owner message.
+fn guard_no_router_session_wake(payload: &Value) -> Result<(), RpcError> {
+    let wants_steer = payload
+        .get("inject_mode")
+        .and_then(Value::as_str)
+        .map(|mode| mode.eq_ignore_ascii_case("steer"))
+        .unwrap_or(false)
+        || payload
+            .get("steer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let wants_turn = payload
+        .get("start_turn")
+        .or_else(|| payload.get("wake_router_turn"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if wants_steer || wants_turn {
+        return Err(RpcError::permission(format!(
+            "Project relays cannot wake the Global Router session: {RELAY_WAKE_POLICY}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1232,5 +1350,72 @@ mod forwarding_tests {
         }))
         .expect("a project accepts");
         assert_eq!(ok["project"], json!("/project"));
+    }
+
+    #[test]
+    fn project_relays_write_single_source_and_never_wake_the_global_router() {
+        let question = dispatch_forwarding(
+            "writeback_plan",
+            &json!({
+                "kind": "question",
+                "project_path": "/workspace/p1",
+                "coordinator_conv_id": "conv-c1",
+                "turn_id": "turn-9",
+                "decision_id": "dec:0123456789abcdef0123456789abcdef",
+            }),
+        )
+        .expect("question writeback plan");
+        assert_eq!(question["persist"]["collection"], json!("decisions"));
+        assert_eq!(question["persist"]["single_source"], json!(true));
+        assert_eq!(question["wake_router_turn"], json!(false));
+        assert!(question["router_steer"].is_null());
+        assert_eq!(question["office_facts"][0]["fact"], json!("decision"));
+
+        let report = dispatch_forwarding(
+            "writeback_plan",
+            &json!({
+                "kind": "report",
+                "project_path": "/workspace/p1",
+                "coordinator_conv_id": "conv-c1",
+                "turn_id": "turn-9",
+            }),
+        )
+        .expect("report writeback plan");
+        assert_eq!(report["persist"]["collection"], json!("coordinator_reports"));
+        assert_eq!(report["wake_router_turn"], json!(false));
+
+        // A question that bypassed the decision gate has no place in `decisions`.
+        assert!(dispatch_forwarding(
+            "writeback_plan",
+            &json!({
+                "kind": "question",
+                "project_path": "/workspace/p1",
+                "turn_id": "turn-9",
+            }),
+        )
+        .is_err());
+
+        // Any caller that still asks for a steer/new router turn is refused.
+        assert!(dispatch_forwarding(
+            "guard_no_router_wake",
+            &json!({"inject_mode": "steer"}),
+        )
+        .is_err());
+        assert!(dispatch_forwarding(
+            "guard_no_router_wake",
+            &json!({"start_turn": true}),
+        )
+        .is_err());
+        assert!(dispatch_forwarding("guard_no_router_wake", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn legacy_worker_broadcast_helper_is_retired() {
+        let error = crate::router::dispatch(
+            "misc.broadcast.lead_worker_reports",
+            &json!({"workers": [{"conversation_id": "c", "assignment_id": "a"}]}),
+        )
+        .expect_err("broadcast chunking is retired");
+        assert!(error.message.contains("retired"));
     }
 }

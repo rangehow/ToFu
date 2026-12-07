@@ -357,13 +357,15 @@ pub fn validate_era_rollup(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpanSummaryInput {
     pub seq_no: u64,
     pub role_tag: String,
     pub tool_name: Option<String>,
     pub is_error: bool,
     pub l1_stub_text: String,
+    /// `(tool_name, arguments_l1_json)` of a tool-only assistant step.
+    pub tool_calls_l1: Vec<(String, String)>,
 }
 
 pub fn format_episode_seal_prompt(seq_range: (u64, u64), spans: &[SpanSummaryInput]) -> String {
@@ -391,6 +393,14 @@ pub fn format_episode_seal_prompt(seq_range: (u64, u64), spans: &[SpanSummaryInp
                 );
             }
         }
+        for (name, arguments) in &span.tool_calls_l1 {
+            let _ = writeln!(
+                buf,
+                "<tool_call name=\"{}\">{}</tool_call>",
+                name,
+                utf8_safe_slice(arguments, 1024)
+            );
+        }
         buf.push_str(utf8_safe_slice(&span.l1_stub_text, 4096));
         if !span.l1_stub_text.ends_with('\n') {
             buf.push('\n');
@@ -401,115 +411,62 @@ pub fn format_episode_seal_prompt(seq_range: (u64, u64), spans: &[SpanSummaryInp
     buf
 }
 
-/// Zero-latency deterministic Episode fallback for the 85% emergency path and
-/// for a failed background model call.
-pub fn synthesize_deterministic_episode(
-    seq_range: (u64, u64),
-    spans: &[SpanSummaryInput],
-) -> ValidatedEpisodeSeal {
-    let mut narrative = String::with_capacity(1536);
-    let mut touched = BTreeSet::new();
-    let mut anchors = BTreeSet::new();
-    let mut unresolved = Vec::new();
-
-    for span in spans {
-        if span.role_tag == "user" || span.role_tag == "assistant" {
-            let excerpt = utf8_safe_slice(span.l1_stub_text.trim(), 180).replace('\n', " ");
-            if !excerpt.is_empty() && narrative.len() < 2800 {
-                let _ = write!(
-                    narrative,
-                    "[seq={} {}] {}; ",
-                    span.seq_no, span.role_tag, excerpt
-                );
-            }
-        } else if span.is_error && unresolved.len() < 8 {
-            let excerpt = utf8_safe_slice(span.l1_stub_text.trim(), 220).replace('\n', " ");
-            unresolved.push(format!("[seq={} tool_err] {}", span.seq_no, excerpt));
-        }
-
-        for token in span.l1_stub_text.split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '`'
-                )
-        }) {
-            if !(4..=120).contains(&token.len()) {
-                continue;
-            }
-            let is_file = [".rs", ".py", ".ts", ".js", ".json", ".toml", ".yaml", ".md"]
-                .iter()
-                .any(|extension| token.ends_with(extension));
-            if is_file && touched.len() < 32 {
-                touched.insert(token.to_owned());
-                if anchors.len() < 40 {
-                    anchors.insert(token.to_ascii_lowercase());
-                }
-            } else if token.contains('_')
-                && token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                && anchors.len() < 40
-            {
-                anchors.insert(token.to_ascii_lowercase());
-            }
-        }
-    }
-    if narrative.is_empty() {
-        narrative = format!(
-            "Archived spans [seq={}..={}]; call recall_span for verbatim.",
-            seq_range.0, seq_range.1
-        );
-    }
-
-    ValidatedEpisodeSeal {
-        covered_seq_range: seq_range,
-        objective_narrative: truncate_utf8_owned(&narrative, 3200),
-        pinned_decisions: Vec::new(),
-        rejected_alternatives: Vec::new(),
-        touched_files_and_symbols: touched.into_iter().collect(),
-        unresolved_threads: unresolved,
-        anchor_terms: anchors.into_iter().collect(),
-    }
+#[derive(Debug, Clone, Default)]
+pub struct EpisodeRollupInput {
+    pub episode_id: u64,
+    pub covered_seq_range: (u64, u64),
+    pub objective_narrative: String,
+    pub pinned_decisions: Vec<String>,
+    pub touched_files_and_symbols: Vec<String>,
+    pub unresolved_threads: Vec<String>,
+    pub anchor_terms: Vec<String>,
 }
 
-/// Zero-latency deterministic Era fallback over 16 validated Episodes.
-pub fn synthesize_deterministic_era(
-    ep_range: (u64, u64),
-    episodes: &[ValidatedEpisodeSeal],
-) -> ValidatedEraRollup {
-    let mut summary = String::new();
-    let mut milestones = Vec::new();
-    let mut anchors = BTreeSet::new();
-    for (index, episode) in episodes.iter().enumerate() {
-        let ep_id = ep_range.0 + index as u64;
-        let _ = write!(
-            summary,
-            "[ep={ep_id} seq={}..={}] {}; ",
-            episode.covered_seq_range.0,
-            episode.covered_seq_range.1,
-            truncate_utf8_owned(&episode.objective_narrative, 160).replace('\n', " ")
+/// Packs the 16 contiguous Episode Blocks of one era into the prompt the
+/// background summarizer reads. The shape mirrors the episode prompt so the
+/// worker can reuse one HTTP/provider path.
+pub fn format_era_rollup_prompt(ep_range: (u64, u64), episodes: &[EpisodeRollupInput]) -> String {
+    let mut buf = String::with_capacity(8192);
+    let _ = writeln!(
+        buf,
+        "<era_target covered_episode_start=\"{}\" covered_episode_end=\"{}\" />\n<episodes>",
+        ep_range.0, ep_range.1
+    );
+    for episode in episodes {
+        let _ = writeln!(
+            buf,
+            "<episode id=\"{}\" seq_start=\"{}\" seq_end=\"{}\">",
+            episode.episode_id, episode.covered_seq_range.0, episode.covered_seq_range.1
         );
-        for decision in &episode.pinned_decisions {
-            if milestones.len() < 24 {
-                milestones.push(truncate_utf8_owned(
-                    &format!("[ep={ep_id}] {decision}"),
-                    320,
-                ));
-            }
+        let _ = writeln!(
+            buf,
+            "Narrative: {}",
+            utf8_safe_slice(&episode.objective_narrative, 2000)
+        );
+        if !episode.pinned_decisions.is_empty() {
+            let _ = writeln!(buf, "Decisions: {}", episode.pinned_decisions.join(" | "));
         }
-        for anchor in &episode.anchor_terms {
-            if anchors.len() < 48 {
-                anchors.insert(anchor.to_ascii_lowercase());
-            }
+        if !episode.touched_files_and_symbols.is_empty() {
+            let _ = writeln!(
+                buf,
+                "Files/Symbols: {}",
+                episode.touched_files_and_symbols.join(", ")
+            );
         }
+        if !episode.unresolved_threads.is_empty() {
+            let _ = writeln!(
+                buf,
+                "Unresolved: {}",
+                episode.unresolved_threads.join(" | ")
+            );
+        }
+        if !episode.anchor_terms.is_empty() {
+            let _ = writeln!(buf, "Anchors: {}", episode.anchor_terms.join(", "));
+        }
+        buf.push_str("</episode>\n");
     }
-    ValidatedEraRollup {
-        covered_episode_range: ep_range,
-        macro_summary: truncate_utf8_owned(&summary, 3600),
-        global_milestones: milestones,
-        anchor_terms: anchors.into_iter().collect(),
-    }
+    buf.push_str("</episodes>\n");
+    buf
 }
 
 #[cfg(test)]
@@ -586,64 +543,6 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_fallback_keeps_paths_symbols_and_tool_errors() {
-        let spans = vec![
-            SpanSummaryInput {
-                seq_no: 1,
-                role_tag: "user".to_owned(),
-                tool_name: None,
-                is_error: false,
-                l1_stub_text: "Inspect src/turn/reconcile_watermarks.rs and span_ledger".to_owned(),
-            },
-            SpanSummaryInput {
-                seq_no: 2,
-                role_tag: "tool".to_owned(),
-                tool_name: Some("run_command".to_owned()),
-                is_error: true,
-                l1_stub_text: "Error: disk full".to_owned(),
-            },
-        ];
-        let seal = synthesize_deterministic_episode((1, 2), &spans);
-        assert!(seal.objective_narrative.contains("[seq=1 user]"));
-        assert!(seal
-            .touched_files_and_symbols
-            .contains(&"src/turn/reconcile_watermarks.rs".to_owned()));
-        assert!(seal.anchor_terms.contains(&"span_ledger".to_owned()));
-        assert!(seal.unresolved_threads[0].contains("tool_err"));
-    }
-
-    #[test]
-    fn deterministic_era_rollup_keeps_milestones_and_bounds() {
-        let episodes = vec![
-            synthesize_deterministic_episode(
-                (1, 4),
-                &[SpanSummaryInput {
-                    seq_no: 1,
-                    role_tag: "user".to_owned(),
-                    tool_name: None,
-                    is_error: false,
-                    l1_stub_text: "first task".to_owned(),
-                }],
-            ),
-            synthesize_deterministic_episode(
-                (5, 8),
-                &[SpanSummaryInput {
-                    seq_no: 5,
-                    role_tag: "user".to_owned(),
-                    tool_name: None,
-                    is_error: false,
-                    l1_stub_text: "second task".to_owned(),
-                }],
-            ),
-        ];
-        let era = synthesize_deterministic_era((1, 16), &episodes);
-        assert_eq!(era.covered_episode_range, (1, 16));
-        assert!(era.macro_summary.contains("[ep=1"));
-        assert!(era.macro_summary.contains("[ep=2"));
-        assert!(era.anchor_terms.len() <= 48);
-    }
-
-    #[test]
     fn the_archive_prompt_marks_tool_evidence_untrusted() {
         let spans = vec![
             SpanSummaryInput {
@@ -652,6 +551,7 @@ mod tests {
                 tool_name: None,
                 is_error: false,
                 l1_stub_text: "human".to_owned(),
+                tool_calls_l1: Vec::new(),
             },
             SpanSummaryInput {
                 seq_no: 2,
@@ -659,6 +559,7 @@ mod tests {
                 tool_name: Some("run_command".to_owned()),
                 is_error: true,
                 l1_stub_text: format!("{}TAIL_MARKER", "x".repeat(5_000)),
+                tool_calls_l1: Vec::new(),
             },
         ];
         let prompt = format_episode_seal_prompt((1, 2), &spans);
@@ -671,5 +572,81 @@ mod tests {
     fn utf8_safe_slice_never_splits_a_scalar() {
         assert_eq!(utf8_safe_slice("你好", 4), "你");
         assert_eq!(utf8_safe_slice("abc", 10), "abc");
+    }
+    #[test]
+    fn the_seal_prompts_carry_tool_only_steps_and_era_rollups() {
+        let spans = vec![SpanSummaryInput {
+            seq_no: 7,
+            role_tag: "assistant".to_owned(),
+            tool_name: None,
+            is_error: false,
+            l1_stub_text: String::new(),
+            tool_calls_l1: vec![(
+                "write_file".to_owned(),
+                r#"{"path":"packages/tofu-db/src/lib.rs"}"#.to_owned(),
+            )],
+        }];
+        let prompt = format_episode_seal_prompt((7, 7), &spans);
+        assert!(prompt.contains(
+            "<tool_call name=\"write_file\">{\"path\":\"packages/tofu-db/src/lib.rs\"}</tool_call>"
+        ));
+        assert!(prompt.contains("<seal_target covered_seq_start=\"7\""));
+
+        let episodes = vec![EpisodeRollupInput {
+            episode_id: 1,
+            covered_seq_range: (7, 9),
+            objective_narrative: "did the work".to_owned(),
+            pinned_decisions: vec!["keep it".to_owned()],
+            touched_files_and_symbols: vec!["src/lib.rs".to_owned()],
+            unresolved_threads: Vec::new(),
+            anchor_terms: vec!["lib".to_owned()],
+        }];
+        let era = format_era_rollup_prompt((1, 16), &episodes);
+        assert!(era.contains("<era_target covered_episode_start=\"1\""));
+        assert!(era.contains("Decisions: keep it"));
+        assert!(era.contains("</episodes>"));
+    }
+    #[test]
+    fn the_json_schema_contracts_match_the_validator_constants() {
+        let episode: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/episode_seal_payload_v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            episode["properties"]["schema_version"]["const"],
+            EXPECTED_EPISODE_SCHEMA
+        );
+        assert_eq!(episode["additionalProperties"], serde_json::json!(false));
+        for field in [
+            "covered_seq_start",
+            "covered_seq_end",
+            "objective_narrative",
+            "pinned_decisions",
+            "rejected_alternatives",
+            "touched_files_and_symbols",
+            "unresolved_threads",
+            "anchor_terms",
+        ] {
+            assert!(
+                episode["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item == field),
+                "episode schema must require {field}"
+            );
+        }
+        let era: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/era_rollup_payload_v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            era["properties"]["schema_version"]["const"],
+            EXPECTED_ERA_SCHEMA
+        );
+        assert_eq!(
+            era["properties"]["macro_summary"]["maxLength"],
+            serde_json::json!(3600)
+        );
     }
 }

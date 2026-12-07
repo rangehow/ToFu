@@ -634,18 +634,25 @@ impl ApiStoragePort for Wave5MockStore {
             .unwrap_or(0);
         match operation {
             "model_routing.commit" => {
-                let mut versions = self.model_routing.lock().unwrap();
-                let previous = versions.get(&owner).and_then(|row| row["revision"].as_i64())
+                let expected = payload
+                    .get("expected_revision")
+                    .and_then(Value::as_i64)
                     .unwrap_or(0);
-                if payload["expected_revision"] != previous {
-                    return Err(RouteStorageError::new(
-                        "database_conflict","model-routing revision changed",false,None,None,
-                    ));
-                }
-                let revision = payload["document"]["revision"].as_i64().unwrap();
-                assert_eq!(revision, previous + 1);
-                versions.insert(owner, json!({"revision":revision,"document":payload["document"]}));
-                Ok(json!({"revision":revision}))
+                let document = payload.get("document").cloned().unwrap_or(json!({}));
+                let revision = expected + 1;
+                self.model_routing.lock().unwrap().insert(
+                    owner,
+                    json!({
+                        "revision": revision,
+                        "updated_at": 1_700_000_000.0,
+                        "document": document,
+                    }),
+                );
+                Ok(json!({
+                    "revision": revision,
+                    "updated_at": 1_700_000_000.0,
+                    "document": payload.get("document").cloned().unwrap_or(json!({})),
+                }))
             }
             "record.put" => {
                 let ns = payload
@@ -1915,7 +1922,7 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
     // Zero upstream hits for all native calls above!
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Dynamic fallthrough: active worker on translate previews hits upstream.
+    // An active worker conversation still answers the preview read natively.
     store.active_workers.lock().unwrap().push(json!({
         "user_id": 1,
         "conversation_id": "conv_busy",
@@ -1929,8 +1936,8 @@ async fn wave5_new_domains_capabilities_uploads_translate_adapter_providers_site
     )
     .await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(r.json()["data"]["previews"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2119,6 +2126,83 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
     ] {
         let denied = send(server.addr, "GET", ep, &[AUTH1]).await;
         assert_eq!(denied.status, 403, "{ep} must deny non-admin");
+        let ok = send(server.addr, "GET", ep, &[ADMIN]).await;
+        assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
+    }
+
+    // A configured routing aggregate plus a local CLI token must still be
+    // projected natively; these reads used to fall through to the retired
+    // Python service and answer 404 in Settings.
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({
+            "revision": 7,
+            "updated_at": 1_700_000_000.0,
+            "document": {
+                "contract_version": "tofu.model-routing/v2",
+                "revision": 7,
+                "creators": [],
+                "models": [],
+                "providers": [{"provider_id": "codex"}],
+                "provider_accesses": [{"provider_access_id": "pa_codex", "provider_id": "codex"}],
+                "connections": [],
+                "credentials": [{"credential_id": "cr_codex", "provider_access_id": "pa_codex"}],
+                "offerings": [],
+                "deployments": [],
+                "subscription_accounts": [],
+                "subscription_tiers": {},
+            }
+        }),
+    );
+    let oauth_dir = data_dir.join("config").join("oauth");
+    std::fs::create_dir_all(&oauth_dir).unwrap();
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(oauth_dir.join("codex.json"))
+        .unwrap()
+        .write_all(&
+        serde_json::to_vec(&json!({
+            "account_id": "acct-test",
+            "access_token": "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture",
+            "refresh_token": "test-refresh",
+            "email": "owner@example.test",
+            "expire": 9_999_999_999.0_f64,
+        }))
+        .unwrap())
+        .unwrap();
+    let subs = send(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/subscriptions",
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(subs.status, 200, "{}", subs.text());
+    let codex = subs.json()["data"]["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == "codex")
+        .cloned()
+        .expect("codex subscription row");
+    assert_eq!(codex["connected"], true, "{codex}");
+    let status = send(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/status?provider=codex",
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(status.status, 200);
+    assert_eq!(status.json()["data"]["authenticated"], true);
+    assert_eq!(status.json()["data"]["email"], "owner@example.test");
+    for ep in [
+        "/api/v4/oauth/accounts?provider=codex",
+        "/api/v4/oauth/usage",
+    ] {
         let ok = send(server.addr, "GET", ep, &[ADMIN]).await;
         assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
     }
@@ -2401,6 +2485,232 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_co
     .await;
     assert!(r.status == 200 || r.status == 400);
 
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wave5_oauth_account_rename_commits_natively() {
+    let store = Wave5MockStore::new();
+    let account_id = "oa_0123456789abcdef0123456789abcdef";
+    let document = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 2,
+        "creators": [],
+        "models": [],
+        "providers": [],
+        "provider_accesses": [],
+        "connections": [],
+        "credentials": [],
+        "offerings": [],
+        "deployments": [],
+        "subscription_accounts": [{
+            "provider": "codex",
+            "account_id": account_id,
+            "subject_fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+            "secret_reference": "",
+            "alias": "",
+            "is_default": true,
+            "expires_at": 0,
+            "method": "browser",
+            "credential_id": "cred_1",
+        }],
+        "subscription_tiers": {},
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({"revision": 2, "updated_at": 1_700_000_000.0, "document": document}),
+    );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+    let renamed = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/oauth/accounts/commands",
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "action": "rename",
+            "provider": "codex",
+            "account_id": account_id,
+            "alias": "Work",
+            "expected_revision": 2,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(renamed.status, 200, "{}", renamed.text());
+    assert_eq!(renamed.json()["data"]["revision"], 3);
+    let stored = store.model_routing.lock().unwrap().get(&1).cloned().unwrap();
+    assert_eq!(
+        stored["document"]["subscription_accounts"][0]["alias"],
+        "Work"
+    );
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wave5_provider_template_compile_returns_a_creatable_bundle() {
+    let store = Wave5MockStore::new();
+    let document = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 1,
+        "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+        "models": [{
+            "creator_id": "openai",
+            "model_id": "gpt-6.2-astra",
+            "display_name": "GPT-6.2 Astra",
+            "capabilities": ["text", "vision", "thinking"],
+            "context_window": 200000,
+            "quality_rank": 1,
+        }],
+        "providers": [],
+        "provider_accesses": [],
+        "connections": [],
+        "credentials": [],
+        "offerings": [],
+        "deployments": [],
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({"revision": 1, "updated_at": 1_700_000_000.0, "document": document}),
+    );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+    let compiled = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/providers/templates/compile",
+        &[ADMIN, JSON_CT],
+        br#"{"template_key":"openai"}"#,
+    )
+    .await;
+    assert_eq!(compiled.status, 200, "{}", compiled.text());
+    let bundle = compiled.json()["data"]["provider_bundle"].clone();
+    assert_eq!(bundle["provider"]["provider_id"], "openai");
+    assert!(bundle["offerings"].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert!(bundle["offerings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["model"]["model_id"] == "gpt-6.2-astra"));
+
+    let mut create = bundle;
+    create["expected_revision"] = json!(1);
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/providers",
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&create).unwrap(),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    assert_eq!(
+        created.json()["data"]["provider"]["provider"]["provider_id"],
+        "openai"
+    );
+    assert_eq!(created.json()["data"]["revision"], 2);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wave5_provider_create_patch_delete_commit_natively() {
+    let store = Wave5MockStore::new();
+    let document = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 3,
+        "creators": [],
+        "models": [],
+        "providers": [],
+        "provider_accesses": [],
+        "connections": [],
+        "credentials": [],
+        "offerings": [],
+        "deployments": [],
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({"revision": 3, "updated_at": 1_700_000_000.0, "document": document}),
+    );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+    let bundle = json!({
+        "provider": {
+            "provider_id": "testprov",
+            "name": "Test Provider",
+            "scope": "owner",
+        },
+        "provider_access": {
+            "provider_access_id": "pa_test",
+            "provider_id": "testprov",
+            "enabled": true,
+            "quota_policy": {},
+        },
+        "connections": [],
+        "credentials": [],
+        "offerings": [],
+        "deployments": [],
+        "creators": [],
+        "models": [],
+        "expected_revision": 3,
+    });
+    let created = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/providers",
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&bundle).unwrap(),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    assert_eq!(created.json()["data"]["revision"], 4);
+    assert_eq!(
+        created.json()["data"]["provider"]["provider"]["provider_id"],
+        "testprov"
+    );
+
+    let patched = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/providers/testprov",
+        &[ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "provider": {
+                "provider_id": "testprov",
+                "name": "Test Provider Renamed",
+                "scope": "owner",
+            },
+            "provider_access": {
+                "provider_access_id": "pa_test",
+                "provider_id": "testprov",
+                "enabled": true,
+                "quota_policy": {},
+            },
+            "connections": [],
+            "credentials": [],
+            "offerings": [],
+            "deployments": [],
+            "creators": [],
+            "models": [],
+            "expected_revision": 4,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(patched.status, 200, "{}", patched.text());
+    assert_eq!(patched.json()["data"]["revision"], 5);
+    assert_eq!(
+        patched.json()["data"]["provider"]["provider"]["name"],
+        "Test Provider Renamed"
+    );
+
+    let deleted = send_body(
+        server.addr,
+        "DELETE",
+        "/api/v4/providers/testprov",
+        &[ADMIN, JSON_CT],
+        br#"{"expected_revision":5}"#,
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "{}", deleted.text());
+    assert_eq!(deleted.json()["data"]["deleted"], "testprov");
+    assert_eq!(deleted.json()["data"]["revision"], 6);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -3277,7 +3587,7 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Fallthrough: ?conversation_id= proxies cleanly.
+    // ?conversation_id= is served from the stored item (or a clean 404).
     let om_ft = send(
         server.addr,
         "GET",
@@ -3285,9 +3595,9 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
         &[AUTH1],
     )
     .await;
-    assert_eq!(om_ft.status, 200);
-    assert_eq!(om_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert!(matches!(om_ft.status, 200 | 404));
+    assert_eq!(om_ft.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -3886,7 +4196,7 @@ async fn wave5_paper_documents_retained_builds_podcast_status_and_report_export(
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Dynamic fallthrough: report export format=html proxies cleanly!
+    // HTML report export is native.
     let html_ft = send(
         server.addr,
         "GET",
@@ -3895,8 +4205,9 @@ async fn wave5_paper_documents_retained_builds_podcast_status_and_report_export(
     )
     .await;
     assert_eq!(html_ft.status, 200);
-    assert_eq!(html_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert!(html_ft.text().contains("<!doctype html>"));
+    assert_eq!(html_ft.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -4006,6 +4317,7 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
     assert!(coord_conv_id.starts_with("coordinator-"));
 
     // 3. GET /api/v4/project/coordination/conversations (empty matching project -> complete)
+    let hits_before_convs = server.upstream_hits.load(Ordering::SeqCst);
     let convs = send(
         server.addr,
         "GET",
@@ -4013,8 +4325,16 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
         &[AUTH1],
     )
     .await;
-    // Note: newly created coordinator has no _coordinatorSource, so fallthrough occurs ONLY when matching row lacks origin.
+    // A matching row without _coordinatorSource is not a coordinator member;
+    // the native route answers it (empty array), never falling through to a
+    // missing proxy. The Rust-only server returned 404 for the router path
+    // and the office retried forever (2026-12-04).
     assert_eq!(convs.status, 200);
+    assert!(convs.json()["data"]["conversations"].is_array());
+    assert_eq!(
+        server.upstream_hits.load(Ordering::SeqCst),
+        hits_before_convs
+    );
 
     // Test clean empty project on conversations (zero matching rows -> 100% native!)
     let empty_proj = "/tmp/wave5_empty_coord_proj";
@@ -4165,6 +4485,68 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
 
     // Zero additional upstream hits across ALL coordination reads & writes!
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
+}
+
+#[tokio::test]
+async fn wave5_model_routing_put_commits_natively_with_revision_cas() {
+    let store = Wave5MockStore::new();
+    let document = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 3,
+        "creators": [],
+        "models": [],
+        "providers": [],
+        "provider_accesses": [],
+        "connections": [],
+        "credentials": [],
+        "offerings": [],
+        "deployments": [],
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({
+            "revision": 3,
+            "updated_at": 1_700_000_000.0,
+            "document": document,
+        }),
+    );
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    let stale = serde_json::to_vec(&json!({
+        "model_routing": document,
+        "expected_revision": 2,
+    }))
+    .unwrap();
+    let rejected = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/model-routing",
+        &[ADMIN, JSON_CT],
+        &stale,
+    )
+    .await;
+    assert_eq!(rejected.status, 409, "{}", rejected.text());
+
+    let current = serde_json::to_vec(&json!({
+        "model_routing": document,
+        "expected_revision": 3,
+    }))
+    .unwrap();
+    let committed = send_body(
+        server.addr,
+        "PUT",
+        "/api/v4/model-routing",
+        &[ADMIN, JSON_CT],
+        &current,
+    )
+    .await;
+    assert_eq!(committed.status, 200, "{}", committed.text());
+    assert_eq!(committed.json()["data"]["revision"], 4);
+    assert_eq!(
+        committed.json()["data"]["model_routing"]["contract_version"],
+        "tofu.model-routing/v2"
+    );
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

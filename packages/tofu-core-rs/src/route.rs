@@ -359,6 +359,13 @@ fn marked_last(message: &Value, blocks: &[Value], marker: &Value) -> Value {
 
 /// `add_cache_breakpoints` with the default `drop` mid-anchor layout.
 pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &str) {
+    if body
+        .get("_tofuCompilerBreakpoints")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return;
+    }
     let model = body
         .get("model")
         .and_then(Value::as_str)

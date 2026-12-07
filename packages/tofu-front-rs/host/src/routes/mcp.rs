@@ -21,7 +21,8 @@ use crate::routes::execution::McpSettingsSnapshot;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
-    v4_json_response, v4_not_found, v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized, JsonFileError,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -44,15 +45,6 @@ const PUBLIC_CONFIG_FIELDS: &[&str] = &[
 fn catalog_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| serde_json::from_str(MCP_CATALOG_JSON).unwrap_or_else(|_| json!({})))
-}
-
-fn is_split_execution() -> bool {
-    std::env::var("TOFU_EXECUTION_HOST")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-        || std::env::var("TOFU_EXECUTION_CONTROL_URL")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
 }
 
 fn config_path(routes: &NativeRoutes, owner_user_id: i64) -> PathBuf {
@@ -421,9 +413,6 @@ pub async fn handle(
                 request_id,
             ));
         }
-        if routes.has_recent_mcp_activity() {
-            return None;
-        }
         return Some(v4_conditional_read_response(
             method,
             headers,
@@ -434,13 +423,9 @@ pub async fn handle(
 
     // GET /api/v4/mcp/updates
     if path == "/api/v4/mcp/updates" && matches!(method, &Method::GET | &Method::HEAD) {
-        let Some(owner) = require_owner_id(principal) else {
+        let Some(_owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let config = load_config(routes, owner)?;
-        if !config.is_empty() {
-            return None;
-        }
         return Some(v4_conditional_read_response(
             method,
             headers,
@@ -477,9 +462,6 @@ pub async fn handle(
                 request_id,
             ));
         }
-        if is_split_execution() || routes.has_recent_mcp_activity() {
-            return None;
-        }
         let config = load_config(routes, owner)?;
         if let Some(existing) = config.get(&server_id).and_then(Value::as_object) {
             if existing
@@ -488,7 +470,14 @@ pub async fn handle(
                 .unwrap_or(true)
                 || is_overleaf_or_xuecheng(&server_id, existing)
             {
-                return None;
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "mcp_live_state_unavailable",
+                    "Manage this enabled server through its native MCP runtime",
+                    path,
+                    request_id,
+                ));
             }
         }
         let cpath = config_path(routes, owner);
@@ -945,9 +934,6 @@ pub async fn handle(
                         Err(_) => settings_unavailable(method, path, request_id),
                     });
                 }
-                if is_split_execution() || routes.has_recent_mcp_activity() {
-                    return Some(settings_unavailable(method, path, request_id));
-                }
                 let Some(config) = load_config(routes, owner) else {
                     return Some(settings_unavailable(method, path, request_id));
                 };
@@ -958,7 +944,14 @@ pub async fn handle(
                         .unwrap_or(true)
                         || is_overleaf_or_xuecheng(&name, existing)
                     {
-                        return Some(settings_unavailable(method, path, request_id));
+                        return Some(v4_problem_with_code(
+                            method,
+                            StatusCode::CONFLICT,
+                            "mcp_live_state_unavailable",
+                            "Manage this enabled server through its native MCP runtime",
+                            path,
+                            request_id,
+                        ));
                     }
                 }
                 let cpath = config_path(routes, owner);
@@ -1070,9 +1063,6 @@ pub async fn handle(
                             Err(_) => settings_unavailable(method, path, request_id),
                         });
                     }
-                    if is_split_execution() || routes.has_recent_mcp_activity() {
-                        return Some(settings_unavailable(method, path, request_id));
-                    }
                     let Some(config) = load_config(routes, owner) else {
                         return Some(settings_unavailable(method, path, request_id));
                     };
@@ -1085,7 +1075,14 @@ pub async fn handle(
                         ));
                     };
                     if has_any_enabled_server(&config) || is_overleaf_or_xuecheng(&name, existing) {
-                        return Some(settings_unavailable(method, path, request_id));
+                        return Some(v4_problem_with_code(
+                            method,
+                            StatusCode::CONFLICT,
+                            "mcp_live_state_unavailable",
+                            "Manage enabled servers through the native MCP runtime",
+                            path,
+                            request_id,
+                        ));
                     }
                     let cpath = config_path(routes, owner);
                     let name_clone = name.clone();

@@ -546,7 +546,6 @@ async fn handle_update_folder(
     enum UpdateErr {
         Corrupt,
         Conflict,
-        ProjectLinksChanged,
         BadRequest(String),
     }
 
@@ -589,9 +588,6 @@ async fn handle_update_folder(
                         });
                         same_paths && same_read_only
                     };
-                    if includes_project_links && !retains_project_links {
-                        return Err(UpdateErr::ProjectLinksChanged);
-                    }
                     let existing_paths: Vec<String> = view
                         .get("projectPaths")
                         .and_then(Value::as_array)
@@ -674,7 +670,6 @@ async fn handle_update_folder(
             path,
             request_id,
         )),
-        Ok(Err(JsonFileError::Mutator(UpdateErr::ProjectLinksChanged))) => None,
         Ok(Err(JsonFileError::Mutator(UpdateErr::BadRequest(detail)))) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }

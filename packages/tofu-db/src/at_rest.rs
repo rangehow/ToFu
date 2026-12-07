@@ -610,8 +610,7 @@ impl EncryptingFile {
     }
 
     fn read_v2_region(&mut self, file_uuid: &[u8; 16], region_index: u64) -> io::Result<Vec<u8>> {
-        let stored_offset =
-            V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+        let stored_offset = V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
         let stored_len = self.inner.len()?;
         if stored_offset >= stored_len {
             return Err(io::Error::new(
@@ -630,8 +629,7 @@ impl EncryptingFile {
     }
 
     fn v2_region_plain_len(&self, region_index: u64) -> io::Result<Option<usize>> {
-        let stored_offset =
-            V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
+        let stored_offset = V2_HEADER_BYTES as u64 + region_index * V2_STORED_REGION_BYTES as u64;
         let stored_len = self.inner.len()?;
         if stored_offset >= stored_len {
             return Ok(None);
@@ -644,7 +642,12 @@ impl EncryptingFile {
         Ok(Some(read_len - V2_REGION_OVERHEAD_BYTES))
     }
 
-    fn write_v2_random(&mut self, file_uuid: [u8; 16], offset: u64, bytes: &[u8]) -> io::Result<()> {
+    fn write_v2_random(
+        &mut self,
+        file_uuid: [u8; 16],
+        offset: u64,
+        bytes: &[u8],
+    ) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -657,8 +660,8 @@ impl EncryptingFile {
             while gap_pos < offset {
                 let region_index = gap_pos / REGION_BYTES as u64;
                 let region_start = region_index * REGION_BYTES as u64;
-                let target_end = ((region_start + REGION_BYTES as u64).min(offset) - region_start)
-                    as usize;
+                let target_end =
+                    ((region_start + REGION_BYTES as u64).min(offset) - region_start) as usize;
                 let cur_len = self.v2_region_plain_len(region_index)?.unwrap_or(0);
                 if target_end > cur_len {
                     let mut region = vec![0_u8; target_end];
@@ -894,22 +897,22 @@ impl EncryptingFile {
         }
         // If there was a torn trailing fragment beyond `valid_phys_end`, trim
         // it cleanly before appending the next frame.
-        let (mut next_frame_index, mut next_plain_offset, mut next_phys_offset) = match &mut self.mode
-        {
-            FileMode::V2Wal { index, .. } => {
-                if index.torn_tail {
-                    self.inner.set_len(index.valid_phys_end)?;
-                    index.torn_tail = false;
-                    index.indexed_inner_len = index.valid_phys_end;
+        let (mut next_frame_index, mut next_plain_offset, mut next_phys_offset) =
+            match &mut self.mode {
+                FileMode::V2Wal { index, .. } => {
+                    if index.torn_tail {
+                        self.inner.set_len(index.valid_phys_end)?;
+                        index.torn_tail = false;
+                        index.indexed_inner_len = index.valid_phys_end;
+                    }
+                    (
+                        index.frames.len() as u64,
+                        index.valid_plain_end,
+                        index.valid_phys_end,
+                    )
                 }
-                (
-                    index.frames.len() as u64,
-                    index.valid_plain_end,
-                    index.valid_phys_end,
-                )
-            }
-            _ => unreachable!(),
-        };
+                _ => unreachable!(),
+            };
         if offset > next_plain_offset {
             let mut gap = (offset - next_plain_offset) as usize;
             let zeros = vec![0_u8; gap.min(WAL_MAX_FRAME_PLAIN_BYTES)];
@@ -942,12 +945,8 @@ impl EncryptingFile {
             }
         }
         for chunk in bytes.chunks(WAL_MAX_FRAME_PLAIN_BYTES) {
-            let encoded = self.encode_v2_wal_frame(
-                &file_uuid,
-                next_frame_index,
-                next_plain_offset,
-                chunk,
-            )?;
+            let encoded =
+                self.encode_v2_wal_frame(&file_uuid, next_frame_index, next_plain_offset, chunk)?;
             self.inner.write_all_at(next_phys_offset, &encoded)?;
             let entry = WalFrameEntry {
                 frame_index: next_frame_index,
@@ -1248,8 +1247,12 @@ impl VfsFile for EncryptingFile {
                 };
                 self.write_all_at(offset, bytes)
             }
-            FileMode::V2RandomAccess { file_uuid } => self.write_v2_random(file_uuid, offset, bytes),
-            FileMode::V2Wal { file_uuid, .. } => self.append_v2_wal_frames(file_uuid, offset, bytes),
+            FileMode::V2RandomAccess { file_uuid } => {
+                self.write_v2_random(file_uuid, offset, bytes)
+            }
+            FileMode::V2Wal { file_uuid, .. } => {
+                self.append_v2_wal_frames(file_uuid, offset, bytes)
+            }
             FileMode::V1Legacy { identity } => {
                 if offset.is_multiple_of(REGION_BYTES as u64)
                     && bytes.len() >= REGION_BYTES
@@ -1260,10 +1263,8 @@ impl VfsFile for EncryptingFile {
                     {
                         let region_index = offset / REGION_BYTES as u64 + chunk_index as u64;
                         let sealed = self.seal_v1_region(&identity, region_index, chunk)?;
-                        self.inner.write_all_at(
-                            region_index * V1_STORED_REGION_BYTES as u64,
-                            &sealed,
-                        )?;
+                        self.inner
+                            .write_all_at(region_index * V1_STORED_REGION_BYTES as u64, &sealed)?;
                     }
                     return Ok(());
                 }
@@ -1371,7 +1372,9 @@ impl VfsFile for EncryptingFile {
                 let (valid_plain_end, split_info) = match &self.mode {
                     FileMode::V2Wal { index, .. } => {
                         if length > index.valid_plain_end {
-                            return Err(invalid_data("at-rest WAL set_len extends past valid prefix"));
+                            return Err(invalid_data(
+                                "at-rest WAL set_len extends past valid prefix",
+                            ));
                         }
                         // Find how many complete frames end at or before `length`.
                         let keep_complete = index
@@ -1536,9 +1539,10 @@ impl EncryptingVfs {
         file: Box<dyn VfsFile>,
         freshly_empty: bool,
     ) -> io::Result<Box<dyn VfsFile>> {
-        match self.relative(path).and_then(|rel| {
-            classify_payload_path(rel).map(|kind| (rel, kind))
-        }) {
+        match self
+            .relative(path)
+            .and_then(|rel| classify_payload_path(rel).map(|kind| (rel, kind)))
+        {
             Some((relative, kind)) => Ok(Box::new(EncryptingFile::open(
                 file,
                 &self.key,
@@ -1692,8 +1696,13 @@ impl EncryptingVfs {
                     ..OpenRequest::default()
                 },
             )?;
-            let mut file =
-                EncryptingFile::open(inner, &self.key, destination_relative, destination_kind, true)?;
+            let mut file = EncryptingFile::open(
+                inner,
+                &self.key,
+                destination_relative,
+                destination_kind,
+                true,
+            )?;
             let mut plaintext = vec![0_u8; REGION_BYTES * 16];
             let mut offset = 0_u64;
             while offset < source_length {
@@ -1878,7 +1887,9 @@ pub fn destination_vfs(roots: &[&Path], key: Option<AtRestKey>) -> Arc<dyn Vfs> 
 mod tests {
     use super::*;
     use crate::block::BlockStore;
-    use crate::vfs::{DeterministicVfs, FaultAction, FaultRule, OpenRequest, Operation, RealVfs, Vfs};
+    use crate::vfs::{
+        DeterministicVfs, FaultAction, FaultRule, OpenRequest, Operation, RealVfs, Vfs,
+    };
 
     fn test_key(seed: u8) -> AtRestKey {
         AtRestKey::from_key([seed; 32])
@@ -2213,7 +2224,10 @@ mod tests {
             "v2 rename must not re-encrypt/rewrite bytes: {rename_ops:?}"
         );
         assert_eq!(
-            rename_ops.iter().filter(|op| **op == Operation::Rename).count(),
+            rename_ops
+                .iter()
+                .filter(|op| **op == Operation::Rename)
+                .count(),
             1
         );
     }
@@ -2272,13 +2286,15 @@ mod tests {
         let mut wal = vfs.open(&wal_path, writable(true)).unwrap();
         wal.write_all_at(0, b"committed-prefix-record-1").unwrap();
         let boundary = wal.len().unwrap();
-        wal.write_all_at(boundary, b"tail-payload-alpha-12345").unwrap();
+        wal.write_all_at(boundary, b"tail-payload-alpha-12345")
+            .unwrap();
         let raw_first = raw_bytes(&wal_path);
         let frame1_offset = V2_HEADER_BYTES + WAL_FRAME_OVERHEAD_BYTES + boundary as usize;
         let nonce_first = raw_first[frame1_offset + 12..frame1_offset + 24].to_vec();
 
         wal.set_len(boundary).unwrap();
-        wal.write_all_at(boundary, b"tail-payload-bravo-67890").unwrap();
+        wal.write_all_at(boundary, b"tail-payload-bravo-67890")
+            .unwrap();
         let raw_second = raw_bytes(&wal_path);
         let nonce_second = raw_second[frame1_offset + 12..frame1_offset + 24].to_vec();
         assert_ne!(
@@ -2351,15 +2367,18 @@ mod tests {
             key.clone(),
         ));
 
-        let mut wal = crate::wal::ActiveLog::initialize_with_vfs(Path::new("/data"), vfs.clone())
-            .unwrap();
+        let mut wal =
+            crate::wal::ActiveLog::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
         let hash1 = wal.append(1, [0; 32], b"committed-record-one").unwrap();
         let len_after_1 = wal.len();
         assert!(
             len_after_1 < REGION_BYTES as u64,
             "record 1 must sit strictly inside the first 4 KiB"
         );
-        let raw_after_1 = sim.durable_file(Path::new("/data/active.wal")).unwrap().unwrap();
+        let raw_after_1 = sim
+            .durable_file(Path::new("/data/active.wal"))
+            .unwrap()
+            .unwrap();
 
         // Now inject ShortWrite(7) on the very next Write (Record 2 inside the
         // same 4 KiB region) AND simulate those torn bytes reaching disk.

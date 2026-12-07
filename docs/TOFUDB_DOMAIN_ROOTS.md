@@ -1,6 +1,6 @@
 # 按执行域准备不可变状态根
 
-本文拥有 `benchmarks/` 的实验协议、比较边界与验证方法。
+本文拥有 benchmarks/ (retired to git history) 的实验协议、比较边界与验证方法。
 它是 [Harness 数据库研究](TOFUDB_HARNESS_DATABASE.md) 的一个独立组件实验。
 没有接入生产 authority、Turn、任务调度或持久格式迁移。
 
@@ -66,7 +66,6 @@ SQLite ATTACH/WAL 不是跨文件原子协议。本版先完成单文件强对�
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 原生故障矩阵覆盖每个实际到达的写/同步调用，包含短写；在旧 Engine 的 Drop 之前，
 通过公开 VFS 的 crash/durable_file 接口复制独立耐久镜像。SQL 在每个页/决定写边界

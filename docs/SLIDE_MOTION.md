@@ -2,7 +2,7 @@
 
 Reference for `packages/tofu-media-studio/`. The decision record lives in
 [`modules/production.md`](modules/production.md) under "Slide motion"; the model-facing
-format is `lib/slides/guide/PPTD_CHEATSHEET.md`. This note says what
+format is `packages/tofu-media-studio/`. This note says what
 PresentationML can express, how viewers render it, and which subset Tofu
 writes.
 
@@ -88,6 +88,7 @@ Gaps stated plainly:
 
 ## Tofu's vocabulary (page `motion`)
 
+```yaml
 motion:
   reveal: [points, chart]  # one click per step; a multi-paragraph text box
                            # reveals one paragraph per click
@@ -104,7 +105,7 @@ motion:
 
 ## Evidence
 
-`designs/slide-motion/` holds the LibreOffice-rendered pages of the
+designs/slide-motion/ (retired to git history) holds the LibreOffice-rendered pages of the
 three-page sample (`libreoffice-pages.png`) and its README with the import
 summary. the owning crate's test suite pins the generated XML. Its
 `test_libreoffice_imports_motion` repeats the LibreOffice import whenever

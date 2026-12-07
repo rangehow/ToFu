@@ -1,9 +1,9 @@
 # Paper style evidence
 
 Authority record for the evidence behind the paper-writing pipeline's style
-rules: `evaluations/paper_style_corpus/` (corpus, extraction, annotation,
+rules: evaluations/paper_style_corpus/ (retired to git history) (corpus, extraction, annotation,
 analysis, distillation, validation), the generated
-`lib/longform/documents/style_rules.json` (loaded by
+`packages/tofu-research/src/longform/` (loaded by
 `packages/tofu-research/::rules_for`) and the shared measurements in
 `packages/tofu-research/`. The pipeline itself is owned by
 [DOCUMENT_PIPELINE.md](DOCUMENT_PIPELINE.md); this document only justifies the
@@ -56,7 +56,7 @@ better papers or make a revised draft better:
   kept by an ablation on these units, so this p is optimistic.
   The judge saw no task line in this harness (units have no brief).
 - *Pre-registered held-out A/B (2026-11-18).* The registration is
-  `evaluations/paper_style_corpus/PREREG_HELDOUT_AB.md` at commit
+  evaluations/paper_style_corpus/PREREG_HELDOUT_AB.md (retired to git history) at commit
   `579282395f`, made before any revision or judgment. It covers 50 frozen
   units outside the 16 + 26 unit-level A/B selection units: 8 own drafts
   and 42 accepted papers. They are not untouched development data: aggregate
@@ -240,7 +240,7 @@ by a blind reader.
    from the same venue-year (OpenReview poster/plain accepts, ACL Anthology
    main volumes, CVF/PMLR proceedings) and, where an OpenReview pool exists, a
    rejected control (the HF parquet mirror of OpenReview that
-   `evaluations/` already downloads). Full text only
+   evaluations/ (retired to git history) already downloads). Full text only
    from arXiv or the ACL Anthology; licence per row (arXiv licence from
    DataCite). PDFs, extracted text and annotations stay under the gitignored
    `data/paper-style-corpus/`; only the manifest, statistics, candidates and
@@ -381,7 +381,7 @@ or outline set whose ablation showed harm, or a ban on calibrated hedging.
 ## Evidence
 
 <!-- evidence:begin -->
-Generated 2026-11-18 from `evaluations/paper_style_corpus/` (annotation model `gpt-5.6-terra`). Papers analysed per group: {'award': 390, 'highcite': 85, 'control_accepted': 478, 'control_rejected': 214}.
+Generated 2026-11-18 from evaluations/paper_style_corpus/ (retired to git history) (annotation model `gpt-5.6-terra`). Papers analysed per group: {'award': 390, 'highcite': 85, 'control_accepted': 478, 'control_rejected': 214}.
 
 Cells: mean of first group vs second group; paired mean difference Δ with seeded bootstrap 95% CI; standardized paired effect dz; Benjamini–Hochberg q; n training pairs; held-out Δ. **✓** = supported (train CI excludes 0, q < 0.10, same sign on held-out). Columns: award+high-citation vs accepted-ordinary (same venue-year), award only vs accepted-ordinary, accepted-ordinary vs rejected.
 

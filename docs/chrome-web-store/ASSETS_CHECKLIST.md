@@ -24,6 +24,7 @@ Unless a row says otherwise, one asset satisfies both stores.
 
 ## Verify the icon size
 
+```bash
 Verify `browser_extension/icon128.png` is 128x128 with any image inspector.
 ```
 

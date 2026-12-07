@@ -7,11 +7,12 @@ Serde types and metadata generated from `contracts/api_v1.yaml`
 are retained from the earlier generator. Shared serde helpers are in
 `src/wire.rs`.
 
-The crate is standalone and owns its lockfile. The Rust front host uses
-the generated operation metadata for route authentication and scopes.
+Member of the unified root Cargo workspace (`Cargo.toml`). The Rust front host
+and `tofu-server` consume the generated operation metadata for route
+authentication and scopes.
 
-Verify locally with `cargo test --locked --offline`,
-`cargo clippy --all-targets -- -D warnings` and
-`cargo fmt --check` in this directory. The tests round-trip the golden wire
-fixtures under `contracts/fixtures/` and compare `OPERATIONS` with
-`contracts/api_endpoint_index_v1.json`.
+Verify locally with `cargo test --locked --offline -p tofu-contracts`,
+`cargo clippy --locked --offline -p tofu-contracts --all-targets -- -D warnings`,
+`cargo fmt -p tofu-contracts -- --check`, and `make contracts-check`. The tests
+round-trip the golden wire fixtures under `contracts/fixtures/` and compare
+`OPERATIONS` with `contracts/api_endpoint_index_v1.json`.

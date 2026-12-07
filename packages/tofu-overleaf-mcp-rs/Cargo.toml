@@ -7,9 +7,6 @@ license = "MIT"
 description = "Native Overleaf MCP lease server: forwards project tools to overleaf-mcp-plus and adds bounded paper-build artifact leases"
 publish = false
 
-# Standalone like the other runtime crates: its own lock and build.
-[workspace]
-
 [lib]
 name = "tofu_overleaf_mcp"
 path = "src/lib.rs"
@@ -31,7 +28,3 @@ uuid = { version = "1", features = ["v4"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

@@ -20,7 +20,7 @@ import {
   type ResolveDecisionResult,
   type ReworkMemoResult,
   type RevokeDirectiveResult,
-} from './api-v4.generated.js';
+} from './project-dispatch-contract.js';
 
 // `FetchTransport.responseBody` already unwraps the v4 envelope and restores
 // the `ok` discriminator, so these parsers receive the domain projection.

@@ -4,7 +4,8 @@
 
 The extension is the Chromium-side half of browser automation. Read
 `docs/modules/browser_automation.md` and `docs/chrome-web-store/README.md`.
-Server protocol and policy live in `lib/browser/` and `routes/browser.py`.
+Server protocol and policy live in `packages/tofu-browser/` and
+`packages/tofu-front-rs/host/src/routes/browser.rs`.
 
 ## Runtime owners
 
@@ -36,6 +37,8 @@ execution alone cannot prove Chrome serialization behavior.
 
 ## Verification
 
-Run the focused `test_browser_*`, `test_bridge_auth.py`, and extension/store
-contract tests relevant to the change. Package once for manifest or store-facing
-changes and inspect the archive contents before release.
+Run `cargo test --locked --offline -p tofu-browser`,
+`tests/browser_observation.test.cjs`, and the worker probes in
+`tests/support/browser_worker_loader.cjs`. Package once with
+`scripts/package_extension.sh` for manifest or store-facing changes and inspect
+the archive contents before release.

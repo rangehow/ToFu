@@ -75,6 +75,7 @@ digest.
 
 ## Implementation protocol
 
+```
 python3 scripts/golden_documents.py check [--impl-cmd 'CMD {op} {input} {out} {params}'] \
     [--case GLOB] [--out DIR] [--report report.json] [--require-private]
 python3 scripts/golden_documents.py produce --impl-cmd ... --out DIR
@@ -107,7 +108,6 @@ For `synthetic-pptx-import-fidelity` / `slides.import_pptx` only:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 This test-only checker runs no implementation and accepts no private-case
 selector. It verifies this public input and expected tree against the manifest,

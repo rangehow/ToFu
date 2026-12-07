@@ -11114,6 +11114,653 @@
           "required": false
         }
       ]
+    },
+    {
+      "type": "conversation.invalidated",
+      "channel": "notify",
+      "task": "conversation-id",
+      "purpose": "Ordering wake hint emitted by ConversationWakeBroker when a conversation commits a newer sequence (contracts/conversation_sync_v3.yaml ConversationInvalidation). Carries no lineage and never resumes replay; clients reconcile through Conversation Sync v3.",
+      "since": 1,
+      "fields": {
+        "contract": "Always 'tofu.conversation-sync.invalidation/v1'.",
+        "conversationId": "Invalidated conversation id.",
+        "cursorHint": "Opaque committed-sequence hint used only to suppress redundant reads.",
+        "userId": "Owner user id; the browser frame-ownership check is mandatory."
+      },
+      "schema": [
+        {
+          "name": "contract",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "cursorHint",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "userId",
+          "kind": "str | int",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "swarm_autocontinue_started",
+      "channel": "swarm",
+      "task": "conversation-id",
+      "purpose": "Swarm auto-continue dispatched a follow-up task for the owning conversation; browser attaches runtime observation.",
+      "since": 1,
+      "fields": {
+        "convId": "Owning conversation id.",
+        "newTaskId": "Newly dispatched follow-up task id."
+      },
+      "schema": [
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "newTaskId",
+          "kind": "str",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "swarm_started",
+      "channel": "swarm",
+      "task": "conversation-id",
+      "purpose": "Lifecycle wake hint: a swarm run started for a conversation; triggers background-activity refresh.",
+      "since": 1,
+      "fields": {
+        "swarmId": "Swarm run or session task id.",
+        "convId": "Owning conversation id (legacy alias).",
+        "conversationId": "Canonical owning conversation id."
+      },
+      "schema": [
+        {
+          "name": "swarmId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "swarm_complete",
+      "channel": "swarm",
+      "task": "conversation-id",
+      "purpose": "Lifecycle wake hint: a swarm run completed for a conversation; triggers background-activity refresh.",
+      "since": 1,
+      "fields": {
+        "swarmId": "Swarm run or session task id.",
+        "convId": "Owning conversation id (legacy alias).",
+        "conversationId": "Canonical owning conversation id.",
+        "status": "Terminal swarm status."
+      },
+      "schema": [
+        {
+          "name": "swarmId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_start",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Manual compaction started streaming a live summary preview for the conversation.",
+      "since": 1,
+      "fields": {
+        "archiveId": "Optional compaction archive id allocated for this run."
+      },
+      "schema": [
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_delta",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Incremental text chunk of a manual compaction summary preview.",
+      "since": 1,
+      "fields": {
+        "text": "Incremental summary text chunk.",
+        "archiveId": "Optional compaction archive id allocated for this run."
+      },
+      "schema": [
+        {
+          "name": "text",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_done",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Manual compaction finished and committed its summary archive; authoritative hydration happens over HTTP.",
+      "since": 1,
+      "fields": {
+        "archiveId": "Committed compaction archive id.",
+        "tokensBefore": "Estimated token count before compaction.",
+        "tokensAfter": "Estimated token count after compaction.",
+        "tokenCountKind": "Token accounting method label (e.g. 'estimated').",
+        "msgsBefore": "Message count before compaction.",
+        "msgsAfter": "Message count after compaction.",
+        "reductionPct": "Percentage token reduction achieved.",
+        "receipt": "Structured compaction receipt object."
+      },
+      "schema": [
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        },
+        {
+          "name": "tokensBefore",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "tokensAfter",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "tokenCountKind",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "msgsBefore",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "msgsAfter",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "reductionPct",
+          "kind": "int | number",
+          "required": false
+        },
+        {
+          "name": "receipt",
+          "kind": "dict",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "summary_failed",
+      "channel": "compaction",
+      "task": "conversation-id",
+      "purpose": "Manual compaction failed or aborted before committing; conversation remains intact.",
+      "since": 1,
+      "fields": {
+        "archiveId": "Optional compaction archive id.",
+        "reason": "Machine-readable failure or abort outcome reason.",
+        "receipt": "Structured failure/abort compaction receipt."
+      },
+      "schema": [
+        {
+          "name": "archiveId",
+          "kind": "int | str | None",
+          "required": false
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "receipt",
+          "kind": "dict",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "project_brain_changed",
+      "channel": "project",
+      "task": "project-key",
+      "purpose": "Project Brain committed a new event sequence for a project; clients refresh project brain and coordination projections over HTTP.",
+      "since": 1,
+      "fields": {
+        "projectSequence": "Committed monotonic Project Brain sequence number.",
+        "projectKey": "Normalized project key."
+      },
+      "schema": [
+        {
+          "name": "projectSequence",
+          "kind": "int",
+          "required": true
+        },
+        {
+          "name": "projectKey",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "path_overlap",
+      "channel": "project",
+      "task": "project-key",
+      "purpose": "Advisory wake hint that concurrent project activity touched overlapping file paths.",
+      "since": 1,
+      "fields": {
+        "projectKey": "Normalized project key.",
+        "paths": "Overlapping repository-relative paths.",
+        "conversationId": "Conversation that triggered the overlap hint."
+      },
+      "schema": [
+        {
+          "name": "projectKey",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "paths",
+          "kind": "list",
+          "required": false
+        },
+        {
+          "name": "conversationId",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "integration",
+      "channel": "project",
+      "task": "project-key",
+      "purpose": "Project integration workspace state changed; clients re-read integration status over HTTP.",
+      "since": 1,
+      "fields": {
+        "projectPath": "Normalized root path of the affected project.",
+        "projectKey": "Optional normalized project key."
+      },
+      "schema": [
+        {
+          "name": "projectPath",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "projectKey",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "timer_changed",
+      "channel": "timer",
+      "task": "*",
+      "purpose": "Wake hint: an owner timer was created, updated, progressed, fired, or cancelled; clients refresh timer lists over HTTP.",
+      "since": 1,
+      "fields": {
+        "change": "Kind of timer mutation (e.g. created, updated, progress, fired, cancelled)."
+      },
+      "schema": [
+        {
+          "name": "change",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "running",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "In-progress translation preview update for a turn or thinking segment.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'running'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name (e.g. 'translatedContent').",
+        "statusKind": "Progress indicator kind (e.g. 'in_progress').",
+        "partialByRound": "Partial translated text keyed by segment/round key."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "statusKind",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "partialByRound",
+          "kind": "dict",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "done",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "Translation task completed or settled as a no-op; clients hydrate the durable translated turn over HTTP.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'done'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name (e.g. 'translatedContent').",
+        "model": "Translation model id (or 'skipped' on no-op).",
+        "noop": "True when source text was already in the target language.",
+        "reason": "Optional no-op reason (e.g. 'already_target')."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "model",
+          "kind": "str | None",
+          "required": false
+        },
+        {
+          "name": "noop",
+          "kind": "bool",
+          "required": false
+        },
+        {
+          "name": "reason",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "Translation task failed; clients clear active translation progress and surface the failure.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'error'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name.",
+        "error": "Failure summary string or structured error envelope.",
+        "message": "Optional human-readable error message."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "error",
+          "kind": "str | dict",
+          "required": false
+        },
+        {
+          "name": "message",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "aborted",
+      "channel": "translate",
+      "task": "task-id",
+      "purpose": "Translation task was aborted/cancelled before completion.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'aborted'.",
+        "convId": "Owning conversation id.",
+        "turnId": "Target turn id.",
+        "msgId": "Target message id.",
+        "field": "Translated field name."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "convId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "turnId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "msgId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "field",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "stage",
+      "channel": "update",
+      "task": "task-id",
+      "purpose": "Per-stage progress update for a running self-update apply task.",
+      "since": 1,
+      "fields": {
+        "stage": "Update stepper stage name.",
+        "status": "Stage status ('active', 'done', or 'error').",
+        "detail": "Optional stage detail text.",
+        "pct": "Optional determinate completion percentage (0-100).",
+        "loaded": "Optional bytes or items completed.",
+        "total": "Optional total bytes or items.",
+        "speed": "Optional formatted transfer speed."
+      },
+      "schema": [
+        {
+          "name": "stage",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "detail",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "pct",
+          "kind": "int | number | None",
+          "required": false
+        },
+        {
+          "name": "loaded",
+          "kind": "int | None",
+          "required": false
+        },
+        {
+          "name": "total",
+          "kind": "int | None",
+          "required": false
+        },
+        {
+          "name": "speed",
+          "kind": "str | None",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "update.done",
+      "channel": "update",
+      "task": "task-id",
+      "purpose": "Terminal success receipt emitted by POST /api/v4/update/apply background runner.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'done'.",
+        "detail": "Git pull or dry-run output text."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "detail",
+          "kind": "str",
+          "required": false
+        }
+      ]
+    },
+    {
+      "type": "update.error",
+      "channel": "update",
+      "task": "task-id",
+      "purpose": "Terminal failure receipt emitted by POST /api/v4/update/apply background runner.",
+      "since": 1,
+      "fields": {
+        "status": "Always 'error'.",
+        "detail": "Failure diagnostic text."
+      },
+      "schema": [
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "detail",
+          "kind": "str",
+          "required": false
+        }
+      ]
     }
   ]
 }

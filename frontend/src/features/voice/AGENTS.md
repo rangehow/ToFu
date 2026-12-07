@@ -10,7 +10,6 @@ Behavior and alternatives: `docs/FRONTEND_ARCHITECTURE.md`, “Composer voice
 capabilities and media lifetime”. The retained `sections/voice.js` is a binding
 bridge; delete it with retained boot/action composition, never grow behavior there.
 
-Verify `tests/voice_input.test.cjs`, `tests/frontend/test_frontend_voice_input.py`,
-the neighboring Speech Settings lifecycle tests, and the real speech browser
-journeys. Regenerate runtime/actions through their canonical scripts after source
-checks; never hand-edit generated runtime output.
+Verify `tests/voice_input.test.cjs`, co-located Vitest suites (`npm run test:unit`),
+and `npm run check:frontend`. Regenerate runtime/actions through their canonical
+scripts after source checks; never hand-edit generated runtime output.

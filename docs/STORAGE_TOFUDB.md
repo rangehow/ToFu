@@ -168,7 +168,7 @@ outside the authority mutex and hot rotation path. Performance acceptance and de
 live in the experiment record.
 
 
-Problem: a fenced rotation let commands repeatedly load projections and stage payloads before discovering at commit that writes were unavailable; a thousand live tasks amplified this work and queued again just to inspect rotation state. Decision: after validating replay identity and returning any committed receipt, mutating IR checks the engine's write admission before evaluating its steps. Reads remain available, and commit still enforces the final fence. A busy dispatch captures its rotation predicate and completion generation in its existing authority hold. It waits outside the authority until publication or terminal failure; preparatory doorbells and transient drain retries do not redispatch it. Parking checks cancellation in 25 ms slices and retains its original deadline. The FIFO permit lives through the mutex hold and is dropped after unlocking, so the successor wakes when it can acquire, rather than polling a still-held mutex. Neither path needs a second admission. Alternatives rejected: larger connection pools merely relocate the backlog; relaxing durability does not remove repeated semantic work. Fixed aggregate stage counters separate admission, execution, WAL waits and Turn-event phases, with fixed component labels distinguishing foreground and background work; `benchmarks/ --profile-client` additionally reports bounded pool/wire histograms without user payloads. Queue/wait totals overlap across callers and must not be added as serial wall time.
+Problem: a fenced rotation let commands repeatedly load projections and stage payloads before discovering at commit that writes were unavailable; a thousand live tasks amplified this work and queued again just to inspect rotation state. Decision: after validating replay identity and returning any committed receipt, mutating IR checks the engine's write admission before evaluating its steps. Reads remain available, and commit still enforces the final fence. A busy dispatch captures its rotation predicate and completion generation in its existing authority hold. It waits outside the authority until publication or terminal failure; preparatory doorbells and transient drain retries do not redispatch it. Parking checks cancellation in 25 ms slices and retains its original deadline. The FIFO permit lives through the mutex hold and is dropped after unlocking, so the successor wakes when it can acquire, rather than polling a still-held mutex. Neither path needs a second admission. Alternatives rejected: larger connection pools merely relocate the backlog; relaxing durability does not remove repeated semantic work. Fixed aggregate stage counters separate admission, execution, WAL waits and Turn-event phases, with fixed component labels distinguishing foreground and background work; benchmarks/ --profile-client (retired to git history) additionally reports bounded pool/wire histograms without user payloads. Queue/wait totals overlap across callers and must not be added as serial wall time.
 
 Blob staging sizes each read buffer from the remaining admitted bytes plus
 one overflow-detection byte, bounded by the existing 1 MiB chunk format. A
@@ -837,7 +837,7 @@ Alternatives rejected: raising the plan digest (forcing every existing
 checkpoint to restart), removing a verification pass, or weakening exact bytes
 to a request-only receipt.
 
-A local release-build component comparison (`benchmarks/`,
+A local release-build component comparison (benchmarks/ (retired to git history),
 Linux task scratch, offline, two copies of one synthetic 2,048-event fixture,
 two passes, 32 alternating 128-row samples) measured p50/p95 **39.34/47.71 ms**
 for 128 individual gets versus **10.95/12.64 ms** for batch verification;
@@ -1409,7 +1409,7 @@ queued hardest exactly while the authority was wedged. The same investigation
 found the native engine silently dropped `flow_root_attempt_id` on
 `turn.event.record`, leaving native authority without any flow-root fence.
 
-Decision. `event.append` and `event.append_batch` items accept an optional `require_attempts_live` fence (1-2 attempt ids). The authority checks every listed attempt exists with a live status inside the append transaction; a stale or missing attempt rejects only that row with `{"inserted": false, "rejected": "attempt_not_live"}` — batch siblings still commit, the aggregate response gains a `rejected` count on both authorities, and the producer (`packages/tofu-tasks-core/`) maps the verdict to the definitive `EventAttemptStaleError`, plants the same cooperative-abort stamp the pre-read produced, and persists nothing. A stale frame is now rejected outright rather than persisted-and-then-aborted; the terminal settlement still carries the final content through the write lane. Fenced native appends run under the identity-claim transaction scope, like the turn steps. `turn.event.record` enforces `flow_root_attempt_id` natively: the immutable attempt `_config.flowRootAttemptId` must equal the declared hint, and a declared root must be a live current attempt in the same conversation — mirroring the SQL sidecar.
+Decision. `event.append` and `event.append_batch` items accept an optional `require_attempts_live` fence (1-2 attempt ids). The authority checks every listed attempt exists with a live status inside the append transaction; a stale or missing attempt rejects only that row with `{"inserted": false, "rejected": "attempt_not_live"}` — batch siblings still commit, the aggregate response gains a `rejected` count on both authorities, and the producer (`packages/tofu-tasks/`) maps the verdict to the definitive `EventAttemptStaleError`, plants the same cooperative-abort stamp the pre-read produced, and persists nothing. A stale frame is now rejected outright rather than persisted-and-then-aborted; the terminal settlement still carries the final content through the write lane. Fenced native appends run under the identity-claim transaction scope, like the turn steps. `turn.event.record` enforces `flow_root_attempt_id` natively: the immutable attempt `_config.flowRootAttemptId` must equal the declared hint, and a declared root must be a live current attempt in the same conversation — mirroring the SQL sidecar.
 
 Alternatives rejected: a TTL cache of attempt liveness weakens the
 never-leak-a-late-delta guarantee by up to the TTL; more client-side retries
@@ -1935,7 +1935,7 @@ refusal is itself specified in `src/listener.rs`), together with every
 (`docs/STORAGE_OPERATIONS.md`, "Exact Swarm lifecycle receipts (SQL
 prerequisite)"). Native therefore cannot read or write a run's committed
 disposition, so the swarm runtime degrades instead of failing: on a native
-backend `packages/tofu-swarm/::uses_sql_lifecycle` is false, exact run
+backend `packages/tofu-front-rs/host/src/routes/swarm/::uses_sql_lifecycle` is false, exact run
 fields are omitted from ordinary writes and `has_committed_stop` always
 answers false. Swarm session/checkpoint writes are consequently best-effort
 with respect to exact run identity — the largest functional difference left

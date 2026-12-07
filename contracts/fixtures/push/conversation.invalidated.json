@@ -1,0 +1,7 @@
+{
+  "contract": "s",
+  "conversationId": "s",
+  "cursorHint": "s",
+  "type": "conversation.invalidated",
+  "userId": "s"
+}

@@ -125,20 +125,83 @@ mod tests {
 
     #[test]
     fn every_borrowed_rank_matches_the_exact_upstream_asset() {
-        for (encoding, source, packed) in [
-            (Encoding::Cl100k, cl100k::DATA, cl100k::PACKED),
-            (Encoding::O200k, o200k::DATA, o200k::PACKED),
-        ] {
+        let cases = [
+            (
+                Encoding::Cl100k,
+                tiktoken_rs::cl100k_base().unwrap(),
+                cl100k::PACKED,
+                cl100k::TOKEN_COUNT,
+                cl100k::SHA256,
+                cl100k::PACKED_SHA256,
+                b"!".as_slice(),
+                b"indow".as_slice(),
+                b" Conveyor".as_slice(),
+            ),
+            (
+                Encoding::O200k,
+                tiktoken_rs::o200k_base().unwrap(),
+                o200k::PACKED,
+                o200k::TOKEN_COUNT,
+                o200k::SHA256,
+                o200k::PACKED_SHA256,
+                b"!".as_slice(),
+                b".l".as_slice(),
+                b" cocos".as_slice(),
+            ),
+        ];
+        for (
+            encoding,
+            upstream,
+            packed,
+            expected_count,
+            expected_sha256,
+            expected_packed_sha256,
+            first_token,
+            mid_token,
+            last_token,
+        ) in cases
+        {
+            assert_eq!(
+                format!("{:x}", Sha256::digest(packed)),
+                expected_packed_sha256
+            );
             let counter = RankCounter::new(encoding).unwrap();
-            for (ordinal, line) in source.lines().enumerate() {
-                let (encoded, rank) = line.split_once(' ').unwrap();
-                let bytes = STANDARD.decode(encoded).unwrap();
-                assert_eq!(rank.parse::<usize>().unwrap(), ordinal);
+            assert_eq!(counter.ranks.len(), expected_count);
+            assert_eq!(counter.ranks.get(first_token), Some(&0));
+            assert_eq!(counter.ranks.get(mid_token), Some(&1000));
+            assert_eq!(
+                counter.ranks.get(last_token),
+                Some(&((expected_count - 1) as tiktoken_rs::Rank))
+            );
+            assert!(upstream
+                .decode_bytes(&[expected_count as tiktoken_rs::Rank])
+                .is_err());
+
+            let begin = packed.as_ptr() as usize;
+            let mut upstream_sha = Sha256::new();
+            for ordinal in 0..expected_count {
+                let bytes = upstream
+                    .decode_bytes(&[ordinal as tiktoken_rs::Rank])
+                    .unwrap();
+                let line = format!("{} {}\n", STANDARD.encode(&bytes), ordinal);
+                upstream_sha.update(line.as_bytes());
                 let (borrowed, actual) = counter.ranks.get_key_value(bytes.as_slice()).unwrap();
                 assert_eq!(*actual as usize, ordinal);
-                let begin = packed.as_ptr() as usize;
                 let pointer = borrowed.as_ptr() as usize;
                 assert!(pointer >= begin && pointer + borrowed.len() <= begin + packed.len());
+            }
+            assert_eq!(format!("{:x}", upstream_sha.finalize()), expected_sha256);
+
+            let mut scratch = None;
+            for sample in [
+                "hello world",
+                "fn main() { println!(\"你好，世界！😀\"); }\n",
+                "    leading spaces\r\n\t\ttabs and 1234567890",
+            ] {
+                assert_eq!(
+                    counter.count(sample, &mut scratch).unwrap(),
+                    upstream.encode_ordinary(sample).len() as u64
+                );
             }
         }
     }

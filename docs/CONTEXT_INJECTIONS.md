@@ -1,6 +1,6 @@
 # Automatic context injections
 
-Owner: `packages/tofu-tasks-runtime/src/context_composer/`. Domain map: [context engineering](modules/context_engineering.md). The executable inventory is `registry.py`; this contract describes its current semantics, not a point-in-time audit archive.
+Owner: `packages/tofu-core-rs/src/engine/`. Domain map: [context engineering](modules/context_engineering.md). The executable inventory is `registry.py`; this contract describes its current semantics, not a point-in-time audit archive.
 
 ## Unified interface
 
@@ -67,7 +67,7 @@ edits; disabling acquisition loses applicable instructions. The scoped blocks ow
 bounded and unchanged rounds reuse the blocks without a second rules copy. Tests: the owning crate's test suite and the owning crate's test suite.
 `systemPromptBlocks.disabled` suppresses optional **registry IDs** through the shared interface. Required rules, accepted checklist state, explicit user branch input, human/background/peer delivery and evidence-triggered safety/recovery cannot be suppressed by advisory ablations. Their explicit product modes/permission controls retain their existing owners. Budget diagnostics are not an opt-in model notice.
 
-A task carrying the `THIRD_PARTY_TEXT` execution profile (`packages/tofu-tasks-core/`; Feishu third-party senders, [integrations](modules/integrations_api.md#feishu-bridge-authority)) is a profile, not an ablation: `_with_context_policy` acquires it as a request with no project, tools or memory, and the renderer keeps only `platform_static` and `current_date`, withholding required and unregistered blocks too. `append_injection` carriers are outside the renderer and keep their producers. Tests: the owning crate's test suite.
+A task carrying the `THIRD_PARTY_TEXT` execution profile (`packages/tofu-tasks/`; Feishu third-party senders, [integrations](modules/integrations_api.md#feishu-bridge-authority)) is a profile, not an ablation: `_with_context_policy` acquires it as a request with no project, tools or memory, and the renderer keeps only `platform_static` and `current_date`, withholding required and unregistered blocks too. `append_injection` carriers are outside the renderer and keep their producers. Tests: the owning crate's test suite.
 
 **Private-input discovery — Problem:** A model-visible snapshot directory adds changing context, but availability does not establish adoption or a correct, cheaper answer.
 **Decision:** `context.programmaticInputs` is a request-local boolean experiment, default false; invalid values fail closed (strict validation raises). Explicit true still respects ownership, live catalog and `systemPromptBlocks.disabled`. The callable `tools.inputs()` and `tools.result({ref})` remain available independently.
@@ -158,7 +158,7 @@ canonical body, but unchanged history is the *same immutable rows* from round
 to round. `build_round_request` settles the canonical messages against the
 task's previous round (`settle_items`: a message interchangeable with the row
 at its position is that row) and ingress detachment does the same for the
-post-cache-marker rows (`packages/tofu-llm/` `detach_input`, holder
+post-cache-marker rows (`packages/tofu-core-rs/` `detach_input`, holder
 `_wire_message_rows`). Each later stage memoizes its pure result on the
 settled row, keyed by every other input it reads: the Request Inspector
 snapshot row, the cache-marker rewrite (marker values in the key), the
@@ -214,7 +214,6 @@ For already-exported requests, use the read-only JSON investigation entry point:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Inputs are complete, unfolded Request Inspector snapshots (`messages` and
 optional `contextManifest`), working message exports, or parsed final provider
@@ -260,6 +259,7 @@ receipts stay unknown; stale hashes cannot suppress observed drift.
 To join a raw archive with its exported evidence, pass this JSON bundle to
 `inspect_context.py --wire` (the same shape works for both comparison inputs):
 
+```json
 {
   "request": {"model": "...", "messages": []},
   "evidence": {"wireProjections": [{"contextLineage": {}}]},
@@ -555,7 +555,7 @@ neither is inferred from ad-hoc flags by the reader.
     ``_initiator`` stamp is present (a malformed origin fails closed as
     `unknown`), and ``preserve_source`` carries a nonhuman initiator onto the
     rebuilt message as ``_initiator`` (stripped from the wire like every
-    private field). Two predicates in ``packages/tofu-tasks-core/``
+    private field). Two predicates in ``packages/tofu-tasks/``
     now say different things: ``is_human_message`` is the owner's own words;
     ``is_request_message`` is the request a context answers, which includes a
     durable Turn's own input (``_turnId``) whoever initiated it. Context
@@ -644,7 +644,7 @@ Workspace environment projects the admitted root policy with stable labels, exec
 **Problem:** root-only rules miss nested `AGENTS.md`, and command/background
 CWD changes can execute against rules for another directory. **Decision:**
 `packages/tofu-project/` acquires only declared-root/target ancestors;
-`packages/tofu-tasks-core/` holds the task-owned acquired rules and
+`packages/tofu-tasks/` holds the task-owned acquired rules and
 delivers each file as its own content-addressed block. Nested sources carry their
 own subtree label.
 Read acquisition is descriptor-relative/no-follow on POSIX and stops at remaining
@@ -713,7 +713,7 @@ block was also re-rendered and re-tokenized every round (16-158 KB) when nothing
 changed. The repository owner decided (2026-10-28) that guidance must never be
 re-sent and must cost context only for genuinely new rules.
 
-**Decision.** `packages/tofu-tasks-core/` delivers each rule file as its
+**Decision.** `packages/tofu-tasks/` delivers each rule file as its
 own required block `project_scoped_rules_<instance>` (`context_block(...,
 instance=...)`; the instance is a path digest prefixed by path depth so root
 rules precede the nested rules that specialize them). Presence is
@@ -775,7 +775,7 @@ one-line note names its own scope.
 12 delivered rule files rebuilt in a temporary tree) plus a third turn that
 revisits the second turn's paths: 1,133,260 appended characters before, 114,918
 after (the distinct rule text is 111,705). Synthetic walk root ->
-`packages/tofu-tasks-core/` -> `.tofu/worktrees/x/...` -> second and third turn with the
+`packages/tofu-tasks/` -> `.tofu/worktrees/x/...` -> second and third turn with the
 real rule files: 539,828 before, 47,255 after (distinct text 43,258); the later
 turns append nothing. An unchanged round's guidance refresh took 9.9-32.8 ms
 before and 0.02-0.2 ms after.
@@ -801,7 +801,7 @@ not with what its remaining work needed. Conversation `mw10w4j3ghfsbk`
 tokens), immediately after a compaction whose summary had replaced the tool
 calls that acquired them. That alone was more than the compacted message list.
 
-**Decision.** `_forget_unretained_rules` in `packages/tofu-tasks-core/`
+**Decision.** `_forget_unretained_rules` in `packages/tofu-tasks/`
 runs before each delivery. A rule whose delivered block is no longer visible
 is restored when it is a root rule (its scope is a declared root) or when a
 tool call still in history targets its scope. Targets come from the same

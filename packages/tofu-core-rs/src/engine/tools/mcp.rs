@@ -151,9 +151,16 @@ impl McpHostClient {
             return is_executable_file(path).then(|| path.to_path_buf());
         }
         if let Some(root) = repo_hint {
-            let release = root.join("packages/tofu-mcp/target/release/tofu-mcp-host");
-            if is_executable_file(&release) {
-                return Some(release);
+            for rel in [
+                "target/release/tofu-mcp-host",
+                "target/debug/tofu-mcp-host",
+                "packages/tofu-mcp/target/release/tofu-mcp-host",
+                "packages/tofu-mcp/target/debug/tofu-mcp-host",
+            ] {
+                let candidate = root.join(rel);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
             }
         }
         if let Ok(path_var) = std::env::var("PATH") {

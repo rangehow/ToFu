@@ -274,6 +274,7 @@ Non-object, mixed, malformed, relative, unwritable, authority-overlapping or bac
 
 ### 2.1 Success
 
+```json
 { "ok": true, "...payload fields merged at top level...": "..." }
 ```
 
@@ -283,11 +284,13 @@ under `data`), because ~200 existing frontend call sites read named fields.
 
 ### 2.2 Error
 
+```json
 { "ok": false, "error": "human readable" , "request_id": "ab12cd-34" }
 ```
 
 or, for typed errors, an envelope object:
 
+```json
 { "ok": false,
   "error": {
     "kind": "ratelimit", "severity": "warning", "retryable": true,
@@ -355,7 +358,7 @@ weakens accounting. Old generic errors are not reclassified from raw text.
 Problem: local tool-schema refusal looked like provider overflow after compaction.
 Decision: `PromptTooLongError(origin='local', reason=...)` retains the existing
 kind and non-retryable policy, with `providerReached: false` and optional
-content-free token counts. The constructor in `packages/tofu-llm/` owns reason
+content-free token counts. The constructor in `packages/tofu-core-rs/` owns reason
 validation; lib/error_envelope/_schema.py owns the additive wire fields.
 Counts are nonnegative JS-safe integers, never booleans or arbitrary text.
 Persistence preserves the evidence; the caller's model/context remain intact.
@@ -515,6 +518,7 @@ The public `attempt.event` ConversationChange is likewise independent of its
 physical replay layout; no reference key enters JSON, SSE, cursors, or generated
 DTOs.
 
+```json
 {
   "version": 1,
   "baseRevision": 41,
@@ -863,10 +867,12 @@ return only opaque references and bounded key hints.
 
 Native chat and agent requests select one of two structured forms:
 
+```json
 {"model":{"creator_id":"openai","model_id":"gpt-x"},
  "routing":{"preferred_provider_id":"provider-a"}}
 ```
 
+```json
 {"model":{"provider_id":"provider-a","offering_id":"pending-offering"}}
 ```
 
@@ -968,6 +974,7 @@ Artificial Analysis is an external, read-only Model enrichment, not a catalog au
 `mcp_tool_summary` is the shared, additive projection used by the per-turn
 context rail:
 
+```json
 {"servers":[{"name":"github","count":26}],"total":26}
 ```
 
@@ -1120,6 +1127,7 @@ writes before code runs
 `PUT /api/v4/project/paths` is the single browser command for selecting one or
 more local project roots:
 
+```json
 {
   "paths": ["/workspace/primary", "/workspace/extra"],
   "readOnlyPaths": ["/workspace/extra"],
@@ -1154,6 +1162,7 @@ lib/conv_config/ remains the only merge-policy authority. A send that needs
 both runtime config and the settings snapshot persisted with its accepted Turn
 uses one additive form of the existing resolver:
 
+```json
 {
   "conv_settings": {"model": "active composer snapshot"},
   "settings_conv_settings": {"model": "stored conversation snapshot"},
@@ -1452,6 +1461,7 @@ unit whose active stage sits on attempt ≥ 2.
 Detail-view shape (list view `GET /api/v4/tasks` carries the same block
 minus `stages`/`stageTotal`/`links`/`artifacts`/`pages`):
 
+```json
 {
   "workUnit": {
     "kind": "slides-deck",
@@ -1519,7 +1529,7 @@ Rules:
   card can render the exact user-facing diagnosis.
 * Tool rounds that ACCEPTED a background job carry the re-attach handle in
   their result meta as `workUnitRef: {taskId, kind}` (see
-  `_PRODUCE_WORK_UNIT_KINDS` in `packages/tofu-tasks-handlers/`),
+  `_PRODUCE_WORK_UNIT_KINDS` in `packages/tofu-tasks/`),
   and their badge speaks the same enum (`queued` fresh, `running` deduped) —
   legacy badges `started`/`joined` are retired.
 ### Swarm status recovery
@@ -1656,6 +1666,7 @@ never reported as empty, a live swarm never as unknown, and a control never as
 absent. Spec:
 the owning crate's test suite (a real second process).
 
+```json
 {
   "swarms": [{"swarm_key": "…", "conv_id": "…",
               "running": 1, "pending": 0, "completed": 0, "agent_count": 1,
@@ -1844,7 +1855,7 @@ integrity. Tests: `test_mobile_connect_security.py`,
 for [browser crash capture](../LOGGING.md#browser-crash-capture); the record
 kind, bounds and both wire shapes live in
 [`client_crash_v1.schema.json`](../../contracts/client_crash_v1.schema.json),
-validated by `packages/tofu-server-platform/src/logging_pkg/`.
+validated by `packages/tofu-server/src/logging.rs`.
 
 - `POST /api/v4/client/crash-report` takes one `clientCrashReport` (JSON) for a
   previous page instance of the calling tab. It answers `{pageInstanceId,

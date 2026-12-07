@@ -6,7 +6,7 @@ use crate::routes::plan_quota_network::{
 };
 use crate::routes::{now_seconds, NativeRoutes};
 use serde_json::{json, Map, Value};
-use tofu_mcp_and_tooling::provider::usage::{
+use tofu_oauth::plan_usage::{
     op_command_code_org_id, op_command_code_status_reason, op_parse_command_code_usage,
     op_parse_opencode_go_usage, op_summarize_plan_usage, op_unreadable_plan_summary,
 };

@@ -437,7 +437,7 @@ class SessionManager(
         if (server == null) return@withContext "Can't send: invalid server URL"
         if (!profileIsCurrent(profile)) return@withContext "Can't send: this server changed or was deleted. Return to the list."
         try {
-            execute(cookieRequest(server.endpoint("api/v1/mobile/client-report"))
+            execute(cookieRequest(server.endpoint("api/v4/mobile/client-report"))
                 .post(reportJson.toRequestBody(JSON_MEDIA_TYPE)).build()).use { response ->
                 if (response.isSuccessful) "Report sent to ${profile.alias}"
                 else "Server rejected the report (HTTP ${response.code})"

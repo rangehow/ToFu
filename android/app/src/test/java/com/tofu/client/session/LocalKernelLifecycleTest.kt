@@ -232,15 +232,32 @@ class LocalKernelLifecycleTest {
         HttpLocalKernelActivity(OkHttpClient.Builder().addInterceptor(kernel).build(), { "tofu_admin_secret" }) { it() }
 
     @Test fun activity_is_read_from_the_kernels_existing_endpoints_with_the_secret() = runTest {
-        val busy = KernelHttp(200 to """{"ok":true,"quiet":false,"runningTasks":2}""", 200 to """{"ok":true,"tasks":[{"id":"t1","enabled":true}]}""")
+        val busy = KernelHttp(
+            200 to """{"ok":true,"quiet":false,"runningTasks":2}""",
+            200 to """{"data":{"tasks":[{"id":"t1","enabled":true,"prompt":"ignore \"tasks\":[]"}]},"meta":{"requestId":"r1","serverTimeMs":1}}""",
+        )
         assertEquals(true, activity(busy).runningWork(endpoint))
         assertEquals(true, activity(busy).enabledSchedule(endpoint))
-        assertEquals(listOf("http://127.0.0.1:43567/health/quiescence", "http://127.0.0.1:43567/api/v1/scheduler/tasks"), busy.requests.map { it.url.toString() })
+        assertEquals(listOf("http://127.0.0.1:43567/health/quiescence", "http://127.0.0.1:43567/api/v4/scheduler/tasks"), busy.requests.map { it.url.toString() })
         assertTrue(busy.requests.all { it.header("Authorization") == "Bearer tofu_admin_secret" })
 
-        val idle = KernelHttp(200 to """{"ok":true,"quiet":true,"runningTasks":0}""", 200 to """{"ok":true,"tasks":[ ]}""")
+        val idle = KernelHttp(
+            200 to """{"ok":true,"quiet":true,"runningTasks":0}""",
+            200 to """{"data":{"tasks":[ ]},"meta":{"requestId":"r2","serverTimeMs":2}}""",
+        )
         assertEquals(false, activity(idle).runningWork(endpoint))
         assertEquals(false, activity(idle).enabledSchedule(endpoint))
+
+        // Direct legacy {"tasks":[...]} bodies and reversed meta/data ordering remain handled.
+        val directBusy = KernelHttp(200 to """{"ok":true,"quiet":true}""", 200 to """{"ok":true,"tasks":[{"id":"t1"}]}""")
+        assertEquals(true, activity(directBusy).enabledSchedule(endpoint))
+        val directIdle = KernelHttp(200 to """{"ok":true,"quiet":true}""", 200 to """{"ok":true,"tasks":[]}""")
+        assertEquals(false, activity(directIdle).enabledSchedule(endpoint))
+        val metaFirst = KernelHttp(
+            200 to """{"ok":true,"quiet":true}""",
+            200 to """{"meta":{"note":"\"tasks\":[]"},"data":{"tasks":[{"id":"t1"}]}}""",
+        )
+        assertEquals(true, activity(metaFirst).enabledSchedule(endpoint))
 
         val registryFailure = KernelHttp(200 to """{"ok":true,"quiet":false,"runningTasks":null}""", 401 to "{}")
         assertEquals("the server reports busy when it cannot tell", true, activity(registryFailure).runningWork(endpoint))

@@ -2,36 +2,42 @@
 data/
 logs/
 uploads/
+output/
 *.db
 *.db-wal
 *.db-shm
 
-# ── Development & CI ──
+# ── Development, VCS, and non-runtime artifacts ──
 .git
 .github
+.vscode
+.qwen
+.texlive
 codex/
+promo/
 .chatui/
 .project_sessions/
 .tofu/
-.venv/
-venv/
-.conda/
+.tofu-envs/
+.tofu-install-cache/
+.tofu_trash/
 .tofu_env.json
 .migrate_backup/
 .update_backup/
-.coverage
-__pycache__/
-*.pyc
-.pytest_cache/
-.ruff_cache/
 node_modules/
 node_modules.*/
-*.egg-info/
-debug/*
-!debug/inspect_conversation.py
-tests/
+android/
+ios/
+desktop/
+designs/
+audit/
+evidence/
+offline-evidence/
 benchmarks/
 evaluations/
+screenshots/
+debug/
+tests/
 outputs/
 swebench_*/
 *.log
@@ -43,15 +49,10 @@ dist/
 
 # ── Documentation & meta ──
 CONTRIBUTING.md
-export.py
-install.py
-install.sh
-install.ps1
+ROADMAP.md
+CHANGELOG.md
 *.md
 !README.md
-!packages/tofu-search/README.md
-!packages/tofu-repo-kernel/README.md
-!plugins/tofu-trading/README.md
 
 # ── Environment files (secrets) ──
 .env
@@ -59,13 +60,9 @@ install.ps1
 !.env.example
 .credentials_vault.key
 
-# ── OS junk ──
+# ── OS & editor junk ──
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
 *~
-
-# ── Scratch files ──
-a.md
-o.md

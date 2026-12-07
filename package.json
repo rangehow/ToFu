@@ -29,7 +29,7 @@
     "build:frontend": "node scripts/build_frontend.mjs",
     "build:frontend:raw": "vite build",
     "dev:frontend": "vite --host 127.0.0.1",
-    "check:node-tests": "node --test tests/*.test.cjs frontend/unit/*.test.cjs frontend/src/features/office-game/testing/*.test.cjs",
+    "check:node-tests": "node --test tests/*.test.cjs tests/ui_nav/ui_nav_generator.test.mjs frontend/unit/*.test.cjs frontend/src/features/office-game/testing/*.test.cjs",
     "check:api-contract": "node --test tests/frontend_api_inventory.test.mjs tests/frontend_api_lists.test.mjs",
     "check:model-picker": "node --test tests/model_picker.test.cjs",
     "check:application-interactions": "node --test tests/application_interactions.test.cjs",

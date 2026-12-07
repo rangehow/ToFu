@@ -13,5 +13,5 @@ Acceptance, scope and identity are server authority; use the typed v4 facade.
 Contract: `docs/contracts/ARTIFACT_REVIEW.md`.
 
 Verify mount retirement in `presentation.test.ts`, shared drafts/version binding
-in `rich-response/turn-review{,-live}.test.ts`, and running/completed ordinary Turns in
-`tests/visual/test_visual_turn_review.py` with the real application.
+in `rich-response/turn-review.test.ts` and `rich-response/turn-review-live.test.ts`
+(`npm run test:unit`), and `npm run check:frontend`.

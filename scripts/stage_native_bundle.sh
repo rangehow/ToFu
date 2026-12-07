@@ -58,25 +58,22 @@ copy_bin() {
 
 copy_bin target/release/tofu
 copy_bin target/release/tofu-manager
-copy_bin packages/tofu-db/target/release/tofu-db
-copy_bin packages/tofu-sql-authority/target/release/tofu-sql-authority
-copy_bin packages/tofu-core-rs/target/release/tofu-engine
-copy_bin packages/tofu-server/target/release/tofu-server
-copy_bin packages/tofu-mcp/target/release/tofu-mcp-host
-copy_bin packages/tofu-project/target/release/tofu-project-cli
-copy_bin packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli
+copy_bin target/release/tofu-db
+copy_bin target/release/tofu-sql-authority
+copy_bin target/release/tofu-engine
+copy_bin target/release/tofu-server
+copy_bin target/release/tofu-mcp-host
+copy_bin target/release/tofu-project-cli
 copy_bin target/release/tofu-overleaf-mcp
-copy_bin packages/tofu-node/target/release/tofu-node
+copy_bin target/release/tofu-node
 
 # The embedded engine library must sit beside the staged engine.
-if [[ -f packages/tofu-db/target/release/libtofu_db.so ]]; then
-  cp packages/tofu-db/target/release/libtofu_db.so \
-    "$STAGE/packages/tofu-db/target/release/libtofu_db.so"
-  strip_debug "$STAGE/packages/tofu-db/target/release/libtofu_db.so"
-elif [[ -f packages/tofu-db/target/release/libtofu_db.dylib ]]; then
-  cp packages/tofu-db/target/release/libtofu_db.dylib \
-    "$STAGE/packages/tofu-db/target/release/libtofu_db.dylib"
-  strip_debug "$STAGE/packages/tofu-db/target/release/libtofu_db.dylib"
+if [[ -f target/release/libtofu_db.so ]]; then
+  cp target/release/libtofu_db.so "$STAGE/target/release/libtofu_db.so"
+  strip_debug "$STAGE/target/release/libtofu_db.so"
+elif [[ -f target/release/libtofu_db.dylib ]]; then
+  cp target/release/libtofu_db.dylib "$STAGE/target/release/libtofu_db.dylib"
+  strip_debug "$STAGE/target/release/libtofu_db.dylib"
 fi
 
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"

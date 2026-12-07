@@ -66,7 +66,7 @@ A general chat model is asked to emit a label (or a JSON object) and often a rat
 
 **Output space:** a label plus prose. It is usually parsed from text; there is no probability distribution, and the model's stated confidence is not a calibrated probability.
 
-**Where ToFu already uses it:** the approval delegate (`packages/tofu-tasks-core/`) runs a bounded, tool-less adjudicator child against a natural-language policy. An “approve” only mints a single-use receipt; undecided, malformed or timed-out adjudication falls through to the human gate. This is the correct shape for a model in a safety path: advice, never authority.
+**Where ToFu already uses it:** the approval delegate (`packages/tofu-tasks/`) runs a bounded, tool-less adjudicator child against a natural-language policy. An “approve” only mints a single-use receipt; undecided, malformed or timed-out adjudication falls through to the human gate. This is the correct shape for a model in a safety path: advice, never authority.
 
 ### 1.3 A genuinely small discriminative classifier (fine-tuned encoder)
 
@@ -113,13 +113,13 @@ A routing model chooses which model or path should handle a request. RouteLLM tr
 
 | Capability | ToFu status | Evidence | Usable today? |
 |---|---|---|---|
-| Classification via a chat prompt | Ordinary chat call; no constrained decoding, no logprobs | `packages/tofu-llm/` builds a normal chat body; `packages/tofu-tasks-core/` reads `responseFormat` | Yes, uncalibrated |
-| JSON-schema structured output | `response_format` is forwarded to the provider; Responses maps it to `text.format`; Anthropic-shaped routes accept only `json_schema` (mapped to `output_config.format`) and refuse `json_object` or extra fields; no internal caller sets it and no post-validation | `packages/tofu-llm/`; `packages/tofu-llm/`; `packages/tofu-llm/`; lib/compat/openai.py:67-68 | Partially: protocol-dependent, unverified |
-| logprobs / top_logprobs | Not exposed as a request field; only listed as a repairable parameter to strip when a provider rejects it | `packages/tofu-llm/` is the only `logprob` reference in `lib/` | No |
+| Classification via a chat prompt | Ordinary chat call; no constrained decoding, no logprobs | `packages/tofu-core-rs/` builds a normal chat body; `packages/tofu-tasks/` reads `responseFormat` | Yes, uncalibrated |
+| JSON-schema structured output | `response_format` is forwarded to the provider; Responses maps it to `text.format`; Anthropic-shaped routes accept only `json_schema` (mapped to `output_config.format`) and refuse `json_object` or extra fields; no internal caller sets it and no post-validation | `packages/tofu-core-rs/`; `packages/tofu-core-rs/`; `packages/tofu-core-rs/`; lib/compat/openai.py:67-68 | Partially: protocol-dependent, unverified |
+| logprobs / top_logprobs | Not exposed as a request field; only listed as a repairable parameter to strip when a provider rejects it | `packages/tofu-core-rs/` is the only `logprob` reference in `lib/` | No |
 | Remote rerank endpoint | The capability taxonomy declares `endpoint: rerank`, but there is no rerank execution service; only embeddings have one (`embedding_execution.py`) | `lib/model_info/`; `packages/tofu-model-routing/` | No |
-| Local reranker | Implemented and bound; pinned artifact installed and run offline for the 2026-11-27 pilot; no production caller | packages/tofu-search/tofu_search/local_rerank.py:55; `packages/tofu-search/rust/`; pilot: `benchmarks/reranker_holdout/README.md` | Not wired; p95 152 s > 30 s and quality saturated (§5.9) |
+| Local reranker | Implemented and bound; pinned artifact installed and run offline for the 2026-11-27 pilot; no production caller | packages/tofu-search/tofu_search/local_rerank.py:55; `packages/tofu-search/rust/`; pilot: benchmarks/reranker_holdout/README.md (retired to git history) | Not wired; p95 152 s > 30 s and quality saturated (§5.9) |
 | Decision `/systemone` | No client, no `decision` capability kind, no execution service; the discovered offering is a non-callable draft | `lib/model_info/,45`; no `'decision'` in `lib/model_info/`; authority query below | No |
-| LLM-as-judge | Approval adjudicator is implemented and fail-closed | `packages/tofu-tasks-core/,226,297` | Yes, advisory only |
+| LLM-as-judge | Approval adjudicator is implemented and fail-closed | `packages/tofu-tasks/,226,297` | Yes, advisory only |
 
 ### 2.2 Current provider/account inventory (read-only)
 
@@ -137,7 +137,7 @@ The live model-routing authority (`storage_model_routing_authorities`, one row) 
 | `decision-model-preview` offering | `identity_state=pending_identity`, `enabled=false`, `capabilities=["text"]` (inherited), `context_window=32768` (inherited), no Model row |
 | Plan quota for that model | Exhausted; reset 2026-12-24 16:00 UTC (from the 2026-11-26 evidence file) |
 
-This is the strongest single piece of evidence for the “do not adapt yet” answer: **the admission boundary already did the right thing.** It left the model as a non-callable draft because official facts were missing, and the discovery vocabulary treats a `/v1/systemone` row as non-chat (`lib/model_info/,45`; `packages/tofu-llm-dispatch/`). The inherited `text` / 32,768 values are exactly the kind of guess the boundary refuses to promote. Bypassing that boundary to “just try it” would call a 268k-context discriminative model with the wrong protocol and the wrong facts.
+This is the strongest single piece of evidence for the “do not adapt yet” answer: **the admission boundary already did the right thing.** It left the model as a non-callable draft because official facts were missing, and the discovery vocabulary treats a `/v1/systemone` row as non-chat (`lib/model_info/,45`; `packages/tofu-model-routing/`). The inherited `text` / 32,768 values are exactly the kind of guess the boundary refuses to promote. Bypassing that boundary to “just try it” would call a 268k-context discriminative model with the wrong protocol and the wrong facts.
 
 ### 2.3 Documented vs. usable
 
@@ -222,7 +222,7 @@ Ranking rule: daily impact × leverage ÷ regression risk. A candidate is only c
 
 ### 3.5 Rank 5 — memory prefetch reranking
 
-**Current:** the former background cheap-LLM reranker was removed for latency, billing, late-write races and a second context owner; the current path is a synchronous local high-confidence selection (`packages/tofu-tasks-core/`). [Verified]
+**Current:** the former background cheap-LLM reranker was removed for latency, billing, late-write races and a second context owner; the current path is a synchronous local high-confidence selection (`packages/tofu-tasks/`). [Verified]
 
 **What it would improve:** better recall of relevant memories before the turn.
 
@@ -262,12 +262,12 @@ These are not “high-risk” areas to be traded off. They are places where a pr
 
 | Area | Current deterministic owner | Why a probability must not decide | The only allowed model role |
 |---|---|---|---|
-| Authorization / permission | `packages/tofu-tasks-runtime/src/tool_dispatch/` (`_approval_stops_tool_call`); `packages/tofu-tasks-core/` | A false approve is an unauthorized side effect; a false deny blocks legitimate work. The gate is fail-closed and a human/agent adjudicator only binds a single-use receipt. | A bounded adjudicator may **advise**; undecided/malformed/timeout falls through to the human gate. Never a second approval path. |
+| Authorization / permission | `packages/tofu-core-rs/src/engine/tools/` (`_approval_stops_tool_call`); `packages/tofu-tasks/` | A false approve is an unauthorized side effect; a false deny blocks legitimate work. The gate is fail-closed and a human/agent adjudicator only binds a single-use receipt. | A bounded adjudicator may **advise**; undecided/malformed/timeout falls through to the human gate. Never a second approval path. |
 | Security gates | Same as above; browser/path/network checks in the pipeline | “Probably safe” is not a security property. | None. A model may explain a refusal; it may not clear one. |
-| Owner decisions | `packages/tofu-tasks-core/` (first-resolution-wins); owner's exact words are the authority | A model cannot infer consent, classify silence as approval, or decide what the owner meant. | A model may summarize the options or restate a question; the owner (or an explicitly delegated human) decides. |
-| Reaper: alive vs. dead | `packages/tofu-tasks-core/` (`judge` uses event and dispatch clocks plus published `explained_wait` markers); `packages/tofu-tasks-core/` | A false “wedged” kills real work; a false “alive” hides a stuck task. The evidence is clocks and process state, not a guess. | None for the verdict. A model may draft an explanation for the UI, clearly labeled as a guess, and must not feed the reaper. |
+| Owner decisions | `packages/tofu-tasks/` (first-resolution-wins); owner's exact words are the authority | A model cannot infer consent, classify silence as approval, or decide what the owner meant. | A model may summarize the options or restate a question; the owner (or an explicitly delegated human) decides. |
+| Reaper: alive vs. dead | `packages/tofu-tasks/` (`judge` uses event and dispatch clocks plus published `explained_wait` markers); `packages/tofu-tasks/` | A false “wedged” kills real work; a false “alive” hides a stuck task. The evidence is clocks and process state, not a guess. | None for the verdict. A model may draft an explanation for the UI, clearly labeled as a guess, and must not feed the reaper. |
 | Contract / schema validation | `packages/tofu-project/` (`Draft202012Validator`); `packages/tofu-project/` | A schema violation is exact. A probabilistic “looks valid” admits malformed durable state. | None. A model may propose a repaired value; the validator decides. |
-| Money / quota / budget | `packages/tofu-agent-core/` (`ExecutionBudget`); cost owners under lib/cost.py | A wrong charge or a waived quota is a real financial/authorization event. | None. A model may estimate cost for display; the budget owner charges. |
+| Money / quota / budget | `packages/tofu-core-rs/src/engine/` (`ExecutionBudget`); cost owners under lib/cost.py | A wrong charge or a waived quota is a real financial/authorization event. | None. A model may estimate cost for display; the budget owner charges. |
 | Model routing authority / pins | `packages/tofu-model-routing/,543-558`; `selection_resolution.py:85-100` | A route change can cross a billing, capability, data-egress or owner-pin boundary. | A model may suggest a model in the UI; it must not select, fall back across, or override a pin. |
 | Compaction window safety | `packages/tofu-compaction/`; `_constants.py:85` | Exceeding the window is a hard provider failure, not a preference. | A model may choose among safe compaction actions; it cannot move the ceiling. |
 | Citation verification | packages/tofu-search/tofu_search/verify/__init__.py:1-8 | The verifier is deliberately zero-LLM: only a concrete identifier that definitively fails to resolve is `suspicious`; a missing title hit is `unverifiable`, never “fake.” | None. A model may explain a verdict; it must not upgrade `unverifiable` to `verified`. |
@@ -291,7 +291,7 @@ These are not “high-risk” areas to be traded off. They are places where a pr
 
 **Primary holdout:** a fresh, predeclared sample of Chinese MIRACL validation pools, disjoint from the 64 pools used in the prior study. The dataset is public; it is not vendored in this repo (verified: no MIRACL fixture under `packages/tofu-search/tests/fixtures`). Predeclare the query IDs and relevance grades, write them to a manifest, and record the manifest SHA-256 before running either arm.
 
-**Secondary / regression:** the 28 frozen free-web queries from the prior study and the 25 synthetic cases in `benchmarks/`. These are **not** a holdout — they have been exposed. Use them only to detect regressions, never to claim a gain.
+**Secondary / regression:** the 28 frozen free-web queries from the prior study and the 25 synthetic cases in benchmarks/ (retired to git history). These are **not** a holdout — they have been exposed. Use them only to detect regressions, never to claim a gain.
 
 **Labels:** human relevance grades are the gold standard. If only assistant judgements are available, label them as such and keep the claim narrow; the repo's prior work did exactly that (`relevance-quality.md:571-573`). Do not present assistant labels as human labels.
 
@@ -361,11 +361,11 @@ The harness already exists in pieces:
 4. **Compare:** paired bootstrap over queries; Brier/ECE; false-positive/negative rates; latency/RSS.
 5. **Record:** commit the report and the decision (adopt / stop) next to this document. If the artifact is missing, record “not run — prerequisite missing,” not a fabricated number.
 
-The synthetic `benchmarks/` is **not** the primary harness: we ran it and it is saturated (25 cases, hit@1 = 1.0, nDCG = 1.0; Appendix B). It is a regression probe, not a discriminator. This is exactly why the pilot needs a fresh judged holdout.
+The synthetic benchmarks/ (retired to git history) is **not** the primary harness: we ran it and it is saturated (25 cases, hit@1 = 1.0, nDCG = 1.0; Appendix B). It is a regression probe, not a discriminator. This is exactly why the pilot needs a fresh judged holdout.
 
 ### 5.9 Pilot result (2026-11-27)
 
-The offline pilot is recorded in `benchmarks/reranker_holdout/README.md`; raw per-query evidence is `benchmarks/reranker_holdout/results.json`, and the frozen holdout manifest SHA-256 is `e3cdbdd50360cc66d97b8ad46e94e0609f4bbe020a4ce565afe28ec52c2081fb`. It downloaded and hash-verified the public Apache-2.0 artifact (8 files, 1,207,485,009 bytes), used 64 Chinese MIRACL dev queries with new deep-negative pools frozen before scoring, and ran BM25 versus `rerank_by_scores` through the production functions.
+The offline pilot is recorded in benchmarks/reranker_holdout/README.md (retired to git history); raw per-query evidence is benchmarks/reranker_holdout/results.json (retired to git history), and the frozen holdout manifest SHA-256 is `e3cdbdd50360cc66d97b8ad46e94e0609f4bbe020a4ce565afe28ec52c2081fb`. It downloaded and hash-verified the public Apache-2.0 artifact (8 files, 1,207,485,009 bytes), used 64 Chinese MIRACL dev queries with new deep-negative pools frozen before scoring, and ran BM25 versus `rerank_by_scores` through the production functions.
 
 - **Quality arm (62/64 applied):** nDCG@5 0.9914 vs 0.5279 BM25; MRR 1.0000 vs 0.5299; Hit@1 62/62 vs 23/64; FP top-3 0.710 vs 0.984; FN 0.065 vs 0.516; Brier 0.0257 and ECE 0.0384 on 1,310 pairs; paired bootstrap **+0.4620, 95% CI [0.3707, 0.5503]** (10,000 resamples, seed 20261126).
 - **Deployability:** p50 104.2 s, p95 152.3 s, peak child RSS 1.927 GB. Every call exceeded the 30 s scorer allowance, so the production path would fall back to BM25 for 64/64 queries; two calls timed out at the 180 s offline bound. The host is an AVX2-only AMD EPYC 7402 (no BF16/AVX-512) with GPUs unavailable; 48 threads still took 32.8 s for one 20-candidate pool.
@@ -423,16 +423,15 @@ All commands were run in this worktree; no product file was modified.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 **B.2 The synthetic benchmark is saturated, not a discriminator.**
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 **B.3 Read-only model-routing inventory (no secrets printed).**
 
+```text
 authority rows: 1
 providers: 4 offerings: 62 models: 105 deployments: 62 credentials: 6
 provider: auto_vllm_8000
@@ -450,6 +449,7 @@ contains rerank: False
 
 The `decision` hit is the non-callable draft:
 
+```text
 offering[8]:
   pending_model_id = decision-model-preview
   identity_state = "pending_identity"
@@ -462,6 +462,7 @@ connection base_url = https://token-plan.cn-beijing.maas.aliyuncs.com/compatible
 
 **B.4 Capability gaps.**
 
+```text
 $ rg -n "'decision'" lib/model_info/capability_taxonomy.py
 NO decision in capability_taxonomy
 $ rg -n -i 'logprob' lib/ --glob '*.py'
@@ -472,6 +473,7 @@ lib/llm/llm_errors.py:1164:    'logprobs': 'logprobs',
 
 **B.5 The local reranker artifact was not found in the checked locations (pre-pilot state; superseded by §5.9).**
 
+```text
 $ find "$HOME/.cache" /mnt/rangehow/github-recovery-2026-11/ToFu/data \
     /mnt/rangehow/github-recovery-2026-11/ToFu/uploads \
     -maxdepth 5 -iname '*qwen3*reranker*' -print
@@ -480,6 +482,7 @@ $ find "$HOME/.cache" /mnt/rangehow/github-recovery-2026-11/ToFu/data \
 
 **B.6 Production caller check.**
 
+```text
 $ rg -n 'bind_search_reranking' . --glob '!node_modules/**' --glob '!*.map'
 ./lib/search/search_bridge.py:246:def bind_search_reranking(reranker, *, cancel_event=None):
 ./tests/search/test_local_reranker_binding.py:7:from lib.search.search_bridge import bind_search_reranking

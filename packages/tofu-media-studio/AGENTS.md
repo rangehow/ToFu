@@ -25,7 +25,7 @@ Entry points: `src/slides/`, `src/motion/`, `src/common/`, `src/rpc.rs`.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-media-studio/Cargo.toml
+cargo test --locked --offline -p tofu-media-studio
 make test-contracts
 make test-frontend
 ```

@@ -53,6 +53,7 @@ const EXACT_REPORT_FIELDS: &[&str] = &[
     "profile",
     "events",
     "web",
+    "truncated",
 ];
 
 const PAGE_ROOT_JS: &str = r#"
@@ -688,7 +689,11 @@ pub(crate) async fn handle(
                     })
                 })
                 .collect();
-            let truncated = note_cut || web_cut || events_cut;
+            let client_truncated = parsed
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let truncated = client_truncated || note_cut || web_cut || events_cut;
 
             let remote: String = peer_ip
                 .map(|ip| ip.to_string())

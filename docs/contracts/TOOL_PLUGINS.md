@@ -58,6 +58,7 @@ or starts a bridge. Verify with the owning crate's test suite.
 A third-party package contributes native tools by declaring a `tofu.tools`
 entry point (see `packages/tofu-tools/::discover_plugin_specs`):
 
+```toml
 [project.entry-points."tofu.tools"]
 weather = "my_pkg.weather:register"
 ```
@@ -122,6 +123,7 @@ is preserved. Never sort the final tool array to compensate: the built-in
 order is the A/B-validated canonical layout. Verify with
 the owning crate's test suite.
 
+```python
 def plugin_allowed(self, plugin_name: str) -> bool:
     if self.enabled_plugins is None:     # gate fully open (single-tenant)
         return True
@@ -146,7 +148,7 @@ The three states of `enabled_plugins`:
 ## 3. Resolving the allow-list per request
 
 `resolve_enabled_plugins(cfg)` (`packages/tofu-tools/`) is the single
-resolution point, called from `packages/tofu-tasks-core/::_assemble_tool_list`
+resolution point, called from `packages/tofu-tasks/::_assemble_tool_list`
 when it builds the `ToolContext`. Resolution order — **first present wins**:
 
 1. **`cfg['plugins']`** — request-scoped. A headless caller sets it via
@@ -171,6 +173,7 @@ value meaning "allow everything".
 
 ## 4. Data flow
 
+```
 POST /api/v1/agent/run                 lib/tasks_pkg/model_config.py
   body.config.plugins ──► _build_cfg ──► cfg['plugins']
                                               │
@@ -206,6 +209,7 @@ always.
 
 A caller that *wants* a plugin opts in per request:
 
+```jsonc
 POST /api/v1/agent/run
 {
   "model": "…",
@@ -218,6 +222,7 @@ POST /api/v1/agent/run
 
 Set the deployment default once and forget it:
 
+```bash
 # expose ALL installed plugins (old behaviour)
 export TOFU_DEFAULT_TOOL_PLUGINS='*'
 
@@ -289,7 +294,7 @@ valid in `config.plugins`.
 |---|---|
 | `packages/tofu-tools/` | `ToolSpec.source` / `.plugin_name` fields; `ToolContext.enabled_plugins` + `plugin_allowed()`; `assemble_tool_list` visibility gate; auto-stamping wrapper in `discover_plugin_specs`; `resolve_enabled_plugins()`, `_parse_plugin_spec()`, `available_plugins()`; package "Plugin isolation" note |
 | `packages/tofu-tools/` | export `resolve_enabled_plugins`, `available_plugins` |
-| `packages/tofu-tasks-core/` | resolve `enabled_plugins` from cfg and pass into `ToolContext` |
+| `packages/tofu-tasks/` | resolve `enabled_plugins` from cfg and pass into `ToolContext` |
 | `packages/tofu-front-rs/host/src/routes/` | `config.plugins` alias → `cfg['plugins']`; docstring + OpenAPI note |
 | the owning crate's test suite | **new** — resolution order, three-state gate, fail-closed empty name, auto-stamping, `available_plugins` |
 

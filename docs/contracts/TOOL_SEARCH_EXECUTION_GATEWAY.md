@@ -34,6 +34,7 @@ wire tools 只描述“模型当前看见什么”；执行权限始终由任务
 
 本地模式固定增加发现与执行两个工具。搜索形态为：
 
+```json
 {
   "query": "编辑学城文档",
   "namespace": "xuecheng",
@@ -55,6 +56,7 @@ handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结
 
 普通调用使用：
 
+```json
 {
   "calls": [{"name": "read_files", "arguments": {"path": "README.md"}}],
   "execution": "auto"
@@ -73,6 +75,7 @@ JavaScript 在执行端处理循环、分支、筛选和结果组合，仅把有
 
 `tools.call(name, arguments)` 返回回执而非裸业务对象：成功为 `status: "done"` 和 `output`，失败提供 `error`；`output_truncated` 表示内部结果是否不完整。JSON 文本通过 `JSON.parse(receipt.output)` 读取，不对普通文本盲目解析。以下示意使用已知 schema 的两个测试工具，在一次 `execute` 程序中完成两步依赖：
 
+```js
 const first = await tools.call("lookup_record", {key: "example"});
 if (first.status != "done" || first.output_truncated) return first;
 const record = JSON.parse(first.output);
@@ -124,7 +127,7 @@ return JSON.parse(second.output);
 
 **Problem:** 会话进行中动态新增工具、用户临时停用某个工具/工具族/MCP 服务器，或中途开关 Plan Mode 时，若直接增删或重排顶层 wire `tools` 数组，会立刻击穿所有 Provider 的提示词 KV 缓存前缀（工具声明位于缓存前缀最顶端）；若只靠提示词告知停用而不做硬拦截，则模型仍可能调用已停用工具。
 
-**Decision:** 工具生命周期协调引擎统一由纯 Rust 实现（`packages/tofu-tools/src/tool_lifecycle.rs`、`packages/tofu-tasks-runtime`、`packages/tofu-llm`、`packages/tofu-turn-lifecycle`），Python 仅保留既有桥接边界薄胶水：
+**Decision:** 工具生命周期协调引擎统一由纯 Rust 实现（`packages/tofu-tools/src/tool_lifecycle.rs`、`packages/tofu-core-rs/src/engine/`、`packages/tofu-core-rs`、`packages/tofu-turn-lifecycle`），Python 仅保留既有桥接边界薄胶水：
 
 1. **会话级停用规则 `disabledTools`**（`contracts/conversation_settings_v1.json`）：支持精确工具名、MCP 服务器通配符（`mcp__<server>__*`）和工具族通配符（`namespace:<ns>`）；保护网关工具（`search_tools`、`execute`、`execute_tools`、`execute_program`）永不可被停用。
 2. **私有对话 wire 基线 `_toolWireBaseline`**：按 `(ownerUserId, conversationId, compactionBoundary)` 隔离存入私有 conversation settings（`PRIVATE_CONVERSATION_SETTING_KEYS` / `tofu-sql-authority` / `tofu-storage-client` 统一对公开 API 脱敏，不可被外部 PATCH 覆盖或跨会话复用）。
@@ -155,6 +158,7 @@ Tofu 连接建立时拉取并缓存完整 `tools/list`，后续任务检索只�
 
 索引会读取工具 `_meta` 中的以下字段，但不会把这些私有检索元数据发给模型：
 
+```json
 {
   "bundle": "edit_document",
   "requires": ["prepare_doc_edit"],
@@ -179,7 +183,7 @@ bridge 还按目录代际缓存一个只读的稳定顺序引用元组、内容�
 
 `hope-mcp` 和 `xuecheng-mcp` 的 profile 环境变量仍定义服务端允许上限，例如 `XUECHENG_TOOLSET=reader,editor`。只有上限变化需要重启连接；每任务 active 选择由 Tofu 完成。
 
-冻结模拟用户语料和实验执行代码位于 `evaluations/tool_search/`；下载语料固定包含“把浏览器页面里的最新版压缩包下载到服务器本地”。报告同时记录模型改写 query 的召回、原始用户意图召回和本地检索 mean/p95/max 延迟，避免只优化模型事后造出的关键词。文档只保留当前执行契约，不复制一次性的对比结论。
+冻结模拟用户语料和实验执行代码位于 evaluations/tool_search/ (retired to git history)；下载语料固定包含“把浏览器页面里的最新版压缩包下载到服务器本地”。报告同时记录模型改写 query 的召回、原始用户意图召回和本地检索 mean/p95/max 延迟，避免只优化模型事后造出的关键词。文档只保留当前执行契约，不复制一次性的对比结论。
 
 ## First-class code action
 
@@ -482,7 +486,7 @@ boundary; a Node/TypeScript dependency complicates the public Python runtime.
 The [upstream reactor](https://github.com/vercel-labs/quickjs-wasi/tree/5a7a0eeda87c99542f8cf3095b6d61ecfa755977)
 and [Wasmtime Python interface](https://bytecodealliance.github.io/wasmtime-py/)
 provide the retained implementation basis. Engine bytes, package integrity,
-upstream commits and notices are pinned in `lib/tools/javascript/assets/engine.json`.
+upstream commits and notices are pinned in `packages/tofu-tools/`.
 
 Problem: wire descriptions and native admission previously built a detached
 result-schema object only to discard it or serialize it again. Decision:

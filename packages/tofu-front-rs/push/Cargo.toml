@@ -7,10 +7,6 @@ license = "MIT"
 description = "Native WebSocket push hub (`/api/push`) with subscription routing, lanes, keepalive and the retained bridge protocol."
 publish = false
 
-# Standalone library manifest and lock. The sibling `host/` crate composes
-# this library as the production push socket; it depends on this crate by path.
-[workspace]
-
 [dependencies]
 tofu-contracts = { path = "../../tofu-contracts" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util"] }

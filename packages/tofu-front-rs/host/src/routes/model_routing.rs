@@ -234,7 +234,7 @@ pub(crate) fn pricing_rows_for(
 }
 
 /// Release dates for every model in the document, from the maintained
-/// `tofu-mcp-and-tooling` model-info rules. The admission pass needs them even
+/// `tofu-model-routing::model_info` rules. The admission pass needs them even
 /// for models that already carry a `ready` registration state.
 pub(crate) fn release_dates_for(document: &Map<String, Value>) -> Map<String, Value> {
     let mut dates = Map::new();
@@ -249,9 +249,7 @@ pub(crate) fn release_dates_for(document: &Map<String, Value>) -> Map<String, Va
             continue;
         }
         if let Ok(Value::String(date)) =
-            tofu_mcp_and_tooling::model_info::context_and_release::op_release_date(
-                &json!({"model": model_id}),
-            )
+            tofu_model_routing::model_info::op_release_date(&json!({"model": model_id}))
         {
             if !date.is_empty() {
                 dates.insert(model_id.to_owned(), Value::String(date));

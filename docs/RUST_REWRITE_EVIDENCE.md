@@ -54,7 +54,7 @@ typed `409`/`503` conflict instead of falling through to a missing upstream.
 The read-only import path admits a source snapshot without granting write or
 publication authority. Import evidence names the source revision and content
 fingerprint; a target write remains a separate owner decision. The Rust owner
-is the storage import/migration code under `packages/tofu-storage-ops/` and
+is the storage import/migration code under `packages/tofu-db/` and
 `packages/tofu-sql-authority/`.
 
 ## Bounded document-worker source map and local comparison bridge
@@ -67,10 +67,11 @@ result; it does not become an alternate document renderer. The Rust owners are
 
 ## Verification
 
+```sh
 make package-map-check
 make docs-paths-check
 make contracts-check
-cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml
+cargo test --locked --offline -p tofu-core-rs
 make test-full
 ```
 

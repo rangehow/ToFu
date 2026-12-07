@@ -6,14 +6,39 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, File};
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use tofu_browser::network_evidence::redact_text;
-use tofu_server_platform::logging_pkg::{is_truthy, secure_private_log_file};
 
+const LOG_FILE_MODE: u32 = 0o600;
 const MAX_ENTRIES: usize = 200;
 const MAX_MESSAGE_CHARS: usize = 1_000;
 const MAX_SESSION_CHARS: usize = 16;
+
+fn is_truthy(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => {
+            !(n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0))
+        }
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+#[cfg(unix)]
+fn secure_private_log_file(file: &File) -> io::Result<()> {
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(io::Error::other("Diagnostic target is not a regular file"));
+    }
+    if (info.permissions().mode() & 0o7777) != LOG_FILE_MODE {
+        file.set_permissions(std::fs::Permissions::from_mode(LOG_FILE_MODE))?;
+    }
+    Ok(())
+}
 
 fn single_line(value: &str, max_chars: usize, message: bool) -> String {
     let mut line = String::new();

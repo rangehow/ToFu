@@ -2,12 +2,11 @@
 
 ## Scope and first reads
 
-This package owns the bounded rootless QEMU sandbox and Harbor adapters. Read
+`rootless_vm/` holds guest rootfs lock metadata (`alpine_3_24_x86_64.lock.json`)
+for the bounded rootless QEMU sandbox. The Rust runtime implementation lives in
+`packages/tofu-runtime-ops/` (under `src/rootless_vm/`) and the egress bridge
+source lives in `scripts/rootless_egress_bridge.c`. Read
 `docs/ROOTLESS_VM_SANDBOX.md` and `docs/modules/remote_execution.md`.
-
-`project_command.py` adapts trusted private-jail specifications to the existing
-project command lifecycle. It does not admit model tools or publish file effects.
-`pidfd.py` owns stable Linux process handles, including audited older-Python ABIs.
 
 ## Editing rules
 
@@ -27,6 +26,6 @@ project command lifecycle. It does not admit model tools or publish file effects
 
 ## Verification
 
-Run the focused `test_rootless_*`, `test_harbor_*`, egress, image-integrity,
-and cleanup tests. Live QEMU smoke tests are opt-in and must use a disposable,
-bounded cache and workspace.
+Run `make test-runtime-ops` (`cargo test --locked --offline -p tofu-runtime-ops`).
+Live QEMU smoke tests are opt-in and must use a disposable, bounded cache and
+workspace.

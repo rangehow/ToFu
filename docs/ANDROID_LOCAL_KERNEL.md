@@ -60,6 +60,7 @@ The launcher (the app's `KernelProcess`) does this:
      echoes the value.
 4. **Port report, on stdout.** stdout carries exactly one line, written once
    the listener accepts connections:
+   ```json
    {"event": "listening", "host": "127.0.0.1", "port": 43567, "pid": 4242}
    ```
    Everything else the process or its children print goes to stderr.

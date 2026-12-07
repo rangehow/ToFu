@@ -673,7 +673,7 @@ pub(super) async fn submit(
         {
             return v4_forbidden(method, "Antigravity requires the personal administrator", path, request_id);
         }
-        use tofu_tasks_core::runtime_and_workspace::check_external_runtime_interactive_only;
+        use tofu_tasks::external_runtime::check_external_runtime_interactive_only;
         if protected_selection
             || parsed.get("laneId").is_some_and(|lane| lane != "main")
             || text.trim().is_empty() || quotes.is_some_and(meaningful) || references.is_some_and(meaningful)
@@ -817,7 +817,7 @@ pub(super) async fn submit(
         config.insert("planMode".into(), Value::Bool(true));
     }
     let (output_actor, output_kind) =
-        tofu_tasks_core::policy_and_modes::interaction_mode_generated_turn_identity(
+        tofu_tasks::mode_identity::interaction_mode_generated_turn_identity(
             Some(&json!({"planMode":plan_mode})),
         );
     let planning = json!({

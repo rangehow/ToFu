@@ -1,17 +1,42 @@
-//! Rust/TypeScript contract generation.
+//! Rust, TypeScript, Kotlin, Swift, C, and JSON contract generation.
 //!
-//! `tofu-xtask contracts [--check] [--root DIR]` renders the retained
-//! non-Python artifacts from the machine-readable contracts:
+//! `tofu-xtask contracts [--check] [--root DIR]` renders every retained
+//! non-Python artifact from the machine-readable contracts in `contracts/`:
 //!
 //! - `contracts/api_v1.yaml` -> `packages/tofu-contracts/src/generated_api_v1.rs`
-//!   and `contracts/api_endpoint_index_v1.json`;
+//!   and `contracts/api_endpoint_index_v1.json`
 //! - `contracts/events_v1.json` -> `packages/tofu-contracts/src/generated_events_v1.rs`
-//!   and `frontend/src/api/event-contract.generated.ts`;
-//! - `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` -> the
-//!   87 golden wire fixtures.
-//!
-//! Python emitters and Python-owner checks were retired with the Python tree;
-//! retained Python artifacts are not regenerated.
+//!   and `frontend/src/api/event-contract.generated.ts`
+//! - `contracts/storage_operations_v1.json` -> `packages/tofu-db/src/generated_storage_operations.rs`
+//! - `contracts/storage_v2.json` -> `packages/tofu-db/src/generated_storage_v2.rs`
+//! - `contracts/api_v4.yaml` -> `clients/typescript/src/api-v4.generated.ts`,
+//!   `android/app/src/main/java/com/tofu/client/api/ApiV4Generated.kt`,
+//!   `ios/Sources/TofuClientCore/ApiV4Generated.swift`
+//! - `contracts/api_v1_model_routing.yaml` (+ schemas) -> `frontend/src/api/api-v1-model-routing.generated.ts`
+//! - `contracts/conversation_sync_v3.yaml` -> `packages/tofu-db/src/generated_system_note_vocabulary.rs`,
+//!   `packages/tofu-db/src/generated_conversation_change_page.rs`,
+//!   `frontend/src/api/conversation-sync.generated.ts`
+//! - `contracts/tofudb_ir_v1.json` (+ search/worker/paper/automation schemas) ->
+//!   `packages/tofu-db/src/generated_paper_build.rs`, `packages/tofu-db/src/generated_tofudb_ir.rs`,
+//!   `packages/tofu-db/src/generated_conversation_search.rs`,
+//!   `lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h`
+//! - `contracts/tofusql_catalog_v1.json` -> `packages/tofu-db/src/generated_tofusql_catalog.rs`
+//! - `contracts/automation_v1.schema.json` (+ actions, management) -> `frontend/src/api/automation.generated.ts`
+//! - `contracts/oauth_{accounts,usage}_v1.schema.json` -> `frontend/src/api/oauth-{accounts,usage}.generated.ts`
+//! - `contracts/project_*` + `contracts/router_v1.schema.json` ->
+//!   `frontend/src/api/{project-dispatch,project-continuity,project-coordination,router}.generated.ts`,
+//!   `packages/tofu-db/src/generated_project_dispatch_storage.rs`
+//! - `contracts/{channels,artifact_review,working_facts,paper_build,project_file_receipts,research_progress}_v1.schema.json` ->
+//!   `frontend/src/api/{channels,artifact-review,working-facts,paper-build,research-progress}.generated.ts`,
+//!   `contracts/generated/{paper_build_v1,file_receipts_v1}.json`
+//! - `contracts/{model_context,task_event_delivery,worker_control,conversation_control,request_inspector_projection,native_checkpoint_control}*` ->
+//!   `packages/tofu-db/src/generated_{model_context_projection,task_event_delivery,worker_control,request_inspector_projection,checkpoint_transport}.rs`,
+//!   `contracts/native_commit_watch_abi_v1.h`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
+//! - `contracts/{tool_result_surfaces,native_token_count_abi,native_flow_abi,native_checkpoint_storage_abi,native_html_projection_abi,native_agent_stdio}*` ->
+//!   `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`,
+//!   `packages/tofu-runtime/src/generated_{token_count_abi,flow_abi,checkpoint_storage_abi,html_projection_abi,usage_aggregate}.rs`,
+//!   `contracts/native_checkpoint_storage_abi_v1.h`
+//! - `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` -> golden wire fixtures.
 //!
 //! `tofu-xtask retired-tests [--git]` verifies the deleted-Python-test
 //! coverage ledger and, with `--git`, recomputes its owner inventory from the
@@ -27,16 +52,30 @@
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
 
 mod api_v1;
+mod api_v1_model_routing;
+mod api_v4;
+mod automation;
 mod ci_matrix;
+mod conversation_sync;
 mod docs_paths;
 mod events;
 mod json;
+mod json_schema_ts;
 mod names;
 mod native_proof;
+mod oauth;
 mod output;
 mod package_map;
+mod policy_and_abi;
+mod project_contracts;
 mod python;
 mod retired_tests;
+mod schema_ts;
+mod storage_and_replay;
+mod storage_operations;
+mod storage_v2;
+mod tofudb_ir;
+mod tofusql_catalog;
 mod wire_fixtures;
 
 use std::collections::HashSet;
@@ -71,18 +110,287 @@ fn read(root: &Path, relative: &str) -> Result<String, String> {
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     let api = api_v1::load(&read(root, api_v1::CONTRACT)?)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
+    let storage_ops = storage_operations::load(&read(root, storage_operations::CONTRACT)?)?;
+    let storage_v2_doc = storage_v2::load(&read(root, storage_v2::CONTRACT)?)?;
+    let api_v4_doc = api_v4::load(&read(root, api_v4::CONTRACT)?)?;
+    let model_routing = api_v1_model_routing::load(
+        &read(root, api_v1_model_routing::CONTRACT)?,
+        &read(root, api_v1_model_routing::ENTITY_SCHEMA)?,
+        &read(root, api_v1_model_routing::RECIPE_SCHEMA)?,
+    )?;
+    let conv_sync = conversation_sync::load(
+        &read(root, conversation_sync::CONTRACT)?,
+        &read(root, conversation_sync::API_RELEASE_CONTRACT)?,
+    )?;
+    let ir_loaded = tofudb_ir::load_from_dir(root)?;
+    let tofusql_doc = tofusql_catalog::load(
+        &read(root, tofusql_catalog::CONTRACT)?,
+        &read(root, tofusql_catalog::IR_CONTRACT)?,
+    )?;
+    let dispatch_storage = project_contracts::load_dispatch_storage(&read(
+        root,
+        project_contracts::DISPATCH_STORAGE_CONTRACT,
+    )?)?;
+    let (paper_ts, paper_json, file_receipts_json) = schema_ts::render_paper_build(
+        &read(root, schema_ts::PAPER_BUILD_CONTRACT)?,
+        &read(root, schema_ts::FILE_RECEIPTS_CONTRACT)?,
+    )?;
+    let worker_control = storage_and_replay::render_worker_control(
+        &read(root, storage_and_replay::WORKER_CONTROL_CONTRACT)?,
+        &read(root, storage_and_replay::CONVERSATION_CONTROL_CONTRACT)?,
+    )?;
+    let (checkpoint_rs, checkpoint_schema_copy) =
+        storage_and_replay::render_native_checkpoint_control(&read(
+            root,
+            storage_and_replay::CHECKPOINT_CONTROL_CONTRACT,
+        )?)?;
+    let checkpoint_storage_abi = policy_and_abi::render_native_checkpoint_storage_abi(&read(
+        root,
+        policy_and_abi::CHECKPOINT_STORAGE_ABI_CONTRACT,
+    )?)?;
+
     let mut outputs = vec![
+        // API v1
         Output::borrowed(
             api_v1::RUST_OUTPUT,
             output::rustfmt(root, api_v1::RUST_OUTPUT, api_v1::render_rust(&api)?)?,
         ),
         Output::borrowed(api_v1::INDEX_OUTPUT, api_v1::render_index(&api)?),
+        // Events v1
         Output::borrowed(
             events::RUST_OUTPUT,
             output::rustfmt(root, events::RUST_OUTPUT, events::render_rust(&events)?)?,
         ),
         Output::borrowed(events::TS_OUTPUT, events::render_typescript(&events)?),
+        // Storage operations v1
+        Output::borrowed(
+            storage_operations::RUST_OUTPUT,
+            storage_operations::render_rust(&storage_ops)?,
+        ),
+        // Storage v2
+        Output::borrowed(
+            storage_v2::RUST_OUTPUT,
+            output::rustfmt(
+                root,
+                storage_v2::RUST_OUTPUT,
+                storage_v2::render_rust(&storage_v2_doc)?,
+            )?,
+        ),
+        // API v4 SDK bootstrap clients
+        Output::borrowed(
+            api_v4::TYPESCRIPT_OUTPUT,
+            api_v4::render_typescript_client(&api_v4_doc)?,
+        ),
+        Output::borrowed(
+            api_v4::KOTLIN_OUTPUT,
+            api_v4::render_kotlin_client(&api_v4_doc)?,
+        ),
+        Output::borrowed(
+            api_v4::SWIFT_OUTPUT,
+            api_v4::render_swift_client(&api_v4_doc)?,
+        ),
+        // Model routing v1/v2 TS
+        Output::borrowed(
+            api_v1_model_routing::TYPESCRIPT_OUTPUT,
+            api_v1_model_routing::render_typescript(&model_routing)?,
+        ),
+        // Conversation sync v3
+        Output::borrowed(
+            conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
+            output::rustfmt(
+                root,
+                conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
+                conversation_sync::render_rust_note_vocabulary(&conv_sync)?,
+            )?,
+        ),
+        Output::borrowed(
+            conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
+            output::rustfmt(
+                root,
+                conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
+                conversation_sync::render_rust_change_page(&conv_sync)?,
+            )?,
+        ),
+        Output::borrowed(
+            conversation_sync::TYPESCRIPT_OUTPUT,
+            conversation_sync::render_typescript(&conv_sync)?,
+        ),
+        // TofuSQL catalog
+        Output::borrowed(
+            tofusql_catalog::RUST_OUTPUT,
+            tofusql_catalog::render_rust(&tofusql_doc)?,
+        ),
+        // Automation TS
+        Output::borrowed(
+            automation::TYPESCRIPT_OUTPUT,
+            automation::render_typescript(
+                &read(root, automation::CONTRACT)?,
+                &read(root, automation::ACTIONS_CONTRACT)?,
+                &read(root, automation::MANAGEMENT_CONTRACT)?,
+            )?,
+        ),
+        // OAuth TS
+        Output::borrowed(
+            oauth::ACCOUNTS_TS_OUTPUT,
+            oauth::render_accounts_ts(&read(root, oauth::ACCOUNTS_CONTRACT)?)?,
+        ),
+        Output::borrowed(
+            oauth::USAGE_TS_OUTPUT,
+            oauth::render_usage_ts(&read(root, oauth::USAGE_CONTRACT)?)?,
+        ),
+        // Project dispatch, continuity, coordination, router, and dispatch storage
+        Output::borrowed(
+            project_contracts::DISPATCH_TS_OUTPUT,
+            project_contracts::render_dispatch_ts(&read(
+                root,
+                project_contracts::DISPATCH_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            project_contracts::CONTINUITY_TS_OUTPUT,
+            project_contracts::render_continuity_ts(root)?,
+        ),
+        Output::borrowed(
+            project_contracts::COORDINATION_TS_OUTPUT,
+            project_contracts::render_coordination_ts(
+                &read(root, project_contracts::COORDINATION_CONTRACT)?,
+                &read(root, project_contracts::MESSAGES_CONTRACT)?,
+            )?,
+        ),
+        Output::borrowed(
+            project_contracts::ROUTER_TS_OUTPUT,
+            project_contracts::render_router_ts(&read(root, project_contracts::ROUTER_CONTRACT)?)?,
+        ),
+        Output::borrowed(
+            project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+            output::rustfmt(
+                root,
+                project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+                project_contracts::render_dispatch_storage_rs(&dispatch_storage)?,
+            )?,
+        ),
+        // Domain schema TS & embedded JSON mirrors
+        Output::borrowed(
+            schema_ts::CHANNELS_TS_OUTPUT,
+            schema_ts::render_channels_ts(&read(root, schema_ts::CHANNELS_CONTRACT)?)?,
+        ),
+        Output::borrowed(
+            schema_ts::ARTIFACT_REVIEW_TS_OUTPUT,
+            schema_ts::render_artifact_review_ts(&read(
+                root,
+                schema_ts::ARTIFACT_REVIEW_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            schema_ts::WORKING_FACTS_TS_OUTPUT,
+            schema_ts::render_working_facts_ts(&read(root, schema_ts::WORKING_FACTS_CONTRACT)?)?,
+        ),
+        Output::borrowed(schema_ts::PAPER_BUILD_TS_OUTPUT, paper_ts),
+        Output::borrowed(schema_ts::PAPER_BUILD_MCP_OUTPUT, paper_json),
+        Output::borrowed(schema_ts::FILE_RECEIPTS_MCP_OUTPUT, file_receipts_json),
+        Output::borrowed(
+            schema_ts::RESEARCH_PROGRESS_TS_OUTPUT,
+            schema_ts::render_research_progress_ts(&read(
+                root,
+                schema_ts::RESEARCH_PROGRESS_CONTRACT,
+            )?)?,
+        ),
+        // Storage & replay contracts
+        Output::borrowed(
+            storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
+            output::rustfmt(
+                root,
+                storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
+                storage_and_replay::render_model_context_projection(&read(
+                    root,
+                    storage_and_replay::MODEL_CONTEXT_CONTRACT,
+                )?)?,
+            )?,
+        ),
+        Output::borrowed(
+            storage_and_replay::DELIVERY_RS_OUTPUT,
+            storage_and_replay::render_task_event_delivery(&read(
+                root,
+                storage_and_replay::DELIVERY_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            storage_and_replay::WORKER_CONTROL_RS_OUTPUT,
+            worker_control.rust,
+        ),
+        Output::borrowed(
+            storage_and_replay::COMMIT_WATCH_H_OUTPUT,
+            worker_control.abi_header,
+        ),
+        Output::borrowed(
+            storage_and_replay::INSPECTOR_RS_OUTPUT,
+            storage_and_replay::render_request_inspector_projection(&read(
+                root,
+                storage_and_replay::INSPECTOR_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            storage_and_replay::CHECKPOINT_TRANSPORT_RS_OUTPUT,
+            checkpoint_rs,
+        ),
+        Output::borrowed(
+            storage_and_replay::CHECKPOINT_SCHEMA_COPY_OUTPUT,
+            checkpoint_schema_copy,
+        ),
+        // Tool surfaces & native ABIs
+        Output::borrowed(
+            policy_and_abi::TOOL_SURFACES_TS_OUTPUT,
+            policy_and_abi::render_tool_result_surfaces(&read(
+                root,
+                policy_and_abi::TOOL_SURFACES_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            policy_and_abi::TOKEN_COUNT_ABI_RS_OUTPUT,
+            policy_and_abi::render_native_token_count_abi(&read(
+                root,
+                policy_and_abi::TOKEN_COUNT_ABI_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            policy_and_abi::FLOW_ABI_RS_OUTPUT,
+            output::rustfmt(
+                root,
+                policy_and_abi::FLOW_ABI_RS_OUTPUT,
+                policy_and_abi::render_native_flow_abi(&read(
+                    root,
+                    policy_and_abi::FLOW_ABI_CONTRACT,
+                )?)?,
+            )?,
+        ),
+        Output::borrowed(
+            policy_and_abi::CHECKPOINT_STORAGE_ABI_H_OUTPUT,
+            checkpoint_storage_abi.header,
+        ),
+        Output::borrowed(
+            policy_and_abi::CHECKPOINT_STORAGE_ABI_RS_OUTPUT,
+            checkpoint_storage_abi.rust,
+        ),
+        Output::borrowed(
+            policy_and_abi::HTML_PROJECTION_ABI_RS_OUTPUT,
+            policy_and_abi::render_native_html_projection_abi(&read(
+                root,
+                policy_and_abi::HTML_PROJECTION_ABI_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
+            output::rustfmt(
+                root,
+                policy_and_abi::USAGE_AGGREGATE_RS_OUTPUT,
+                policy_and_abi::render_native_usage_aggregate(&read(
+                    root,
+                    policy_and_abi::USAGE_AGGREGATE_CONTRACT,
+                )?)?,
+            )?,
+        ),
     ];
+    outputs.extend(tofudb_ir::render_all(&ir_loaded, root)?);
     outputs.extend(wire_fixtures::render_outputs(
         &read(root, wire_fixtures::EVENTS_CONTRACT)?,
         &read(root, wire_fixtures::SYNC_CONTRACT)?,

@@ -32,9 +32,11 @@ frontend/src/surfaces/<surface-name>/
 4. **Token-only CSS**: surface stylesheets consume `00-design-tokens.css` tokens
    exclusively — never hardcode hex colors, `rgba()`, raw px spacing, or
    `[data-theme=...]` overrides.
-5. **Visual & DOM verification**: run `npm run audit:ui -- --fail-on-warnings`
-   (`scripts/ui_lab_audit.mjs`, pure Node + headless Chromium CDP) after visual
-   changes to inspect desktop/mobile screenshots and automated contrast, dark-mode
-   luminance, duplicate-control, and overflow checks in ~5 seconds. In a live
-   browser, call `window.__tofuInspect.inspectSurfaceTree()` to inspect mounted
-   surfaces and provenance.
+5. **Unit, style & visual verification**: run the surface's `surface.test.ts`
+   (`npm run test:unit`), `npm run check:styles`, and `npm run check:frontend`.
+   For visual changes, also run `npm run audit:ui -- --fail-on-warnings`
+   (`scripts/ui_lab_audit.mjs`, pure Node + headless Chromium CDP) to inspect
+   desktop/mobile screenshots and automated contrast, dark-mode luminance,
+   duplicate-control, and overflow checks in ~5 seconds. In a live browser, call
+   `window.__tofuInspect.inspectSurfaceTree()` to inspect mounted surfaces and
+   provenance.

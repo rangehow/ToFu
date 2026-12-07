@@ -7,10 +7,6 @@ license = "MIT"
 description = "Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation."
 publish = false
 
-# Standalone like tofu-contracts: joining the root workspace would change the
-# lock file that tofu-runtime's build fingerprint reads.
-[workspace]
-
 [[bin]]
 name = "tofu-xtask"
 path = "src/main.rs"

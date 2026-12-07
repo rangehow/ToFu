@@ -913,6 +913,139 @@ pub static PUSH_FRAMES: &[PushFrameMetadata] = &[
         since: 1,
         contracted: true,
     },
+    PushFrameMetadata {
+        frame_type: "conversation.invalidated",
+        channel: "notify",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "swarm_autocontinue_started",
+        channel: "swarm",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "swarm_started",
+        channel: "swarm",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "swarm_complete",
+        channel: "swarm",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_start",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_delta",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_done",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "summary_failed",
+        channel: "compaction",
+        task: "conversation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "project_brain_changed",
+        channel: "project",
+        task: "project-key",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "path_overlap",
+        channel: "project",
+        task: "project-key",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "integration",
+        channel: "project",
+        task: "project-key",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "timer_changed",
+        channel: "timer",
+        task: "*",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "running",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "done",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "error",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "aborted",
+        channel: "translate",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "stage",
+        channel: "update",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "update.done",
+        channel: "update",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "update.error",
+        channel: "update",
+        task: "task-id",
+        since: 1,
+        contracted: true,
+    },
 ];
 
 pub fn event_metadata(event_type: &str) -> Option<&'static EventMetadata> {
@@ -8771,6 +8904,422 @@ pub struct OfficeFactPushFrame {
     pub blocking: Option<bool>,
 }
 
+/// Ordering wake hint emitted by ConversationWakeBroker when a conversation commits a newer sequence (contracts/conversation_sync_v3.yaml ConversationInvalidation). Carries no lineage and never resumes replay; clients reconcile through Conversation Sync v3. (push channel `notify`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConversationInvalidatedPushFrame {
+    /// Always 'tofu.conversation-sync.invalidation/v1'.
+    #[serde(rename = "contract")]
+    pub contract: String,
+    /// Invalidated conversation id.
+    #[serde(rename = "conversationId")]
+    pub conversation_id: String,
+    /// Opaque committed-sequence hint used only to suppress redundant reads.
+    #[serde(rename = "cursorHint")]
+    pub cursor_hint: String,
+    /// Owner user id; the browser frame-ownership check is mandatory.
+    #[serde(rename = "userId")]
+    pub user_id: serde_json::Value,
+}
+
+/// Swarm auto-continue dispatched a follow-up task for the owning conversation; browser attaches runtime observation. (push channel `swarm`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmAutocontinueStartedPushFrame {
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Newly dispatched follow-up task id.
+    #[serde(rename = "newTaskId")]
+    pub new_task_id: String,
+}
+
+/// Lifecycle wake hint: a swarm run started for a conversation; triggers background-activity refresh. (push channel `swarm`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmStartedPushFrame {
+    /// Swarm run or session task id.
+    #[serde(rename = "swarmId", default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<String>,
+    /// Owning conversation id (legacy alias).
+    #[serde(rename = "convId", default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    /// Canonical owning conversation id.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+}
+
+/// Lifecycle wake hint: a swarm run completed for a conversation; triggers background-activity refresh. (push channel `swarm`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmCompletePushFrame {
+    /// Swarm run or session task id.
+    #[serde(rename = "swarmId", default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<String>,
+    /// Owning conversation id (legacy alias).
+    #[serde(rename = "convId", default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    /// Canonical owning conversation id.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+    /// Terminal swarm status.
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Manual compaction started streaming a live summary preview for the conversation. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryStartPushFrame {
+    /// Optional compaction archive id allocated for this run.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+}
+
+/// Incremental text chunk of a manual compaction summary preview. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryDeltaPushFrame {
+    /// Incremental summary text chunk.
+    #[serde(rename = "text")]
+    pub text: String,
+    /// Optional compaction archive id allocated for this run.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+}
+
+/// Manual compaction finished and committed its summary archive; authoritative hydration happens over HTTP. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryDonePushFrame {
+    /// Committed compaction archive id.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+    /// Estimated token count before compaction.
+    #[serde(
+        rename = "tokensBefore",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tokens_before: Option<i64>,
+    /// Estimated token count after compaction.
+    #[serde(
+        rename = "tokensAfter",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tokens_after: Option<i64>,
+    /// Token accounting method label (e.g. 'estimated').
+    #[serde(
+        rename = "tokenCountKind",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub token_count_kind: Option<String>,
+    /// Message count before compaction.
+    #[serde(
+        rename = "msgsBefore",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub msgs_before: Option<i64>,
+    /// Message count after compaction.
+    #[serde(rename = "msgsAfter", default, skip_serializing_if = "Option::is_none")]
+    pub msgs_after: Option<i64>,
+    /// Percentage token reduction achieved.
+    #[serde(
+        rename = "reductionPct",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reduction_pct: Option<serde_json::Number>,
+    /// Structured compaction receipt object.
+    #[serde(rename = "receipt", default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Manual compaction failed or aborted before committing; conversation remains intact. (push channel `compaction`, task `conversation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryFailedPushFrame {
+    /// Optional compaction archive id.
+    #[serde(
+        rename = "archiveId",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archive_id: Option<serde_json::Value>,
+    /// Machine-readable failure or abort outcome reason.
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Structured failure/abort compaction receipt.
+    #[serde(rename = "receipt", default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Project Brain committed a new event sequence for a project; clients refresh project brain and coordination projections over HTTP. (push channel `project`, task `project-key`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectBrainChangedPushFrame {
+    /// Committed monotonic Project Brain sequence number.
+    #[serde(rename = "projectSequence")]
+    pub project_sequence: i64,
+    /// Normalized project key.
+    #[serde(
+        rename = "projectKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+}
+
+/// Advisory wake hint that concurrent project activity touched overlapping file paths. (push channel `project`, task `project-key`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathOverlapPushFrame {
+    /// Normalized project key.
+    #[serde(
+        rename = "projectKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+    /// Overlapping repository-relative paths.
+    #[serde(rename = "paths", default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<serde_json::Value>>,
+    /// Conversation that triggered the overlap hint.
+    #[serde(
+        rename = "conversationId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+}
+
+/// Project integration workspace state changed; clients re-read integration status over HTTP. (push channel `project`, task `project-key`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationPushFrame {
+    /// Normalized root path of the affected project.
+    #[serde(rename = "projectPath")]
+    pub project_path: String,
+    /// Optional normalized project key.
+    #[serde(
+        rename = "projectKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_key: Option<String>,
+}
+
+/// Wake hint: an owner timer was created, updated, progressed, fired, or cancelled; clients refresh timer lists over HTTP. (push channel `timer`, task `*`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerChangedPushFrame {
+    /// Kind of timer mutation (e.g. created, updated, progress, fired, cancelled).
+    #[serde(rename = "change", default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+}
+
+/// In-progress translation preview update for a turn or thinking segment. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunningPushFrame {
+    /// Always 'running'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name (e.g. 'translatedContent').
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Progress indicator kind (e.g. 'in_progress').
+    #[serde(
+        rename = "statusKind",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_kind: Option<String>,
+    /// Partial translated text keyed by segment/round key.
+    #[serde(
+        rename = "partialByRound",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub partial_by_round: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Translation task completed or settled as a no-op; clients hydrate the durable translated turn over HTTP. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DonePushFrame {
+    /// Always 'done'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name (e.g. 'translatedContent').
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Translation model id (or 'skipped' on no-op).
+    #[serde(
+        rename = "model",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<Option<String>>,
+    /// True when source text was already in the target language.
+    #[serde(rename = "noop", default, skip_serializing_if = "Option::is_none")]
+    pub noop: Option<bool>,
+    /// Optional no-op reason (e.g. 'already_target').
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Translation task failed; clients clear active translation progress and surface the failure. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorPushFrame {
+    /// Always 'error'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name.
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Failure summary string or structured error envelope.
+    #[serde(
+        rename = "error",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error: Option<serde_json::Value>,
+    /// Optional human-readable error message.
+    #[serde(rename = "message", default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Translation task was aborted/cancelled before completion. (push channel `translate`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbortedPushFrame {
+    /// Always 'aborted'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Owning conversation id.
+    #[serde(rename = "convId")]
+    pub conv_id: String,
+    /// Target turn id.
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    /// Target message id.
+    #[serde(rename = "msgId", default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    /// Translated field name.
+    #[serde(rename = "field", default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// Per-stage progress update for a running self-update apply task. (push channel `update`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagePushFrame {
+    /// Update stepper stage name.
+    #[serde(rename = "stage")]
+    pub stage: String,
+    /// Stage status ('active', 'done', or 'error').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional stage detail text.
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Optional determinate completion percentage (0-100).
+    #[serde(
+        rename = "pct",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pct: Option<Option<serde_json::Number>>,
+    /// Optional bytes or items completed.
+    #[serde(
+        rename = "loaded",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub loaded: Option<Option<i64>>,
+    /// Optional total bytes or items.
+    #[serde(
+        rename = "total",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total: Option<Option<i64>>,
+    /// Optional formatted transfer speed.
+    #[serde(
+        rename = "speed",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub speed: Option<Option<String>>,
+}
+
+/// Terminal success receipt emitted by POST /api/v4/update/apply background runner. (push channel `update`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateDonePushFrame {
+    /// Always 'done'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Git pull or dry-run output text.
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Terminal failure receipt emitted by POST /api/v4/update/apply background runner. (push channel `update`, task `task-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateErrorPushFrame {
+    /// Always 'error'.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Failure diagnostic text.
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// A declared owner-scoped push-hub frame, tagged by `type`.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8790,4 +9339,42 @@ pub enum ContractedPushFrame {
     CodexResetOfferUpdated(CodexResetOfferUpdatedPushFrame),
     #[serde(rename = "office.fact")]
     OfficeFact(OfficeFactPushFrame),
+    #[serde(rename = "conversation.invalidated")]
+    ConversationInvalidated(ConversationInvalidatedPushFrame),
+    #[serde(rename = "swarm_autocontinue_started")]
+    SwarmAutocontinueStarted(SwarmAutocontinueStartedPushFrame),
+    #[serde(rename = "swarm_started")]
+    SwarmStarted(SwarmStartedPushFrame),
+    #[serde(rename = "swarm_complete")]
+    SwarmComplete(SwarmCompletePushFrame),
+    #[serde(rename = "summary_start")]
+    SummaryStart(SummaryStartPushFrame),
+    #[serde(rename = "summary_delta")]
+    SummaryDelta(SummaryDeltaPushFrame),
+    #[serde(rename = "summary_done")]
+    SummaryDone(SummaryDonePushFrame),
+    #[serde(rename = "summary_failed")]
+    SummaryFailed(SummaryFailedPushFrame),
+    #[serde(rename = "project_brain_changed")]
+    ProjectBrainChanged(ProjectBrainChangedPushFrame),
+    #[serde(rename = "path_overlap")]
+    PathOverlap(PathOverlapPushFrame),
+    #[serde(rename = "integration")]
+    Integration(IntegrationPushFrame),
+    #[serde(rename = "timer_changed")]
+    TimerChanged(TimerChangedPushFrame),
+    #[serde(rename = "running")]
+    Running(RunningPushFrame),
+    #[serde(rename = "done")]
+    Done(DonePushFrame),
+    #[serde(rename = "error")]
+    Error(ErrorPushFrame),
+    #[serde(rename = "aborted")]
+    Aborted(AbortedPushFrame),
+    #[serde(rename = "stage")]
+    Stage(StagePushFrame),
+    #[serde(rename = "update.done")]
+    UpdateDone(UpdateDonePushFrame),
+    #[serde(rename = "update.error")]
+    UpdateError(UpdateErrorPushFrame),
 }

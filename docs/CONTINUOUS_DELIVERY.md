@@ -328,7 +328,7 @@ capture and never stages an untracked ignored file).
 **A held conflict is rechecked when an input changes, not on every pass
 (2026-11-08).** Problem: that path recheck still ran on every pass, after taking the
 whole-delta claims lease (one file claim per delta path; a 1,100-path delta holds about
-3,700 lease keys and cost 7-15 s of CPU per admission, `benchmarks/`),
+3,700 lease keys and cost 7-15 s of CPU per admission, benchmarks/ (retired to git history)),
 and each lane's lease release woke the integration worker, whose next pass requeued the
 same unchanged rows. With 29 held conflicts in two projects, the delivery lanes held
 34-48% of the execution host's GIL samples in every 2026-11-08 profile window

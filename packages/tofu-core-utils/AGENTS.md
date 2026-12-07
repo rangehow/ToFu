@@ -22,7 +22,7 @@ self-update, server config and video analysis.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-core-utils/Cargo.toml
+cargo test --locked --offline -p tofu-core-utils
 make test-engine
 make test-contracts
 ```

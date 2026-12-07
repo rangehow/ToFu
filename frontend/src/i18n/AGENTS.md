@@ -29,5 +29,5 @@
 - Derived labels must fit their fixed-width controls; settings selects show
   about 32 monospace characters beside the chevron. Shorten in the source's
   terse style rather than letting a closed select clip.
-- Verify with `tests/i18n/`, `frontend/src/i18n/index.test.ts` and
-  `npm run check:i18n`.
+- Verify with `frontend/src/i18n/index.test.ts`,
+  `tests/frontend_i18n_templates.test.cjs`, and `npm run check:i18n`.

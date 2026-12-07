@@ -19,6 +19,7 @@ pub mod authz;
 pub mod conversation_sse;
 mod control_rpc;
 pub mod credential;
+pub mod llm_wire;
 pub mod project_dispatch_service;
 pub mod proxy_identity;
 pub mod routes;
@@ -476,7 +477,11 @@ impl FrontHost {
                                 &request_id,
                             ));
                         }
-                        if matches!(request.method(), &Method::GET) {
+                        // Only exchange `?token=` into an HttpOnly session cookie on browser
+                        // HTML shell navigations (`/` or `/index.html`); API and SSE clients
+                        // passing `?token=` on `/api/*`, `/v1/*`, or `/metrics` expect a direct
+                        // response rather than a 303 redirect.
+                        if is_private_index && matches!(request.method(), &Method::GET) {
                             if let Some(token) = routes::query_param(request.uri().query(), "token")
                             {
                                 if !token.is_empty() {

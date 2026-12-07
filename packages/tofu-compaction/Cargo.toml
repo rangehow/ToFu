@@ -7,16 +7,10 @@ license = "MIT"
 description = "First-party context compaction engine: budgeting, token estimation, anchoring, evidence/continuity, L1/L2 transforms, splitters and receipts."
 publish = false
 
-# Standalone pure-Rust crate (never joins the root Cargo workspace).
-[workspace]
-
 [lib]
 name = "tofu_compaction"
 crate-type = ["rlib"]
 
-[[bin]]
-name = "tofu-compaction-cli"
-path = "src/bin/tofu_compaction_cli.rs"
 
 [dependencies]
 base64 = "0.22"

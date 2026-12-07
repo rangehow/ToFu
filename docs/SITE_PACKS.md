@@ -73,6 +73,7 @@ Decision: successful `json_payload` inputs contain literal `ok: true`, an intege
 2xx `status`, the declared data field, and a `source` object governed by
 `content_contract.JSON_READ_SOURCE_SCHEMA` / `JsonReadSource`:
 
+```json
 {
   "ok": true,
   "status": 200,
@@ -251,6 +252,7 @@ Three source layers, later layers overriding by pack id, all hot-reloaded on
 read (the `provider_templates` semantics: a malformed drop-in is skipped with
 a warning and never takes the registry down):
 
+```
 lib/site_packs/data/            core public packs, shipped with the package
 bundles/<name>/site_packs/      release-tiered bundles, present per export mode
 <config_path>/site_packs/       user-tier drop-ins, no source checkout needed
@@ -265,6 +267,7 @@ contribute through the `tofu.bundles` entry-point group
 `provider_templates/`, `search_gateways/` and `gateway_profiles/`
 (declared gateway quirks, lib/provider/gateway_profiles.py):
 
+```
 bundles/meituan/
   site_packs/{modelplaza,friday}.json
   provider_templates/meituan.json

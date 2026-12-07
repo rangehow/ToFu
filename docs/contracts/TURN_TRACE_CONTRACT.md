@@ -43,13 +43,13 @@ SQL 和原生 `event.list(payload_types=...)` 都在存储投影处省略不需�
 可证明的事件，并标 `clock-unavailable`。跨时钟域或混入旧事件标 `clock-domain-change`，
 不能将重启期间的墙钟间隔伪装为连续单调时间。完整终态快照无需热任务继续存在。
 
-`benchmarks/` 离线测量捕获成本和事件增长：Python 3.12.13 的五次
+benchmarks/ (retired to git history) 离线测量捕获成本和事件增长：Python 3.12.13 的五次
 100,000 事件样本中，事件复制加打点的中位数为 503.7 ns；每个 delta 的紧凑 JSON
 增加 30 字节。时钟身份每任务只分配一次，结构边界携带来源。现有事件队列/回放的
 字节上限同时计入这些字段，时钟不创建新线程、队列、定时器或持久化实体。
 HTTP 入口复用中间件已有的配对时间；额外持有一个请求级整数，无新增 resident 队列。
 同样五次 100,000 样本中，从捕获时间构造一个时钟（含 UUID）的中位数为 2384.0 ns，
-每次新执行仅构造一次；`benchmarks/` 同时复测这项开销。
+每次新执行仅构造一次；benchmarks/ (retired to git history) 同时复测这项开销。
 这些是局部测量，不是整段对话的延迟或存储容量结论。
 
 **用户感知只能由浏览器证明。** 会真正影响体验的 phase、终态和连接健康变化在
@@ -93,6 +93,7 @@ phase 回执按实际提示转换去重，连接状态按转换记录；失败�
 
 ## 2. 端点
 
+```
 GET /api/v1/tasks/<task_id>/trace        (scope: tasks)
 GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 ```
@@ -127,6 +128,7 @@ GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 
 ## 3. 线形（v1，`version: 1`；additive 演进，不 bump）
 
+```jsonc
 {
   "version": 1,
   "taskId": "…",
@@ -422,7 +424,7 @@ provider 尝试（网关挂起 2,000 s 后回 HTTP 504）、随后的退避和�
 原规则查找，完全无选择字段且有多个候选时拒绝猜测。审批和实际启动仍各自选择
 最早未匹配实例，相关 ID 重用不会覆盖旧 span。问题是先前每次进度、准入和完成
 都扫描整个未完成列表；仅改成生成器仍会随工具数量反复线性扫描。
-`benchmarks/` 保留冻结源码对照、106 组完整/有界/ledger 一致性
+benchmarks/ (retired to git history) 保留冻结源码对照、106 组完整/有界/ledger 一致性
 检查及交替采样。1,024 工具、4,462 事件的合成输入中，fold CPU 中位数由
 280.12 ms 降至 62.27 ms；单工具约 0.53 ms 持平，独立测量的临时分配峰值由
 5.81 MB 到 5.96 MB。索引随本次读取释放，不改变持久化大小或事件保留策略。

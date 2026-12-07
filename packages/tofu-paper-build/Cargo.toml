@@ -7,9 +7,6 @@ license = "MIT"
 description = "Shared hardened LaTeX paper compiler, source snapshot, SyncTeX and bounded bundle for desktop and host builds"
 publish = false
 
-# Standalone like the runtime crates: its own lock and build.
-[workspace]
-
 [lib]
 name = "tofu_paper_build"
 path = "src/lib.rs"

@@ -38,7 +38,7 @@ data class ProfileReportInfo(
  * Builds the wire payload for the "Report a problem" flow.
  *
  * Produces a single JSON string the native shell can copy, share, or POST to
- * `POST /api/v1/mobile/client-report`. The builder is pure Kotlin (only
+ * `POST /api/v4/mobile/client-report`. The builder is pure Kotlin (only
  * `java.time`/`java.util`), so it is covered by the fast JDK test tier, and it
  * is total: no input can make it throw.
  *

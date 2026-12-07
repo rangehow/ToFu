@@ -29,8 +29,8 @@ Entry points: `src/bib_citations.rs`, `harvest_pipeline.rs`, `paper_build.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-paper/Cargo.toml
-cargo test --locked --offline --manifest-path packages/tofu-paper-build/Cargo.toml
+cargo test --locked --offline -p tofu-paper
+cargo test --locked --offline -p tofu-paper-build
 make test-contracts
 ```
 

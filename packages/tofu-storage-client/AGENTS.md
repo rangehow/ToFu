@@ -1,27 +1,32 @@
-# Rust storage.v2 client
+# Rust storage.v2 client (`tofu-storage-client`)
 
-This crate owns application-side storage transport and request policy.
-Current backend selection and connection policy live in `docs/STORAGE.md`.
+`packages/tofu-storage-client/` (unified root Cargo workspace member) owns
+application-side `storage.v2` transport, connection pooling, request policy,
+and write-time credential redaction, embedded directly by `tofu-server`,
+`tofu-front-host`, `tofu-execution-host`, and `tofu-core-rs`. Backend selection
+and connection policy live in `docs/STORAGE.md`.
 
-- The contract tests compare the client with the native wire metadata.
-  `tests/client.rs` checks framing and request policy, and
-  `tests/sql_sidecar_transport.rs` exercises the actual SQLite authority.
-- The retired Python application's PyO3 boundary was removed with the Python
-  tree; Rust owners embed this crate directly.
+## Boundaries & invariants
+
 - `src/cancel.rs` binds a socket for the whole authenticated exchange,
-  including the Hello handshake; keep a cold connect cancellable.
-- Framing, message types and the Hello token come from `tofu_db::protocol` and
-  `tofu_db::daemon`; never copy engine types. Every constant comes from
-  `contracts/*.json` through `src/contract.rs`; never restate one by hand.
-- Write-time credential redaction stays in `command()` (`WriteRedactor`);
-  `src/redaction.rs` mirrors `lib/tool_results/credential_redaction.py` and
-  `src/model_routing_secrets.rs` mirrors `lib/model_routing/known_secrets.py`
-  (read-only). `command()` refuses payloads with no redactor installed;
-  production installs `install_credential_redaction`.
-- No host-sized pools, caps or queues; the pool bounds idle retention only.
-- Standalone manifest and lock. Build with a local `CARGO_TARGET_DIR`
-  (`$TMPDIR/target`) and verify `cargo test --locked`,
-  `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`. The
-  extension build/install owner is `scripts/build_native_extensions.py
-  --crates tofu-storage-client`; tests need the staged `tofu_storage_client`
-  extension on `PYTHONPATH` (or installed in the venv).
+  including the `Hello` handshake; keep cold connects cancellable.
+- Framing, message types, and the `Hello` token come from `tofu_db::protocol`
+  and `tofu_db::daemon`; never copy engine types. Every policy constant comes
+  from `contracts/*.json` via `src/contract.rs`; never restate constants by hand.
+- Write-time credential redaction stays in `command()` (`WriteRedactor`,
+  `src/redaction.rs`, `src/model_routing_secrets.rs`). `command()` refuses
+  payloads with no redactor installed; production installs
+  `install_credential_redaction`.
+- Hardware never limits work: no host-sized pools, caps, or queues — the pool
+  (`src/pool.rs`) bounds idle retention only.
+
+## Verification
+
+```sh
+cargo test --locked --offline -p tofu-storage-client
+cargo clippy --locked --offline -p tofu-storage-client --all-targets -- -D warnings
+cargo fmt -p tofu-storage-client -- --check
+```
+
+`tests/client.rs` verifies framing and request policy; `tests/sql_sidecar_transport.rs`
+exercises the real `tofu-sql-authority` SQLite transport.

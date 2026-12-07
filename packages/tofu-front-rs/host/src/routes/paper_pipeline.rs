@@ -872,7 +872,7 @@ async fn request_paper_chat_text(
         return Err(format!("Upstream provider HTTP {}", resp.status));
     }
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-    let (content, _, _) = extract_completion_parts(&target.protocol, &parsed, &target.model_id);
+    let (content, _, _) = extract_completion_parts(&target.protocol, &parsed);
     Ok(Some(content))
 }
 

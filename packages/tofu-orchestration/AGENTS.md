@@ -24,7 +24,7 @@ Entry points: `src/graph.rs`, `engine_runtime.rs`, `loop_engine.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-orchestration/Cargo.toml
+cargo test --locked --offline -p tofu-orchestration
 make test-server
 make test-contracts
 ```

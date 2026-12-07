@@ -38,7 +38,6 @@ pub mod fs_ops;
 pub(crate) mod project_files;
 mod human_guidance;
 pub mod mcp;
-pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
@@ -94,7 +93,6 @@ pub use fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, FileEditGuard, FileEditMutex,
 };
 pub use mcp::{McpCallError, McpHostClient};
-pub use pyhost::{discover_pyhost_binary, PyHostClient, PyHostClientConfig, PyHostClientError};
 pub use registry::{
     builtin_tool_schemas, effect_class_for_tool, route_for_tool, ToolDescriptor, ToolRoute,
 };
@@ -152,7 +150,6 @@ pub struct ProductionToolPort {
     pub search_cli: Option<Arc<SearchCliClient>>,
     pub domain_cli: Option<Arc<DomainCliPool>>,
     pub browser: Option<browser::BrowserTools>,
-    pub pyhost: Option<Arc<PyHostClient>>,
     pub checklist: Arc<Mutex<Vec<Value>>>,
     coordinator_board_observed: Mutex<Option<Value>>,
     pub tool_schemas: HashMap<String, Value>,
@@ -217,7 +214,6 @@ impl ProductionToolPort {
             search_cli: None,
             domain_cli: None,
             browser: None,
-            pyhost: None,
             checklist: Arc::new(Mutex::new(Vec::new())),
             coordinator_board_observed: Mutex::new(None),
             tool_schemas: builtin_tool_schemas(),
@@ -325,11 +321,6 @@ impl ProductionToolPort {
 
     pub fn with_domain_cli(mut self, pool: Arc<DomainCliPool>) -> Self {
         self.domain_cli = Some(pool);
-        self
-    }
-
-    pub fn with_pyhost(mut self, client: Option<Arc<PyHostClient>>) -> Self {
-        self.pyhost = client;
         self
     }
 
@@ -1257,48 +1248,9 @@ impl ProductionToolPort {
                     .or_insert_with(|| json!(call.name));
                 pool.run_tool(domain, resolved_op, &Value::Object(payload), cancel)
             }
-            ToolRoute::PyHostDocuments { method } => {
-                let Some(ref pyhost) = self.pyhost else {
-                    return ToolRun::RefusedBeforeEntry {
-                        reason: format!(
-                            "document tool {:?} requires out-of-process tofu-pyhost",
-                            call.name
-                        ),
-                    };
-                };
-                // Defense-in-depth: validate workspace path confinement in Rust before crossing to tofu-pyhost.
-                let mut doc_args = args.clone();
-                if let Some(raw_path) = doc_args.get("path").and_then(Value::as_str) {
-                    match resolve_confined_path(&self.workspace, raw_path) {
-                        Ok(resolved) => {
-                            if let Some(obj) = doc_args.as_object_mut() {
-                                obj.insert(
-                                    "path".into(),
-                                    Value::String(resolved.to_string_lossy().into_owned()),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            return ToolRun::Finished {
-                                output: format!("Error in {}: {err}", call.name),
-                                is_error: true,
-                            };
-                        }
-                    }
-                }
-                pyhost.run_document_tool(self.owner_user_id, method, &doc_args, cancel)
-            }
-            ToolRoute::PyHostPlugins => {
-                let Some(ref pyhost) = self.pyhost else {
-                    return ToolRun::RefusedBeforeEntry {
-                        reason: format!(
-                            "plugin tool {:?} requires out-of-process tofu-pyhost",
-                            call.name
-                        ),
-                    };
-                };
-                pyhost.run_plugin_tool(self.owner_user_id, &call.name, &args, cancel)
-            }
+            ToolRoute::Retired { reason } => ToolRun::RefusedBeforeEntry {
+                reason: format!("tool {:?} is unavailable: {reason}", call.name),
+            },
         }
     }
 }
@@ -2954,6 +2906,73 @@ done
             .with_dag_pulse(Arc::clone(&l1_sink) as Arc<dyn DagPulseSink>);
         let _ = l1.run(&read, &CancelToken::new());
         assert_eq!(l1_sink.count.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn production_tool_port_dispatches_linked_domains_in_process_and_refuses_retired_pyhost() {
+        let ws = temp_workspace("in-process-and-retired");
+        let pool = DomainCliPool::new(HashMap::new(), Vec::new());
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-domain", None, None)
+            .with_domain_cli(Arc::clone(&pool));
+        let cancel = CancelToken::new();
+
+        // Linked domain tools execute in-process with zero external binaries.
+        for (name, expected_fragment) in [
+            ("project__version", "tofu-project"),
+            ("paper__version", "tofu-paper"),
+            ("knowledge__ping", "tofu-knowledge-studio"),
+        ] {
+            let res = port.run(
+                &ToolCall {
+                    id: format!("call-{name}"),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            );
+            match res {
+                ToolRun::Finished { output, is_error } => {
+                    assert!(!is_error, "{name} errored: {output}");
+                    assert!(
+                        output.contains(expected_fragment),
+                        "{name} output missing {expected_fragment:?}: {output}"
+                    );
+                }
+                other => panic!("expected in-process Finished for {name}, got {other:?}"),
+            }
+        }
+
+        // Retired tofu-pyhost tools refuse cleanly before entry without spawning anything.
+        for retired in [
+            "pdf_extract",
+            "pdf_to_markdown",
+            "pptx_create",
+            "docx_read",
+            "doc_extract",
+            "plugin_list",
+            "plugin__trading_quote",
+            "trading_order",
+        ] {
+            let res = port.run(
+                &ToolCall {
+                    id: format!("ret-{retired}"),
+                    name: retired.into(),
+                    arguments: "{}".into(),
+                },
+                &cancel,
+            );
+            assert!(
+                matches!(
+                    res,
+                    ToolRun::RefusedBeforeEntry { ref reason }
+                        if reason.contains("retired")
+                ),
+                "expected clean retired refusal for {retired}, got {res:?}"
+            );
+        }
+
+        pool.close();
         let _ = fs::remove_dir_all(&ws);
     }
 }

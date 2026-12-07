@@ -1241,7 +1241,7 @@ fn prepared_file_ack_requires_the_exact_committed_projection() {
     });
     let payload = json!({
         "projection_patch":{"targetRevision":9},
-        "task_event":{"event":{"toolCallId":"same-call","executionEffect":effect}}
+        "task_event":{"event":{"toolCallId":"same-call","toolName":"write_file","executionEffect":effect}}
     });
     let mut turn = json!({
         "turnId":identity.turn_id,"conversationId":identity.conversation_id,

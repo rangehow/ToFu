@@ -32,7 +32,7 @@ Entry points: the modules in `src/lib.rs`; binaries are `tofu-search-cli` and
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-search/rust/Cargo.toml
+cargo test --locked --offline -p tofu-search-native
 make test-harness-index
 ```
 

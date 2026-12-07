@@ -112,8 +112,8 @@ host to the API host's owner (`packages/tofu-browser/`). The browser
 document states that the desktop bridge "has the same process-local registry
 and is not yet relayed", and at this HEAD `packages/tofu-runtime-ops/` contains no relay
 while the execution host imports `lib.desktop.bridge` directly
-(`packages/tofu-tasks-runtime/src/context_composer/`,
-`packages/tofu-tasks-handlers/`). **Adjacent defect:** in a split
+(`packages/tofu-core-rs/src/engine/`,
+`packages/tofu-tasks/`). **Adjacent defect:** in a split
 deployment the execution host's registry is empty, so desktop tools are not
 even offered there (`is_desktop_agent_connected` gates them) and the
 environment device list sees no nodes while Settings shows them online.
@@ -130,7 +130,7 @@ PostgreSQL data directory: one machine deleted the other's `postmaster.pid`
 and PostgreSQL shut down (lesson `pg-pidfile-deletion-cross-machine-bug`).
 
 **Network authority.** All Tofu-owned outbound requests use
-`packages/tofu-server-platform/src/http_transport/` with route health per origin and no blind replays
+`packages/tofu-front-rs/host/src/routes/http_client.rs` with route health per origin and no blind replays
 ([network](NETWORK.md)); "desktop delegation keeps its independent
 owner/host authorization boundary". Node polls honor proxy/NO_PROXY and CA
 settings, ignore netrc, never follow redirects, and fail a credential over
@@ -482,7 +482,7 @@ Each phase is independently shippable and keeps all current contracts.
 
 | Phase | Change | Owners | Done when |
 |---|---|---|---|
-| **0. Fix the substrate — done 2026-11-17** | (a) Relay the desktop bridge from the execution host to the API host's owner over the transport shared with the browser relay (`packages/tofu-server-platform/src/runtime/`; one owner, loopback relay, per-incarnation token). (b) Host-scoped node ID (one ID per host in the shared config; the legacy ID stays with the first host). Boot-nonce collision detection moved to phase 3. | `packages/tofu-runtime-ops/`, `packages/tofu-runtime-ops/`; `packages/tofu-node/`, `config.py`, `_run.py` | Met: the owning crate's test suite lists a node from a separate owner process and round-trips a command through the desktop tool handler; the owning crate's test suite gives two hosts sharing one `desktop_agent.json` distinct stable IDs and keeps a paired node's ID |
+| **0. Fix the substrate — done 2026-11-17** | (a) Relay the desktop bridge from the execution host to the API host's owner over the transport shared with the browser relay (`packages/tofu-server/`; one owner, loopback relay, per-incarnation token). (b) Host-scoped node ID (one ID per host in the shared config; the legacy ID stays with the first host). Boot-nonce collision detection moved to phase 3. | `packages/tofu-runtime-ops/`, `packages/tofu-runtime-ops/`; `packages/tofu-node/`, `config.py`, `_run.py` | Met: the owning crate's test suite lists a node from a separate owner process and round-trips a command through the desktop tool handler; the owning crate's test suite gives two hosts sharing one `desktop_agent.json` distinct stable IDs and keeps a paired node's ID |
 | **1. One device projection** | `GET /api/v1/devices`: self node, desktop/headless nodes, browser extensions, signed-in clients, each with kind, status, route, version, effective tiers. Read-only projection over existing registries. | `packages/tofu-front-rs/host/src/routes/`, `contracts/` (new `devices_v1` schema) | contract test; owner isolation; no stored liveness |
 | **2. Devices page + wizard** | Top-level page, sidebar pill, add-device wizard over the existing pair-code API, device drawer, `page:devices` jump target; Settings → Devices links to it. Computer control returns to the frontend here. | `frontend/src/features/devices/`, `ui-nav.ts` | browser test of pairing a headless node end to end; i18n |
 | **3. Capability ceiling + confirm on join** | Durable owner-scoped Home ceiling per node; enqueue checks ceiling ∩ declared; `--allow` for headless join; pending state + confirmation; boot-nonce identity-conflict flag (section 7). **Trust half done 2026-11-17:** durable one-shot pairings, pending → confirm/reject, credential bound to one node ID, `credential_reused` / `node_id_taken` / `duplicate_boot` conflicts, replacement and predecessor re-pairs, one revocation path, nodes stop links Tofu refused (`contracts/desktop_node_registry_v1.schema.json`). Ceiling: done by the routing/permissions owner (`packages/tofu-runtime-ops/`). | `packages/tofu-runtime-ops/`, `packages/tofu-runtime-ops/`, `packages/tofu-front-rs/host/src/routes/`, `node_protocol.py`; ceiling: `bridge._tier_enqueue_error`, storage domain | Trust half met: the owning crate's test suite, real-process the owning crate's test suite. Ceiling: both ends refuse; ceiling never raises a device tier |

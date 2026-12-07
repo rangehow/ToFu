@@ -2,14 +2,15 @@
 
 ## Scope and first read
 
-Tests are executable product and architecture specifications. Read `README.md`
-in this directory and `docs/TESTING_STRATEGY.md`; use the owning crate's
-`AGENTS.md` to find the smallest focused suite.
+Tests are executable product and architecture specifications. Read `tests/README.md`
+and `docs/TESTING_STRATEGY.md`; use the owning crate's `AGENTS.md` to find the
+smallest focused suite.
 
-The Python test suite was retired with the Python application. There is no
-`conftest.py`, pytest marker set, xdist worker policy or Python fixture stack in
-this repository. Rust tests live in their owning crate; browser tests live
-beside the TypeScript module or in the retained Node harnesses.
+The repository is Rust + TypeScript only (Python test tooling was retired on
+2026-12-04). Rust unit and integration tests live inside each owning crate under
+`packages/` and `plugins/tofu-trading/`; browser and script tests live beside
+their TypeScript modules under `frontend/src/` or in the Node test files under
+`tests/`.
 
 ## Test design
 
@@ -32,16 +33,14 @@ beside the TypeScript module or in the retained Node harnesses.
 
 ## Verification ladder
 
-1. Run the smallest focused Rust test:
-   `cargo test --manifest-path packages/<owner>/Cargo.toml <test_name>`.
-2. Run the neighboring contract tests in the same crate.
-3. Run the composed path: `make test-engine`, `make test-api-core`,
-   `make test-server`, `make test-project`, `make test-frontend` or
-   `make test-chaos` as the change requires.
-4. Run `make test-full` only when the worktree is stable. With concurrent
-   writers, a full-suite result is a moving target; report the focused gates
-   that actually ran.
+All 50 first-party crates (49 under `packages/` plus `plugins/tofu-trading`)
+live in the unified root Cargo workspace (`Cargo.toml` + `Cargo.lock`):
 
-The root workspace excludes the standalone server, front host, execution host,
-engine, storage authorities and native project tooling. Use the owning
-manifest or the matching `make test-*` target for those owners.
+1. Smallest focused Rust test: `cargo test --locked --offline -p <crate> [<test>]`.
+2. Neighboring contract tests in the same crate.
+3. Composed suites: `make test-engine`, `make test-api-core`, `make test-server`,
+   `make test-storage`, `make test-project`, `make test-frontend`, `make test-sdk`,
+   or `make test-chaos`.
+4. Full workspace & gates (`make test-full` / `make ci`) once the worktree is
+   stable. With concurrent writers, a full-suite result is a moving target;
+   report the focused gates that actually ran.

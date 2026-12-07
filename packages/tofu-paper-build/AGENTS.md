@@ -21,7 +21,7 @@ Entry points: `src/compiler.rs`, `sources.rs`, `toolchain.rs`, `synctex.rs`,
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-paper-build/Cargo.toml
+cargo test --locked --offline -p tofu-paper-build
 make test-contracts
 ```
 

@@ -78,8 +78,8 @@ use super::storage_v2::{
     StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
-    DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
-    SearchCliClient, SearchProviderKind, WebToolConfig, ARTIFACT_NAMESPACE,
+    DomainCliPool, McpHostClient, ProductionToolPort, SearchCliClient, SearchProviderKind,
+    WebToolConfig, ARTIFACT_NAMESPACE,
 };
 use super::types::{Message, MessageImage, MessageVideo, Role, ToolCall};
 
@@ -136,9 +136,13 @@ pub struct ServeConfig {
     pub mcp_host_bin: Option<PathBuf>,
     pub search_cli_bin: Option<PathBuf>,
     pub search_endpoint: Option<String>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub pyhost_bin: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub pyhost_worker: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub pyhost_python: Option<PathBuf>,
+    /// Deprecated no-op (`tofu-pyhost` has been retired; retained for `ServeConfig` compatibility).
     pub allow_plugins: Vec<String>,
     pub worker_id: Option<String>,
     pub service_id: Option<String>,
@@ -1668,7 +1672,6 @@ struct ServeContext {
     web_config: WebToolConfig,
     search_cli: Option<Arc<SearchCliClient>>,
     domain_cli: Arc<DomainCliPool>,
-    pyhost: Option<Arc<PyHostClient>>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
     scratch: Option<ScratchBinding>,
     #[cfg(target_os = "linux")]
@@ -2122,7 +2125,7 @@ fn load_initial_messages(
         let mut images = Vec::new();
         let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
-            use tofu_tasks_handlers::conv_message_builder::{
+            use tofu_tasks::message_builder::{
                 format_conversation_references, format_reply_quotes,
             };
             if !content.is_empty() {
@@ -3735,8 +3738,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_storage(Arc::clone(&ctx.client), conversation_id)
     .with_frame_id(frame_id)
     .with_web(turn_web_cfg, ctx.search_cli.clone())
-    .with_domain_cli(Arc::clone(&ctx.domain_cli))
-    .with_pyhost(ctx.pyhost.clone());
+    .with_domain_cli(Arc::clone(&ctx.domain_cli));
     #[cfg(unix)]
     if let Some(tenant) = working_fact_scope {
         tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
@@ -4625,14 +4627,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         SecretKeySource::ConfigDir(config_dir),
     );
     let domain_cli = DomainCliPool::discover_default(Some(&config.data_root));
-    let pyhost = PyHostClientConfig::discover(
-        config.pyhost_bin.as_deref(),
-        config.pyhost_worker.as_deref(),
-        config.pyhost_python.as_deref(),
-        Some(config.data_root.clone()),
-        config.allow_plugins.clone(),
-    )
-    .map(PyHostClient::new);
 
     let registry = ActiveTurnRegistry::new();
     let handler = match compute_self_binary_fingerprint() {
@@ -4954,7 +4948,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         web_config,
         search_cli: search_cli.clone(),
         domain_cli: Arc::clone(&domain_cli),
-        pyhost: pyhost.clone(),
         browser,
         scratch: match ScratchRoot::open(&config.data_root) {
             Ok(root) => Some(ScratchBinding::Ready(Arc::new(root))),
@@ -5130,9 +5123,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         scli.close();
     }
     domain_cli.close();
-    if let Some(ref pyh) = pyhost {
-        pyh.close();
-    }
     control_server.close();
 
     if let Some(ref state_path) = config.state_file {

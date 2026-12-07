@@ -21,7 +21,7 @@ knowledge state stays with the storage authority.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-knowledge-studio/Cargo.toml
+cargo test --locked --offline -p tofu-knowledge-studio
 make test-contracts
 make test-frontend
 ```

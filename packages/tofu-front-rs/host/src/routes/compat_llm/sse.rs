@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use http::StatusCode;
 use serde_json::{json, Value};
-use tofu_llm::sse_framer::{SseEvent, SseFramer, MAX_SSE_EVENT_BYTES};
+use crate::llm_wire::sse_framer::{SseEvent, SseFramer, MAX_SSE_EVENT_BYTES};
 use tokio::sync::mpsc;
 
 use super::{anthropic_error_body, openai_error_body};

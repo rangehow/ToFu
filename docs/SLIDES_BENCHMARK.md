@@ -1,12 +1,12 @@
 # Slides benchmark: Tofu vs open-source deck generators
 
-Owner: `lib/slides` (production recipe). Harness: `evaluations/slides_bench/`.
+Owner: `packages/tofu-media-studio/` (production recipe). Harness: evaluations/slides_bench/ (retired to git history).
 Decisions taken from these results live in
 [`modules/production.md`](modules/production.md) ("Content grounding and delivery").
 
 ## What is measured
 
-- **Corpus** (`evaluations/slides_bench/corpus.json`): six documents of the
+- **Corpus** (evaluations/slides_bench/corpus.json (retired to git history)): six documents of the
   owner's kind, each pinned by sha256: two public arXiv papers (SWE-bench,
   2310.06770; Lost in the Middle, 2307.03172) and four private Chinese
   technical write-ups. Private entries are listed only in
@@ -36,7 +36,7 @@ Decisions taken from these results live in
   authored pages are force-exported (`force_export.py`) and judged so content
   can still be compared, but they never enter delivered averages.
 
-Reproduce: `sh evaluations/slides_bench/run_arm_all.sh <run> <arm> [docs]`
+Reproduce: *sh evaluations/slides_bench/run_arm_all.sh <run> <arm> [docs]* (retired to git history)
 per arm, then `python -m evaluations.slides_bench.evaluate <run>`.
 
 ## Results (2026-11-16, one deck per document and arm)

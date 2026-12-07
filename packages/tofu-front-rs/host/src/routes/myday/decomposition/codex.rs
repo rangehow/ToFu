@@ -7,7 +7,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::Arc;
-use tofu_llm::sse_framer::{SseFramer, MAX_SSE_EVENT_BYTES};
+use crate::llm_wire::sse_framer::{SseFramer, MAX_SSE_EVENT_BYTES};
 use tofu_oauth::accounts::{
     accounts_reject_generation, accounts_revalidate_row, issued_for_account_row, ACCOUNT_FIELD,
 };
@@ -349,7 +349,7 @@ impl Route {
                 }),
             };
         }
-        let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
+        let input = crate::llm_wire::responses_outbound::responses_out_messages_to_input(
             messages,
             &mut Map::new(),
             &Map::new(),
@@ -360,7 +360,7 @@ impl Route {
             "auto",
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let mut envelope = tofu_llm::responses_outbound::build_responses_envelope(&json!({
+        let mut envelope = crate::llm_wire::responses_outbound::build_responses_envelope(&json!({
             "body":{"model":self.model},
             "profile":"codex",
             "prof":{"instructions":"","parallel_tool_calls":true},
@@ -489,7 +489,7 @@ fn completed_text(bytes: Vec<u8>) -> Option<String> {
         let value: Value = serde_json::from_str(&event.data).ok()?;
         match value["type"].as_str() {
             Some("response.completed") if value["response"]["status"] == "completed" => {
-                let converted = tofu_llm::responses_inbound::responses_response_to_openai(
+                let converted = crate::llm_wire::responses_inbound::responses_response_to_openai(
                     &value["response"],
                     &Default::default(),
                     false,

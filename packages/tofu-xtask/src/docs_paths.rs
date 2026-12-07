@@ -1,17 +1,21 @@
-//! Documentation path integrity.
+//! Documentation path, fence, and catalog integrity.
 //!
-//! `tofu-xtask docs-paths` reports backticked repository paths in tracked
-//! Markdown that do not resolve to a tracked file or directory. The Python
-//! retirement left thousands of such references; the checked-in baseline keeps
-//! a burn-down ratchet without blocking work on legacy documents.
+//! `tofu-xtask docs-paths` verifies three structural invariants across all
+//! `docs/**/*.md` files and all tracked `AGENTS.md` files (root + nested):
 //!
-//! `--check` fails when a document grows past its baseline, when a new document
-//! introduces a stale path, or when `docs/catalog.json` names a missing
-//! contract, guard or generator. Shrinking a legacy document is reported so the
-//! baseline can be tightened, but does not fail the gate.
+//! 1. Backticked repository paths outside fenced code blocks resolve to an
+//!    existing tracked file or directory (at repo root, or relative to the
+//!    document's own directory for nested `AGENTS.md` guides).
+//! 2. Every scanned Markdown file has balanced triple-backtick code fences.
+//! 3. `docs/catalog.json` contains no missing paths and no duplicate entries.
 //!
-//! The scanner reads `git ls-files`, never the working tree, so ignored Python
-//! residue under `lib/` cannot make a retired path look current.
+//! `--check` fails on any stale path above `docs/stale_paths_baseline.json`,
+//! any unbalanced code fence, or any missing/duplicate catalog entry.
+//!
+//! The scanner reads `git ls-files --cached --others --exclude-standard`
+//! filtered to existing working-tree paths, so gitignored residue under `lib/`
+//! cannot make a retired path look current while unstaged edits/deletions are
+//! reflected accurately.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -60,7 +64,11 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
         return Err("docs-paths takes either --check or --write-baseline".into());
     }
     let tracked = tracked_files(root)?;
-    let stale = stale_paths(root, &tracked)?;
+    let scanned = scanned_markdown_files(&tracked);
+    let MarkdownScan {
+        stale,
+        fence_errors,
+    } = scan_markdown(root, &tracked, &scanned)?;
     let catalog_errors = catalog_errors(root, &tracked)?;
 
     if write_baseline {
@@ -78,8 +86,8 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
     }
 
     if !check {
-        print_report(&stale, &catalog_errors);
-        return Ok(if catalog_errors.is_empty() {
+        print_report(&stale, &fence_errors, &catalog_errors);
+        return Ok(if fence_errors.is_empty() && catalog_errors.is_empty() {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -113,12 +121,13 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
             tighten.push(format!("{doc}: baseline entry is no longer tracked"));
         }
     }
+    errors.extend(fence_errors);
     errors.extend(catalog_errors);
 
     if errors.is_empty() {
         println!(
-            "docs paths fresh: {} working-tree Markdown files, {} legacy documents in baseline",
-            tracked.iter().filter(|path| path.ends_with(".md")).count(),
+            "docs paths fresh: {} scanned Markdown files (docs/ + AGENTS.md), 0 unbalanced fences, 0 catalog errors, {} legacy documents in baseline",
+            scanned.len(),
             baseline.len()
         );
         for notice in tighten {
@@ -133,9 +142,10 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
     Ok(ExitCode::FAILURE)
 }
 
-// Tracked plus non-ignored untracked files. Ignored Python-era residue under
-// `lib/` must not make a retired path look current, while a new Rust source file
-// referenced by a doc before its first commit is a real working path.
+// Tracked plus non-ignored untracked files that currently exist in the working
+// tree. Ignored Python-era residue under `lib/` must not make a retired path
+// look current, while a new Rust source file (or an unstaged deletion) in the
+// working tree is observed accurately before commit.
 fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
     let output = Command::new("git")
         .arg("-C")
@@ -157,52 +167,116 @@ fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .split('\0')
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty() && root.join(path).exists())
         .map(ToString::to_string)
         .collect())
 }
 
-fn stale_paths(
+fn is_scanned_markdown(path: &str) -> bool {
+    (path.starts_with("docs/") && path.ends_with(".md"))
+        || path == "AGENTS.md"
+        || path.ends_with("/AGENTS.md")
+}
+
+fn scanned_markdown_files(tracked: &BTreeSet<String>) -> Vec<String> {
+    tracked
+        .iter()
+        .filter(|path| is_scanned_markdown(path))
+        .cloned()
+        .collect()
+}
+
+struct MarkdownScan {
+    stale: BTreeMap<String, BTreeSet<String>>,
+    fence_errors: Vec<String>,
+}
+
+fn scan_markdown(
     root: &Path,
     tracked: &BTreeSet<String>,
-) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let docs: Vec<&String> = tracked
-        .iter()
-        .filter(|path| path.starts_with("docs/") && path.ends_with(".md"))
-        .collect();
+    docs: &[String],
+) -> Result<MarkdownScan, String> {
     let mut stale = BTreeMap::new();
+    let mut fence_errors = Vec::new();
     for doc in docs {
         let text = fs::read_to_string(root.join(doc)).map_err(|error| format!("{doc}: {error}"))?;
+        if let Some(open_line) = unbalanced_code_fence(&text) {
+            fence_errors.push(format!(
+                "{doc}: unbalanced code fence (unclosed block opened at line {open_line})"
+            ));
+        }
         let missing: BTreeSet<String> = extract_paths(&text)
             .into_iter()
-            .filter(|path| !exists(tracked, path))
+            .filter(|path| !exists_for_doc(tracked, doc, path))
             .collect();
         if !missing.is_empty() {
             stale.insert(doc.clone(), missing);
         }
     }
-    Ok(stale)
+    Ok(MarkdownScan {
+        stale,
+        fence_errors,
+    })
+}
+
+fn fence_prefix(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if !trimmed.starts_with("```") {
+        return None;
+    }
+    let ticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+    let rest = trimmed[ticks..].trim();
+    Some((ticks, rest))
+}
+
+/// Returns the 1-based line number of an unclosed fenced code block, if any.
+fn unbalanced_code_fence(text: &str) -> Option<usize> {
+    let mut open_fence: Option<(usize, usize)> = None;
+    for (index, line) in text.lines().enumerate() {
+        let Some((ticks, rest)) = fence_prefix(line) else {
+            continue;
+        };
+        match open_fence {
+            None => open_fence = Some((index + 1, ticks)),
+            Some((_, open_ticks)) => {
+                if ticks >= open_ticks && rest.is_empty() {
+                    open_fence = None;
+                }
+            }
+        }
+    }
+    open_fence.map(|(line_no, _)| line_no)
 }
 
 fn extract_paths(text: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
-    let mut rest = text;
-    while let Some(start) = rest.find('`') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find(|ch| ch == '`' || ch == '\n') else {
-            break;
-        };
-        if after.as_bytes()[end] == b'\n' {
-            rest = &after[end + 1..];
+    let mut open_ticks: Option<usize> = None;
+    for line in text.lines() {
+        if let Some((ticks, rest)) = fence_prefix(line) {
+            match open_ticks {
+                None => open_ticks = Some(ticks),
+                Some(open) if ticks >= open && rest.is_empty() => open_ticks = None,
+                Some(_) => {}
+            }
             continue;
         }
-        let token = &after[..end];
-        for part in token.split(|ch: char| ch.is_whitespace() || ch == ',') {
-            if let Some(path) = clean_path(part) {
-                paths.insert(path);
-            }
+        if open_ticks.is_some() {
+            continue;
         }
-        rest = &after[end + 1..];
+        let mut rest = line;
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('`') else {
+                break;
+            };
+            let token = &after[..end];
+            for part in token.split(|ch: char| ch.is_whitespace() || ch == ',') {
+                if let Some(path) = clean_path(part) {
+                    paths.insert(path);
+                }
+            }
+            rest = &after[end + 1..];
+        }
     }
     paths
 }
@@ -249,6 +323,19 @@ fn exists(tracked: &BTreeSet<String>, path: &str) -> bool {
     tracked.iter().any(|file| file.starts_with(&prefix))
 }
 
+fn exists_for_doc(tracked: &BTreeSet<String>, doc: &str, path: &str) -> bool {
+    if exists(tracked, path) {
+        return true;
+    }
+    if let Some((dir, _)) = doc.rsplit_once('/') {
+        let relative = format!("{dir}/{path}");
+        if exists(tracked, &relative) {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_baseline(root: &Path) -> Result<BTreeMap<String, usize>, String> {
     let path = root.join(BASELINE);
     if !path.is_file() {
@@ -280,16 +367,45 @@ fn read_baseline(root: &Path) -> Result<BTreeMap<String, usize>, String> {
 fn catalog_errors(root: &Path, tracked: &BTreeSet<String>) -> Result<Vec<String>, String> {
     let text =
         fs::read_to_string(root.join(CATALOG)).map_err(|error| format!("{CATALOG}: {error}"))?;
+    catalog_errors_from_str(&text, tracked)
+}
+
+fn catalog_errors_from_str(text: &str, tracked: &BTreeSet<String>) -> Result<Vec<String>, String> {
     let catalog: Value =
-        serde_json::from_str(&text).map_err(|error| format!("{CATALOG}: invalid JSON: {error}"))?;
+        serde_json::from_str(text).map_err(|error| format!("{CATALOG}: invalid JSON: {error}"))?;
     let mut errors = Vec::new();
-    let mut check = |section: &str, key: &str, path: &str| {
-        if let Some(path) = clean_catalog_path(path) {
-            if !exists(tracked, &path) {
-                errors.push(format!("{CATALOG}: {section}.{key} names missing {path}"));
+    let mut seen_entries: BTreeMap<String, String> = BTreeMap::new();
+
+    fn check_path(
+        tracked: &BTreeSet<String>,
+        errors: &mut Vec<String>,
+        section: &str,
+        key: &str,
+        path: &str,
+    ) {
+        if let Some(cleaned) = clean_catalog_path(path) {
+            if !exists(tracked, &cleaned) {
+                errors.push(format!(
+                    "{CATALOG}: {section}.{key} names missing {cleaned}"
+                ));
             }
         }
-    };
+    }
+    fn record_entry(
+        seen_entries: &mut BTreeMap<String, String>,
+        errors: &mut Vec<String>,
+        section: &str,
+        path: &str,
+    ) {
+        if let Some(previous) = seen_entries.get(path) {
+            errors.push(format!(
+                "{CATALOG}: duplicate entry {path} in {section} (already listed in {previous})"
+            ));
+        } else {
+            seen_entries.insert(path.to_string(), section.to_string());
+        }
+    }
+
     for section in [
         "authority",
         "domain_maps",
@@ -300,7 +416,8 @@ fn catalog_errors(root: &Path, tracked: &BTreeSet<String>) -> Result<Vec<String>
         if let Some(entries) = catalog.get(section).and_then(Value::as_array) {
             for entry in entries {
                 if let Some(path) = entry.as_str() {
-                    check(section, "path", path);
+                    record_entry(&mut seen_entries, &mut errors, section, path);
+                    check_path(tracked, &mut errors, section, "path", path);
                 }
             }
         }
@@ -309,9 +426,12 @@ fn catalog_errors(root: &Path, tracked: &BTreeSet<String>) -> Result<Vec<String>
         if let Some(entries) = catalog.get(section).and_then(Value::as_array) {
             for entry in entries {
                 if let Some(object) = entry.as_object() {
-                    for key in ["path", "guard", "generator"] {
+                    if let Some(path) = object.get("path").and_then(Value::as_str) {
+                        record_entry(&mut seen_entries, &mut errors, section, path);
+                    }
+                    for key in ["path", "guard", "generator", "doc"] {
                         if let Some(path) = object.get(key).and_then(Value::as_str) {
-                            check(section, key, path);
+                            check_path(tracked, &mut errors, section, key, path);
                         }
                     }
                 }
@@ -341,7 +461,11 @@ fn clean_catalog_path(path: &str) -> Option<String> {
     Some(path.trim_end_matches(['.', ',', ';']).to_string())
 }
 
-fn print_report(stale: &BTreeMap<String, BTreeSet<String>>, catalog: &[String]) {
+fn print_report(
+    stale: &BTreeMap<String, BTreeSet<String>>,
+    fence_errors: &[String],
+    catalog: &[String],
+) {
     let total: usize = stale.values().map(BTreeSet::len).sum();
     println!(
         "{} documents contain {total} stale repository paths",
@@ -352,8 +476,14 @@ fn print_report(stale: &BTreeMap<String, BTreeSet<String>>, catalog: &[String]) 
     for (doc, paths) in rows.iter().take(20) {
         println!("{:5} {}", paths.len(), doc);
     }
+    if !fence_errors.is_empty() {
+        println!("{} unbalanced code fence error(s)", fence_errors.len());
+        for error in fence_errors.iter().take(20) {
+            println!("  {error}");
+        }
+    }
     if !catalog.is_empty() {
-        println!("{} catalog path error(s)", catalog.len());
+        println!("{} catalog error(s)", catalog.len());
         for error in catalog.iter().take(20) {
             println!("  {error}");
         }
@@ -393,10 +523,104 @@ mod tests {
 
     #[test]
     fn fenced_code_blocks_are_not_scanned() {
-        let text = "```bash\npytest -q tests/old.py\n```\n`tests/current`";
+        let text = "```bash\n`tests/old.py`\npytest -q tests/old.py\n```\n`tests/current`";
         let paths = extract_paths(text);
         assert!(!paths.contains("tests/old.py"));
         assert!(paths.contains("tests/current"));
+    }
+
+    #[test]
+    fn unbalanced_code_fences_are_rejected_and_balanced_fences_pass() {
+        assert_eq!(unbalanced_code_fence("```sh\necho hi\n```\n"), None);
+        assert_eq!(
+            unbalanced_code_fence("````markdown\n```sh\necho hi\n```\n````\n"),
+            None
+        );
+        assert_eq!(
+            unbalanced_code_fence("Inline ` ``` ` mention in prose.\n"),
+            None
+        );
+        assert_eq!(
+            unbalanced_code_fence("heading\n\n```sh\necho unclosed\n"),
+            Some(3)
+        );
+        assert_eq!(unbalanced_code_fence("missing opener\n```\n"), Some(2));
+    }
+
+    #[test]
+    fn scans_docs_and_all_agents_md_files_with_doc_relative_resolution() {
+        let tracked: BTreeSet<String> = [
+            "AGENTS.md".to_string(),
+            "docs/README.md".to_string(),
+            "packages/tofu-a/AGENTS.md".to_string(),
+            "packages/tofu-a/tests/unit.rs".to_string(),
+            "README.md".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let scanned = scanned_markdown_files(&tracked);
+        assert_eq!(
+            scanned,
+            vec!["AGENTS.md", "docs/README.md", "packages/tofu-a/AGENTS.md"]
+        );
+
+        let root = tempfile::tempdir().expect("temp root");
+        fs::create_dir_all(root.path().join("docs")).unwrap();
+        fs::create_dir_all(root.path().join("packages/tofu-a/tests")).unwrap();
+        fs::write(
+            root.path().join("AGENTS.md"),
+            "See `docs/README.md` and `lib/deleted.py`.\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("docs/README.md"), "Clean.\n").unwrap();
+        fs::write(
+            root.path().join("packages/tofu-a/AGENTS.md"),
+            "Verify `tests/unit.rs` and `tests/missing.rs`.\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("packages/tofu-a/tests/unit.rs"), "").unwrap();
+
+        let MarkdownScan {
+            stale,
+            fence_errors,
+        } = scan_markdown(root.path(), &tracked, &scanned).expect("scan markdown");
+        assert!(fence_errors.is_empty());
+        assert_eq!(
+            stale.get("AGENTS.md").expect("root AGENTS stale"),
+            &BTreeSet::from(["lib/deleted.py".to_string()])
+        );
+        assert_eq!(
+            stale
+                .get("packages/tofu-a/AGENTS.md")
+                .expect("crate AGENTS stale"),
+            &BTreeSet::from(["tests/missing.rs".to_string()])
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_duplicate_and_missing_entries() {
+        let tracked: BTreeSet<String> = ["contracts/a.json".to_string(), "docs/A.md".to_string()]
+            .into_iter()
+            .collect();
+        let catalog = r#"{
+            "contracts": [
+                {"path": "contracts/a.json"},
+                {"path": "contracts/a.json"}
+            ],
+            "authority": ["docs/A.md", "docs/MISSING.md"],
+            "developer_guides": ["docs/A.md"]
+        }"#;
+        let errors = catalog_errors_from_str(catalog, &tracked).expect("parse catalog");
+        assert!(errors
+            .iter()
+            .any(|err| err.contains("duplicate entry contracts/a.json")));
+        assert!(errors
+            .iter()
+            .any(|err| err.contains("duplicate entry docs/A.md")));
+        assert!(errors
+            .iter()
+            .any(|err| err.contains("names missing docs/MISSING.md")));
     }
 
     #[test]

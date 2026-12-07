@@ -11,10 +11,9 @@
 //!   artifact preflight the lifecycle manager runs before a replacement
 //! - `tofu doctor ...` — native Rust replacement for `serverctl.py doctor`
 //! - `tofu healthcheck ...` — native Rust replacement for `healthcheck.py` (default & `--runtime`)
-//! - `tofu bootstrap ...` — native Rust replacement for `bootstrap.py` / `bootstrap_pkg/launcher.py`
-//! - `tofu install ...` — native Rust replacement for `bootstrap_pkg/{install,process,install_transaction,install_artifacts,python_wheels}.py`
-//! - `tofu repair ...` — native Rust replacement for `bootstrap_pkg/{runtime_checks,runtime_repair}.py`
-//! - `tofu status-page ...` — native Rust replacement for `bootstrap_pkg/status_page.py`
+//! - `tofu bootstrap ...` — native Rust foreground server launcher
+//! - `tofu install <source|exec|tx> ...` — native Rust source installer & bounded command tooling
+//! - `tofu status-page ...` — loopback-only bootstrap SSE status page and API configuration form
 //! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
 //! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric> ...`
 //!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
@@ -50,8 +49,8 @@ use tofu_manager::json::python_pretty;
 pub const BUILTIN_APP_VERSION: &str = env!("TOFU_APP_VERSION");
 
 fn looks_like_tofu_root(dir: &Path) -> bool {
-    (dir.join("Cargo.toml").is_file() && dir.join("VERSION").is_file())
-        || (dir.join("server.py").is_file() && dir.join("stop.sh").is_file())
+    dir.join("Cargo.toml").is_file()
+        && (dir.join("packages/tofu-server/Cargo.toml").is_file() || dir.join("VERSION").is_file())
 }
 
 fn find_root_upward(start: &Path) -> Option<PathBuf> {
@@ -221,9 +220,8 @@ Core commands:
   inspect-conversation Read one conversation and its matching log evidence (alias of `tofu ctl inspect-conversation`)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
   healthcheck          Project checkout audit or live `--runtime` health probe
-  bootstrap            Smart server launcher with SIGKILL watchdog & bounded dependency repair
-  install <ACTION>     Installer & pre-boot dependency tooling (exec|tx|wheels|artifacts|pip|conda-deps|requirements|mypyc)
-  repair               Verify or transactionally repair the isolated JavaScript (Wasmtime) runtime
+  bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
+  install <ACTION>     Native source installer & bounded execution tooling (source|exec|tx)
   status-page          Loopback-only bootstrap SSE status page and API configuration form
   version              Print Tofu version and compiled Rust binary inventory
 
@@ -297,5 +295,46 @@ pub fn run(args: &[String]) -> i32 {
                 2
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn looks_like_tofu_root_checks_rust_markers_and_ignores_deleted_server_py() {
+        let base = std::env::temp_dir().join(format!("tofu-cli-root-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let rust_repo = base.join("rust-repo");
+        fs::create_dir_all(rust_repo.join("packages/tofu-server")).unwrap();
+        fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(
+            rust_repo.join("packages/tofu-server/Cargo.toml"),
+            "[package]\n",
+        )
+        .unwrap();
+        assert!(looks_like_tofu_root(&rust_repo));
+
+        let synthetic = base.join("synthetic");
+        fs::create_dir_all(&synthetic).unwrap();
+        fs::write(synthetic.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(synthetic.join("VERSION"), "0.20.0\n").unwrap();
+        assert!(looks_like_tofu_root(&synthetic));
+
+        let bare_crate = base.join("bare-crate");
+        fs::create_dir_all(&bare_crate).unwrap();
+        fs::write(bare_crate.join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(!looks_like_tofu_root(&bare_crate));
+
+        let legacy_python = base.join("legacy-python");
+        fs::create_dir_all(&legacy_python).unwrap();
+        fs::write(legacy_python.join("server.py"), "# retired\n").unwrap();
+        fs::write(legacy_python.join("stop.sh"), "#!/bin/sh\n").unwrap();
+        assert!(!looks_like_tofu_root(&legacy_python));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

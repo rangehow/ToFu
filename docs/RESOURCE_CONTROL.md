@@ -200,7 +200,7 @@ a 220 GiB cgroup, adj 1000 adds 220 GiB to a work process's badness and adj
 about 99 GiB more. Nothing is capped, refused or recycled, and there is no new
 setting or environment variable.
 
-- `packages/tofu-server-platform/src/runtime/` prefixes the argv with
+- `packages/tofu-server/` prefixes the argv with
   `/bin/sh -c '{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null; exec /usr/bin/nice -n 19 -- /usr/bin/ionice -t -c 3 -- "$@"' sh`
   (the CPU and I/O part is the next section).
   The write runs in the new process after its exec, so neither the spawning
@@ -229,9 +229,9 @@ setting or environment variable.
     predicates;
   - `packages/tofu-turn-lifecycle/` (Project Brain checkers) and
     `packages/tofu-project/` (landing test runs);
-  - `packages/tofu-server-platform/src/runtime/` (OCR, VLM page rendering) and
+  - `packages/tofu-server/` (OCR, VLM page rendering) and
     lib/response_assets.py (image validation);
-  - `packages/tofu-server-platform/src/local_serve/`: managed local model servers;
+  - `packages/tofu-front-rs/host/src/routes/local_serve.rs`: managed local model servers;
   - `packages/tofu-media-studio/` and `_concat.py`, lib/video_analysis/_frames.py
     and `_audio.py`, and `packages/tofu-paper/`: renders and
     `ffmpeg`;
@@ -349,9 +349,9 @@ nice-19 threads runnable. After that job moved to a Hope node at 15:57:45:
 The event loop itself stays free of the blocking calls the stalls sampled:
 the async dispatcher's slot pick (key-stats store reads, durable quota
 alerts) runs on a worker thread
-(`packages/tofu-llm-dispatch/`), `StorageSupervisor.status()`
+(`packages/tofu-model-routing/`), `StorageSupervisor.status()`
 no longer reads the deployment configuration under its lock once a backend is
-ready, and `packages/tofu-server-platform/src/http_transport/` resolves httpcore's
+ready, and `packages/tofu-front-rs/host/src/routes/http_client.rs` resolves httpcore's
 per-request `import sniffio` at boot.
 
 Specification: the owning crate's test suite
@@ -440,7 +440,7 @@ None of these caps, queues, refuses or recycles work, and no setting was added.
 The released state is durable elsewhere (storage replay, settled Turns) or is
 dead: a stale attempt's frame can never commit.
 
-**Replay** (`benchmarks/ --turns 100 --waves 5`, the
+**Replay** (benchmarks/ --turns 100 --waves 5 (retired to git history), the
 measured mix through the real owners, pre-change tree vs this tree, alternating
 fresh processes):
 
@@ -489,7 +489,7 @@ account or sink to the task, which would drop a task still running; calling
 `gc.collect()` on a timer, which is an interval knob and pauses the host in
 proportion to its heap.
 
-Replay (`benchmarks/ --turns 100 --waves 5`, now
+Replay (benchmarks/ --turns 100 --waves 5 (retired to git history), now
 also giving each task its execution account, an observer closure and a stored
 refusal; waves run with the cyclic collector disabled, as on a large heap;
 shared-checkout tree vs this tree, alternating fresh processes, two runs each):
@@ -551,7 +551,7 @@ scans megabytes per row; `malloc_trim` on an interval, a knob that returns
 pages only after the peak (the cgroup relief path already trims under
 pressure and the arenas stayed resident).
 
-`benchmarks/` (disposable SQLite authority,
+benchmarks/ (retired to git history) (disposable SQLite authority,
 32 rows with 2.1 MB projections, alternating fresh processes) measured bytes
 returned to the host per build: cold 134,918,688 → 152,788; a changed Turn
 4,302,327 → 90,830; warm 88,148 both. Cold build 255/922 ms before and
@@ -817,7 +817,7 @@ the owning crate's test suite.
 | Playwright browsers `~/.cache/ms-playwright` | 907 MiB / 914 (chromium 1228, headless shell 1228 and 1234, ffmpeg) | per browser release | one shared registry: `apply_tool_paths` pins every child's `PLAYWRIGHT_BROWSERS_PATH` to it, and no checkout holds a copy (checked: no other `ms-playwright`); Playwright's own `install` removes revisions no installation links (`.links`) |
 | Package caches `~/.cache/pip`, `~/.cache/uv` | 29.6 GiB, 23.2 GiB | per install | the tools' own `cache purge`/`cache prune`; Tofu never runs them |
 | Node build outputs `static/` | 38 MiB / 529 | replaced per build | Vite publication (`vite_asset_publication.mjs`) |
-| `logs/` | 91 MiB / 18 | rotating | `packages/tofu-server-platform/src/logging_pkg/` |
+| `logs/` | 91 MiB / 18 | rotating | `packages/tofu-server/src/logging.rs` |
 | `data/mcp-cache` | 460 MiB allocated (2.1 GiB apparent) / 82k: pip 229 MiB, uv 142 MiB, installed uv tools 65 MiB, npm 24 MiB; 2026-11-18 before the first prune: uv 6.8 GB, pip 1.0 GB, about 146k reclaimable files | per tool install | one shared tool cache and installed MCP tools for all commands (`tool_cache_root`); installed tools are durable runtime. Commands' uv cache (`uv-commands`) and pip cache: `packages/tofu-tools/` runs `uv cache prune` and `pip cache purge` after every command that ran an installer; the launchers' uv cache (`uv`): none (below) |
 | `data/tofudb-authority` | 417 GB / 4,411 entries to depth 2 (2026-11-18; payload segments and WALs) | per durable write | durable storage authority, kept; segments are rewritten and retired by the TofuDB online GC. Inventory sizes it by stat to depth 2, never a walk |
 | `.eval-runs` | ≥ 45 GB (2026-11-18, partial `du`); about 1.3M files copied in by the 11-17/18 takeover copy | per evaluation run | runs, trials, manifests and copied evidence are durable; `scripts/` reclaims only the `.runtime/{tmp,cache}` of finished runs ("Evaluation run scratch"). Inventory sizes it by stat to depth 2 |
@@ -1371,7 +1371,7 @@ Measurement: the real TCP model/tool/model test records two requests over one ke
 
 Each stream owns one bounded protocol map, usage accumulator and existing SSE / Chat owners. Block count and conservative byte charges are explicit composition inputs; protocol index/name ceilings derive from the retained authority. Event encoded size is checked before field copies with a counting writer. Initial block/replay identities, reverse-name metadata and input/text growth are charged; usage replacement conservatively remains charged over the response lifetime. This is serialized-payload admission plus bounded metadata, not exact allocator RSS. Detached snapshots become caller-owned output. No worker, timer, queue, cache or persistent state is introduced. Native host/HTTP enablement remains separate from this stream parser.
 
-Measurement: `benchmarks/` and the release example compare both actual translators on 10,000 one-character server-tool JSON input fragments, including event JSON parse and final verified replay snapshot. Two seven-sample runs measured Python medians 118.586 / 160.673 ms and native 7.991 / 8.001 ms. Conservative native protocol charge was 40,495 bytes; this is not RSS. Raw samples and source/binary hashes accompany each local result. Python reparses growing input on each delta; native parses at closure/snapshot. These isolated kernel observations exclude SSE framing, transport, model time, application queues and billing; they are not whole-application speedup evidence.
+Measurement: benchmarks/ (retired to git history) and the release example compare both actual translators on 10,000 one-character server-tool JSON input fragments, including event JSON parse and final verified replay snapshot. Two seven-sample runs measured Python medians 118.586 / 160.673 ms and native 7.991 / 8.001 ms. Conservative native protocol charge was 40,495 bytes; this is not RSS. Raw samples and source/binary hashes accompany each local result. Python reparses growing input on each delta; native parses at closure/snapshot. These isolated kernel observations exclude SSE framing, transport, model time, application queues and billing; they are not whole-application speedup evidence.
 
 ## Native tool model-round metadata
 
@@ -1635,7 +1635,7 @@ Alternatives rejected: increasing the queue only postpones rejection; waiting fo
 
 Measurement on this host with a synthetic parked-I/O barrier: 64 tasks all entered within 12.536 ms with an idle reuse target of one, zero queued jobs at the barrier and a 796 KiB increase in process peak RSS. All 64 completed and resident worker threads drained to one. This measures thread scheduling and cleanup only; real provider payloads and OS thread-start limits still matter.
 
-`benchmarks/` measures production executor and durable Turn operations on a disposable native authority, with a barrier provider to prove simultaneous running tasks, bounded output, SIGKILL/reopen, RSS and latency. It does not spend tokens or measure real-provider quotas. Use `--conversations 1000 --restart-while-running --rounds 4 --chunk-bytes 8192` on the target volume; `--recover-interrupted` instead checks application boot settlement of every interrupted attempt. Reports include the exact binary hash and filesystem, and retain failed authorities for diagnosis. Verify with the owning crate's test suite and the native run; capacity is conditional on the measured workload and current machine pressure.
+benchmarks/ (retired to git history) measures production executor and durable Turn operations on a disposable native authority, with a barrier provider to prove simultaneous running tasks, bounded output, SIGKILL/reopen, RSS and latency. It does not spend tokens or measure real-provider quotas. Use `--conversations 1000 --restart-while-running --rounds 4 --chunk-bytes 8192` on the target volume; `--recover-interrupted` instead checks application boot settlement of every interrupted attempt. Reports include the exact binary hash and filesystem, and retain failed authorities for diagnosis. Verify with the owning crate's test suite and the native run; capacity is conditional on the measured workload and current machine pressure.
 
 Native readiness distinguishes a stuck authority holder from sustained useful contention. Successful foreground mutex acquisitions advance one authority-local counter; the watchdog observes it without taking the mutex. Progress resets the contention window even when every sampled `try_lock` is busy. A held mutex with no progress still trips the existing ten-second threshold, and poisoning never clears on progress. A process-global counter was rejected because work in another authority could mask a real wedge. Raising the threshold would only delay recovery. Published-view reads (lock-free replicas and cached query answers) never advance the counter: on 2026-11-02 a 1,585 s `log_aggregate.flush` hold kept `system.health` ready while the published view answered the application's reads, so no liveness probe failed until the hold ended. Counting served reads as a separate liveness signal was rejected: they prove readers are served, not that the writer can make progress. Thousand-task verification must sample readiness as well as completion: correct readback alone does not prove the supervisor will keep a busy, healthy daemon alive.
 
@@ -1956,7 +1956,7 @@ Measurements on this host: 512 unacknowledged 32 KiB frames held 16,790,418 seri
 
 Problem: fixed worker clamps underused larger devices, while lifetime replay retention grew indefinitely. Decision: `packages/tofu-node/` preserves demand-driven local admission and the existing private output spool. Each poll advertises the fixed `command_batch` delivery credit; CPU count and memory never size delivery or execution (the earlier CPU- and memory-derived delivery credits and replay-ID sizing are retired under "Hardware never limits work"). The retired worker override cannot reject issued commands. Resident output memory, the only probe-derived value, uses 1/128 of capacity/headroom (1 MiB lean fallback), split 7/8 results and 1/8 streams; larger output spools to private temporary files. Frames and HTTP prefixes stay bounded independently of pending disk output. Actual storage errors remain visible. Spool ACK deletes files promptly; shutdown joins owned work before reclaiming spools. One poll Session closes at run exit. Finite-deadline replay entries retire only after completion, expiry and acknowledgement, using a monotonic server-clock watermark and expiry heap; legacy records stay pinned until joined shutdown. Alternatives rejected: deleting IDs without command expiry permits repeated side effects; a larger whole HTTP body can exceed request-size limits and block ACK forever; abandoning workers before spool cleanup loses owned output lifecycle.
 
-Reproduce the offline admission/reclamation measurement with `python benchmarks/ --commands 100000`. The 1s synthetic pickup TTL and 0.01s clock tick retain at most 101 IDs and finish with 100, exceeding the old 65,536 lifetime ceiling without restart. Three timing samples completed 100,000 transitions in 0.308–0.310s (median 323,753/s); a separate tracemalloc run reports residency; this is a kernel measurement, not actual tool throughput, process RSS, provider performance or multi-client certification. A loopback HTTP regression verifies two polls reuse one TCP connection.
+Reproduce the offline admission/reclamation measurement with *python benchmarks/ --commands 100000* (retired to git history). The 1s synthetic pickup TTL and 0.01s clock tick retain at most 101 IDs and finish with 100, exceeding the old 65,536 lifetime ceiling without restart. Three timing samples completed 100,000 transitions in 0.308–0.310s (median 323,753/s); a separate tracemalloc run reports residency; this is a kernel measurement, not actual tool throughput, process RSS, provider performance or multi-client certification. A loopback HTTP regression verifies two polls reuse one TCP connection.
 
 ## Browser request and lease ownership
 
@@ -2302,7 +2302,7 @@ Problem: native tool_calls bounded both one response and the entire task, termin
 
 ## Native issued resource profile compilation
 
-Problem: prepared native execution required callers to repeat byte boundaries for history, HTTP payloads and tool feedback, leaving production composition without an automatic resource adapter. Decision: native_resources consumes the existing issued launch_policy frame_maximum and NativeProcessClient Budget. Context/request/feedback defaults use the minimum launch/configuration/frame bound; stream/output/tool-frame defaults use the launch/frame minimum. The response tool-count bound defaults to the output-byte bound rather than a small fixed fan-out quota. Explicit positive overrides remain; rounds, relative expiry and total tools default to absent limits. Native prepared entry accepts the issued resource_policy and compiles before gateway/route acquisition. HTTP timeouts, terminal retry, model counting and recovery retain their explicit owners. Production application composition uses `packages/tofu-tasks-core/`; `compose_native_application` pairs an explicit archive pin, current application version, issued launch policy and frozen ROOT/Flow options for the existing app lifespan, with lazy release admission and no storage selection: the existing HTTP compiler, launch/configuration/frame byte minimum for model input, and canonical depth 128 with a 2 MiB scoped counting stack. This stack is a per-count virtual reservation and joins before returning; it adds no idle worker or concurrency quota. `compile_native_transport_budget` is shared with SDK setup and uses the release contract binary bound. Problem: copied 4 KiB/5-second test policies rejected ordinary production work. Decision: model and terminal ACK budgets explicitly default to null, preserving task Stop/deadline, callback joins and persistence-owner failure; missing or malformed values refuse. The terminal allows one retry only after an explicit retry ACK for the same frozen candidate. Alternatives rejected: another probe duplicates capacity ownership; larger hardcoded timeouts still race real storage; unbounded retries can conceal persistent commit failure. `test_native_production_profile.py`, real stdio/account tests and the full production crash/readback gate verify this composition; whole-system performance/default admission remains separate. Source-bound verification records delayed callbacks, selected-storage routes, crash recovery and joined shutdown. Alternatives: probing per task repeats launch work; task RSS reserve is an admission estimate, not a payload ceiling; inventing timeouts or fee policy would change another authority. No cache, queue, worker, store or reservation is added; the result is one call-local mapping, with nested policy values borrowed until existing configuration binding. Real three-protocol prepared-entry tests exercise missing byte fields through the existing host's explicit smaller bounds. This establishes composition, not end-to-end performance or default production selection.
+Problem: prepared native execution required callers to repeat byte boundaries for history, HTTP payloads and tool feedback, leaving production composition without an automatic resource adapter. Decision: native_resources consumes the existing issued launch_policy frame_maximum and NativeProcessClient Budget. Context/request/feedback defaults use the minimum launch/configuration/frame bound; stream/output/tool-frame defaults use the launch/frame minimum. The response tool-count bound defaults to the output-byte bound rather than a small fixed fan-out quota. Explicit positive overrides remain; rounds, relative expiry and total tools default to absent limits. Native prepared entry accepts the issued resource_policy and compiles before gateway/route acquisition. HTTP timeouts, terminal retry, model counting and recovery retain their explicit owners. Production application composition uses `packages/tofu-tasks/`; `compose_native_application` pairs an explicit archive pin, current application version, issued launch policy and frozen ROOT/Flow options for the existing app lifespan, with lazy release admission and no storage selection: the existing HTTP compiler, launch/configuration/frame byte minimum for model input, and canonical depth 128 with a 2 MiB scoped counting stack. This stack is a per-count virtual reservation and joins before returning; it adds no idle worker or concurrency quota. `compile_native_transport_budget` is shared with SDK setup and uses the release contract binary bound. Problem: copied 4 KiB/5-second test policies rejected ordinary production work. Decision: model and terminal ACK budgets explicitly default to null, preserving task Stop/deadline, callback joins and persistence-owner failure; missing or malformed values refuse. The terminal allows one retry only after an explicit retry ACK for the same frozen candidate. Alternatives rejected: another probe duplicates capacity ownership; larger hardcoded timeouts still race real storage; unbounded retries can conceal persistent commit failure. `test_native_production_profile.py`, real stdio/account tests and the full production crash/readback gate verify this composition; whole-system performance/default admission remains separate. Source-bound verification records delayed callbacks, selected-storage routes, crash recovery and joined shutdown. Alternatives: probing per task repeats launch work; task RSS reserve is an admission estimate, not a payload ceiling; inventing timeouts or fee policy would change another authority. No cache, queue, worker, store or reservation is added; the result is one call-local mapping, with nested policy values borrowed until existing configuration binding. Real three-protocol prepared-entry tests exercise missing byte fields through the existing host's explicit smaller bounds. This establishes composition, not end-to-end performance or default production selection.
 
 Approval requests now carry required nullable remaining_ms: null means the existing task has no expiry. Rust derives it from the same session snapshot; the host uses asyncio.timeout(None), retains joined cancellation and grants only the existing declared receipt authority. Missing/zero/negative/boolean values refuse before policy dispatch. Finite deadlines still deny late grants. The real write-tool cohort exposed the previous unconditional deadline demand; nullable transport fixes it without adding an expiry or changing tool policy.
 
@@ -2372,7 +2372,7 @@ Alternatives: scraping arbitrary feedback invents source classification; copying
 
 ## Sources footer cites only pages the turn opened
 
-**Problem.** `_maybe_append_sources_footer` (`packages/tofu-tasks-core/`) regex-scanned the turn's search/fetch corpus and listed its first five URLs whenever the answer cited none. That corpus holds every engine hit of every `web_search` listing (the listing itself labels them unverified candidates) and every link inside opened page bodies, while `fetch_url` results served by the streaming prefetch did not enter it (the executor cached them with `is_search=False`). Footers were therefore inverted. On 2026-10-26 a finance spot-check received all five of its `fetch_url` results through the prefetch, and its footer listed five search hits led by Microsoft Learn and Office-support pages instead. A turn that opened one platform.claude.com page also listed four links from that page's body. man7 COLOPHON links appeared as sources, and a swarm report about a no-channel 503 carried four IMDb title pages. Two engineering queries reproduced the same day opened their listings with "Candidate for follow-up" lines, the first URLs the regex took, naming nytimes.com and an AI-art spam site.
+**Problem.** `_maybe_append_sources_footer` (`packages/tofu-tasks/`) regex-scanned the turn's search/fetch corpus and listed its first five URLs whenever the answer cited none. That corpus holds every engine hit of every `web_search` listing (the listing itself labels them unverified candidates) and every link inside opened page bodies, while `fetch_url` results served by the streaming prefetch did not enter it (the executor cached them with `is_search=False`). Footers were therefore inverted. On 2026-10-26 a finance spot-check received all five of its `fetch_url` results through the prefetch, and its footer listed five search hits led by Microsoft Learn and Office-support pages instead. A turn that opened one platform.claude.com page also listed four links from that page's body. man7 COLOPHON links appeared as sources, and a swarm report about a no-channel 503 carried four IMDb title pages. Two engineering queries reproduced the same day opened their listings with "Candidate for follow-up" lines, the first URLs the regex took, naming nytimes.com and an AI-art spam site.
 
 **Decision.** The footer reads only the turn's settled page-reading rounds in `task['toolRounds']`:
 

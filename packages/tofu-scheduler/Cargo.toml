@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party scheduler engine and daemon."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_scheduler"
 crate-type = ["rlib"]

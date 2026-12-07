@@ -2,7 +2,7 @@
 
 This contract owns native `turn.context.read` materialization in
 `packages/tofu-db/src/turn/model_context.rs` and its measurement entrypoint,
-`benchmarks/`. Context semantics and continuation
+benchmarks/ (retired to git history). Context semantics and continuation
 invalidation remain in [context compaction](CONTEXT_COMPACTION.md) and
 [`model_context_v1.schema.json`](../contracts/model_context_v1.schema.json).
 
@@ -213,7 +213,7 @@ uncovered read re-proves the prefix, so paging N uncovered Turns in P pages
 walks N·P headers. No worker, cache, persisted record, setting or new tuning
 constant is added; the certificate keeps its size.
 
-Measured 2026-11-01 with `benchmarks/`, which now also
+Measured 2026-11-01 with benchmarks/ (retired to git history), which now also
 times `reopened_continuation`: replay reads after `restart_cycle`, when the
 new epoch declines the certificate and each read proves the anchor with one
 full walk. Fixture: 512-byte escaped evidence per Turn, authority on tmpfs
@@ -247,6 +247,7 @@ These are storage-operation clocks, not task-speed claims. Engine sources:
 old `13c5ce98624bd53283d3357bcce3d236f00b69dade10d8f7073649737eb20061`, new
 `68d92742a2fd1e644c0be14a09f415a0f45e6777df5ccd6aa1a9c4deb49bcb27`. Reproduce:
 
+```sh
 # tmpfs is the measured medium: a private directory, removed at exit
 # (docs/RESOURCE_CONTROL.md, "Local scratch disk").
 d=$(mktemp -d /dev/shm/tofu-context-XXXXXX) && trap 'rm -rf "$d"' EXIT
@@ -356,7 +357,7 @@ Costs: each Turn's encoding (at most one frame payload) is held until the
 response is assembled; the response buffer was already that size. No worker,
 cache, setting or persisted state is added.
 
-Measured 2026-11-12 with `benchmarks/agent_storage` (spec `9e4e24fdacd7`, 500
+Measured 2026-11-12 with benchmarks/agent_storage (retired to git history) (spec `9e4e24fdacd7`, 500
 sessions, 32x8 workers, strict, tmpfs plus 750 us per barrier, 45 + 90 s,
 nice 19, host load 28-64, native client CRC recorded in every run),
 alternating base/candidate/candidate/base. The base is the canonical engine
@@ -417,6 +418,7 @@ checksums. Record the interpreter with any native read latency.
 Run fresh processes in old/native/SQLite/SQLite/native/old order, using matching
 release executable/library pairs and the same fixture and measurement script:
 
+```sh
 python3 benchmarks/tofudb_context_read.py --engine tofudb \
   --binary /pinned/build/tofu-db --history 64 --payload-bytes 65536 \
   --count 200 --output /scratch/native.json
@@ -553,7 +555,7 @@ In these runs, `--native-client application` selects the production
 `client.command('turn.event.record')`. This is simulated-provider pressure
 through the production executor, Turn and storage path. It does not exercise
 the complete manager delivery coordinator, progress coalescing or independent
-`StorageEventBatcher`. In `packages/tofu-tasks-handlers/`, the standalone
+`StorageEventBatcher`. In `packages/tofu-tasks/`, the standalone
 append is intentionally guarded by the `carried`/`logged` outcomes; mechanically adding
 a batcher would not establish equivalent delivery semantics. The measured
 `phase` event is outside the progress-coalescing set (`delta`, `program_output`,

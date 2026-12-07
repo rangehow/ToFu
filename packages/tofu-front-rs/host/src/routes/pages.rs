@@ -623,9 +623,7 @@ fn render_index_html_sync(
     html = html.replacen(APP_ASSET_MARKER, &assets, 1);
 
     let styles_tag = css_link_tag(project_root, "styles");
-    let settings_tag = css_link_tag(project_root, "settings");
     html = replace_stylesheet_link(&html, "styles", &styles_tag);
-    html = replace_stylesheet_link(&html, "settings", &settings_tag);
 
     let app_frags_dir = project_root
         .join("frontend")

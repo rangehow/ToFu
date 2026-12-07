@@ -20,7 +20,7 @@ and vault/API utilities.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml
+cargo test --locked --offline -p tofu-core-lib
 make test-engine
 make test-contracts
 ```

@@ -28,6 +28,6 @@ staged by `scripts/stage_native_bundle.sh` and launched by
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-runtime-ops/Cargo.toml
+cargo test --locked --offline -p tofu-runtime-ops
 make test-runtime-ops
 ```

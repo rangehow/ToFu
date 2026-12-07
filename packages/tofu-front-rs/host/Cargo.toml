@@ -7,10 +7,6 @@ license = "MIT"
 description = "Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server."
 publish = false
 
-# Standalone like the sibling push crate; tofu-server composes this crate as
-# the production HTTP front door.
-[workspace]
-
 [[bin]]
 name = "tofu-front-host"
 path = "src/main.rs"
@@ -25,9 +21,7 @@ tofu-contracts = { path = "../../tofu-contracts" }
 tofu-business-domains = { path = "../../tofu-business-domains" }
 tofu-conversation-sync = { path = "../../tofu-conversation-sync" }
 tofu-paper = { path = "../../tofu-paper" }
-tofu-lib-tail = { path = "../../tofu-lib-tail" }
 tofu-research = { path = "../../tofu-research" }
-tofu-server-platform = { path = "../../tofu-server-platform" }
 tofu-licensing = { path = "../../tofu-licensing" }
 tofu-orchestration = { path = "../../tofu-orchestration" }
 tofu-browser = { path = "../../tofu-browser" }
@@ -35,7 +29,7 @@ tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
 tofu-desktop = { path = "../../tofu-desktop" }
 tofu-storage-client = { path = "../../tofu-storage-client" }
 tofu-turn-lifecycle = { path = "../../tofu-turn-lifecycle" }
-tofu-tasks-core = { path = "../../tofu-tasks-core" }
+tofu-tasks = { path = "../../tofu-tasks" }
 tofu-scheduler = { path = "../../tofu-scheduler" }
 # Pure state machines shared with the resident harness: the DAG pump, topology
 # tracker and write-lease arbiter (tofu-project) and the single-target
@@ -46,17 +40,15 @@ tofu-channels-router = { path = "../../tofu-channels-router" }
 # Domain owners for settings reads that used to fall through to the retired
 # Python service: model-routing read projection/reasoning controls and the
 # OAuth subscription directory/inventory projections.
-tofu-llm = { path = "../../tofu-llm" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-oauth = { path = "../../tofu-oauth" }
 tofu-agent-runtime = { path = "../../tofu-agent-runtime" }
-tofu-mcp-and-tooling = { path = "../../tofu-mcp-and-tooling" }
 tofu-core-lib = { path = "../../tofu-core-lib" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tempfile = "3"
 rustix = { version = "1", features = ["fs", "process", "system"] }
-tofu-tasks-handlers = { path = "../../tofu-tasks-handlers" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "brotli", "deflate", "http2"] }
 tofu-memory = { path = "../../tofu-memory" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal", "process"] }
 hyper = { version = "1.12", features = ["server", "http1", "client"] }
@@ -71,6 +63,9 @@ url = "2"
 hmac = "0.12"
 ring = "0.17"
 sha2 = "0.10"
+sha1 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+regex = "1"
 base64 = "0.22"
 hex = "0.4"
 fs2 = "0.4"

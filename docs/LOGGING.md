@@ -1,7 +1,7 @@
 # Logging and incident diagnostics contract
 
 This document is the operating contract for Tofu diagnostics. The policy
-registry in `packages/tofu-server-platform/src/logging_pkg/`, the incident record schema in
+registry in `packages/tofu-server/src/logging.rs`, the incident record schema in
 `contracts/log_incident_v1.schema.json`, and the OpenAPI metadata on
 `GET /api/v4/logs/diagnostics` are the machine-readable authorities.
 
@@ -10,7 +10,7 @@ registry in `packages/tofu-server-platform/src/logging_pkg/`, the incident recor
 1. A request thread never performs durable application-log I/O. It stamps
    context, applies flood control, and uses a bounded non-blocking queue.
 2. Every core durable stream has a per-file ceiling, backup count, family
-   budget, retention age, and priority in `packages/tofu-server-platform/src/logging_pkg/`; none
+   budget, retention age, and priority in `packages/tofu-server/src/logging.rs`; none
    of them deletes a rotation of the current local day ("Rotations of the
    current day are never deleted" below). A direct child
    stdout file outside `logs/` must call `register_external_log`; an
@@ -117,7 +117,7 @@ its own bytes, the rest of its lines were lost. On 2026-11-06 the holes were
 peer could also repeat a time rollover or race a rename (`FileNotFoundError`,
 dropped records).
 
-**Decision.** `packages/tofu-server-platform/src/logging_pkg/` wraps
+**Decision.** `packages/tofu-server/src/logging.rs` wraps
 the rotating handlers (`_SizeAndTimeRotatingFileHandler`,
 `_PrivateRotatingFileHandler` and the incident sink). Every record and rollover
 holds an exclusive `flock` on the file currently at the path. Holding it, a
@@ -230,7 +230,7 @@ an hour on average (319 in the busiest hour), and `error.log` and the incident
 index 18 an hour (92 at most), mostly its liveness warnings about its engine.
 Specs: the owning crate's test suite.
 
-The host's logging code (lib/server/server_logging.py, `packages/tofu-server-platform/src/logging_pkg/`) is
+The host's logging code (lib/server/server_logging.py, `packages/tofu-server/src/logging.rs`) is
 not part of its replacement identity (`native_storage_host.prepare_plan`): a
 logging-only change reaches the host at its next drained replacement instead of
 forcing one. The shared-rotation protocol therefore has to stay compatible with
@@ -463,6 +463,7 @@ the owning crate's test suite and
 Terminal trace settlement (`lib.tasks_pkg.turn_trace.finalize_trace_projection`)
 logs exactly one INFO `[TurnTraceSummary]` record per task (one physical line):
 
+```text
 [TurnTraceSummary] task=<full task id> conv=<conversation id> status=done totalMs=191521 llmMs=110377 toolMs=21631 waitMs=36194 admissionWaitMs=33000 retryWaitMs=0 compactionMs=0 approvalWaitMs=0 unattributedMs=0 ttftMs=71258 rounds=6 spawnWaitMs=3194 flowStepMs=0 orchestrationMs=23319 startupMs=17200 roundPrepMs=3600 roundSettleMs=2400 finalizeMs=119 failedAttemptMs=0 coverage=full
 ```
 
@@ -496,6 +497,7 @@ A settlement whose event read failed has no fold to report. Its record carries
 only the coverage marker and no number an aggregator could sum, so `--logs`
 skips it instead of counting the whole run as unattributed:
 
+```text
 [TurnTraceSummary] task=<full task id> conv=<conversation id> status=done coverage=partial coverageReason=event-read-failed
 ```
 
@@ -514,7 +516,7 @@ slow storage writes. Decision: observability only; durability, barrier,
 ordering and retry semantics are unchanged, and no task event or phase is
 emitted (it would queue behind the durable FIFO being measured).
 
-- INFO `[RoundPrepTiming] {json}` (`packages/tofu-tasks-core/`): at
+- INFO `[RoundPrepTiming] {json}` (`packages/tofu-tasks/`): at
   most one per root round, logged by the logical request start when the window
   is >= 1 s; faster rounds and rounds whose request never starts log nothing.
   Keys: `task_id` (full), `conversation_id`, `turn_id`, `attempt_id`,
@@ -626,7 +628,7 @@ than about a day (the global `logs/` budget evicted `app.log.2026-11-17` 24 h
 after it was written), and the 256-span trace cap dropped most per-round detail
 of long lead attempts. Decision: lead evidence also goes to one compact JSONL
 stream, `logs/lead-audit/lead-audit-YYYY-MM-DD.jsonl`
-(`packages/tofu-server-platform/src/logging_pkg/`), one file per local day. It is a
+(`packages/tofu-server/src/logging.rs`), one file per local day. It is a
 subdirectory, so the global budget, which inventories only direct files of
 `logs/`, never counts or evicts it; it expires by age only: files of today and
 the previous `LEAD_AUDIT_RETENTION_DAYS` (7) local days are kept, older ones
@@ -979,7 +981,7 @@ page before it can report anything, so it left no server-side trace and was
 known only from the owner's screenshot. **Decision:** two channels feed one
 typed, owner-scoped record kind (`schema: tofu.client-crash/v1`,
 [`contracts/client_crash_v1.schema.json`](../contracts/client_crash_v1.schema.json))
-in the client-report store (`packages/tofu-server-platform/src/logging_pkg/`, lib/client_report_store.py):
+in the client-report store (`packages/tofu-server/src/logging.rs`, lib/client_report_store.py):
 
 - **Unclean exit, detected by the next page.** `frontend/src/core/page-crash-journal.ts`
   writes an alive marker (`tofu.crash.v1.alive`) into this tab's
@@ -1166,9 +1168,10 @@ The separate `/api/client-error` beacon sends only its declared `message`,
 browser-only timestamp and user-agent fields: the request boundary rejects
 unknown fields, and a rejected beacon loses the original error evidence.
 This beacon and `/api/{v1,v4}/logs/client` write only log files, so the storage
-write fence (`packages/tofu-server-platform/src/http_transport/`) exempts them: browser
+write fence (`packages/tofu-front-rs/host/src/routes/http_client.rs`) exempts them: browser
 evidence keeps arriving during a storage outage.
 
+```text
 producer
   -> request/principal/task context
   -> original diagnostic values + 16 KiB record bound
@@ -1283,6 +1286,7 @@ pipeline.
 
 Start every broad investigation with the bounded report:
 
+```bash
 python3 -m lib.logging_pkg.log_diagnostics --pretty
 python3 -m lib.logging_pkg.log_diagnostics --conversation-id <id> --max-bytes 16384
 python3 -m lib.logging_pkg.log_diagnostics --task-id <id> --window-hours 2
@@ -1325,6 +1329,7 @@ because it leaves stale caller fields available to the next pooled task.
 
 The HTTP equivalent is admin-only:
 
+```text
 GET /api/v4/logs/diagnostics?window_hours=24&max_items=20&max_bytes=32768
 GET /api/v4/logs/diagnostics?request_id=<id>
 GET /api/v4/logs/diagnostics?conversation_id=<id>
@@ -1335,6 +1340,7 @@ GET /api/v4/logs/diagnostics?trace_id=<id>
 When storage is healthy and the investigation centers on one conversation, read
 the durable transcript itself before correlating log slices:
 
+```bash
 python3 debug/inspect_conversation.py <conversation_id>
 ```
 
@@ -1349,6 +1355,7 @@ turn-trace contract (`GET /api/v4/tasks/<task_id>/trace`; see
 
 Inspect retention without mutation, then apply it explicitly if needed:
 
+```bash
 python3 -m lib.logging_pkg.log_diagnostics --maintenance dry-run --pretty
 python3 -m lib.logging_pkg.log_diagnostics --maintenance apply --pretty
 ```
@@ -1438,6 +1445,7 @@ health-wedge and shared-cgroup OOM accounting retain their existing authority.
 
 Inspect an explicit saved core offline:
 
+```bash
 python3 scripts/inspect_native_crash.py --core /path/to/core --executable /path/to/python3 --output /path/to/new-report.json
 ```
 
@@ -1524,7 +1532,7 @@ does not prove that an existing browser tab has adopted it.
 - Message-wire repair warnings follow the same rule: retain role/index and
   content shape or length, never a user/assistant text preview.
 - If a subprocess must retain an append-only stdout file, add its stream to
-  `packages/tofu-server-platform/src/logging_pkg/` and register the exact path with
+  `packages/tofu-server/src/logging.rs` and register the exact path with
   `register_external_log` before opening/spawning it.
 - Add tests for original-value preservation, size/count retention, correlation, storage-outage
   behavior, and the model output byte ceiling.
@@ -1651,6 +1659,7 @@ gone. The `[WorkspaceLease] wait` line remains for Tofu's own operations
 (delivery, integration snapshots, checkpoints, dependency setup) and names
 both sides of a stalled acquisition:
 
+```text
 [WorkspaceLease] wait 12s mode=write root=tree:/…/tofu waiter(pid=… thread=…
   thread_name=tofu-integration tool=- task=- conv=- claims=file:/…/a.py,…
   cmd="…") [holder: pid=…, thread=…, held_seconds=12.0, mode=file-write,
@@ -1689,6 +1698,7 @@ credentials escaped, because they are injected through the environment.
 **Decision.** A command reaches application, error and audit logs only as its
 identity, rendered by `packages/tofu-project/`:
 
+```text
 run_command: cmd_bytes=37 cmd_sha256=1136c4cdd1a4d7e1 root=tofu conv=<conversation id> turn=<Turn id> call=<tool-call id> (timeout=unlimited, interactive=False)
 ```
 
@@ -1717,7 +1727,7 @@ run_command: cmd_bytes=37 cmd_sha256=1136c4cdd1a4d7e1 root=tofu conv=<conversati
   ([tools_execution.md](modules/tools_execution.md)) draw their commands from
   transcripts from now on.
 - Existing log files are not rewritten; their lines age out under the
-  retention of `packages/tofu-server-platform/src/logging_pkg/`.
+  retention of `packages/tofu-server/src/logging.rs`.
 
 This is not a content scrubber, so invariant 4 stands: these call sites never
 write the text, and nothing is detected, matched or rewritten.
@@ -1751,6 +1761,7 @@ outside tracked source and do not include credentials or conversation contents.
 
 Compare the saved observations without importing or starting the application:
 
+```sh
 python3 scripts/analyze_agent_load.py before.prom after.prom --elapsed-seconds 60
 ```
 
@@ -1859,9 +1870,9 @@ that probe, not process RSS or default transport overhead.
 **Problem:** one `Translate:trace elapsed` and its outer attempt count could not
 separate local routing, backpressure, nested HTTP retries, provider response wait,
 body transfer, content validation, or storage contention. **Decision:**
-`packages/tofu-llm/` owns monotonic, inclusive phase evidence;
+`packages/tofu-core-rs/` owns monotonic, inclusive phase evidence;
 `packages/tofu-knowledge-studio/` admits scopes and explicitly transfers only this
-diagnostic context to translation workers. `packages/tofu-server-platform/src/http_transport/` and LLM dispatch
+diagnostic context to translation workers. `packages/tofu-front-rs/host/src/routes/http_client.rs` and LLM dispatch
 consume the generic observer and never import translation policy. No model,
 retry, admission, request format, cancellation, timeout, or durable DTO changes.
 **Alternatives rejected:** timing the whole POST as inference hides storage;

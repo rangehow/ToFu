@@ -313,7 +313,7 @@ Verification: the owning crate's test suite.
 ### A call the restart stopped before it ran is repeatable
 
 *(running contract; owners `packages/tofu-project/`,
-`packages/tofu-tasks-core/`)*
+`packages/tofu-tasks/`)*
 
 **Problem (2026-11-13 04:28):** the restart's quiesce stamped `server_shutdown`
 on 15 running tasks. Four Worker calls (`edit_file`, `run_command`) were inside
@@ -421,7 +421,7 @@ recovery, and a resumed Worker that makes tool calls and completes).
 
 ## A resumed Turn returns to the accepted model
 
-*(running contract; owner `packages/tofu-tasks-core/`)*
+*(running contract; owner `packages/tofu-tasks/`)*
 
 **Problem:** an in-Attempt refusal (`content_filter`) or availability fallback
 lives only in process memory (`task['_fallback_model']`). A
@@ -741,7 +741,7 @@ declarations, initial checklist and conversation/Turn/attempt/owner bindings.
 Launch format v2 also freezes the ordinary child's inherited model configuration,
 owner-authorized model reference/provider preference, execution-tool discovery
 policy, contract documents and script permissions. The public projections in
-`packages/tofu-tasks-core/` own both normal launch and archival; after
+`packages/tofu-tasks/` own both normal launch and archival; after
 the durable claim succeeds, every Goal leaf consumes the frozen policy instead
 of the mutable parent config. A conflicting model/project/thinking selection
 refuses before child allocation. Credentials, tool environment, principal
@@ -1184,7 +1184,7 @@ on; they are restated here so the continuity target names one place:
 - Terminal result delivery requires acknowledgement; failed handoffs retry
   behind the maintenance fence; reconciliation sweeps re-drive lost
   transitions idempotently.
-- One liveness judge (`packages/tofu-tasks-core/`) bounds wedged execution for
+- One liveness judge (`packages/tofu-tasks/`) bounds wedged execution for
   root and child agents alike: the stuck-task reaper applies it, the Swarm
   beacon reports and backstops with it, and explained waits (including a stale
   filesystem mount) and silence before their end never count.
@@ -1331,7 +1331,7 @@ The legacy summary field remains zero for this retired policy.
 swarm row retained useful progress, but Continue only admitted restart provenance
 and skipped the old live registry entry.
 
-**Decision:** `packages/tofu-swarm/` admits the exact authority-written
+**Decision:** `packages/tofu-front-rs/host/src/routes/swarm/` admits the exact authority-written
 accepted Continue predecessor with cause `user_abort` (interrupted/cancelled),
 including a terminated swarm row. Owner, conversation, Turn, source task/attempt,
 current attempt and successor checks remain mandatory. Cold startup never gains
@@ -1374,7 +1374,7 @@ after a timeout, where the agent continues and reconciles it. The failure only
 discarded progress, and the coordinator then started fresh workers that knew
 nothing about the interrupted call.
 
-**Decision:** `packages/tofu-swarm/` treats an open tool round as
+**Decision:** `packages/tofu-front-rs/host/src/routes/swarm/` treats an open tool round as
 resumable evidence. `checkpoint_recovery_error` refuses only transcripts that
 cannot show what was in flight: malformed call/result pairs, or a
 `tools_in_flight` phase without tool calls. `settle_interrupted_tool_round`
@@ -1435,7 +1435,7 @@ lifecycle and failed retirement).
 
 ## A restart keeps a Worker's sub-agents, an owner's Stop and an honest summary
 
-*(running contract; owners `packages/tofu-swarm/`,
+*(running contract; owners `packages/tofu-front-rs/host/src/routes/swarm/`,
 `packages/tofu-conversation-sync/`, `packages/tofu-turn-lifecycle/`)*
 
 **Problem:** each of the 2026-11-17 23:48 and 2026-11-18 02:16 restarts cancelled
@@ -1492,8 +1492,8 @@ entered before being killed starts again after boot and completes).
 
 ## A background handle outlives its process only through its durable receipt
 
-*(running contract; owners `packages/tofu-tasks-handlers/`,
-`packages/tofu-tasks-core/`, lib/message_queue.py)*
+*(running contract; owners `packages/tofu-tasks/`,
+`packages/tofu-tasks/`, lib/message_queue.py)*
 
 **Problem (2026-11-12):** Worker `worker-00faef47` launched `bg_384ba49b4ce8`
 at 06:10:29 in attempt `2bb7cd70`; it finished at 06:13 with exit 0. Storage

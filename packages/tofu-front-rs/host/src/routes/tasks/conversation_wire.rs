@@ -4,8 +4,8 @@ use super::MAX_DURABLE_EVENT_READ;
 use crate::routes::{NativeRoutes, RouteStorageError};
 use serde_json::{json, Map, Value};
 use tofu_contracts::conversation_task_read::WIRE_SNAPSHOT_TYPES;
-use tofu_tasks_core::deep_trace_replay_inspector::WireSnapshots;
-use tofu_tasks_core::request_inspector::{fold_conv_wire_assemble, group_wire_turns};
+use tofu_tasks::snapshot_replay::WireSnapshots;
+use tofu_tasks::wire_inspector::{fold_conv_wire_assemble, group_wire_turns};
 
 const CHILD_SNAPSHOT_LIMIT: usize = 32; // Request Inspector child-merge bound.
 

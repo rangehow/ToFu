@@ -28,15 +28,15 @@ Entry points:
 - The landing publisher is the only writer of the target branch; it plans
   outside `index.lock`, revalidates under the lock and advances by
   compare-and-swap.
-- `lib/.project_sessions/` is this crate's live undo store. Never delete it to
-  clean Python residue.
+- The untracked `.project_sessions/` directory under `lib/` is this crate's
+  live runtime undo store. Never delete it during cache cleanup.
 - A rejected command/landing names its cause and leaves the workspace and
   durable rows unchanged.
 
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-project/Cargo.toml
+cargo test --locked --offline -p tofu-project
 make test-project
 make test-server
 ```

@@ -91,7 +91,7 @@ workers. Task-result `eventDelivery` metadata records the bounded accepted/
 completed count and committed visibility cursor. Shutdown stops new submissions and
 drains before push/runtime-state/storage teardown; incomplete drain is explicit.
 
-`benchmarks/` is the repeatable controlled measurement:
+benchmarks/ (retired to git history) is the repeatable controlled measurement:
 64 root progress frames, 1 ms simulated work per frame, three samples, exact
 content/sequence digests and persist-before-push checks. Against frozen
 pre-batching delivery/event modules on Python 3.12.13, a 20 ms injected
@@ -235,7 +235,7 @@ plus the existing batch lost-ACK, stale-attempt and native no-spill cases.
 
 Problem: a fast empty patch or a slow-log percentile does not measure a whole
 continuation on a long retained history. Decision: use
-`benchmarks/` on complete private Turn exports, through
+benchmarks/ (retired to git history) on complete private Turn exports, through
 the production capture, delivery FIFO, carried Turn transaction and push
 observer. A manifest pins each input by SHA-256; transcripts stay outside Git.
 The controlled continuation performs eight metadata events, two eight-event
@@ -419,6 +419,7 @@ workload, including the small histories and changed-input paths.
 Example (private manifest rows contain `conversation`, `sha256`,
 `projection_bytes`, `rounds`; each `<conversation>.json` contains `turn`):
 
+```sh
 TOFUDB_BIN=/path/to/verified/tofu-db python3 benchmarks/storage_history_cohort.py \
   --corpus /private/complete-history-export --directory /actual-volume/disposable \
   --output /private/barrier-result.json
@@ -470,7 +471,7 @@ run's last acknowledged full save (the normal case: the previous round's
 `swarm.agent.checkpoint.mark`, a constant-size overlay of the compact result
 fields (`checkpoint_phase`, `actuals_complete`, token usage, cost, elapsed
 time, rounds) declared by `checkpointMarkerResultFields` in
-`contracts/tofudb_ir_v1.json` and `packages/tofu-swarm/`. Both
+`contracts/tofudb_ir_v1.json` and `packages/tofu-front-rs/host/src/routes/swarm/`. Both
 authorities overlay it on every agent read (`swarm.session.get`,
 `swarm.agents.page`, `swarm.agent.state.get`) and the next `swarm.agent.save`
 retires it in the same transaction, so restart recovery reads exactly what a
@@ -482,7 +483,7 @@ below; a mark that finds no agent row answers `marked=false` and the child
 saves in full. Persistent state gains at
 most one compact marker row per agent (SQL `swarm_agent_checkpoint_markers`,
 folded into the agent by the offline TofuDB import) or one optional field in
-the native compact agent state. `benchmarks/` (200
+the native compact agent state. benchmarks/ (retired to git history) (200
 rounds, final transcript 299,069 tokens / 1.54 MB, strict durability, each arm
 with its source-matched engine) measured the pre-request write-ahead at p50
 40.4 ms, mean 41.3 ms (rounds 181-200: p50 66.8 ms) before and p50 8.0 ms, mean
@@ -550,7 +551,7 @@ before, and 1,877 and 21,304 bytes at 0.15 and 0.16 ms after, flat from round
 freeze was a `copy.deepcopy`, and the floats in every result sent each save
 through the stdlib JSON encoder. The authority still rewrites the core per
 append, so its written bytes stay proportional to the transcript:
-`benchmarks/` (100 rounds, 683,160-byte final
+benchmarks/ (retired to git history) (100 rounds, 683,160-byte final
 transcript, source-matched debug engines) wrote about 156 KiB per round-100
 `tools_in_flight` and `ready` checkpoint in both arms.
 Alternatives considered: a count-only CAS (a rehydrated or duplicate writer
@@ -601,7 +602,7 @@ precede the paid response's receipts); a per-tool opt-in flag (a second partitio
 the existing result-reuse one). Specs: the effect-free cases in
 the owning crate's test suite.
 
-Measurement: `benchmarks/` runs both boundaries over
+Measurement: benchmarks/ (retired to git history) runs both boundaries over
 the production event entry with a slow authority stub (6 rounds, 2 alternating
 samples, 150 ms preparation, 1.5 s simulated request with 6 deltas; Python
 3.12.13). Identical ordered logs are required before clocks count. Median
@@ -680,7 +681,7 @@ Log2 histogram boundaries are approximate; exact workload latency samples still
 own capacity admission. `metadataBytes` measures reachable Python metadata,
 excluding locks, allocator overhead and whole-process RSS.
 
-`benchmarks/ --delivery-profile-every 1` exercises these
+benchmarks/ --delivery-profile-every 1 (retired to git history) exercises these
 anchors through real storage. Add `--native-profile-every 1` to retain the existing
 native FIFO/mutex/authority/WAL/VFS attribution; native dropped samples remain
 visible and cannot be treated as complete coverage. Source digests are frozen
@@ -845,7 +846,7 @@ about 0.6 ms per frame outside the stub's sleep (record preparation and
 publication); the batch removes the per-frame storage wait, and with busy
 threads GIL contention makes up most of what remains. This is a scheduling
 observation against a stub: it excludes real engine work, which
-`benchmarks/` measures per batch (native TofuDB K = 16: 157
+benchmarks/ (retired to git history) measures per batch (native TofuDB K = 16: 157
 → 37 ms idle, 3.93 s → 196 ms contended).
 
 Specs: the owning crate's test suite (one run behind a
@@ -917,7 +918,7 @@ only at the terminal settle
 (an unbounded queue across rounds during a storage outage); refusing snapshots
 after Stop (turns a clean cancellation into an evidence failure).
 
-Measurement: `benchmarks/ --lane child` replays child
+Measurement: benchmarks/ --lane child (retired to git history) replays child
 rounds through the production emitter, evidence port and checkpoints against a
 stub append that sleeps W per call (6 rounds, 2 alternating samples, 150 ms
 preparation, 1.5 s simulated request with 6 deltas, a request and a post-tool
@@ -1074,7 +1075,7 @@ fields adds a second lock to every coordinator write where an immutable
 snapshot needs none; merging each completion with the next claim saves one
 lock acquisition per event but folds settlement into the run claim.
 
-Measurement: `benchmarks/` runs 8 lanes of
+Measurement: benchmarks/ (retired to git history) runs 8 lanes of
 300 events (3 ms sleeping persist stub, 4 ms think time, a 300 ms pause every
 50 events, idle reuse 16) in alternating fresh processes against the tree
 before this change (exported from 41c6bdc73), Python 3.12.13 on a shared host
@@ -1293,7 +1294,7 @@ formula and that charges without settled rows match exactly.
 the owning crate's test suite and
 the owning crate's test suite specify immutability, copy
 semantics, accounting and exact cost invalidation.
-`benchmarks/` measures per-event capture,
+benchmarks/ (retired to git history) measures per-event capture,
 projection and patch time against task size, idle and beside CPU-bound
 threads, after checking both trees produce identical documents.
 
@@ -1373,7 +1374,7 @@ settled rounds prices and sums only the rounds that changed.
 the owning crate's test suite proves the same for a
 captured `_task_projection` frame and for frozen-cost projection, and
 the owning crate's test suite for the sanitizer.
-`benchmarks/` measures per-frame fold, sanitize,
+benchmarks/ (retired to git history) measures per-frame fold, sanitize,
 projection and whole-frame time over a 2,000-round ledger against an exported
 pre-change tree after checking both produce identical documents and patches;
 on 2026-11-13 the fold took 3.42 → 0.12 ms and `_task_projection` 4.15 →
@@ -1420,7 +1421,7 @@ legacy rows, replacement/rollback, duplicate IDs and distinct execution scopes.
 unknown-ACK reconciliation against both SQL and native storage authorities.
 
 Matched-source measurement (2026-11-05): the current
-`benchmarks/` driver ran three fresh alternating
+benchmarks/ (retired to git history) driver ran three fresh alternating
 comparisons of original source `b4a6e1c0068010fd6ae9142d5c7d1f1d793892a4`,
 the parallel fixed-block optimization at `79e7a4ab2cbac744510da5992e4d0eb1de12540a`,
 and their integrated runtime at `4d7c2321e240b6f1fe252194cecea96cdce831ea`, seed 7,
@@ -1617,7 +1618,7 @@ unknown outcome. Engine parsing, owner/order admission and authority-stamped
 stored event encoding remain separate responsibilities. No engine change or
 claim of removing further duplicate whole-batch encoding follows from this test.
 
-`benchmarks/` (300 rounds, Python 3.12.13, identical
+benchmarks/ (retired to git history) (300 rounds, Python 3.12.13, identical
 request, row and checkpoint digests in every arm) measured calling-thread CPU
 per event, before/after on the tree that already shares settled rows in lane
 detaches: all events 4.13/2.11 ms idle and 4.69/2.69 ms beside 8 CPU-bound

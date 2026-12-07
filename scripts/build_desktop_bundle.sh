@@ -95,8 +95,8 @@ case "$(uname -s)" in
     cp -a "$STAGE/." "$APP/Contents/Resources/"
     rm -f "$APP/Contents/Resources/Tofu"
     # Keep the storage engine visible where the release verifier expects it.
-    if [[ -f "$APP/Contents/Resources/packages/tofu-db/target/release/tofu-db" ]]; then
-      cp "$APP/Contents/Resources/packages/tofu-db/target/release/tofu-db" \
+    if [[ -f "$APP/Contents/Resources/target/release/tofu-db" ]]; then
+      cp "$APP/Contents/Resources/target/release/tofu-db" \
         "$APP/Contents/Frameworks/tofu-db"
     fi
     cat > "$APP/Contents/Info.plist" <<PLIST

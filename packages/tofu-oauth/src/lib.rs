@@ -16,6 +16,7 @@ pub mod flow_manager;
 pub mod json_util;
 pub mod jwt;
 pub mod pkce;
+pub mod plan_usage;
 pub mod providers;
 pub mod routing_sync;
 pub mod rpc;

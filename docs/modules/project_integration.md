@@ -44,6 +44,7 @@ actual isolated checkout creation emits `workspacePreparing`.
 
 ## Ref topology
 
+```text
 isolated writer -> immutable checkpoint -> gated refs/tofu/candidate (merged)
                          |                           |
                   task-owned delivery        explicit stable gate
@@ -268,6 +269,7 @@ There is no Python affected-test selector. Use the owning crate or the matching
 `make test-*` target; `make test` is the root Cargo workspace. Generated
 navigation and docs checks are part of the same ladder:
 
+```sh
 make package-map-check
 make docs-paths-check
 make contracts-check
@@ -279,6 +281,7 @@ its commit before submission and records the exact gates that ran.
 
 ## Verification
 
+```sh
 make test-project
 cargo test --locked --offline --manifest-path packages/tofu-workspace/Cargo.toml
 make test-server

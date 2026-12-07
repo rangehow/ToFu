@@ -626,7 +626,9 @@ fn free_closed_port() -> u16 {
 }
 
 fn init_fake_project(dir: &Path) {
-    fs::write(dir.join("server.py"), "# stub\n").unwrap();
+    fs::create_dir_all(dir.join("packages/tofu-server")).unwrap();
+    fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(dir.join("packages/tofu-server/Cargo.toml"), "[package]\n").unwrap();
     fs::write(dir.join("stop.sh"), "#!/bin/sh\n").unwrap();
     fs::write(dir.join("VERSION"), "0.19.4\n").unwrap();
     fs::create_dir_all(dir.join("data")).unwrap();
@@ -2450,6 +2452,85 @@ fn install_exec_tx_and_validate_pkgs_end_to_end() {
     );
     assert!(!stale.exists());
     assert!(prefix.is_dir());
+}
+
+#[test]
+fn retired_python_install_and_repair_commands_fail_closed_without_spawning_python() {
+    let dir = TempDir::new("retired-python-cli");
+    let marker = dir.path().join("python-was-invoked");
+    let fake_python = dir.path().join("fake-python");
+    write_executable_fixture(
+        &fake_python,
+        &format!("#!/bin/sh\nprintf invoked > '{}'\n", marker.display()),
+        0o755,
+    );
+    let py = fake_python.to_string_lossy().into_owned();
+    let project = dir.path().to_string_lossy().into_owned();
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "install",
+            "pip",
+            "--project",
+            &project,
+            "--python",
+            &py,
+            "requests",
+        ],
+        vec![
+            "install",
+            "conda-deps",
+            "--project",
+            &project,
+            "--python",
+            &py,
+        ],
+        vec![
+            "install",
+            "requirements",
+            "--project",
+            &project,
+            "--python",
+            &py,
+        ],
+        vec!["install", "mypyc", "--project", &project, "--python", &py],
+        vec!["install", "wheels", "identity", &py],
+        vec![
+            "install",
+            "artifacts",
+            "prepare-search",
+            "--root",
+            &project,
+            "--python",
+            &py,
+        ],
+        vec!["install", "deps-json"],
+        vec!["repair", "--repair", "--project", &project, "--python", &py],
+    ];
+
+    for argv in cases {
+        let out = Command::new(tofu_bin()).args(&argv).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {argv:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Python runtime was retired"),
+            "missing retirement notice for {argv:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("tofu install source") && stderr.contains("install.sh"),
+            "missing native install hint for {argv:?}: {stderr}"
+        );
+    }
+
+    assert!(
+        !marker.exists(),
+        "retired CLI subcommands must never spawn Python"
+    );
 }
 
 #[test]

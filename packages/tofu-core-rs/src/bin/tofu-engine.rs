@@ -59,10 +59,6 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
     let mut mcp_host_bin: Option<PathBuf> = None;
     let mut search_cli_bin: Option<PathBuf> = None;
     let mut search_endpoint: Option<String> = None;
-    let mut pyhost_bin: Option<PathBuf> = None;
-    let mut pyhost_worker: Option<PathBuf> = None;
-    let mut pyhost_python: Option<PathBuf> = None;
-    let mut allow_plugins: Vec<String> = Vec::new();
     let mut worker_id: Option<String> = None;
     let mut service_id: Option<String> = None;
     let mut manager_pid: Option<u32> = None;
@@ -136,33 +132,11 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
                     .ok_or_else(|| "--search-endpoint requires a URL".to_owned())?;
                 search_endpoint = Some(value.clone());
             }
-            "--pyhost-bin" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--pyhost-bin requires a path".to_owned())?;
-                pyhost_bin = Some(PathBuf::from(value));
-            }
-            "--pyhost-worker" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--pyhost-worker requires a path".to_owned())?;
-                pyhost_worker = Some(PathBuf::from(value));
-            }
-            "--pyhost-python" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--pyhost-python requires a path".to_owned())?;
-                pyhost_python = Some(PathBuf::from(value));
-            }
-            "--allow-plugin" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--allow-plugin requires a plugin name".to_owned())?;
-                allow_plugins.push(value.clone());
+            "--pyhost-bin" | "--pyhost-worker" | "--pyhost-python" | "--allow-plugin" => {
+                return Err(format!(
+                    "{} is no longer supported: tofu-pyhost has been retired",
+                    args[idx]
+                ));
             }
             "--worker-id" => {
                 idx += 1;
@@ -264,10 +238,10 @@ fn parse_serve_args(args: &[String]) -> Result<ServeConfig, String> {
         mcp_host_bin,
         search_cli_bin,
         search_endpoint,
-        pyhost_bin,
-        pyhost_worker,
-        pyhost_python,
-        allow_plugins,
+        pyhost_bin: None,
+        pyhost_worker: None,
+        pyhost_python: None,
+        allow_plugins: Vec::new(),
         worker_id,
         service_id,
         manager_pid,
@@ -335,6 +309,28 @@ fn main() -> ExitCode {
                 "usage: tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve [--storage-config FILE] [--data-root ROOT] [--control-file FILE] [--state-file FILE] [--service-id ID] [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD] [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL] [--mcp-host-bin PATH] [--search-cli-bin PATH] [--search-endpoint URL] [--worker-id ID]"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_pyhost_cli_flags_are_rejected_cleanly() {
+        for flag in [
+            "--pyhost-bin",
+            "--pyhost-worker",
+            "--pyhost-python",
+            "--allow-plugin",
+        ] {
+            let args = vec![flag.to_owned(), "/tmp/ignored".to_owned()];
+            let err = parse_serve_args(&args).unwrap_err();
+            assert!(
+                err.contains("retired"),
+                "expected retired error for {flag}, got: {err}"
+            );
         }
     }
 }

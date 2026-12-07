@@ -13,7 +13,6 @@ Use the synthetic fixture independently of either storage backend:
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 The archive structurally excludes configuration, credentials, ciphertext,
 grants and pending commands. It cannot detect secrets embedded in deliberately
@@ -25,6 +24,7 @@ Build and install by copying one standard-library-only Python 3 zipapp. It
 requires no Tofu checkout, package dependencies, settings, or credentials at
 runtime. Run these examples against a synthetic archive:
 
+```sh
 python3 scripts/build_portable_chat_reader.py /your/local/path/tofu-chat-archive.pyz
 python3 -I -S /your/local/path/tofu-chat-archive.pyz verify fixture.json
 python3 -I -S /your/local/path/tofu-chat-archive.pyz list fixture.json

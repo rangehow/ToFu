@@ -7,8 +7,6 @@ license = "MIT"
 description = "First-party project engine: shell structure/command analysis, delete and dangerous-command guards, Git scope/classification, glob/grep translation, network/download intent and insertion conflict resolution."
 publish = false
 
-[workspace]
-
 [lib]
 name = "tofu_project"
 crate-type = ["rlib"]
@@ -31,7 +29,3 @@ url = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

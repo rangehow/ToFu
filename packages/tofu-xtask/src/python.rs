@@ -1,9 +1,10 @@
-//! Shared helpers for the retained wire-fixture generator: duplicate-key
-//! rejecting YAML loading and Python-compatible `json.dumps(ensure_ascii=True,
-//! indent=2, sort_keys=True)` rendering.
+//! Shared YAML/JSON formatting helpers for contract renderers: duplicate-key
+//! rejecting YAML loading and deterministic JSON rendering matching the
+//! historical contract byte-formatting conventions.
 //!
-//! The Python literal/pprint emitters were retired with the Python tree; only
-//! the formatting the golden fixtures actually compare against remains.
+//! Python literal/pprint emitters were retired with the Python tree; only
+//! YAML/JSON helpers used by Rust, TypeScript, Kotlin, Swift, C, and JSON
+//! contract renderers remain.
 
 use serde_json::{Map, Number, Value};
 
@@ -62,8 +63,56 @@ fn yaml_to_json(value: serde_yaml::Value, what: &str) -> Result<Value, String> {
     }
 }
 
-/// Exact mirror of Python `json.dumps` string escaping with `ensure_ascii=True`.
-fn python_json_ascii_string(text: &str) -> String {
+/// Recursively sort all JSON object keys alphabetically.
+fn sort_json_keys(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_keys).collect()),
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = Map::with_capacity(entries.len());
+            for (key, val) in entries {
+                sorted.insert(key.clone(), sort_json_keys(val));
+            }
+            Value::Object(sorted)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Exact mirror of `json.dumps(value, ensure_ascii=False)` (default separators).
+pub fn python_json_compact(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            serde_json::to_string(value).map_err(|error| format!("json encode: {error}"))
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(python_json_compact(item)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len());
+            for (key, val) in map {
+                let key_json =
+                    serde_json::to_string(key).map_err(|error| format!("json key: {error}"))?;
+                parts.push(format!("{key_json}: {}", python_json_compact(val)?));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+    }
+}
+
+/// Exact mirror of `json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)`.
+pub fn python_json_pretty_sorted(value: &Value) -> Result<String, String> {
+    let sorted = sort_json_keys(value);
+    serde_json::to_string_pretty(&sorted).map_err(|error| format!("json encode: {error}"))
+}
+
+/// Exact mirror of `json.dumps` string escaping with `ensure_ascii=True`.
+pub fn python_json_ascii_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for ch in text.chars() {
@@ -88,6 +137,45 @@ fn python_json_ascii_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Exact mirror of `json.dumps(value)` (`ensure_ascii=True`, `separators=(', ', ': ')`).
+pub fn python_json_ascii(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            serde_json::to_string(value).map_err(|error| format!("json encode: {error}"))
+        }
+        Value::String(text) => Ok(python_json_ascii_string(text)),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(python_json_ascii(item)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        Value::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len());
+            for (key, val) in map {
+                parts.push(format!(
+                    "{}: {}",
+                    python_json_ascii_string(key),
+                    python_json_ascii(val)?
+                ));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+    }
+}
+
+/// Exact mirror of `json.dumps(value, ensure_ascii=False, indent=2)` (preserving key order).
+pub fn python_json_pretty(value: &Value) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|error| format!("json encode: {error}"))
+}
+
+/// Exact mirror of `json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))`.
+pub fn python_json_compact_sorted(value: &Value) -> Result<String, String> {
+    let sorted = sort_json_keys(value);
+    serde_json::to_string(&sorted).map_err(|error| format!("json encode: {error}"))
 }
 
 /// Exact mirror of Python

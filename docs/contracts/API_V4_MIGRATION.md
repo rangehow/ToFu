@@ -61,7 +61,7 @@ the owning crate's test suite.
 
 **Problem:** helper responses already own their JSON value, but the generic v4
 boundary parsed the framework's serialized bytes again, including on a matching
-304. **Decision:** `packages/tofu-server-platform/src/http_transport/` retains response-local
+304. **Decision:** `packages/tofu-front-rs/host/src/routes/http_client.rs` retains response-local
 provenance for unchanged stock Quart JSON output. The v4 boundary consumes it
 only after checking the actual response bytes. A matching validator can return
 304 without decoding; a helper-owned flat dict of exact immutable JSON scalars

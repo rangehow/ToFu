@@ -32,7 +32,7 @@ authority.
   location, file storage location, and service runtime location are decoupled.
 - **One authority per concept**: all new backend authority lives in Rust
   (`packages/tofu-resource-fabric/` and `packages/tofu-node/`). Python files
-  under `packages/tofu-runtime-ops/`, `packages/tofu-model-routing/`, `packages/tofu-tasks-core/`, `packages/tofu-core-lib/src/network_auth.rs`,
+  under `packages/tofu-runtime-ops/`, `packages/tofu-model-routing/`, `packages/tofu-tasks/`, `packages/tofu-core-lib/src/network_auth.rs`,
   and `packages/tofu-front-rs/host/src/routes/` stay thin boundary glue only.
 - **Observation is never authorization**: a node reporting hardware, runtimes,
   services, or reachable endpoints in its manifest never grants Home or any
@@ -88,6 +88,7 @@ tool is introduced.
 
 Resource capabilities follow:
 
+```text
 C_effective = C_declared ∩ C_granted ∩ C_available
 ```
 
@@ -98,6 +99,7 @@ are never permissions.
 
 Cross-node network access follows four-way bidirectional authorization:
 
+```text
 P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task
 ```
 
@@ -569,6 +571,7 @@ Contract: `contracts/resource_graph_v1.schema.json` (`tofu.resource-graph/v1`).
 
 ## Distributed workspace & Home tool wiring
 
+```text
 Workspace: MyProject (binding: workspace:<id>)
 ├── backend/    -> node backend-server (ssh), resource backend
 ├── frontend/   -> node frontend-server (native), resource frontend
@@ -578,6 +581,7 @@ Workspace: MyProject (binding: workspace:<id>)
 
 Logical addresses and their physical counterparts:
 
+```text
 tofu://workspace/<workspace-id>/<alias>/<relative>
 tofu://node/<node>/workspace/<resource>/<relative>
 tofu://home/workspace/<resource>/<relative>
@@ -1923,6 +1927,7 @@ pending registration retains the candidate config.
 
 ## Verification and limits
 
+```sh
 cargo test --locked --offline -p tofu-resource-fabric
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
 cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml

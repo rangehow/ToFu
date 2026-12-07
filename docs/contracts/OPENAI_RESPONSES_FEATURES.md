@@ -27,6 +27,7 @@ the effective value.
 
 ## Request controls
 
+```json
 {
   "tools": {
     "nativeExposure": "full",
@@ -103,7 +104,7 @@ receipt. It checks the immutable task-level enabled catalog.
 
 ## WebSocket mode
 
-`packages/tofu-llm/` runs a sync agent tool loop on a task-local
+`packages/tofu-core-rs/` runs a sync agent tool loop on a task-local
 persistent connection while a task is active. Public routes opt in with `responses.transport=websocket`;
 the Codex subscription profile always uses it for task rounds, because Codex
 CLI's built-in provider does (`supports_websockets`, handshake

@@ -16,9 +16,7 @@ use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use tofu_mcp_and_tooling::model_info::{
-    context_and_release::op_static_context_profile, ModelInfoState,
-};
+use tofu_model_routing::model_info::{op_static_context_profile, ModelInfoState};
 use tofu_model_routing::domain::MANAGED_TIER_TAGS;
 use tofu_model_routing::migration::plan_legacy_migration;
 use tofu_model_routing::registration::prepare_registration_document;

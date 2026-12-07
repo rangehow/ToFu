@@ -32,8 +32,8 @@ incompatible mechanisms:
    a reliable workflow executor.
 4. **Disconnected production islands**: `produce_research` (survey/ideation),
    `experiments.py` (experiment plan/analysis), `pipeline.py` (11-stage CCF-A
-   paper pipeline), and `lib/slides/` (editable conference PPTX) shared the
-   same `AgentToolWorkflow` substrate (`packages/tofu-server-platform/src/production/`) but had
+   paper pipeline), and `packages/tofu-media-studio/` (editable conference PPTX) shared the
+   same `AgentToolWorkflow` substrate (`packages/tofu-media-studio/`) but had
    no bridges between them and no multi-reviewer simulated CCF-A PC gate.
 
 ## Decision
@@ -45,9 +45,9 @@ distinct responsibilities instead of overloading prompts or memory:
 
 | Layer | Owner | Responsibility | Why both frontier & small models benefit |
 |---|---|---|---|
-| **1. Workflow Engine** | `packages/tofu-server-platform/src/production/` + domain owner (e.g. `lib/longform/documents/`) | Fixed typed stage graph (`AgentToolWorkflow`), deterministic hard gates, content-addressed checkpoints, asymmetric small-writer / frontier-judge routing, monotonic badness convergence | Replaces fragile free-form agent loops with deterministic structure; a single engine improvement lifts every model immediately |
+| **1. Workflow Engine** | `packages/tofu-media-studio/` + domain owner (e.g. `packages/tofu-research/src/longform/`) | Fixed typed stage graph (`AgentToolWorkflow`), deterministic hard gates, content-addressed checkpoints, asymmetric small-writer / frontier-judge routing, monotonic badness convergence | Replaces fragile free-form agent loops with deterministic structure; a single engine improvement lifts every model immediately |
 | **2. Rule & Rubric Registry** | Domain rule registry (`packages/tofu-research/`, `style_rules.json`, `review.py`) | Versioned `lint` (deterministic prose/syntax check), `gate` (stage boundary check), and reviewer-only `checklist` rules with recorded provenance | Every human correction graduates once into machine-enforced rules rather than repeating ad-hoc prompts |
-| **3. Zero-Bloat Discovery** | `packages/tofu-tasks-runtime/src/context_composer/` (`deferred_capabilities`) + `lib/skills/` | Task-frozen `<available_capabilities>` name-only map of **authorized first-party** deferred tools grouped by domain (strictly excluding every MCP tool per owner decision 2026-11-13) + compact parameter signatures on `load_skill`'s `requires_tools` | Gives models exact tool names for 1-hop `search_tools("<exact_name>")` without bloating wire schemas or invalidating prompt caches |
+| **3. Zero-Bloat Discovery** | `packages/tofu-core-rs/src/engine/` (`deferred_capabilities`) + `lib/skills/` | Task-frozen `<available_capabilities>` name-only map of **authorized first-party** deferred tools grouped by domain (strictly excluding every MCP tool per owner decision 2026-11-13) + compact parameter signatures on `load_skill`'s `requires_tools` | Gives models exact tool names for 1-hop `search_tools("<exact_name>")` without bloating wire schemas or invalidating prompt caches |
 | **4. Evaluation Ratchet** | Paired benchmarks + single style-blind A/B judge (`pipeline._judge_pair`) + multi-reviewer CCF-A PC simulation (`review.committee_review`) | Measures before/after lift across real tasks with frontier judges (`gpt-5.5`, `gpt-6.1-sol`); changes stay only when they empirically win | Prevents regressions and turns model-specific failures into measurable, permanent chassis fixes |
 
 ### 2. The Mechanism Graduation Ladder
@@ -99,8 +99,9 @@ alone could reliably prevent:
 ### 4. End-to-End CCF-A Paper & Slides Chain
 
 The four previously disconnected islands now form one verifiable chain on the
-shared CLI (`scripts/`) and library (`lib/longform/documents/`):
+shared CLI (`scripts/`) and library (`packages/tofu-research/src/longform/`):
 
+```text
 produce_research (survey + open gaps + ideate)
    └─► document_pipeline.py from-research  ──► direction.json + references.bib + document_brief.json
    └─► experiments / results/summary.json + *.csv
@@ -127,6 +128,6 @@ produce_research (survey + open gaps + ideate)
   -rubric_sum, open_findings)` paired with two-order style-blind adoption.
 - **Creating new Python backend services/routes:** rejected per owner decision
   2026-11-30 (Rust-first for new backend runtime owners). All changes stayed
-  strictly inside existing Python domain owners (`lib/longform/documents/`,
-  `packages/tofu-tasks-runtime/src/context_composer/`, `lib/skills/`, `packages/tofu-paper/`,
+  strictly inside existing Python domain owners (`packages/tofu-research/src/longform/`,
+  `packages/tofu-core-rs/src/engine/`, `lib/skills/`, `packages/tofu-paper/`,
   lib/model_profiles/) and thin CLI/skill wrappers.

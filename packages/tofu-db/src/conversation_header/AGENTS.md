@@ -20,7 +20,7 @@
   assume those writes are in the capsule.
 - Shared header/index helpers remain in `../conversation_header.rs`. Turn and
   frozen-page modules own their codecs, physical catalogs and range definitions.
-- From `packages/tofu-db/`, start verification with `cargo test --lib
-  trash_migration`; neighboring tests are header migration, Turn migration and
-  frozen transcripts. Source/resume/process tests live in
-  `tests/tofudb/test_tofudb_migration_import.py` at the repository root.
+- Start verification with `cargo test --locked --offline -p tofu-db --lib
+  trash_migration` and `cargo test --locked --offline -p tofu-db --lib recency`;
+  neighboring tests are header migration, Turn migration, frozen transcripts,
+  and `packages/tofu-db/tests/migration_source_binding_process.rs`.

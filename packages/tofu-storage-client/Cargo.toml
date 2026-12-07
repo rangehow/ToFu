@@ -6,9 +6,6 @@ license = "MIT"
 description = "Application-side storage.v2 client and request policy."
 publish = false
 
-# Standalone like packages/tofu-db and packages/tofu-core-rs: own lock and build.
-[workspace]
-
 [lib]
 name = "tofu_storage_client"
 crate-type = ["rlib"]
@@ -19,7 +16,7 @@ crate-type = ["rlib"]
 # Framing, message types and the Hello token derivation come from the engine
 # crate itself; the checkpoint runtime feature is not needed by a client.
 tofu-db = { path = "../tofu-db", default-features = false }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 # Fernet (credential vault) verification and decryption for write-time redaction.

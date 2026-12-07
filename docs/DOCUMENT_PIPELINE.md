@@ -1,11 +1,11 @@
 # Document writing pipeline
 
-Authority record for the staged writing pipeline: `lib/longform/documents/`
+Authority record for the staged writing pipeline: `packages/tofu-research/src/longform/`
 (stages, gates, rules, venue kits, render QA, review calibration),
-`packages/tofu-server-platform/src/production/` (shared candidate critic and blind A/B),
+`packages/tofu-media-studio/` (shared candidate critic and blind A/B),
 `scripts/` (CLI), `.agents/skills/document-pipeline/`
 (the skill other projects' Workers load) and
-`evaluations/` (review-gate calibration).
+evaluations/ (retired to git history) (review-gate calibration).
 
 ## Problem
 
@@ -70,7 +70,7 @@ hashed only brief, kit, directives and rule ids.)
 
 **Model requests stay within the endpoint.** Every model call is measured
 before it is sent; a request over the endpoint's body cap
-(`packages/tofu-server-platform/src/http_transport/` `DEFAULT_BODY_CAP`) is refused with the
+(`packages/tofu-front-rs/host/src/routes/http_client.rs` `DEFAULT_BODY_CAP`) is refused with the
 stage label and how to narrow it, instead of failing with HTTP 413. The
 evidence stage sends each cited source file as its cited span: the fact's
 `source.lines` (`"a-b"`, `[a, b]`, or `{path: span}`), otherwise the lines
@@ -114,7 +114,7 @@ confirmation are listed in `02-dossier.md` and `manifest.json`
 (`awaiting_owner`) and cannot be written.
 
 **End-to-end research, figures, simulated CCF-A PC review, and conference slides.**
-Thin bridges inside `lib/longform/documents/` and `scripts/`
+Thin bridges inside `packages/tofu-research/src/longform/` and `scripts/`
 connect the full CCF-A research lifecycle without duplicating engines (see
 [MECHANISM_ARCHITECTURE.md](MECHANISM_ARCHITECTURE.md)):
 
@@ -233,7 +233,7 @@ citations), the hand-built diagnostic run 7 build, and the sample ACL paper
 unsourced, 0 rounded**. Runs 1–2 produced no text. No pipeline run of Paper 3
 and no resume run exists; Paper 3 was revised only in the style studies.
 Style studies (`validate.py provenance-audit` →
-`evaluations/paper_style_corpus/provenance_audit.json`): 457 cached
+evaluations/paper_style_corpus/provenance_audit.json (retired to git history)): 457 cached
 revisions (the shipped configuration's arms A and B on all 26 units, the
 ablation arms, the 16-unit rule A/B, the `ab` mode's bf16/Paper 3 pair),
 15,948 numbers and 397 citations. Each revision is checked against the unit
@@ -280,24 +280,24 @@ no A/B, but they never reach the judge either.
 **One judge for every quality A/B.** `_judge_pair` is the only judge of a
 quality comparison: revise adoption, delivery, the style studies
 (`validate.py drafts` and `rules` through `pipeline_judges`) and the
-figure/table before/after (`evaluations/`). A table or
+figure/table before/after (evaluations/ (retired to git history)). A table or
 figure pair is a pair of renders: a candidate `{"part": …, "images": [png]}`
 sends the same style-blind prompt followed by the images in candidate order.
 The rule-A/B study's own area-chair prompt was removed. A second judge with
 its own prompt measures something the delivery judge does not.
 the owning crate's test suite refuses any other pairwise or
-pick-a-version prompt in `lib/longform`, the CLI and those evaluations, and
+pick-a-version prompt in `packages/tofu-research/src/longform/`, the CLI and those evaluations, and
 any `blind_pairwise` whose judge does not come from `_judge_pair`.
 Per-render rubric scores may be kept as diagnostics, never in a verdict.
 
 **Reviewer calibration.** The critique prompt (`review.py::review_messages`)
-asks for an `overall` 1–10 accept likelihood. `evaluations/`
+asks for an `overall` 1–10 accept likelihood. evaluations/ (retired to git history)
 sends the identical prompt over real ICLR 2025 submissions with public
 decisions (OpenReview data mirrored on Hugging Face; the OpenReview API itself
 returns a bot challenge from this host), picks the threshold maximizing
 Youden's J on a calibration half and reports held-out AUC, accuracy and
 balanced accuracy. Its summary is committed at
-`lib/longform/documents/calibration/paper_review.json` with the judge model
+`packages/tofu-research/src/longform/` with the judge model
 and the prompt digest. The critique verdict applies that threshold only when
 both match; otherwise it reports `calibrated: false` and why. The verdict is a
 reported prediction recorded in the manifest, not a delivery gate: a paper
@@ -318,7 +318,7 @@ No new model run or oral prediction has been verified. See "Calibration result"
 below.
 
 **Shared critic.** The slides outline critic, the film script critic and the
-document pipeline now share `packages/tofu-server-platform/src/production/`: `critic_prompt`
+document pipeline now share `packages/tofu-media-studio/`: `critic_prompt`
 (byte-identical prompt contract for the existing critics, specified by
 the owning crate's test suite), `parse_critic_choice`, and
 `blind_pairwise`, which judges a candidate against a baseline twice with
@@ -328,7 +328,7 @@ scores, their totals over both orders and `position_bias` (the same position
 won twice). Documents pass whole texts (`digest_chars=None`); plan critics
 keep their original cut.
 
-**Reused owners.** Stage execution: `packages/tofu-server-platform/src/production/`,
+**Reused owners.** Stage execution: `packages/tofu-media-studio/`,
 `workflows.py`. Compile: `lib.paper.latex_layout.compile_project`. Figure,
 font, DPI and source checks: `lib.paper.checks` (`run_source_checks`, and the
 new file-level `run_pdf_file_checks` beside `run_pdf_checks`). Literature
@@ -336,7 +336,7 @@ search: `lib.research.literature.AcademicDiscovery` with
 `lib.paper.arxiv.search_arxiv`. Network: `lib.http_transport.client`. Model
 calls: `lib.llm_dispatch.api.dispatch_chat` (CLI processes route it to the
 running server's OpenAI-compatible endpoint through the existing
-`evaluations/slides_bench/`, as the slides benchmark does).
+evaluations/slides_bench/ (retired to git history), as the slides benchmark does).
 `run` launches through the common deliverable launcher (kind `document`,
 [`modules/production.md`](modules/production.md#headless-deliverable-launch-contract)):
 its preflight checks inputs, writable outputs and `latexmk` before the route
@@ -352,7 +352,7 @@ exists, and a conformance check of every rendered PDF.
 
 ### Registry
 
-`lib/longform/documents/venue_templates.json` (format
+`packages/tofu-research/src/longform/` (format
 `tofu.venue-templates/1`, owned by `venue_registry.py`) holds one **edition**
 per venue, year and kit. A `pinned` edition records:
 
@@ -489,7 +489,7 @@ refuse `venue_year` because their template is not readable on this host; they
 never accept and ignore it. The current browser controller does not set the
 field, so the user-facing preview asserts no year; direct API callers can. The
 preview still does not resolve page limits, tracks or submission readiness.
-`packages/tofu-tasks-handlers/::_check_verdict`
+`packages/tofu-tasks/::_check_verdict`
 combines source QA and retained-build PDF checks, not edition conformance.
 Its passing headline is not proof of an exact-year template or conference
 submission eligibility. No conference-submission operation is provided by
@@ -660,6 +660,7 @@ page limit, exact headings, identity leaks, plus negative tests. This
 catalogue format and `scripts/ conformance` are the
 general version, so a project needs no gate of its own. Its make target calls:
 
+```sh
 scripts/document_pipeline.py conformance <paper_dir> --venue icml --year 2027 \
     [--track T] [--paper-type P] [--stage submission|rebuttal|camera_ready] \
     [--main main.tex] [--identities "Name One,Name Two"] [--json]
@@ -805,6 +806,7 @@ checks what a section can prove, not how long it is.
 `appendix.json` (optional; required once the expanded source has an
 `\appendix`) declares every top-level appendix section:
 
+```json
 {"schema": "tofu.appendix-plan/v1",
  "sections": [
    {"id": "app:cells", "title": "Full per-cell results", "kind": "per-cell-results",
@@ -878,8 +880,8 @@ with `--writer-model` resumes from the failed stage.
 ## CLI
 
 `scripts/` is the only command-line entry point; it is a
-thin wrapper over `lib/longform/documents/` and holds no stage or gate logic.
-`run` also uses the shared `packages/tofu-server-platform/src/production/` preflight and
+thin wrapper over `packages/tofu-research/src/longform/` and holds no stage or gate logic.
+`run` also uses the shared `packages/tofu-media-studio/` preflight and
 outcome taxonomy; `tex-check` uses `packages/tofu-paper/`. Run it from the Tofu
 checkout with `.venv/bin/python3`; the script puts the checkout first on
 `sys.path`.
@@ -918,6 +920,7 @@ server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
    Exit 0 means the pinned official kit compiles here. Exit 2 prints the TeX
    errors, usually a missing TeX Live package (`tlmgr install <name>`).
 2. **Write `document_brief.json`** in the paper directory:
+   ```json
    {"type": "paper", "venue": "icml", "venue_year": 2027, "title": "…", "authors": "Anonymous",
     "topic": "search phrase for the closest 2025-2026 work",
     "novelty_queries": ["optional extra phrases"],
@@ -987,7 +990,7 @@ needs read/write access to that directory only. Load the
    the experiment requests) and rerun; unchanged stages resume.
 4. `scripts/ status <workdir>` lists the stage artifacts.
 
-The sample paper `tests/longform/fixtures/sample_paper/` is a complete,
+The sample paper `packages/tofu-research/` is a complete,
 synthetic example of both input files. Its figure and blind-A/B baseline PDF
 are compiled, not committed: materialize a runnable copy with
 `.venv/bin/python3 tests/ <target_dir>`
@@ -998,7 +1001,7 @@ are compiled, not committed: materialize a runnable copy with
 - **A writing prompt template or a longer system prompt.** Rejected: it is
   the re-prompting the owner asked to end. Nothing checks it, so a correction
   can silently regress.
-- **A new document engine beside `packages/tofu-server-platform/src/production/`.** Rejected (principle 4):
+- **A new document engine beside `packages/tofu-media-studio/`.** Rejected (principle 4):
   it would duplicate checkpoints, retry and invalidation. The graph is a
   workflow declaration; only stage callbacks and gates are new.
 - **Extending `packages/tofu-research/` (topic → markdown report).** Rejected
@@ -1092,7 +1095,7 @@ so the critique verdict is uncalibrated until that rerun.
 
 **Data rules.** Rules found by evidence (the corpus analysis of award-winning
 and highly cited papers against matched controls) plug in through
-`lib/longform/documents/style_rules.json` (`rules.py::DATA_RULES_PATH`):
+`packages/tofu-research/src/longform/` (`rules.py::DATA_RULES_PATH`):
 `lint` rules (phrases, or a `metric` checked by `style_metrics.check`) and
 `checklist` items with exemplars, each with `origin` and `evidence`. Gate
 rules need code and are refused from data. A new checklist item requires the
@@ -1103,7 +1106,7 @@ so the outline, draft and revise prompts read them from the registry like
 every rule. The shipped `paper.style.*` rules, their effect sizes,
 exemplars, the skeletons and the validation are recorded in
 [PAPER_STYLE_EVIDENCE.md](PAPER_STYLE_EVIDENCE.md); the file is generated by
-`evaluations/paper_style_corpus/`, never edited by hand.
+evaluations/paper_style_corpus/ (retired to git history), never edited by hand.
 
 **What the style evidence is worth (2026-11-18).** The powered validation is
 negative: the checklist does not make a judge separate award/high-citation

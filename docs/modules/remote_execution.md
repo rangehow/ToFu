@@ -19,7 +19,7 @@ the same thing; the tool field keeps the name `device`.
 | Bridge credential resolution | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` |
 | Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `packages/tofu-front-rs/host/src/routes/` |
 | Live command queue, claims, streams and TTLs | `packages/tofu-desktop/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
-| Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server-platform/src/runtime/` |
+| Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server/` |
 | Node ID and attachments per host (shared home directories) | `packages/tofu-node/`, `packages/tofu-node/::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `packages/tofu-front-rs/host/src/routes/` |
 | Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices.rs`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
@@ -32,7 +32,7 @@ the same thing; the tool field keeps the name `device`.
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |
 | Native boundary to the resource fabric | `packages/tofu-runtime-ops/`, `packages/tofu-front-rs/host/src/routes/devices/` |
 | Waits for an offline device (`await_device`) | `packages/tofu-runtime-ops/`, `contracts/device_waits_v1.schema.json` |
-| Remote project execution | `packages/tofu-tasks-handlers/`, `packages/tofu-node/src/commands/`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler |
+| Remote project execution | `packages/tofu-tasks/`, `packages/tofu-node/src/commands/`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler |
 | Subscription egress routing | `packages/tofu-runtime-ops/src/desktop/`, `packages/tofu-node/src/commands/` |
 | Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/src/desktop/adapter.rs`, `packages/tofu-node/src/commands/codex_login.rs`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
 | Desktop app launcher, join dialog, tray | `packages/tofu-cli/src/desktop_launcher.rs`, `packages/tofu-node/src/tray/` |
@@ -533,8 +533,8 @@ Stable registry/install-directory, bundle IDs and protocol/config keys preserve
 upgrades. An installer manifest can record `source='built'` and the commit it
 came from (`git_sha`). VERSION alone cannot distinguish a
 rebuilt installer from an earlier one with the same number, so the native
-bundle staging script freezes the commit and the server embeds
-`BUILD_REVISION` (`packages/tofu-server-platform/src/runtime/`) and the
+bundle staging script (`scripts/stage_native_bundle.sh`) freezes the commit and
+the server embeds `BUILD_REVISION` (`packages/tofu-server/`) and the
 copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
 each native build runs a frozen-runtime smoke before packaging and the smoke
@@ -582,7 +582,7 @@ Decision: as for the [browser bridge](browser_automation.md#bridge-owner-across-
 the API host stays the single owner. At background-service start it publishes
 `<project>/data/desktop-bridge-relay.json` (mode 0600, per-incarnation bearer
 token, removed on stop) over the shared loopback transport
-(`packages/tofu-server-platform/src/runtime/`); the execution host selects it and the
+(`packages/tofu-server/`); the execution host selects it and the
 public verbs of `packages/tofu-runtime-ops/` forward there: `list_agents`,
 `online_agents`, `online_connection`, `is_desktop_agent_connected`,
 `command_active` (liveness judge), `send_desktop_command`,
@@ -718,7 +718,7 @@ Problem: healthy desktop commands were killed by implicit 30/300-second worker t
 
 ## Independent desktop process supervision
 
-Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper-build/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server-platform/src/runtime/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
+Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper-build/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
 
 
 ## Windows command shells

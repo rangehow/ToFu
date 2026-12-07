@@ -95,6 +95,7 @@ For reproducible verification use the crate's lockfile; where network use is
 not authorized, also pass `--offline` and report missing dependencies rather
 than fetching them:
 
+```sh
 cd packages/tofu-contracts
 cargo test --locked --offline --test api_contract operations_match_the_endpoint_index
 cargo fmt --check
@@ -250,7 +251,7 @@ of repeating it.
 
 `python3 scripts/ [--json]` lists every Cargo target
 directory under this user's `/tmp/tofu-<uid>-*` placements, `/tmp/*target*`,
-`~/.cache/*target*` and the shared checkout's `packages/`, `benchmarks/` and
+`~/.cache/*target*` and the shared checkout's `packages/`, benchmarks/ (retired to git history) and
 root, plus `CARGO_HOME/registry` and the rustup home, with files, bytes and the
 owning checkout and live cargo/rustc PIDs. DolphinFS bytes are apparent sizes:
 its FUSE mount under-reports `st_blocks`.

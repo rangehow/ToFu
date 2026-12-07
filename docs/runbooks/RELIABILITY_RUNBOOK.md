@@ -58,6 +58,7 @@ Decision：排队等待最多 600 秒；获得锁后，校验、下载、编译�
 
 源码部署：
 
+```bash
 tofu ctl install-recovery
 tofu ctl status
 tofu ctl doctor
@@ -124,7 +125,7 @@ checkout 被删除或原子移走后，HTTP manager 与 watchdog 会在有界轮
 重启后的恢复边界必须被值班者准确理解，避免把正常墓碑当事故、把真事故当墓碑：
 worker 重启时 `recover_stale_tasks_on_startup` 将中断回合置为 interrupted，
 同一对话点击继续会从断点恢复；启动恢复同时把本次被中断的对话列表写入
-runtime-state store 的 boot 级提示（`packages/tofu-tasks-handlers/`，
+runtime-state store 的 boot 级提示（`packages/tofu-tasks/`，
 每次启动重写、 dismiss 后清除、7 天 TTL 兜底），前端加载时经
 `GET /api/v1/conversations/pending-resume` 读取并弹窗询问是否批量继续，
 继续/忽略后通过 `POST …/pending-resume/dismiss` 剪枝或清除——它只是提示，
@@ -147,6 +148,7 @@ SQLite authority，按服务相同的投影读取回合轨迹、压缩回执与�
 
 Docker 部署：
 
+```bash
 TOFU_MEMORY_LIMIT=4g TOFU_MEMORY_RESERVATION=512m \
 TOFU_BACKUP_VOLUME=/mnt/remote-backup/tofu docker compose up -d
 docker compose ps
@@ -255,6 +257,7 @@ fdatasync，掉电丢失窗口 ≤ flush 间隔，receipt 按 lost-ACK 幂等重
 
 可用 `.env` 显式调整：
 
+```dotenv
 TOFU_CGROUP_RELIEF_COOLDOWN_SEC=600
 TOFU_EXECUTOR_IDLE_SECONDS=300
 TOFU_PROJECT_REFRESH_IDLE_SECONDS=30
@@ -288,6 +291,7 @@ manager 只依赖标准库和 `/proc`：它把内核 OOM kill 与崩溃分类记
 
 至少配置以下关键字段；单副本只提供自动恢复，不提供节点级高可用：
 
+```yaml
 spec:
   terminationGracePeriodSeconds: 45
   containers:
@@ -329,6 +333,7 @@ spec:
 
 每次排障先保存以下只读证据：
 
+```bash
 date -Is
 tofu ctl support-bundle \
   --output "tofu-support-$(date +%Y%m%d-%H%M%S).json"
@@ -406,7 +411,6 @@ Alternatives：延长强杀阈值仍会中断可恢复任务；抢锁另起实�
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 每月至少在预发布环境演练一次：强制杀 worker 后确认 manager 在 60 秒内换 PID；
 制造 85%/90% 内存压力确认 aggregate relief 只回收缓存、任务照常受理且不被拒绝；中断数据库/网络确认错误可见且不会无限

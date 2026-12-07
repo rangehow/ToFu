@@ -6,15 +6,12 @@ license = "MIT"
 description = "Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-execution-host and composed by tofu-server."
 publish = false
 
-# Standalone: the engine keeps its own lock and build like packages/tofu-db.
-[workspace]
-
 [dependencies]
 # Storage client protocol types come from the engine crate itself; the
 # checkpoint runtime feature is not needed for framing.
 tofu-db = { path = "../tofu-db", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 sha1_smol = "1"
 flate2 = "1"
@@ -23,9 +20,9 @@ libc = "0.2"
 tofu-channels-router = { path = "../tofu-channels-router" }
 # Outbound HTTPS/TLS streaming provider transport (same pinned rustls/ring/webpki-roots
 # versions as packages/tofu-manager and packages/tofu-runtime).
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
-webpki-roots = "=1.0.9"
+webpki-roots = "1"
 # Event types of the execution engine are generated from contracts/events_v1.json.
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-knowledge-studio = { path = "../tofu-knowledge-studio" }
@@ -46,21 +43,15 @@ tofu-research = { path = "../tofu-research" }
 tofu-paper = { path = "../tofu-paper" }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-scheduler = { path = "../tofu-scheduler" }
-tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
-tofu-agent-core = { path = "../tofu-agent-core" }
-tofu-tasks-core = { path = "../tofu-tasks-core" }
-tofu-tasks-runtime = { path = "../tofu-tasks-runtime" }
+tofu-tasks = { path = "../tofu-tasks" }
 tofu-tools = { path = "../tofu-tools" }
+tofu-media-studio = { path = "../tofu-media-studio" }
+tofu-model-routing = { path = "../tofu-model-routing" }
 tofu-memory = { path = "../tofu-memory" }
 tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-search-native = { path = "../tofu-search/rust", default-features = false }
 url = "2"
-
-[profile.release]
-lto = false
-codegen-units = 1
-debug = 1
 
 [dev-dependencies]
 tofu-sql-authority = { path = "../tofu-sql-authority" }

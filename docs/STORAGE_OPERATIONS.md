@@ -192,7 +192,7 @@ Alternatives rejected: reducing the durable event destroys inspection evidence;
 filtering only after the RPC still makes the Web process decode the full body;
 substituting metadata into the replay cache silently corrupts detail reads.
 
-`benchmarks/` uses disposable existing comparison
+benchmarks/ (retired to git history) uses disposable existing comparison
 authorities, valid producer delta snapshots, an independent authored-fold oracle,
 and ABBA ordering (five complete reads/folds per leg). A 32-round, 65,536-character
 per-round fixture returns 3,019,488 JSON bytes in full versus 9,572 projected
@@ -895,7 +895,6 @@ session's claim stays `oob-<id>.claim`.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
-```
 
 Limits:
 
@@ -1190,6 +1189,7 @@ falling below its 68 events/s target (57 and 48 events/s), in both variants.
 A client-latency verdict therefore needs a quiet volume; rerun on a dedicated
 host from each variant's checkout with that checkout's certified engine:
 
+```sh
 python3 scripts/tofudb_load_test.py --root <non-tmpfs dir>/<leg> --engine <certified tofu-db> \
     --reuse-seed --scales 1,5 --duration 300 --run-id <leg>   # legs A B A B, same seed copy
 ```
@@ -1587,7 +1587,7 @@ Executable checks live in the owning crate's test suite, and native semantic tim
 
 Execution event metadata retains the producer's epoch-anchored monotonic
 timestamp before asynchronous observation. This adds 30 serialized bytes per
-delta in `benchmarks/` (Python 3.12.13; 100,000 events × five
+delta in benchmarks/ (retired to git history) (Python 3.12.13; 100,000 events × five
 samples, 503.7 ns median including event copying); structural boundaries also
 carry the task's fixed clock identity and origin. Existing event/replay byte
 budgets count those fields. No new resident worker, queue or durable entity is
@@ -1778,7 +1778,7 @@ The complete JSON-safe request freezes before the first enqueue: owner, conversa
 
 Launch configuration survives restart. Problem: `delivery.json` exists only after a first publication attempt, so a result that the restart sweep recovers (finished while the server was down, or reattached and finished later) has no frozen configuration. Published empty, its collective wake runs on the server default model without the launching turn's project: the project tools leave the wire while the transcript still uses them, and every command that turn launches inherits the empty configuration. Decision: `record.json` stores the JSON-safe completion configuration at launch and restart delivery publishes with it; an existing `delivery.json` still wins. Records written before this change carry none and still publish an empty configuration. Alternatives rejected: re-resolving the conversation's saved settings at wake loses per-turn overrides and adds a settings dependency to the registry; freezing the whole envelope at launch is impossible because the result does not exist yet. Spec: `tests/::test_restart_recovered_completion_wakes_with_the_launch_config`.
 
-Permanent versus retryable publication failure. Problem: both backends refuse `queue.enqueue` with `database_not_found` unless the owner's active conversation exists. A completion addressed to a headless request label (`/api/v1/chat/completions` mints `api-…` for inline-message tasks), a never-persisted session label or a deleted conversation was retried forever: an ERROR with traceback every five minutes, a record that every restart resurrected, and a batch fence that never cleared. Decision: the registry (`packages/tofu-tasks-core/` `deliver_completion`) classifies every publication. A refusal is owner-absent only when the owner-scoped `conversation.get` also returns null (lib/background_command_delivery.py `owner_absence`); an unanswered read, a present owner, storage unavailability, timeouts and lost ACKs stay `failed` and keep the backoff above. Owner absence becomes final only when no live flow can still create the conversation: the launching task is no longer live and `OWNER_CREATION_GRACE_S` (600 s, a fixed deadline) has passed since that was first observed, because a launcher may persist its conversation after its task returns (Feishu runs `run_task_sync` first, then `create_turn_pair(allowCreate)`). A record recovered after restart is final at once, since its launcher and creation flows ended with the old process; overlapping recovery sweeps skip, so one sweep owns a record. Settlement happens once per result: `delivery_status=undeliverable`, one WARNING with the reason, frozen bytes released and the record directory removed exactly like a delivered or headless result, so neither maintenance nor restart retries it and the conversation batch fence treats it as settled. Headless request tasks no longer reach this path: they are created without a saved conversation and start no deferred work ([Headless API](contracts/HEADLESS_API.md)). The result itself stays pollable under the ordinary completed-history retention; after a restart `poll` answers from the conversation's durable receipt or the unsettled record ([Run continuity](RUN_CONTINUITY.md#a-background-handle-outlives-its-process-only-through-its-durable-receipt)). Trash counts as absent: delete already discards queued receipts and restore never revives runtime work (`contracts/conversation_lifecycle_v1.yaml`). Alternatives rejected: treating every `database_not_found` as final drops completions whose owner is created just after the refusal or after the launching task returns; parking until the conversation appears needs a creation hook across owners and keeps never-created labels forever; a durable undeliverable tombstone or retained record has no reader or retention owner; a retry-count or age limit alone would also discard deliveries during long storage outages. Specs: the owning crate's test suite.
+Permanent versus retryable publication failure. Problem: both backends refuse `queue.enqueue` with `database_not_found` unless the owner's active conversation exists. A completion addressed to a headless request label (`/api/v1/chat/completions` mints `api-…` for inline-message tasks), a never-persisted session label or a deleted conversation was retried forever: an ERROR with traceback every five minutes, a record that every restart resurrected, and a batch fence that never cleared. Decision: the registry (`packages/tofu-tasks/` `deliver_completion`) classifies every publication. A refusal is owner-absent only when the owner-scoped `conversation.get` also returns null (lib/background_command_delivery.py `owner_absence`); an unanswered read, a present owner, storage unavailability, timeouts and lost ACKs stay `failed` and keep the backoff above. Owner absence becomes final only when no live flow can still create the conversation: the launching task is no longer live and `OWNER_CREATION_GRACE_S` (600 s, a fixed deadline) has passed since that was first observed, because a launcher may persist its conversation after its task returns (Feishu runs `run_task_sync` first, then `create_turn_pair(allowCreate)`). A record recovered after restart is final at once, since its launcher and creation flows ended with the old process; overlapping recovery sweeps skip, so one sweep owns a record. Settlement happens once per result: `delivery_status=undeliverable`, one WARNING with the reason, frozen bytes released and the record directory removed exactly like a delivered or headless result, so neither maintenance nor restart retries it and the conversation batch fence treats it as settled. Headless request tasks no longer reach this path: they are created without a saved conversation and start no deferred work ([Headless API](contracts/HEADLESS_API.md)). The result itself stays pollable under the ordinary completed-history retention; after a restart `poll` answers from the conversation's durable receipt or the unsettled record ([Run continuity](RUN_CONTINUITY.md#a-background-handle-outlives-its-process-only-through-its-durable-receipt)). Trash counts as absent: delete already discards queued receipts and restore never revives runtime work (`contracts/conversation_lifecycle_v1.yaml`). Alternatives rejected: treating every `database_not_found` as final drops completions whose owner is created just after the refusal or after the launching task returns; parking until the conversation appears needs a creation hook across owners and keeps never-created labels forever; a durable undeliverable tombstone or retained record has no reader or retention owner; a retry-count or age limit alone would also discard deliveries during long storage outages. Specs: the owning crate's test suite.
 
 
 `queue.list` retains legacy array modes. Background application reads use
@@ -2175,6 +2175,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   live store. Run it from the source checkout, using a matching already-built
   engine; preparing/building/deploying one is not part of this procedure.
 
+  ```sh
   manifest=/absolute/preserved/cut.manifest
   receipt=/absolute/preserved/independent-receipt.json
   backup=/absolute/offline-backup-copy
@@ -3125,7 +3126,7 @@ limits. Test: the owning crate's test suite.
 ### Swarm run result retention
 
 Each settled sub-agent outcome is one generic record in namespace
-`swarm.run_results.v1` (`packages/tofu-swarm/`), retained as durable user
+`swarm.run_results.v1` (`packages/tofu-front-rs/host/src/routes/swarm/`), retained as durable user
 state after TTL eviction and new-wave replacement reclaim the
 conversation-keyed `swarm_sessions`/`swarm_agents` resumable rows (decision:
 [AGENT_LIFECYCLE.md](AGENT_LIFECYCLE.md#swarm-results-outlive-their-session)).

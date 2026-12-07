@@ -7,18 +7,10 @@ license = "MIT"
 description = "Pure-Rust memory engine (tokenization, BM25, contracts, frontmatter, storage, prefetch, owner-memory, profile consolidation, working facts) for Tofu"
 publish = false
 
-# Standalone like packages/tofu-scheduler: the wheel builds from this directory
-# and never joins a monorepo Cargo workspace.
-[workspace]
-
 [lib]
 name = "tofu_memory"
 crate-type = ["rlib"]
 
-# Standalone pure-Rust CLI & persistent JSON-lines RPC daemon (zero CPython link).
-[[bin]]
-name = "tofu-memory-cli"
-path = "src/bin/tofu_memory_cli.rs"
 
 [features]
 # Pure-Rust library & CLI build by default (`--no-default-features` links zero
@@ -39,7 +31,3 @@ uuid = { version = "1", features = ["v4"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"

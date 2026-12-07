@@ -16,14 +16,14 @@ owned by `packages/tofu-front-rs/host/src/routes/`.
 
 ## Boundaries
 
-- The server is always `standalone`: a named `TOFU_FRONT_UPSTREAM` is a typed
-  configuration error, unclaimed paths return `404`, and no code may proxy to or
-  spawn `server.py`/any Python process. `tests/server_binary.rs` and
-  `tests/storage_backed_route.rs` enforce the child-process, `libpython` and
-  `server.py`-argv absence.
+- The server is always `standalone` (zero proxy): a named `TOFU_FRONT_UPSTREAM`
+  is a typed configuration error, unclaimed paths return local `404`, and no
+  code may spawn a Python process. `tests/server_binary.rs` and
+  `tests/storage_backed_route.rs` enforce zero unexpected child processes and
+  zero `libpython` mapping.
 - `serve` acquires `<data root>/.server.lock` before binding, because
-  `tofu-manager`, `serverctl`, `stop.sh` and the legacy shim all identify the
-  worker through that document. `TOFU_SKIP_LOCK=1` is the only bypass.
+  `tofu-manager`, `tofu ctl`, and `stop.sh` identify the worker through that
+  document. `TOFU_SKIP_LOCK=1` is the only bypass.
 - Launchers speak `PORT` + `BIND_HOST`; `TOFU_FRONT_LISTEN` is the explicit
   override. A TLS request is refused, never downgraded to plaintext.
 - `TOFU_STORAGE_CONNECTION_FILE` wins; otherwise
@@ -55,10 +55,10 @@ owned by `packages/tofu-front-rs/host/src/routes/`.
 ## Verification
 
 ```sh
-cd packages/tofu-server
-cargo test --locked --offline
-cargo clippy --locked --offline --all-targets -- -D warnings
-cargo fmt --check
+cargo test --locked --offline -p tofu-server
+make test-server
+cargo clippy --locked --offline -p tofu-server --all-targets -- -D warnings
+cargo fmt -p tofu-server -- --check
 ```
 
 The black-box suite starts `tofu-server serve` on `127.0.0.1:0`, parses the

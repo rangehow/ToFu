@@ -16,9 +16,11 @@ crate owns that provider metadata.
 - `ports.rs` defines the engine's I/O boundaries. `storage_v2/` adapts durable
   effects to the selected authority through `tofu-storage-client`. Keep
   transport, provider credentials and durable ownership at those boundaries.
-- `tools/` owns native tool registration and dispatch. Keep one canonical
-  result settlement path and use generated `tofu_contracts` events for
-  execution, SSE and inspector projections.
+- `tools/` owns native tool registration and dispatch. `tools/domain_cli.rs`
+  executes 15 linked pure-Rust domain crates directly in-process (zero
+  subprocess spawn). Keep one canonical result settlement path and use
+  generated `tofu_contracts` events for execution, SSE and inspector
+  projections.
 - `packages/tofu-server/` composes the public API. Public route behavior
   belongs to `packages/tofu-front-rs/host`. Verify the public entry point
   when changing a resident capability, including a named private control
@@ -30,11 +32,11 @@ records the runtime design and `docs/DEFENSIVE_PATTERNS.md` owns lifecycle rules
 
 ## Wire and replay fixtures
 
-The standalone `tofu-core-rs` binary and `canonical.rs`, `reasoning.rs`,
+The `tofu-engine` binary and `canonical.rs`, `reasoning.rs`,
 `route.rs`, `schema.rs`, `tool_wire.rs`, `call_ids.rs` and `wire.rs` keep the
-retained wire, reasoning and tool-call replay evidence. The exact catalog
-fixture `tests/catalog_golden.rs` covers its declared model tranche. The
-runtime admission policy for new models remains in `docs/MODEL_REGISTRATION.md`.
+retained wire, reasoning and tool-call replay evidence. `tests/catalog_golden.rs`
+covers its declared model tranche. The runtime admission policy for new models
+remains in `docs/MODEL_REGISTRATION.md`.
 
 Use `Error::Unsupported` for unavailable wire representations and preserve
 `Error::Raised` for a classified upstream failure. Change the owning
@@ -44,14 +46,14 @@ derivation.
 
 ## Local verification
 
-In this standalone crate run `cargo test --locked --offline`,
-`cargo clippy --locked --offline --all-targets -- -D warnings` and
-`cargo fmt --check`. `make test-engine-recovery` runs the real resident
-recovery lane from the repository root. Start with the smallest relevant test
-and expand to the neighboring owner and composed HTTP path.
+Run from the unified root workspace:
+`cargo test --locked --offline -p tofu-core-rs`,
+`cargo clippy --locked --offline -p tofu-core-rs --all-targets -- -D warnings`,
+and `cargo fmt -p tofu-core-rs -- --check`. `make test-engine-recovery` runs the
+real resident recovery lane. Start with the smallest relevant test and expand
+to the neighboring owner and composed HTTP path.
 
 `engine_session_golden` checks same-process replay. `process_faults` requires
 a durable authority receipt followed by verification from a fresh process.
-The retained local evidence entry and the source-bound parity gap are recorded
-in `docs/RUST_BUILDS.md`, `docs/RUST_REWRITE_EVIDENCE.md` and
-`tests/rust_parity/README.md`.
+Parity fixtures live in `tests/rust_parity_engine/cases.jsonl`; build and
+evidence policy live in `docs/RUST_BUILDS.md` and `docs/RUST_REWRITE_EVIDENCE.md`.

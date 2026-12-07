@@ -23,7 +23,7 @@ selected storage authority.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-business-domains/Cargo.toml
+cargo test --locked --offline -p tofu-business-domains
 make test-contracts
 make test-server
 ```

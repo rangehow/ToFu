@@ -1,6 +1,6 @@
 # Execution account continuity
 
-Owner: `packages/tofu-agent-core/` and `account_frontier.py`; Goal
+Owner: `packages/tofu-core-rs/src/engine/` and `account_frontier.py`; Goal
 composition: `packages/tofu-business-domains/`. Wire authority:
 [`execution_account_frontier_v1.schema.json`](../../contracts/execution_account_frontier_v1.schema.json).
 The packaged schema comes from `scripts/`.

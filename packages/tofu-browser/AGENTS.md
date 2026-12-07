@@ -8,9 +8,8 @@ projection, network evidence, media/file-transfer state, form fill, devtools,
 workflow adapters and redaction.
 
 Entry points: the modules in `src/lib.rs`; the CLI/JSON-lines daemon is
-`src/rpc.rs`. The host-side transport is
-`packages/tofu-front-rs/host/src/browser_bridge.rs`; browser tools are adapted
-in `packages/tofu-core-rs/src/engine/tools/browser.rs`.
+`src/rpc.rs`. The host-side transport is `packages/tofu-front-rs/host/src/routes/browser.rs`;
+browser tools are adapted in `packages/tofu-core-rs/src/engine/tools/browser.rs`.
 
 ## Boundaries
 
@@ -26,7 +25,7 @@ in `packages/tofu-core-rs/src/engine/tools/browser.rs`.
 ## Verification
 
 ```sh
-cargo test --locked --offline --manifest-path packages/tofu-browser/Cargo.toml
+cargo test --locked --offline -p tofu-browser
 make test-contracts
 make test-frontend
 ```

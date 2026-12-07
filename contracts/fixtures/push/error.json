@@ -1,0 +1,10 @@
+{
+  "convId": "s",
+  "error": "s",
+  "field": "s",
+  "message": "s",
+  "msgId": "s",
+  "status": "s",
+  "turnId": "s",
+  "type": "error"
+}

@@ -153,10 +153,10 @@ test-sdk: ## Build and test the public TypeScript SDK
 	npm --prefix clients/typescript run build
 	npm --prefix clients/typescript test
 
-contracts: ## Generate Rust HTTP types and the endpoint index
+contracts: ## Generate all Rust/TS/Kotlin/Swift/C/JSON contract artifacts and golden fixtures
 	$(CARGO) run --locked --offline -p tofu-xtask -- contracts
 
-contracts-check: ## Check generated HTTP contract artifacts
+contracts-check: ## Check all generated contract artifacts and golden fixtures
 	$(CARGO) run --locked --offline -p tofu-xtask -- contracts --check
 
 package-map: ## Generate docs/PACKAGE_MAP.md from first-party Cargo manifests

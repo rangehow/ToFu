@@ -1,9 +1,9 @@
-//! Golden-wire fixture corpus generator (replaces `scripts/gen_wire_fixtures.py`).
+//! Golden-wire fixture corpus generator.
 //!
-//! Derives all 87 deterministic minimal wire payloads strictly from the
+//! Derives deterministic minimal wire payloads strictly from the
 //! machine-readable contract authorities:
-//! - `contracts/events_v1.json` -> `contracts/fixtures/events/<type>.json` (71)
-//!   and `contracts/fixtures/push/<type>.json` (7)
+//! - `contracts/events_v1.json` -> `contracts/fixtures/events/<type>.json`
+//!   and `contracts/fixtures/push/<type>.json`
 //! - `contracts/conversation_sync_v3.yaml` -> `contracts/fixtures/sync_v3/<Schema>.json`
 //!   (5 modern + 2 legacy observation + 2 legacy lastRoundUsage attribution = 9)
 

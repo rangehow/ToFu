@@ -176,7 +176,8 @@ export const CONVERSATION_SYNC_SCHEMAS = {
           {
             "type": "null"
           }
-        ]
+        ],
+        "x-tofu-fixture-skip": true
       },
       "outcome": {
         "$ref": "#/components/schemas/TurnOutcome"
@@ -217,7 +218,8 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "usage": {
         "$ref": "#/components/schemas/JsonObject",
-        "description": "Token accounting captured with the terminal settlement."
+        "description": "Token accounting captured with the terminal settlement.",
+        "x-tofu-fixture-skip": true
       }
     },
     "type": "object"
@@ -5281,7 +5283,8 @@ export const CONVERSATION_SYNC_SCHEMAS = {
           {
             "type": "null"
           }
-        ]
+        ],
+        "x-tofu-fixture-skip": true
       },
       "outcome": {
         "$ref": "#/components/schemas/TurnOutcome"
@@ -5322,7 +5325,8 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       },
       "usage": {
         "$ref": "#/components/schemas/JsonObject",
-        "description": "Token accounting captured with the terminal settlement."
+        "description": "Token accounting captured with the terminal settlement.",
+        "x-tofu-fixture-skip": true
       }
     },
     "type": "object"

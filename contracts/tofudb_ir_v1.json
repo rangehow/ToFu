@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 392
+    "maximumExecutableOperations": 396
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,

@@ -1,12 +1,12 @@
-//! Storage engine certification records (`serverctl_pkg/engine_certification.py`).
+//! Storage engine certification records: read and verify them.
 //!
 //! A record certifies one engine source identity against one storage contract
 //! identity: its exact binary (and embedded library) bytes passed every
-//! required check of the engine gate. This tree is read-only for records: the
-//! Python gate that wrote them was retired with the Python tree, and restart
-//! preparation now compiles, identity-checks and smoke-probes a changed engine
-//! natively. Reading never changes a record or a deployment. Contract:
-//! docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine certification gate".
+//! required check of the engine gate. Records from the retired certification
+//! runner remain readable and are the only thing that can certify a deployment;
+//! restart preparation never writes one. Reading never changes a record or a
+//! deployment. Contract: docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine
+//! certification gate".
 
 use crate::child::{self, Spec};
 use crate::envpolicy::process_environment;

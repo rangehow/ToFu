@@ -742,6 +742,11 @@
       "owner": "tests/tofudb/test_tofudb_projection_relocation.py",
       "status": "documented"
     },
+    "TOFUDB_ENGINE_CERTIFICATION": {
+      "description": "Existing storage preparation policy. Off permits an audited source-bound local rebuild when the installed engine is stale and no passing record exists. Preparation still probes the candidate and records the deployment as uncertified.",
+      "owner": "packages/tofu-manager/src/native_engine.rs",
+      "status": "documented"
+    },
     "TOFUDB_EXPECTED_SHA256": {
       "description": "Operator/test pin of the expected TofuDB engine binary SHA-256; verified before engine launch.",
       "owner": "lib/storage/supervisor.py",

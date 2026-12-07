@@ -5,7 +5,7 @@
   min-width: 0;
   min-height: 0;
   padding: 0;
-  background: var(--bg-secondary, #f1f2f4);
+  background: var(--bg-secondary);
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   touch-action: pan-x pan-y;
@@ -49,7 +49,7 @@
 .paper-reader-links { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
 .paper-reader-links a { position: absolute; pointer-events: auto; border-radius: 2px; }
 .paper-reader-links a:hover { background: rgb(75 131 245 / 12%); }
-.paper-reader-links a:focus-visible { outline: 2px solid var(--accent, #5274df); outline-offset: 1px; }
+.paper-reader-links a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .paper-reader-highlight {
   position: absolute;
   z-index: 4;

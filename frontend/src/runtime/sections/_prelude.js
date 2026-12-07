@@ -890,8 +890,10 @@ const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
     dismiss: () => t('conn.dismiss'),
   },
 });
-// A fence that begins after startup is first seen as a failed request.
-observeStorageUnavailable(() => { void storageAvailabilityMonitor.check(); });
+// A fence that begins after startup is first seen as a failed 503 request.
+// Surface the warning immediately (do not wait on liveness-only /api/health
+// which always returns ready:true while avoiding blocking on a fenced RPC).
+observeStorageUnavailable(() => { storageAvailabilityMonitor.reportUnavailable(); });
 retainedCompositionLifecycle.add(() => observeStorageUnavailable(null));
 retainedCompositionLifecycle.add(() => backendAvailabilityMonitor.destroy());
 retainedCompositionLifecycle.add(() => storageAvailabilityMonitor.destroy());

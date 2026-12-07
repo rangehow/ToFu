@@ -21,6 +21,7 @@ import {
   mountConnectivityBanner,
   showAuthExpiredBanner,
 } from '../connectivity-banner-host';
+import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
 
 describe('frontend-backend wire-contract parity', () => {
   afterEach(() => {
@@ -181,5 +182,44 @@ describe('frontend-backend wire-contract parity', () => {
     b2.remove();
     cleanupConnectivityHostIfEmpty(document);
     expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
+  });
+
+  it('reportUnavailable surfaces storage warning immediately even when liveness /api/health reports ready', async () => {
+    const timers: Array<() => void> = [];
+    const monitor = createStorageAvailabilityMonitor({
+      document,
+      schedule: {
+        now: () => Date.now(),
+        setTimeout: (cb) => { timers.push(cb); return timers.length; },
+        clearTimeout: () => {},
+        setInterval: (cb) => { timers.push(cb); return timers.length; },
+        clearInterval: () => {},
+      },
+      log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      warningIconHtml: () => '!',
+      isVisible: () => true,
+      probeHealth: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ storage: { ready: true } }),
+      }),
+      copy: {
+        unavailableTitle: () => 'Storage unavailable',
+        unavailableDescription: () => 'Writes paused',
+        unavailableSince: () => '12:00',
+        restartRequired: () => 'Restart needed',
+        dismiss: () => 'Dismiss',
+      },
+    });
+
+    monitor.reportUnavailable('database_unavailable');
+    const banner = document.getElementById('storage-warning-banner');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('database_unavailable');
+
+    // Explicit recovery check clears the warning once storage is ready again.
+    await monitor.check();
+    expect(document.getElementById('storage-warning-banner')).toBeNull();
+    monitor.destroy();
   });
 });

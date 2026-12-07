@@ -15,6 +15,7 @@ export interface CommandPaletteHostPorts {
   readonly document?: Document;
   readonly lang?: () => string;
   readonly getEntries?: () => CommandEntry[];
+  readonly invokeAction?: (name: string, ...args: unknown[]) => void;
   readonly onClose?: () => void;
 }
 
@@ -49,12 +50,16 @@ export function filterCommands(entries: readonly CommandEntry[], query: string, 
     .map((row) => row.entry);
 }
 
-function invokeRuntimeAction(name: string, ...args: unknown[]): void {
+function fallbackInvoke(name: string, ...args: unknown[]): void {
   const fn = (window as unknown as Record<string, unknown>)[name];
   if (typeof fn === 'function') (fn as (...a: unknown[]) => unknown)(...args);
 }
 
-export function collectDefaultCommands(doc: Document, lang: string): CommandEntry[] {
+export function collectDefaultCommands(
+  doc: Document,
+  lang: string,
+  invokeRuntimeAction: (name: string, ...args: unknown[]) => void = fallbackInvoke,
+): CommandEntry[] {
   const isZh = lang === 'zh';
   const entries: CommandEntry[] = [
     {
@@ -123,25 +128,78 @@ export function collectDefaultCommands(doc: Document, lang: string): CommandEntr
       run: () => invokeRuntimeAction('openDailyReport'),
     },
     {
+      id: 'act-office-world',
+      group: 'actions',
+      title: isZh ? '切换到办公室 (Office World)' : 'Switch to Office World',
+      keywords: 'world office agents team 办公室 世界 智能体',
+      run: () => {
+        if (typeof window !== 'undefined') window.location.hash = '#/world';
+      },
+    },
+    {
+      id: 'act-devices',
+      group: 'actions',
+      title: isZh ? '打开设备管理 (Devices)' : 'Open Devices',
+      keywords: 'devices browser extension bridge 设备 浏览器 扩展',
+      run: () => invokeRuntimeAction('openDevices'),
+    },
+    {
+      id: 'act-shortcuts',
+      group: 'actions',
+      title: isZh ? '查看键盘快捷键' : 'Keyboard Shortcuts',
+      subtitle: isZh ? '浏览全部高频快捷键' : 'View all keyboard shortcuts',
+      keywords: 'shortcuts keyboard help keys 快捷键 帮助',
+      shortcut: '⌘/',
+      run: () => invokeRuntimeAction('openShortcutsHelp'),
+    },
+    {
       id: 'act-theme-tofu',
       group: 'actions',
       title: isZh ? '切换主题：豆腐 (Tofu)' : 'Theme: Tofu Paper',
       keywords: 'theme tofu warm 主题 豆腐',
-      run: () => invokeRuntimeAction('setTheme', 'tofu'),
+      run: () => invokeRuntimeAction('selectTheme', 'tofu'),
     },
     {
       id: 'act-theme-dark',
       group: 'actions',
       title: isZh ? '切换主题：暗色 (Dark)' : 'Theme: Warm Charcoal Dark',
       keywords: 'theme dark night 主题 暗色 深色',
-      run: () => invokeRuntimeAction('setTheme', 'dark'),
+      run: () => invokeRuntimeAction('selectTheme', 'dark'),
     },
     {
       id: 'act-theme-light',
       group: 'actions',
       title: isZh ? '切换主题：亮色 (Light)' : 'Theme: Editorial Light',
       keywords: 'theme light day 主题 亮色 浅色',
-      run: () => invokeRuntimeAction('setTheme', 'light'),
+      run: () => invokeRuntimeAction('selectTheme', 'light'),
+    },
+    {
+      id: 'act-effort-low',
+      group: 'modes',
+      title: isZh ? '推理深度：低 (Low)' : 'Reasoning Effort: Low',
+      keywords: 'thinking reasoning depth effort low 推理 深度 低',
+      run: () => invokeRuntimeAction('selectThinkingDepth', 'low'),
+    },
+    {
+      id: 'act-effort-medium',
+      group: 'modes',
+      title: isZh ? '推理深度：中 (Medium)' : 'Reasoning Effort: Medium',
+      keywords: 'thinking reasoning depth effort medium 推理 深度 中',
+      run: () => invokeRuntimeAction('selectThinkingDepth', 'medium'),
+    },
+    {
+      id: 'act-effort-high',
+      group: 'modes',
+      title: isZh ? '推理深度：高 (High)' : 'Reasoning Effort: High',
+      keywords: 'thinking reasoning depth effort high 推理 深度 高',
+      run: () => invokeRuntimeAction('selectThinkingDepth', 'high'),
+    },
+    {
+      id: 'act-effort-max',
+      group: 'modes',
+      title: isZh ? '推理深度：极深 (Max)' : 'Reasoning Effort: Max',
+      keywords: 'thinking reasoning depth effort max 推理 深度 最大 极深',
+      run: () => invokeRuntimeAction('selectThinkingDepth', 'max'),
     },
   ];
 
@@ -259,7 +317,9 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
   }
 
   const lang = ports.lang?.() ?? (doc.documentElement.lang?.startsWith('en') ? 'en' : 'zh');
-  const allEntries = ports.getEntries ? ports.getEntries() : collectDefaultCommands(doc, lang);
+  const allEntries = ports.getEntries
+    ? ports.getEntries()
+    : collectDefaultCommands(doc, lang, ports.invokeAction ?? fallbackInvoke);
 
   const dialog = doc.createElement('dialog');
   dialog.id = 'commandPaletteDialog';

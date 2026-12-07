@@ -50,4 +50,28 @@ describe('command-palette surface', () => {
     expect(ran).toEqual(['b']);
     expect(document.getElementById('commandPaletteDialog')).toBeNull();
   });
+
+  it('routes default theme, reasoning effort, and shortcut actions through invokeAction port', () => {
+    const calls: Array<[string, ...unknown[]]> = [];
+    openCommandPalette({
+      lang: () => 'en',
+      invokeAction: (name, ...args) => calls.push([name, ...args]),
+    });
+
+    const input = document.getElementById('commandPaletteInput') as HTMLInputElement;
+    input.value = 'dark';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(calls).toEqual([['selectTheme', 'dark']]);
+
+    openCommandPalette({
+      lang: () => 'en',
+      invokeAction: (name, ...args) => calls.push([name, ...args]),
+    });
+    const input2 = document.getElementById('commandPaletteInput') as HTMLInputElement;
+    input2.value = 'effort: high';
+    input2.dispatchEvent(new Event('input', { bubbles: true }));
+    input2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(calls[1]).toEqual(['selectThinkingDepth', 'high']);
+  });
 });

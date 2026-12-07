@@ -11,6 +11,7 @@ export interface ShellShortcutPorts {
   closeBrowserExtension(): void;
   closeDailyReport(): void;
   openCommandPalette?(): void;
+  openShortcutsHelp?(): void;
   openSettings?(): void;
   toggleSidebar?(): void;
   closeMemory?(): void;
@@ -61,6 +62,15 @@ export function installShellShortcuts(scope: LifecycleScope, document: Document,
     if (mod && !e.shiftKey && key === 'b' && ports.toggleSidebar && !isEditableTarget(e.target)) {
       e.preventDefault();
       ports.toggleSidebar();
+      return;
+    }
+    if (
+      ports.openShortcutsHelp
+      && ((mod && !e.shiftKey && e.key === '/')
+        || (!mod && !e.altKey && e.key === '?' && !isEditableTarget(e.target) && !document.querySelector('dialog[open]')))
+    ) {
+      e.preventDefault();
+      ports.openShortcutsHelp();
       return;
     }
     if (e.key !== 'Escape') return;

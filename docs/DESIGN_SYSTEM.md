@@ -645,4 +645,11 @@ digests to hide raw hex colors would defeat the style-token ratchet.
 
 **Alternatives rejected:** Raising the 1.5 MB CSS budget would mask double-shipped deferred sheets; re-exporting `lit-html` helpers from `ui/index.ts` would pull `lit-html` into the startup chunk; patching dark mode with `[data-theme="dark"]` overrides inside feature sheets would recreate the cascade war instead of fixing tokens.
 
+### Wave 2 follow-through (2026-12-08)
+
+- **Critical CSS budget & Tofu cascade cleanup:** Extracted Paper enhanced report & podcast/video studio styles from `05-paper-report-media.css` into strict-token deferred `05-paper-report-studio.css` (`features/paper.ts`), extracted `.cost-popover` into strict-token deferred `05-cost-popover.css` (`features/cost-popover.ts`), deferred `19-project-brain.css` (`features/project-brain.ts`) and `02-update-{shell,steps,log}.css` (`features/utility-panels.ts`), and removed the competing Tofu `.preset-toggle` font/brand override in `13-tofu-theme-composer-tools.css` that distorted Latin kerning (`static/styles.css` 1,335 KB → **1,255 KB**, 83.7% of cap).
+- **Agent Harness strict-token migration:** Migrated 27 additional frozen `legacyTokenSha256` stylesheets (all 11 deferred Paper/PDF preview sheets plus 16 critical Agent Harness sheets: unified diffs, interactive stdin/command controls, code execution, tool timelines/search cards, human guidance choices/input/batch, turn activity, project roots, browser bridge, log-clean banner, and animations) to semantic design tokens (`legacyTokenSha256`: 37 → **10**; strictly gated files: 150 → **178**).
+- **Keyboard-first ergonomics:** Fixed Command Palette runtime action dispatch via `application.ts` (`selectTheme`, `selectThinkingDepth`, Office World, Devices), synced `#presetEffortBadge` live on depth changes, and shipped a lazy declarative `lit-html` Keyboard Shortcuts reference (`frontend/src/surfaces/shortcuts-help/`, `⌘/` or `?`) built on `frontend/src/ui/lit.ts`.
+
+
 

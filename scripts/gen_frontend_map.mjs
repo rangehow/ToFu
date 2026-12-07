@@ -49,7 +49,8 @@ export async function renderFrontendMap() {
     const hasIndex = await exists(`${base}/index.ts`);
     const hasView = await exists(`${base}/view.ts`);
     const hasCss = await exists(`${base}/surface.css`);
-    const hasTest = await exists(`${base}/surface.test.ts`);
+    const testFiles = await listSorted(base, (e) => e.isFile() && e.name.endsWith('.test.ts'));
+    const hasTest = testFiles.length > 0;
     surfaceRows.push(
       `| \`${name}\` | \`${base}/\` | ${hasIndex ? 'yes' : 'no'} | ${hasView ? 'yes' : 'no'} | ${hasCss ? 'yes' : 'no'} | ${hasTest ? 'yes' : 'no'} |`,
     );
@@ -98,7 +99,7 @@ export async function renderFrontendMap() {
     '| Full CI verification including Vite build + Chromium canary | `npm run check:frontend` |',
     '| Headless Chromium UI Lab screenshot + WCAG / dark-mode audit | `npm run audit:ui -- --fail-on-warnings` |',
     '| Regenerate styles / runtime / settings panels / actions / map | `npm run generate:styles && npm run generate:runtime && npm run generate:settings-panels && npm run generate:actions && npm run generate:frontend-map` |',
-    '| Inspect live mounted declarative surfaces in browser console | `window.__tofuInspect.inspectSurfaceTree()` |',
+    '| Inspect live mounted surfaces & theme/connection diagnostics in browser console | `window.__tofuInspect.getDiagnosticsSnapshot()` |',
     '',
     '## Vite Entry Points (`frontend/authoring-inputs.json`)',
     '',

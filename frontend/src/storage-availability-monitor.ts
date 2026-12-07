@@ -44,6 +44,9 @@ export interface StorageAvailabilityPorts {
 
 export interface StorageAvailabilityMonitor {
   check(): Promise<void>;
+  /** Surface an observed 503 storage_unavailable outage immediately instead of
+   * waiting on liveness-only /api/health, and arm the recovery poll. */
+  reportUnavailable(cause?: string): void;
   destroy(): void;
 }
 
@@ -170,6 +173,12 @@ export function createStorageAvailabilityMonitor(
       )}`,
       detail,
     );
+    const retry = browserDocument.createElement('button');
+    retry.type = 'button';
+    retry.className = 'tofu-connectivity-banner__btn';
+    retry.textContent = '↻';
+    retry.setAttribute('aria-label', 'Retry');
+    retry.addEventListener('click', () => { void check(); });
     const dismiss = browserDocument.createElement('button');
     dismiss.type = 'button';
     dismiss.className = 'tofu-connectivity-banner__btn';
@@ -181,7 +190,7 @@ export function createStorageAvailabilityMonitor(
     dismiss.addEventListener('click', () => clearWarning(false));
     const actions = browserDocument.createElement('span');
     actions.className = 'tofu-connectivity-banner__actions';
-    actions.append(dismiss);
+    actions.append(retry, dismiss);
     banner.append(icon, message, actions);
     mountConnectivityBanner(browserDocument, banner);
   };
@@ -274,6 +283,18 @@ export function createStorageAvailabilityMonitor(
     startRecoveryPoll();
   };
 
+  const reportUnavailable = (cause?: string): void => {
+    if (destroyed || ports.isSuppressed?.() === true) return;
+    showWarning();
+    renderDetail({
+      ready: false,
+      sinceMs: Date.now(),
+      cause: typeof cause === 'string' ? cause.trim() : '',
+      restartRequired: false,
+    });
+    startRecoveryPoll();
+  };
+
   const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
@@ -281,5 +302,5 @@ export function createStorageAvailabilityMonitor(
     clearWarning(false);
   };
 
-  return Object.freeze({ check, destroy });
+  return Object.freeze({ check, reportUnavailable, destroy });
 }

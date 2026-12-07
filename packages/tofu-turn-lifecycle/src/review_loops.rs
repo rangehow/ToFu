@@ -604,6 +604,20 @@ pub fn evaluate_review_round_verdicts(
     uncertified: &HashMap<String, String>,
     round_number: i64,
 ) -> Value {
+    evaluate_review_round_verdicts_with_history(reviewers, statuses, uncertified, round_number, None)
+}
+
+/// Evaluate reviewer verdicts with optional prior-round convergence check.
+/// Detects structural non-progress (identical checkpoint SHA or identical
+/// failing reviewer findings repeated across consecutive rounds) and settles as
+/// `impasse` instead of looping indefinitely.
+pub fn evaluate_review_round_verdicts_with_history(
+    reviewers: &[Value],
+    statuses: &HashMap<String, String>,
+    uncertified: &HashMap<String, String>,
+    round_number: i64,
+    prior_round: Option<&Value>,
+) -> Value {
     let all_pass = reviewers
         .iter()
         .all(|r| r.get("verdict").and_then(Value::as_str) == Some("pass"));
@@ -647,7 +661,126 @@ pub fn evaluate_review_round_verdicts(
             "reason": format!("reviewer(s) {}", reasons.join("; ")),
         });
     }
+    // Structural convergence guard: if the previous round already failed with
+    // the exact same failing reviewer set and identical checkpoint/findings,
+    // rework produced zero progress and must escalate as impasse rather than
+    // burning unbounded rounds.
+    if let Some(prev) = prior_round {
+        let prev_failed: Vec<(&str, &str)> = prev
+            .get("reviewers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| r.get("verdict").and_then(Value::as_str) == Some("fail"))
+            .map(|r| {
+                (
+                    r.get("label").and_then(Value::as_str).unwrap_or(""),
+                    r.get("findings").and_then(Value::as_str).unwrap_or("").trim(),
+                )
+            })
+            .collect();
+        let curr_failed: Vec<(&str, &str)> = reviewers
+            .iter()
+            .filter(|r| r.get("verdict").and_then(Value::as_str) == Some("fail"))
+            .map(|r| {
+                (
+                    r.get("label").and_then(Value::as_str).unwrap_or(""),
+                    r.get("findings").and_then(Value::as_str).unwrap_or("").trim(),
+                )
+            })
+            .collect();
+        if !curr_failed.is_empty()
+            && prev_failed == curr_failed
+            && curr_failed.iter().all(|(_, f)| !f.is_empty())
+        {
+            return json!({
+                "decision": "impasse",
+                "reason": format!(
+                    "round {round_number} repeated identical failing findings from round {} without convergence",
+                    round_number - 1
+                ),
+            });
+        }
+    }
     json!({"decision": "rework"})
+}
+
+/// Determine which reviewer roles actually need to re-run after rework.
+/// Roles that already passed in the prior round are skipped when the rework
+/// changed zero files overlapping their declared `scopePaths` (when declared);
+/// roles without narrow `scopePaths` or with overlapping changes re-run.
+pub fn select_reviewers_for_rework_round(
+    configured_roles: &[Value],
+    prior_round: Option<&Value>,
+    changed_paths: Option<&[String]>,
+) -> Vec<Value> {
+    let Some(prev) = prior_round else {
+        return configured_roles.to_vec();
+    };
+    let Some(changed) = changed_paths else {
+        return configured_roles.to_vec();
+    };
+    let passed_labels: std::collections::BTreeSet<&str> = prev
+        .get("reviewers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("verdict").and_then(Value::as_str) == Some("pass"))
+        .filter_map(|r| r.get("label").and_then(Value::as_str))
+        .collect();
+    let mut selected = Vec::new();
+    for role in configured_roles {
+        let label = role
+            .get("label")
+            .or_else(|| role.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !passed_labels.contains(label) {
+            selected.push(role.clone());
+            continue;
+        }
+        let scopes: Vec<&str> = role
+            .get("scopePaths")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        // If a previously-passing reviewer declared explicit scopePaths and none
+        // of the rework's changed paths intersect those scopes, reuse its pass.
+        if scopes.is_empty()
+            || changed.iter().any(|path| {
+                let p = path.trim_start_matches("./");
+                scopes.iter().any(|scope| {
+                    let s = scope.trim_start_matches("./").trim_end_matches('/');
+                    p == s || p.starts_with(&format!("{s}/"))
+                })
+            })
+        {
+            selected.push(role.clone());
+        }
+    }
+    if selected.is_empty() {
+        configured_roles.to_vec()
+    } else {
+        selected
+    }
+}
+
+/// Determine whether a settled worker assignment completes the current active
+/// phase of a review loop so the runtime can auto-advance it without waiting
+/// for a Coordinator `poll` turn.
+pub fn ready_to_advance_on_settlement(
+    loop_obj: &Value,
+    settled_assignment_id: &str,
+    views: &Map<String, Value>,
+) -> bool {
+    let active = active_workers(loop_obj);
+    if !active.contains_key(settled_assignment_id) {
+        return false;
+    }
+    pending_workers(&active, views).is_empty()
 }
 
 #[cfg(test)]

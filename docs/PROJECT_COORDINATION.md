@@ -9,6 +9,12 @@ durable board of assignments/results. The Coordinator plans and reviews; it
 does not execute the work in its own Turn. [Project dispatch DAG](PROJECT_DISPATCH_DAG.md)
 owns the current pause, archive, admission and execution policy.
 
+The binding selects the Coordinator for autonomous project work. An ordinary
+attended chat may also select the project's roots; it remains an ordinary
+conversation and does not acquire Coordinator dispatch authority or a second
+binding. Its roots are canonicalized at admission and never created by the
+route.
+
 ## Current owners
 
 | Concern | Owner |

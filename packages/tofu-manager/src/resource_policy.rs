@@ -1152,7 +1152,7 @@ pub fn sqlite_authority_bytes(data_dir: &Path) -> Option<i64> {
 }
 
 /// `runtime_guards.load_deployment_configuration(environment).storage_backend`
-/// for background precertification checks.
+/// for storage preparation checks.
 pub fn deployment_storage_backend(project: &Path, environment: &Env) -> Result<String, String> {
     let mode = environment
         .get("TOFU_DEPLOYMENT_MODE")

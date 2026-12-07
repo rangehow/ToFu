@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Free discovery and the keyless Exa MCP content lane now run together. If the
+  content lane answers first, the slow free wave is cancelled and its text is
+  used; if free content is ready first, it wins. The live harness loads a
+  frozen manifest via `TOFU_LIVE_MANIFEST`, and `free-depth-cases-v2` adds six
+  cases (RFC 9110, Python 3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1,
+  SEC Rule 10b-5). Result: 24/24 facts, 0 errors, 3,017 ms mean versus Pi
+  2,709 ms; the v1 subset is 12/12 facts and 6/6 authority hosts at 3,063 ms.
+  Nine of twelve cases are at or below Pi's time. The Exa free-tier rate limit
+  remains the outlier source; the self-hosted wave and official chain still
+  complete. Raw records: `evaluations/search_quality/runs/2026-12-07-free-depth-v2/`.
 - `web_fetch` now supports `outline: true` and `sections: [n]` for
   heading-addressed page reads. Section text stays exact and shares the output
   budget; no extra network or model call is made.

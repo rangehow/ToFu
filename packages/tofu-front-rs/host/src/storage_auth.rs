@@ -7,7 +7,8 @@
 //! rejects an already validated credential.
 
 use crate::auth::{
-    local_admin_context, normalise_scopes, AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID,
+    local_admin_context, normalise_scopes, process_agent_context, AuthContext, ADMIN_SCOPE,
+    PERSONAL_USER_ID,
 };
 use crate::auth_mode::{
     address_is_loopback, browser_request_is_cross_site, is_safe_method, open_mode_allows_remote,
@@ -26,6 +27,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::StorageV2Client;
 
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
+
+/// Compare two secrets without an early exit on the first differing byte.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 const TOUCH_CACHE_MAX: usize = 2048;
 
@@ -290,6 +303,9 @@ pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
     mode: AuthMode,
     open_allow_remote: bool,
+    /// One-shot capability handed by the native desktop launcher to its own
+    /// server child. It is accepted only at the desktop poll boundary.
+    process_agent_token: Option<String>,
 }
 
 impl AuthGate {
@@ -298,6 +314,7 @@ impl AuthGate {
             validator,
             mode: AuthMode::current(),
             open_allow_remote: open_mode_allows_remote(),
+            process_agent_token: None,
         }
     }
 
@@ -310,11 +327,29 @@ impl AuthGate {
             validator,
             mode,
             open_allow_remote,
+            process_agent_token: None,
         }
     }
 
     pub fn mode(&self) -> AuthMode {
         self.mode
+    }
+
+    /// Admit the packaged app's in-process node with the launcher-provided
+    /// capability. An empty value disables the grant.
+    pub fn with_process_agent_token(mut self, token: Option<String>) -> Self {
+        self.process_agent_token = token.filter(|token| !token.trim().is_empty());
+        self
+    }
+
+    /// Whether open mode grants this peer the application shell at `/`.
+    ///
+    /// The shell path is static, not a generated API operation, so the gate
+    /// cannot decide it through [`authz::operation_for`]. In open mode every
+    /// allowed peer may load the shell; API calls still pass through the
+    /// ordinary operation/scope decision. Private modes never use this grant.
+    pub fn open_mode_grants_shell(&self, peer: SocketAddr) -> bool {
+        self.mode == AuthMode::Open && (self.open_allow_remote || address_is_loopback(peer))
     }
 
     async fn authorize_bridge(
@@ -331,6 +366,14 @@ impl AuthGate {
         let Some(secret) = secret else {
             return GateDecision::Unauthorized;
         };
+        if matches!(path, "/api/desktop/poll" | "/api/v4/desktop/poll")
+            && self
+                .process_agent_token
+                .as_deref()
+                .is_some_and(|expected| constant_time_eq(secret.as_bytes(), expected.as_bytes()))
+        {
+            return GateDecision::Allow(Some(process_agent_context()));
+        }
         let validator = Arc::clone(&self.validator);
         let token = secret.to_string();
         match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
@@ -825,6 +868,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_capability_is_scoped_to_the_desktop_poll() {
+        let gate = make_gate(Ok(None)).with_process_agent_token(Some("launcher-token".into()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-bridge-secret",
+            HeaderValue::from_static("launcher-token"),
+        );
+        assert_eq!(
+            gate.authorize(&headers, "POST", "/api/desktop/poll", None, peer(), "front")
+                .await,
+            GateDecision::Allow(Some(crate::auth::process_agent_context()))
+        );
+        // The same capability cannot authenticate another bridge surface.
+        assert_eq!(
+            gate.authorize(&headers, "POST", "/api/browser/poll", None, peer(), "front")
+                .await,
+            GateDecision::Unauthorized
+        );
+        let disabled = make_gate(Ok(None));
+        assert_eq!(
+            disabled
+                .authorize(&headers, "POST", "/api/desktop/poll", None, peer(), "front")
+                .await,
+            GateDecision::Unauthorized
+        );
+    }
+
+    #[tokio::test]
     async fn private_public_paths_accept_no_token_but_reject_a_bad_token() {
         let usage = context_with(&["usage"]);
         let gate = make_gate(Ok(Some(usage.clone())));
@@ -923,6 +994,22 @@ mod tests {
             "tenant_id": null
         }))
         .is_ok());
+    }
+    #[test]
+    fn open_mode_shell_grant_follows_mode_and_peer_policy() {
+        let validator = || {
+            Arc::new(FakeValidator {
+                token: "tofu_live_valid".to_string(),
+                result: Ok(None),
+            }) as Arc<dyn CredentialValidator>
+        };
+        let open = AuthGate::with_policy(validator(), AuthMode::Open, false);
+        assert!(open.open_mode_grants_shell(peer()));
+        assert!(!open.open_mode_grants_shell(SocketAddr::from(([192, 168, 1, 7], 50000))));
+        let open_remote = AuthGate::with_policy(validator(), AuthMode::Open, true);
+        assert!(open_remote.open_mode_grants_shell(SocketAddr::from(([192, 168, 1, 7], 50000))));
+        let private = AuthGate::with_policy(validator(), AuthMode::Private, true);
+        assert!(!private.open_mode_grants_shell(peer()));
     }
 }
 

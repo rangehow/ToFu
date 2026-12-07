@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
+.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check ci-matrix clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -38,6 +38,10 @@ build-native: ## Build the native application, storage, execution and frontend b
 	$(CARGO) build --locked --release --target-dir packages/tofu-project/target --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli
 	$(CARGO) build --locked --release --target-dir packages/tofu-tasks-runtime/target --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
 	$(CARGO) build --locked --release --target-dir target --manifest-path packages/tofu-overleaf-mcp-rs/Cargo.toml
+	$(CARGO) build --locked --release --manifest-path packages/tofu-node/Cargo.toml
+
+desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
+	bash scripts/build_desktop_bundle.sh
 
 test: ## Run the root Cargo workspace tests
 	$(RUST_TEST) --workspace
@@ -186,6 +190,9 @@ docs-paths-baseline: ## Tighten docs/stale_paths_baseline.json to the current st
 
 docs-paths-check: ## Check the docs path baseline and catalog references
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths --check
+
+ci-matrix: ## Print the generated standalone-crate CI matrix
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- ci-matrix
 
 clean-caches: ## Remove regenerable Python-era caches (never durable stores)
 	@git ls-files --others --ignored --exclude-standard -- 'lib/**/*.pyc' 'routes/**/*.pyc' 'serverctl_pkg/**/*.pyc' 'tofu_agent/**/*.pyc' 'tofu_db/**/*.pyc' 'tofu_workers/**/*.pyc' 'bootstrap_pkg/**/*.pyc' 'scripts/**/*.pyc' 'tests/**/*.pyc' | xargs -r rm -f

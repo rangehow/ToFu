@@ -187,10 +187,13 @@ pub fn network_resources(
         if let Some(topology) = topology {
             let site = PublicWebShare::from_target(&export.target)
                 .filter(|share| share.uses_site_provider(export))
-                .and_then(|share| PublicWebShare::for_request(share.page().clone(), PublicWebScope::Site));
+                .and_then(|share| {
+                    PublicWebShare::for_request(share.page().clone(), PublicWebScope::Site)
+                });
             let state = topology.provider_state(
                 &export.provider_node_id,
-                site.as_ref().map_or(export.target.as_str(), PublicWebShare::target),
+                site.as_ref()
+                    .map_or(export.target.as_str(), PublicWebShare::target),
                 &export.target,
                 now,
             );

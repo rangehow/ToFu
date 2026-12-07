@@ -401,6 +401,7 @@ pub struct NativeRoutes {
     slide_page_patch: Option<Arc<slides::PatchPage>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
+    wechat_login_network: Option<Arc<dyn channels::wechat::WeChatNetwork>>,
     paper_build_instance: String,
     active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
@@ -535,6 +536,7 @@ impl NativeRoutes {
             slide_page_patch: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
+            wechat_login_network: None,
             paper_build_instance: paper_build_instance(),
             active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
@@ -766,6 +768,24 @@ impl NativeRoutes {
 
     pub(crate) fn task_execution(&self) -> Option<&execution::SharedTaskExecutionPort> {
         self.task_execution.as_ref()
+    }
+
+    /// Replace the 微信 login handshake's outbound transport. Production uses
+    /// the shared HTTP client; deterministic tests inject a local reply source.
+    pub fn with_wechat_login_network(
+        mut self: Arc<Self>,
+        network: Arc<dyn channels::wechat::WeChatNetwork>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("WeChat login network attaches before NativeRoutes is shared")
+            .wechat_login_network = Some(network);
+        self
+    }
+
+    pub(crate) fn wechat_network(&self) -> Arc<dyn channels::wechat::WeChatNetwork> {
+        self.wechat_login_network
+            .clone()
+            .unwrap_or_else(channels::wechat::default_network)
     }
 
     /// Wake hint fired when a durable paper-build task settles. The

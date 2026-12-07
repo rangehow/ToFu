@@ -27,7 +27,7 @@
   font-weight: 600;
   border: var(--s-border);
   border-radius: var(--s-radius);
-  background: var(--s-white) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%233d362c' stroke-width='2'><circle cx='7' cy='7' r='5'/><path d='M11 11l3 3' stroke-linecap='round'/></svg>") no-repeat 10px center;
+  background: var(--s-white) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238a8175' stroke-width='2'><circle cx='7' cy='7' r='5'/><path d='M11 11l3 3' stroke-linecap='round'/></svg>") no-repeat 10px center;
   color: var(--s-ink);
   font-family: inherit;
   box-shadow: var(--s-shadow-xs);

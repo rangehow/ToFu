@@ -184,6 +184,26 @@ discriminate those capabilities or anti-bot behavior. They show that accuracy
 is matched and the gap is now 2.0 s rather than 7.0 s, but Tofu still cannot
 claim a speed advantage.
 
+## Broad cohort v2 (2026-12-07)
+
+`free-depth-cases-v2.json` adds six cases to the frozen v1 set: RFC 9110,
+Python 3.13 free-threading, WHO malaria, Japanese NTA filing, Grundgesetz
+Article 1, and SEC Rule 10b-5. The harness loads `TOFU_LIVE_MANIFEST` directly;
+editing the case table is no longer part of widening coverage.
+
+The managed search now races free discovery against the keyless Exa MCP
+content lane. Free content wins when it is ready; otherwise the content lane
+answers and the slow free wave is cancelled. Both paths feed the same
+`EvidencePage` coverage function and keep provider labels.
+
+Result: **24/24 facts, 0 errors, 3,017 ms mean**; Pi **24/24, 2,709 ms**. Nine of
+twelve cases are at or below Pi's time. The v1 subset is 12/12 facts and 6/6
+authority hosts at 3,063 ms versus Pi 2,714 ms. EU Data Act (10.1 s) and WHO
+malaria (8.7 s) are the outliers: the Exa free tier was rate-limited, so the
+self-hosted wave and official chain completed. WHO and SEC lose the
+authority-host hint when the content lane wins; both keep both literal facts.
+Raw records: `runs/2026-12-07-free-depth-v2/`.
+
 ## What the cases exposed and changed
 
 - **Unverified search candidates were not being read.** Several cases had

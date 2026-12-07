@@ -5,10 +5,16 @@ use crate::{
     error::{codes, FabricError, Result},
     joint_placement::{check_runtime_requirements, place_joint, JointPlacementRequest},
     migration::selection::{WorkspaceMoveSearch, WorkspaceMoveSelection},
-    network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
+    network::{
+        http_service, place_network, public_page::PublicPage, service_exports::DataClassification,
+        NetworkPlacementRequest,
+    },
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
-    workspace::{locate, logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, LocatedPath, WorkspaceMode, WorkspaceRequirements, WorkspaceSelector},
+    workspace::{
+        locate, logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, LocatedPath,
+        WorkspaceMode, WorkspaceRequirements, WorkspaceSelector,
+    },
     workspace_execution::WorkspaceExecutionApproval,
     Inventory, NodeId, ResourceId, ServiceId, WorkspaceId,
 };
@@ -164,14 +170,21 @@ impl AdviceRequest {
 
     pub fn parse_workspace_move_recheck(input: &Value) -> Result<Self> {
         let request = Self::parse(input)?;
-        let invalid = || FabricError::invalid("Use the pinned recheck from the workspace move preflight.");
-        let Some(WorkspaceMovePlacement::Selected(selection)) = request.workspace_move.as_ref() else {
+        let invalid =
+            || FabricError::invalid("Use the pinned recheck from the workspace move preflight.");
+        let Some(WorkspaceMovePlacement::Selected(selection)) = request.workspace_move.as_ref()
+        else {
             return Err(invalid());
         };
         if selection.placement_digest.as_ref().is_none_or(|digest| {
-            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-            || selection.destination_directory.as_ref().is_none_or(|id| crate::ids::validate_alias(id).is_err())
+            digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) || selection
+            .destination_directory
+            .as_ref()
+            .is_none_or(|id| crate::ids::validate_alias(id).is_err())
             || crate::ids::validate_alias(&selection.destination_node).is_err()
             || !parse_workspace_uri(&selection.workspace).is_ok_and(|(_, _, path)| path.is_empty())
             || selection.destination_path.is_some()
@@ -185,32 +198,68 @@ impl AdviceRequest {
 
     pub fn has_shared_network_requirements(&self, config: &serde_json::Map<String, Value>) -> bool {
         matches!(self.network, Some(Network::Address(_)))
-            || self.services.as_ref().and_then(Value::as_object).is_some_and(|services| !services.is_empty())
-            || (self.services.is_none() && (self.execute || self.workspace_move.is_some())
-                && config.get("workspaces").and_then(Value::as_array).is_some_and(|workspaces| {
-                    workspaces.iter().any(|workspace| workspace["requirements"]["services"]
-                        .as_object().is_some_and(|services| !services.is_empty()))
-                }))
+            || self
+                .services
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|services| !services.is_empty())
+            || (self.services.is_none()
+                && (self.execute || self.workspace_move.is_some())
+                && config
+                    .get("workspaces")
+                    .and_then(Value::as_array)
+                    .is_some_and(|workspaces| {
+                        workspaces.iter().any(|workspace| {
+                            workspace["requirements"]["services"]
+                                .as_object()
+                                .is_some_and(|services| !services.is_empty())
+                        })
+                    }))
     }
 
     pub fn workspace_move(&self) -> Result<Option<WorkspaceMoveRequirements<'_>>> {
-        let Some(selection) = &self.workspace_move else { return Ok(None); };
-        if self.workspace.is_some() || self.workspace_id.is_some() || self.workspace_candidates.is_some()
-            || self.path.is_some() || self.execute || self.model_resource_id.is_some()
-            || self.service_id.is_some() || self.network.is_some()
+        let Some(selection) = &self.workspace_move else {
+            return Ok(None);
+        };
+        if self.workspace.is_some()
+            || self.workspace_id.is_some()
+            || self.workspace_candidates.is_some()
+            || self.path.is_some()
+            || self.execute
+            || self.model_resource_id.is_some()
+            || self.service_id.is_some()
+            || self.network.is_some()
         {
-            return Err(FabricError::invalid("Use workspace_move on its own or with services and runtimes."));
+            return Err(FabricError::invalid(
+                "Use workspace_move on its own or with services and runtimes.",
+            ));
         }
-        let services = self.services.as_ref().map(|value| CommandServices::from_tool(Some(value)))
-            .transpose().map_err(|error| FabricError::invalid(error.to_string()))?;
-        Ok(Some(WorkspaceMoveRequirements { selection, runtimes: self.runtimes.as_ref(), services }))
+        let services = self
+            .services
+            .as_ref()
+            .map(|value| CommandServices::from_tool(Some(value)))
+            .transpose()
+            .map_err(|error| FabricError::invalid(error.to_string()))?;
+        Ok(Some(WorkspaceMoveRequirements {
+            selection,
+            runtimes: self.runtimes.as_ref(),
+            services,
+        }))
     }
 
     pub fn take_workspace_alternatives(
-        &mut self, inventory: &Inventory, now: f64,
+        &mut self,
+        inventory: &Inventory,
+        now: f64,
     ) -> Result<Option<WorkspaceAlternatives>> {
-        let Some(candidates) = self.workspace_candidates.take() else { return Ok(None); };
-        if !self.execute || self.workspace.is_some() || self.workspace_id.is_some() || self.path.is_some() {
+        let Some(candidates) = self.workspace_candidates.take() else {
+            return Ok(None);
+        };
+        if !self.execute
+            || self.workspace.is_some()
+            || self.workspace_id.is_some()
+            || self.path.is_some()
+        {
             return Err(FabricError::invalid(
                 "Use workspace_candidates with execute in place of workspace, workspace_id, and path.",
             ));
@@ -272,14 +321,18 @@ impl WorkspaceCandidates {
         match self {
             Self::Explicit(references) => {
                 if references.is_empty() {
-                    return Err(FabricError::invalid("Provide at least one workspace candidate."));
+                    return Err(FabricError::invalid(
+                        "Provide at least one workspace candidate.",
+                    ));
                 }
                 let mut seen = BTreeSet::new();
                 let mut addresses = Vec::new();
                 let mut unresolved = Vec::new();
                 for reference in references {
                     let (id, alias, relative) = match WorkspaceSelector::resolve_reference(
-                        &reference, None, &inventory.workspaces,
+                        &reference,
+                        None,
+                        &inventory.workspaces,
                     ) {
                         Ok(location) => location,
                         Err(error) => {
@@ -292,7 +345,11 @@ impl WorkspaceCandidates {
                         addresses.push(address);
                     }
                 }
-                Ok(WorkspaceAlternatives { addresses, unresolved, may_review: true })
+                Ok(WorkspaceAlternatives {
+                    addresses,
+                    unresolved,
+                    may_review: true,
+                })
             }
             Self::Scope(WorkspaceCandidateScope::Registered) => {
                 let mut candidates = Vec::new();
@@ -302,16 +359,27 @@ impl WorkspaceCandidates {
                             continue;
                         }
                         let address = logical_workspace_uri(&workspace.id, &binding.alias, "");
-                        if resolve_workspace_uri_for(inventory, &address, WORKSPACE_EXEC, now).is_ok() {
+                        if resolve_workspace_uri_for(inventory, &address, WORKSPACE_EXEC, now)
+                            .is_ok()
+                        {
                             candidates.push((
-                                binding.node_id != inventory.home.node_id, !binding.primary, address,
+                                binding.node_id != inventory.home.node_id,
+                                !binding.primary,
+                                address,
                             ));
                         }
                     }
                 }
                 candidates.sort_unstable();
-                let addresses = candidates.into_iter().map(|(_, _, address)| address).collect();
-                Ok(WorkspaceAlternatives { addresses, unresolved: Vec::new(), may_review: false })
+                let addresses = candidates
+                    .into_iter()
+                    .map(|(_, _, address)| address)
+                    .collect();
+                Ok(WorkspaceAlternatives {
+                    addresses,
+                    unresolved: Vec::new(),
+                    may_review: false,
+                })
             }
         }
     }
@@ -353,7 +421,9 @@ pub enum SharedRouteTarget {
 
 pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result<Advice> {
     if request.workspace_candidates.is_some() || request.workspace_move.is_some() {
-        return Err(FabricError::invalid("Workspace alternatives and moves need live Home placement checks."));
+        return Err(FabricError::invalid(
+            "Workspace alternatives and moves need live Home placement checks.",
+        ));
     }
     if request.workspace.is_none()
         && request.workspace_id.is_none()
@@ -361,19 +431,33 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     {
         return Err(FabricError::invalid("Select a registered workspace first."));
     }
-    let explicit_services = request.services.as_ref().map(|value| CommandServices::from_tool(Some(value)))
-        .transpose().map_err(|error| FabricError::invalid(error.to_string()))?;
-    if !request.execute && (request.runtimes.as_ref().is_some_and(|runtimes| !runtimes.is_empty())
-        || explicit_services.as_ref().is_some_and(|services| !services.is_empty()))
+    let explicit_services = request
+        .services
+        .as_ref()
+        .map(|value| CommandServices::from_tool(Some(value)))
+        .transpose()
+        .map_err(|error| FabricError::invalid(error.to_string()))?;
+    if !request.execute
+        && (request
+            .runtimes
+            .as_ref()
+            .is_some_and(|runtimes| !runtimes.is_empty())
+            || explicit_services
+                .as_ref()
+                .is_some_and(|services| !services.is_empty()))
     {
-        return Err(FabricError::invalid("Runtime and command service requirements need an execution request."));
+        return Err(FabricError::invalid(
+            "Runtime and command service requirements need an execution request.",
+        ));
     }
     let location = request.locate_workspace(inventory)?;
-    let saved = location.as_ref()
+    let saved = location
+        .as_ref()
         .and_then(|(located, _)| inventory.workspace(&located.workspace_id))
         .map(|workspace| &workspace.requirements);
     let inherited = saved.filter(|_| request.execute);
-    let runtimes = request.runtimes
+    let runtimes = request
+        .runtimes
         .or_else(|| inherited.map(|saved| saved.runtimes.clone()))
         .unwrap_or_default();
     let services = match (explicit_services, inherited) {
@@ -383,9 +467,16 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     };
     let mut joint_runtimes = runtimes.clone();
     if request.execute {
-        if let Some((located, _)) = location.as_ref().filter(|(located, _)| located.node == inventory.home.node_id) {
-            crate::toolchain_discovery::check_home(&runtimes, std::path::Path::new(&located.absolute), None)
-                .map_err(|detail| FabricError::new(codes::NO_CANDIDATE, detail))?;
+        if let Some((located, _)) = location
+            .as_ref()
+            .filter(|(located, _)| located.node == inventory.home.node_id)
+        {
+            crate::toolchain_discovery::check_home(
+                &runtimes,
+                std::path::Path::new(&located.absolute),
+                None,
+            )
+            .map_err(|detail| FabricError::new(codes::NO_CANDIDATE, detail))?;
             joint_runtimes.clear();
         }
     }
@@ -440,8 +531,13 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
             if WorkspaceExecutionApproval::missing_grant(inventory, &writable, now).is_none() {
                 return Err(error);
             }
-            check_runtime_requirements(inventory, &writable.node_id, &requested_placement.required_runtimes, now)
-                .map_err(|detail| FabricError::new(codes::NO_CANDIDATE, detail))?;
+            check_runtime_requirements(
+                inventory,
+                &writable.node_id,
+                &requested_placement.required_runtimes,
+                now,
+            )
+            .map_err(|detail| FabricError::new(codes::NO_CANDIDATE, detail))?;
             requested_placement.execution = None;
             place_joint(inventory, &requested_placement, now)?
         }
@@ -452,7 +548,10 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     if let Some(requirements) = saved.filter(|saved| !request.execute && !saved.is_empty()) {
         output["workspace_requirements"] = json!(requirements);
     }
-    let consumer = plan.execution.as_ref().or(plan.storage.as_ref())
+    let consumer = plan
+        .execution
+        .as_ref()
+        .or(plan.storage.as_ref())
         .map_or(&inventory.home.node_id, |placement| &placement.node_id);
     let shared_route = match request.network {
         Some(Network::Observed { target, protocol }) => {
@@ -487,7 +586,10 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
                 .ok_or_else(|| FabricError::invalid(
                     "Provide a tofu://service address or a public HTTP(S) URL without credentials, a query or fragment.",
                 ))?;
-            Some(SharedRouteAdvice { consumer: consumer.clone(), target })
+            Some(SharedRouteAdvice {
+                consumer: consumer.clone(),
+                target,
+            })
         }
         None => None,
     };
@@ -538,16 +640,23 @@ mod tests {
         assert_eq!(selection.destination_node, "Build node");
         assert_eq!(selection.alias.as_deref(), Some("files"));
         assert!(movement.runtimes.unwrap().contains("git"));
-        assert_eq!(movement.services.unwrap().service_ids(), [ServiceId::parse("db").unwrap()].into());
+        assert_eq!(
+            movement.services.unwrap().service_ids(),
+            [ServiceId::parse("db").unwrap()].into()
+        );
 
         let search = AdviceRequest::parse(&json!({
             "workspace_move":{"workspace":"Project","workspace_exec":true},"runtimes":["git"]
-        })).unwrap();
-        assert!(matches!(search.workspace_move().unwrap().unwrap().selection,
-            WorkspaceMovePlacement::Search(search) if search.workspace_exec));
+        }))
+        .unwrap();
+        assert!(
+            matches!(search.workspace_move().unwrap().unwrap().selection,
+            WorkspaceMovePlacement::Search(search) if search.workspace_exec)
+        );
         assert!(AdviceRequest::parse(&json!({
             "workspace_move":{"workspace":"Project","destination_path":"/ambiguous"}
-        })).is_err());
+        }))
+        .is_err());
 
         for field in [
             json!({"workspace":"Project"}),
@@ -555,7 +664,10 @@ mod tests {
             json!({"network":"tofu://service/db"}),
         ] {
             let mut conflicting = input.clone();
-            conflicting.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+            conflicting
+                .as_object_mut()
+                .unwrap()
+                .extend(field.as_object().unwrap().clone());
             let request = AdviceRequest::parse(&conflicting).unwrap();
             assert!(matches!(request.workspace_move(), Err(error) if error.code == codes::INVALID));
         }
@@ -571,30 +683,56 @@ mod tests {
                 {"alias":"files","node_id":"home","resource_id":"work","mode":"read_write","primary":true}
             ]}]
         });
-        let set = |requirements| serde_json::from_value::<crate::changes::ChangeIntent>(json!({
+        let set = |requirements| {
+            serde_json::from_value::<crate::changes::ChangeIntent>(json!({
             "operation":"set_workspace_requirements","workspace":"project","workspace_requirements":requirements
-        })).unwrap();
+        })).unwrap()
+        };
         let saved = json!({
             "runtimes":["unobserved-runtime-fixture"],"services":{"DATABASE_ADDR":"tofu://service/db"}
         });
-        let config = set(saved.clone()).next_config(config.as_object().unwrap().clone(), "").unwrap();
+        let config = set(saved.clone())
+            .next_config(config.as_object().unwrap().clone(), "")
+            .unwrap();
         let inventory = registered::project(&config, vec![], vec![], 1.0).unwrap();
         let read = AdviceRequest::parse(&json!({"workspace":"Project"})).unwrap();
-        assert_eq!(advise(&inventory, read, 1.0).unwrap().summary["workspace_requirements"], saved);
+        assert_eq!(
+            advise(&inventory, read, 1.0).unwrap().summary["workspace_requirements"],
+            saved
+        );
         let execute = AdviceRequest::parse(&json!({"workspace":"Project","execute":true})).unwrap();
         assert!(execute.has_shared_network_requirements(&config));
-        assert!(advise(&inventory, execute, 1.0).unwrap_err().message.contains("unobserved-runtime-fixture"));
+        assert!(advise(&inventory, execute, 1.0)
+            .unwrap_err()
+            .message
+            .contains("unobserved-runtime-fixture"));
 
-        let one_off = AdviceRequest::parse(&json!({"workspace":"Project","execute":true,"runtimes":[]})).unwrap();
-        assert_eq!(advise(&inventory, one_off, 1.0).unwrap().command.unwrap().arguments(), json!({
-            "cwd":"tofu://workspace/project/files/","services":{"DATABASE_ADDR":"tofu://service/db"},"runtimes":[]
-        }));
+        let one_off =
+            AdviceRequest::parse(&json!({"workspace":"Project","execute":true,"runtimes":[]}))
+                .unwrap();
+        assert_eq!(
+            advise(&inventory, one_off, 1.0)
+                .unwrap()
+                .command
+                .unwrap()
+                .arguments(),
+            json!({
+                "cwd":"tofu://workspace/project/files/","services":{"DATABASE_ADDR":"tofu://service/db"},"runtimes":[]
+            })
+        );
         let clean = AdviceRequest::parse(&json!({
             "workspace":"Project","execute":true,"runtimes":[],"services":{}
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(!clean.has_shared_network_requirements(&config));
-        assert_eq!(advise(&inventory, clean, 1.0).unwrap().command.unwrap().arguments(),
-            json!({"cwd":"tofu://workspace/project/files/","services":{},"runtimes":[]}));
+        assert_eq!(
+            advise(&inventory, clean, 1.0)
+                .unwrap()
+                .command
+                .unwrap()
+                .arguments(),
+            json!({"cwd":"tofu://workspace/project/files/","services":{},"runtimes":[]})
+        );
         let cleared = set(json!({})).next_config(config, "").unwrap();
         assert!(cleared["workspaces"][0].get("requirements").is_none());
     }
@@ -626,13 +764,17 @@ mod tests {
                 ]}
             ]
         });
-        let inventory = registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
+        let inventory =
+            registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
         let approved = "tofu://workspace/approved/files/";
         let pending = "tofu://workspace/writable/files/";
         let mut explicit = AdviceRequest::parse(&json!({
             "workspace_candidates":["Removed project", "Second project", pending, "First project"], "execute":true
         })).unwrap();
-        let candidates = explicit.take_workspace_alternatives(&inventory, 1.0).unwrap().unwrap();
+        let candidates = explicit
+            .take_workspace_alternatives(&inventory, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(candidates.addresses, [pending, approved]);
         assert!(candidates.may_review);
         assert_eq!(candidates.unresolved.len(), 1);
@@ -643,8 +785,12 @@ mod tests {
 
         let mut automatic = AdviceRequest::parse(&json!({
             "workspace_candidates":"registered", "execute":true
-        })).unwrap();
-        let candidates = automatic.take_workspace_alternatives(&inventory, 1.0).unwrap().unwrap();
+        }))
+        .unwrap();
+        let candidates = automatic
+            .take_workspace_alternatives(&inventory, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(candidates.addresses, [approved]);
         assert!(!candidates.may_review);
         for input in [
@@ -653,8 +799,15 @@ mod tests {
             json!({"workspace_candidates":"registered", "workspace":"First project", "execute":true}),
             json!({"workspace_candidates":["First project"], "path":"files/src", "execute":true}),
         ] {
-            assert_eq!(AdviceRequest::parse(&input).unwrap()
-                .take_workspace_alternatives(&inventory, 1.0).err().unwrap().code, codes::INVALID);
+            assert_eq!(
+                AdviceRequest::parse(&input)
+                    .unwrap()
+                    .take_workspace_alternatives(&inventory, 1.0)
+                    .err()
+                    .unwrap()
+                    .code,
+                codes::INVALID
+            );
         }
     }
 
@@ -668,17 +821,23 @@ mod tests {
                 {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write"}
             ]}]
         });
-        let mut inventory = registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
+        let mut inventory =
+            registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
         let input = json!({"workspace":"tofu://workspace/project/files/subdir", "execute":true,
             "services":{"FILE_URL":"https://example.com/file"}});
         let plan = advise(&inventory, AdviceRequest::parse(&input).unwrap(), 1.0).unwrap();
         assert!(plan.summary.get("execution").is_none());
-        assert_eq!(plan.command.unwrap().arguments(), json!({
-            "cwd":"tofu://workspace/project/files/subdir",
-            "services":input["services"],
-            "runtimes":[],
-        }));
-        inventory.grants[0].capabilities.insert(crate::capability::capability("workspace.exec"));
+        assert_eq!(
+            plan.command.unwrap().arguments(),
+            json!({
+                "cwd":"tofu://workspace/project/files/subdir",
+                "services":input["services"],
+                "runtimes":[],
+            })
+        );
+        inventory.grants[0]
+            .capabilities
+            .insert(crate::capability::capability("workspace.exec"));
         let plan = advise(&inventory, AdviceRequest::parse(&input).unwrap(), 1.0).unwrap();
         assert_eq!(plan.summary["execution"]["node"], "home");
     }
@@ -687,23 +846,41 @@ mod tests {
     fn shared_network_address_uses_home_by_default_and_preserves_observed_target_input() {
         let inventory = registered::project(&serde_json::Map::new(), vec![], vec![], 1.0).unwrap();
         let input = AdviceRequest::parse(&json!({"network":"https://Example.com/page"})).unwrap();
-        let route = advise(&inventory, input, 1.0).unwrap().shared_route.unwrap();
+        let route = advise(&inventory, input, 1.0)
+            .unwrap()
+            .shared_route
+            .unwrap();
         assert_eq!(route.consumer, inventory.home.node_id);
         let SharedRouteTarget::PublicPage(page) = route.target else {
             panic!("Expected a public page address.");
         };
         assert_eq!(page.target(), "https://example.com/page");
         let input = AdviceRequest::parse(&json!({"network":"tofu://service/builds"})).unwrap();
-        let route = advise(&inventory, input, 1.0).unwrap().shared_route.unwrap();
-        assert!(matches!(route.target, SharedRouteTarget::NamedService(id) if id.as_str() == "builds"));
+        let route = advise(&inventory, input, 1.0)
+            .unwrap()
+            .shared_route
+            .unwrap();
+        assert!(
+            matches!(route.target, SharedRouteTarget::NamedService(id) if id.as_str() == "builds")
+        );
 
-        for target in ["https://example.com/?token=fixture", "http://127.0.0.1/", "database:5432"] {
+        for target in [
+            "https://example.com/?token=fixture",
+            "http://127.0.0.1/",
+            "database:5432",
+        ] {
             let input = AdviceRequest::parse(&json!({"network":target})).unwrap();
-            assert_eq!(advise(&inventory, input, 1.0).unwrap_err().code, codes::INVALID);
+            assert_eq!(
+                advise(&inventory, input, 1.0).unwrap_err().code,
+                codes::INVALID
+            );
         }
         let observed = json!({"network":{"target":"internal","protocol":"tcp"}});
         let input = AdviceRequest::parse(&observed).unwrap();
-        assert_eq!(serde_json::to_value(input).unwrap()["network"], observed["network"]);
+        assert_eq!(
+            serde_json::to_value(input).unwrap()["network"],
+            observed["network"]
+        );
     }
 
     #[test]

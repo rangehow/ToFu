@@ -92,11 +92,18 @@ impl NamedServiceRequest {
         selectable: impl Fn(&NodeManifest, &crate::discovery::ExportedServiceDecl) -> bool,
     ) -> Result<Vec<NamedServiceOffer>, String> {
         let id = service_id(&self.service_id)?;
-        if self.offer.as_ref().is_some_and(|offer| !matches!(offer.protocol.as_str(), "http" | "https" | "tcp")) {
+        if self
+            .offer
+            .as_ref()
+            .is_some_and(|offer| !matches!(offer.protocol.as_str(), "http" | "https" | "tcp"))
+        {
             return Err("Choose an offered HTTP, HTTPS, or TCP protocol.".into());
         }
         if self.offer_digest.as_deref().is_some_and(|digest| {
-            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         }) {
             return Err("Use the offer digest from the command's placement review.".into());
         }
@@ -110,21 +117,30 @@ impl NamedServiceRequest {
             .transpose()?;
 
         let mut destinations = BTreeMap::new();
-        for manifest in manifests
-            .into_iter()
-            .filter(|manifest| !manifest.is_expired(now)
-                && self.offer.as_ref().is_none_or(|offer| offer.node_id == manifest.node.id))
-        {
-            for declared in declared_offers(manifest).filter(|declared| declared.service_id == id
-                && self.offer.as_ref().is_none_or(|offer| offer.protocol == declared.protocol))
-            {
+        for manifest in manifests.into_iter().filter(|manifest| {
+            !manifest.is_expired(now)
+                && self
+                    .offer
+                    .as_ref()
+                    .is_none_or(|offer| offer.node_id == manifest.node.id)
+        }) {
+            for declared in declared_offers(manifest).filter(|declared| {
+                declared.service_id == id
+                    && self
+                        .offer
+                        .as_ref()
+                        .is_none_or(|offer| offer.protocol == declared.protocol)
+            }) {
                 let Some(offer) = parse_offer(declared) else {
                     continue;
                 };
                 if requested_endpoint
                     .as_ref()
                     .is_none_or(|requested| requested == &offer)
-                    && self.offer_digest.as_ref().is_none_or(|digest| *digest == offer.digest())
+                    && self
+                        .offer_digest
+                        .as_ref()
+                        .is_none_or(|digest| *digest == offer.digest())
                     && selectable(manifest, declared)
                 {
                     destinations
@@ -133,27 +149,30 @@ impl NamedServiceRequest {
                 }
             }
         }
-        Ok(destinations.into_iter().map(|(endpoint, offer)| {
-            let id = id.clone();
-            let digest = offer.digest();
-            let intent = match offer {
-                ServiceOffer::Http(_) => ChangeIntent::ShareHttpService {
-                    service_id: id,
-                    endpoint,
-                    paired_nodes: self.paired_nodes,
-                },
-                ServiceOffer::Tcp(_) => ChangeIntent::ShareTcpService {
-                    service_id: id,
-                    endpoint,
-                    audience: if self.paired_nodes {
-                        Audience::HomeAndPairedNodes
-                    } else {
-                        Audience::HomeCommands
+        Ok(destinations
+            .into_iter()
+            .map(|(endpoint, offer)| {
+                let id = id.clone();
+                let digest = offer.digest();
+                let intent = match offer {
+                    ServiceOffer::Http(_) => ChangeIntent::ShareHttpService {
+                        service_id: id,
+                        endpoint,
+                        paired_nodes: self.paired_nodes,
                     },
-                },
-            };
-            NamedServiceOffer { intent, digest }
-        }).collect())
+                    ServiceOffer::Tcp(_) => ChangeIntent::ShareTcpService {
+                        service_id: id,
+                        endpoint,
+                        audience: if self.paired_nodes {
+                            Audience::HomeAndPairedNodes
+                        } else {
+                            Audience::HomeCommands
+                        },
+                    },
+                };
+                NamedServiceOffer { intent, digest }
+            })
+            .collect())
     }
 }
 
@@ -161,8 +180,16 @@ impl NamedServiceRequest {
 /// of which authorized paired node can provide it.
 pub fn named_service_offer_digest(intent: &ChangeIntent) -> Option<String> {
     let (id, endpoint) = match intent {
-        ChangeIntent::ShareHttpService { service_id, endpoint, .. }
-        | ChangeIntent::ShareTcpService { service_id, endpoint, .. } => (service_id, endpoint),
+        ChangeIntent::ShareHttpService {
+            service_id,
+            endpoint,
+            ..
+        }
+        | ChangeIntent::ShareTcpService {
+            service_id,
+            endpoint,
+            ..
+        } => (service_id, endpoint),
         _ => return None,
     };
     Some(ServiceOffer::parse(id, endpoint)?.digest())
@@ -299,16 +326,37 @@ mod tests {
         );
         let ambiguity = request.resolve([&first, &conflicting], 100.0).unwrap_err();
         assert!(ambiguity.contains("http://catalog.example/current, tcp://catalog.example:9000"));
-        let ready = request.resolve_with([&first, &conflicting], 100.0, |_, offer| offer.protocol == "http").unwrap();
+        let ready = request
+            .resolve_with([&first, &conflicting], 100.0, |_, offer| {
+                offer.protocol == "http"
+            })
+            .unwrap();
         let mut pinned = request.clone();
         pinned.offer_digest = named_service_offer_digest(&ready);
-        assert_eq!(pinned.resolve([&standby, &conflicting], 100.0).unwrap(), ready);
-        assert!(pinned.resolve([&conflicting], 100.0).unwrap_err().contains("selected by placement"));
-        assert!(pinned.resolve_with([&first, &conflicting], 100.0, |_, _| true).is_ok());
-        assert!(pinned.resolve_with([&first, &conflicting], 100.0, |_, offer| offer.protocol == "tcp").is_err());
+        assert_eq!(
+            pinned.resolve([&standby, &conflicting], 100.0).unwrap(),
+            ready
+        );
+        assert!(pinned
+            .resolve([&conflicting], 100.0)
+            .unwrap_err()
+            .contains("selected by placement"));
+        assert!(pinned
+            .resolve_with([&first, &conflicting], 100.0, |_, _| true)
+            .is_ok());
+        assert!(pinned
+            .resolve_with([&first, &conflicting], 100.0, |_, offer| offer.protocol
+                == "tcp")
+            .is_err());
         pinned.offer_digest = Some("invalid".into());
-        assert!(pinned.resolve([&first], 100.0).unwrap_err().contains("offer digest"));
-        request.offer = Some(NamedServiceOfferSelector { node_id: conflicting.node.id.clone(), protocol: "tcp".into() });
+        assert!(pinned
+            .resolve([&first], 100.0)
+            .unwrap_err()
+            .contains("offer digest"));
+        request.offer = Some(NamedServiceOfferSelector {
+            node_id: conflicting.node.id.clone(),
+            protocol: "tcp".into(),
+        });
         assert_eq!(
             request.resolve([&first, &conflicting], 100.0).unwrap(),
             ChangeIntent::ShareTcpService {
@@ -321,8 +369,16 @@ mod tests {
         let mut same_node = conflicting.clone();
         let mut another_offer = same_node.network.as_ref().unwrap().exported_services[0].clone();
         another_offer.target = "tcp-service:catalog:tcp://catalog.example:9001".into();
-        same_node.network.as_mut().unwrap().exported_services.push(another_offer);
-        assert!(request.resolve([&first, &same_node], 100.0).unwrap_err().contains("9001"));
+        same_node
+            .network
+            .as_mut()
+            .unwrap()
+            .exported_services
+            .push(another_offer);
+        assert!(request
+            .resolve([&first, &same_node], 100.0)
+            .unwrap_err()
+            .contains("9001"));
         request.endpoint = Some("tcp://CATALOG.example:9000".into());
         request.paired_nodes = true;
         assert_eq!(

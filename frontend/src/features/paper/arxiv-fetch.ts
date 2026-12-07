@@ -5,7 +5,7 @@ type JsonObject = Record<string, unknown>;
 
 interface PaperEntry extends JsonObject { id: string }
 interface ArxivFetchApi {
-  fetchArxivStream(reference: string, paperId: string): Promise<Response | null>;
+  fetchArxivStream(reference: string, paperId: string, opts?: { signal?: AbortSignal }): Promise<Response | null>;
 }
 type ArxivFetchWindow = Window & {
   Api?: { paper?: ArxivFetchApi };
@@ -69,6 +69,8 @@ function renderFetchProgress(event: JsonObject): void {
   renderer(event);
 }
 
+let activeArxivAbort: AbortController | null = null;
+
 export async function fetchArxivPaper(
   directReference?: string | null,
   reuseId?: string,
@@ -86,6 +88,11 @@ export async function fetchArxivPaper(
     throw new Error('arXiv ingest dependencies unavailable');
   }
 
+  // Cancel any prior in-flight arXiv SSE stream so stalled sockets never leak.
+  activeArxivAbort?.abort();
+  const abortController = new AbortController();
+  activeArxivAbort = abortController;
+
   const generation = (state._arxivFetchGeneration ?? 0) + 1;
   state._arxivFetchGeneration = generation;
   state._paperLoading = true;
@@ -95,7 +102,7 @@ export async function fetchArxivPaper(
   const paperId = reuseId || newId();
 
   try {
-    const response = await api.fetchArxivStream(reference, paperId);
+    const response = await api.fetchArxivStream(reference, paperId, { signal: abortController.signal });
     if (!response?.ok || !response.body) {
       let detail = '';
       if (response) {

@@ -1,5 +1,7 @@
 //! Pure-Rust runtime operations engine for `rootless_vm/`, `serverctl_pkg/`,
-//! `lib/desktop/`, and `lib/desktop_dist/` (zero CPython / `libpython`).
+//! `lib/desktop/`, and the retired `lib/desktop_dist/` distribution helpers
+//! (zero CPython / `libpython`). Desktop packaging itself is native:
+//! `scripts/stage_native_bundle.sh` plus `tofu-cli`'s desktop launcher.
 
 #![forbid(unsafe_code)]
 

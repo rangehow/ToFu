@@ -54,7 +54,10 @@ import './settings/messaging-platforms';
 import './settings/core-panel';
 import './settings/tools-inventory';
 import './settings/knowledge-tab';
+import { installSettingsTabFilter } from './settings/tab-filter';
 import '../runtime/settings-presenters.generated.js';
+
+installSettingsTabFilter(document);
 
 const settingsCompatibility = featureRegistry;
 setRuntimeService('modelPricePresentation', modelPricePresentation);

@@ -62,9 +62,11 @@ impl WorkspaceRequirements {
 
     pub fn validate(&self) -> Result<()> {
         for runtime in &self.runtimes {
-            crate::ids::validate_alias(runtime).map_err(|_| FabricError::invalid(
-                format!("Use a runtime identifier such as git or cargo instead of {runtime:?}."),
-            ))?;
+            crate::ids::validate_alias(runtime).map_err(|_| {
+                FabricError::invalid(format!(
+                    "Use a runtime identifier such as git or cargo instead of {runtime:?}."
+                ))
+            })?;
         }
         self.command_services()?;
         Ok(())
@@ -73,7 +75,8 @@ impl WorkspaceRequirements {
     pub fn schema() -> serde_json::Value {
         let contract: serde_json::Value = serde_json::from_str(include_str!(
             "../../../contracts/distributed_workspace_v1.schema.json"
-        )).expect("distributed workspace contract");
+        ))
+        .expect("distributed workspace contract");
         contract["$defs"]["requirements"].clone()
     }
 }
@@ -259,7 +262,8 @@ pub struct WorkspaceSelector {
 }
 
 pub(crate) fn workspace_by_reference<'a>(
-    reference: &str, workspaces: &'a [DistributedWorkspace],
+    reference: &str,
+    workspaces: &'a [DistributedWorkspace],
 ) -> Result<&'a DistributedWorkspace> {
     let reference = reference.trim();
     if reference.starts_with(WORKSPACE_URI_PREFIX) {
@@ -267,28 +271,46 @@ pub(crate) fn workspace_by_reference<'a>(
         if !relative.is_empty() {
             return Err(FabricError::invalid("Choose the workspace binding root."));
         }
-        return workspaces.iter()
+        return workspaces
+            .iter()
             .find(|workspace| workspace.id == id && workspace.binding_for_alias(&alias).is_some())
-            .ok_or_else(|| FabricError::new(codes::UNKNOWN_ALIAS, "Choose a registered workspace binding address."));
+            .ok_or_else(|| {
+                FabricError::new(
+                    codes::UNKNOWN_ALIAS,
+                    "Choose a registered workspace binding address.",
+                )
+            });
     }
     workspace_by_name_or_id(reference, workspaces)
 }
 
 fn workspace_by_name_or_id<'a>(
-    reference: &str, workspaces: &'a [DistributedWorkspace],
+    reference: &str,
+    workspaces: &'a [DistributedWorkspace],
 ) -> Result<&'a DistributedWorkspace> {
-    if let Some(workspace) = workspaces.iter().find(|workspace| workspace.id.as_str() == reference) {
+    if let Some(workspace) = workspaces
+        .iter()
+        .find(|workspace| workspace.id.as_str() == reference)
+    {
         return Ok(workspace);
     }
     let folded = reference.to_lowercase();
-    let mut matches = workspaces.iter().filter(|workspace| workspace.name.to_lowercase() == folded);
+    let mut matches = workspaces
+        .iter()
+        .filter(|workspace| workspace.name.to_lowercase() == folded);
     let workspace = matches.next().ok_or_else(|| {
         FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
     })?;
     if let Some(second) = matches.next() {
         return Err(FabricError::invalid(
             "Several workspaces have that name. Choose its ID or binding address.",
-        ).with_reasons([workspace, second].into_iter().chain(matches).map(|workspace| workspace.id.to_string())));
+        )
+        .with_reasons(
+            [workspace, second]
+                .into_iter()
+                .chain(matches)
+                .map(|workspace| workspace.id.to_string()),
+        ));
     }
     Ok(workspace)
 }

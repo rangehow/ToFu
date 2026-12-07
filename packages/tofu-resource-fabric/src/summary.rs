@@ -99,7 +99,10 @@ pub struct WorkspaceSummary {
     pub id: crate::ids::WorkspaceId,
     pub name: String,
     pub bindings: Vec<WorkspaceBindingSummary>,
-    #[serde(default, skip_serializing_if = "crate::workspace::WorkspaceRequirements::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::workspace::WorkspaceRequirements::is_empty"
+    )]
     pub requirements: crate::workspace::WorkspaceRequirements,
 }
 

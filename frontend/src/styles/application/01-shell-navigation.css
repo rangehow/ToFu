@@ -22,7 +22,7 @@
 --md-sans:'Plus Jakarta Sans','Jakarta Fallback','Inter',var(--cjk-fallback),-apple-system,sans-serif}
 *{margin:0;padding:0;box-sizing:border-box}html{overflow:hidden;height:100%;width:100%}body{font-family:var(--md-sans);background:var(--bg-primary);color:var(--text-primary);height:100vh;height:100dvh;overflow:hidden;display:flex;width:100%;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}
 ::-webkit-scrollbar{width:6px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:transparent;border-radius:3px}::-webkit-scrollbar-thumb:hover{background:var(--border-light)}.conversations-list:hover::-webkit-scrollbar-thumb,.chat-container:hover::-webkit-scrollbar-thumb,.modal:hover::-webkit-scrollbar-thumb{background:var(--border)}.conversations-list,.chat-container,.modal{scrollbar-color:transparent transparent}.conversations-list:hover,.chat-container:hover,.modal:hover{scrollbar-color:var(--border) transparent}
-.sidebar{--project-rail-w:150px;--project-rail-w-collapsed:52px;--sidebar-list-min:280px;width:280px;min-width:280px;background:var(--bg-secondary);border-right:1px solid var(--border);display:flex;flex-direction:column;transition:margin-left var(--transition),width var(--transition),min-width var(--transition);z-index:20}
+.sidebar{--project-rail-w:128px;--project-rail-w-collapsed:52px;--sidebar-list-min:248px;width:272px;min-width:272px;background:var(--bg-secondary);border-right:1px solid var(--border);display:flex;flex-direction:column;transition:margin-left var(--transition),width var(--transition),min-width var(--transition);z-index:20}
 /* When ≥1 project exists the sidebar hosts the vertical rail + list side by
  * side, so its total width is derived (rail + list-min), never a magic number.
  * With 0 projects the rail is absent and the sidebar keeps its single-column
@@ -42,7 +42,7 @@ html[data-rail="collapsed"] .sidebar{width:calc(var(--project-rail-w-collapsed) 
 /* Hide the zero-folder quick-add pre-paint when the hint says folders exist
  * (mirrors .sidebar.has-rail .folder-quickadd) so it never flashes. */
 html[data-rail] .folder-quickadd{display:none}
-.sidebar.collapsed{margin-left:-280px}
+.sidebar.collapsed{margin-left:-272px}
 .sidebar.has-rail.collapsed{margin-left:calc(-1 * (var(--project-rail-w) + var(--sidebar-list-min)))}
 .sidebar.has-rail.rail-collapsed.collapsed{margin-left:calc(-1 * (var(--project-rail-w-collapsed) + var(--sidebar-list-min)))}.sidebar-header{padding:var(--space-4);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:var(--space-3)}.sidebar-header h1{font-size:15px;font-weight:700;letter-spacing:0.06em;flex:1;display:flex;align-items:center;gap:5px;font-family:'Pixelify Sans','Press Start 2P',cursive}.sidebar-brand{display:inline-flex}.sidebar-brand-t,.sidebar-brand-o,.sidebar-brand-f,.sidebar-brand-u{-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}.sidebar-tofu-icon{flex-shrink:0}
 .sidebar-header-actions{display:flex;gap:2px;align-items:center}
@@ -103,7 +103,7 @@ html[data-rail] .folder-quickadd{display:none}
 .folder-color-dot.selected{border-color:var(--text-primary);transform:scale(1.15)}
 .folder-dialog-actions{display:flex;gap:var(--space-2);justify-content:flex-end}
 .folder-dialog-cancel{padding:7px var(--space-4);background:var(--bg-tertiary);color:var(--text-secondary);border:1px solid var(--border);border-radius:var(--radius-xs);font-size:var(--font-size-md);font-family:inherit;cursor:pointer;transition:background var(--transition)}.folder-dialog-cancel:hover{background:var(--bg-hover)}
-.folder-dialog-ok{padding:7px var(--space-4);background:var(--accent);color:white;border:none;border-radius:var(--radius-xs);font-size:var(--font-size-md);font-weight:600;font-family:inherit;cursor:pointer;transition:background var(--transition)}.folder-dialog-ok:hover{background:var(--accent-hover)}.folder-dialog-ok:disabled{opacity:0.6;cursor:not-allowed}
+.folder-dialog-ok{padding:7px var(--space-4);background:var(--accent);color:var(--text-on-accent);border:none;border-radius:var(--radius-xs);font-size:var(--font-size-md);font-weight:600;font-family:inherit;cursor:pointer;transition:background var(--transition)}.folder-dialog-ok:hover{background:var(--accent-hover)}.folder-dialog-ok:disabled{opacity:0.6;cursor:not-allowed}
 
 /* ── Conversation rename dialog (dedicated, redesigned) ── */
 .conv-rename-overlay{position:fixed;inset:0;height:var(--vh100,100vh);background:rgba(0,0,0,0.55);backdrop-filter:blur(2px);z-index:9999;display:flex;align-items:center;justify-content:center;animation:fadeIn 0.15s ease}
@@ -118,7 +118,7 @@ html[data-rail] .folder-quickadd{display:none}
 .conv-rename-btn{padding:var(--space-2) 18px;border-radius:9px;font-size:var(--font-size-md);font-weight:600;font-family:inherit;cursor:pointer;transition:background var(--transition),border-color var(--transition),transform 0.08s}
 .conv-rename-btn:active{transform:scale(0.97)}
 .conv-rename-btn.cancel{background:var(--bg-tertiary);color:var(--text-secondary);border:1px solid var(--border)}.conv-rename-btn.cancel:hover{background:var(--bg-hover);color:var(--text-primary)}
-.conv-rename-btn.ok{background:var(--accent);color:#fff;border:1px solid transparent}.conv-rename-btn.ok:hover{background:var(--accent-hover)}
+.conv-rename-btn.ok{background:var(--accent);color:var(--text-on-accent);border:1px solid transparent}.conv-rename-btn.ok:hover{background:var(--accent-hover)}
 /* ═══ Vertical project rail ═══
  * Sidebar body = rail (left column) + conversation list (flex). The rail
  * stacks projects as full-width rows so names of any length align cleanly —
@@ -148,7 +148,7 @@ html[data-rail] .folder-quickadd{display:none}
 /* Project tile — a colored rounded-square "app icon" carrying a 1–2 char
  * monogram (data-initial), used in BOTH the labeled rail and the collapsed
  * strip so a project is recognizable at a glance, not just a lone letter. */
-.folder-tab-dot{width:20px;height:20px;border-radius:6px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:9.5px;font-weight:700;line-height:1;letter-spacing:-0.03em;overflow:hidden}
+.folder-tab-dot{width:19px;height:19px;border-radius:6px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:700;line-height:1;letter-spacing:-0.02em;overflow:hidden;filter:saturate(0.76) contrast(0.96);box-shadow:inset 0 0 0 1px rgba(0,0,0,0.08)}
 .folder-tab-dot[data-initial]::after{content:attr(data-initial)}
 .folder-tab-dot[data-mono-len="1"]{font-size:var(--font-size-sm);letter-spacing:0}
 .folder-tab-dot.streaming{animation:folderDotPulse 1.6s ease-in-out infinite}
@@ -163,7 +163,7 @@ html[data-rail] .folder-quickadd{display:none}
 .folder-tab-add:hover .folder-tab-add-dot{color:var(--accent);background:var(--accent-subtle);box-shadow:inset 0 0 0 1px var(--accent)}
 .folder-tab-name{flex:1;overflow:hidden;text-overflow:ellipsis}
 .folder-tab-count{font-size:10px;min-width:18px;height:16px;line-height:16px;text-align:center;border-radius:8px;background:var(--bg-hover);color:var(--text-secondary);padding:0 5px;flex-shrink:0;font-weight:600}
-.folder-tab.active .folder-tab-count{background:var(--accent);color:#fff}
+.folder-tab.active .folder-tab-count{background:var(--accent);color:var(--text-on-accent)}
 /* Footer "+ New project" row (kept separate from the scroll list) */
 .folder-tab-add{flex-shrink:0;margin:2px var(--space-2) var(--space-2);width:auto;color:var(--text-tertiary)}
 .folder-tab-add:hover{color:var(--accent);background:var(--accent-subtle)}
@@ -707,3 +707,5 @@ html[data-rail] .folder-quickadd{display:none}
   .welcome-icon img{animation:none;translate:0 0}
   .welcome-icon::before{animation:none;transform:scale(1);opacity:1}
 }
+/* Hidden until the lazy Paper Reader bundle loads its full styles. */
+.paper-sidebar-overlay{display:none}

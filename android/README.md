@@ -1044,8 +1044,9 @@ mechanism is removed):**
    verify signature/certificate and manifest, and perform device install/update
    checks. Merely finding an asset name is not signature evidence.
 5. Only then promote the receipt into `android/published-release.json` in a
-   reviewed commit. The receipt is also included by `tofu.spec`; normal operator
-   restart/redeployment is needed for health to advertise the new artifact.
+   reviewed commit. The receipt is included by the native bundle staging script;
+   normal operator restart/redeployment is needed for health to advertise the
+   new artifact.
    Publication alone cannot change the pinned download.
 
 `python3 validate_release.py --help` describes local validation inputs. A receipt

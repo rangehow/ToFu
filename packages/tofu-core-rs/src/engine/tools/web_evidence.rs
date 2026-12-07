@@ -11,13 +11,14 @@
 //! its stored HTTP validators instead of being downloaded again.
 
 use std::collections::HashSet;
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tofu_search_native::chars;
 use tofu_search_native::evidence::{
-    build_dossier, build_facets, format_dossier_bounded, EvidencePage, FacetKind,
+    build_dossier, build_facets, coverage_complete, format_dossier_bounded, EvidencePage, FacetKind,
 };
 use tofu_search_native::lexical;
 use tofu_search_native::quality::{harvest_links, score_deepen_candidate};
@@ -38,6 +39,10 @@ pub(super) struct SearchHit {
     /// Structured API content (for example a Wikipedia lead extract) that can
     /// be used without a separate page read.
     pub content: String,
+    /// Provider or discovery provenance for the row (`Bing`, `Wikipedia`,
+    /// `Exa MCP`, ...). It is kept on the evidence page so a content lane does
+    /// not silently become an unattributed source.
+    pub source: String,
     /// True for an established search result; false for a discovery hint the
     /// lexical classifier could not establish. Both are read, but the dossier
     /// keeps the distinction in its `Source:` label.
@@ -86,6 +91,19 @@ impl SearchHit {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            source: value
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if verified {
+                        "search".into()
+                    } else {
+                        "search candidate".into()
+                    }
+                }),
             verified,
         })
     }
@@ -132,7 +150,11 @@ pub(super) fn augment_search(
                 text: Some(hit.content.clone()),
                 failure: String::new(),
                 via: None,
-                source: "search content".into(),
+                source: if hit.source.trim().is_empty() {
+                    "search content".into()
+                } else {
+                    hit.source.clone()
+                },
                 archived: String::new(),
             });
         } else {
@@ -141,27 +163,86 @@ pub(super) fn augment_search(
                 title: hit.title.clone(),
                 published: hit.published.clone(),
                 via: None,
-                source: if hit.verified {
-                    "search"
+                source: if hit.source.trim().is_empty() {
+                    "search".into()
                 } else {
-                    "search candidate"
-                }
-                .into(),
+                    hit.source.clone()
+                },
             });
         }
     }
-    let (fetched_pages, official_pages) = if depth == "deep" {
-        thread::scope(|scope| {
-            let official = scope.spawn(|| {
-                official_pages_for_query(config, query, archive.as_ref(), cancel, deadline)
-            });
-            let pages = fetch_targets(config, &targets, archive.as_ref(), cancel, deadline);
-            (pages, official.join().unwrap_or_default())
-        })
+    let covered_before_reads = coverage_complete(query, &pages, max_chars);
+    let mut official_pages = Vec::new();
+    let fetched_pages = if covered_before_reads {
+        Vec::new()
+    } else if depth == "deep" {
+        // Run the official-source lookup beside the candidate reads, but do
+        // not hold the dossier open for it once the candidates already cover
+        // every facet.
+        let (official_tx, official_rx) = channel();
+        let official_cancel = CancelToken::new();
+        let _official_guard = cancel.on_cancel({
+            let official_cancel = official_cancel.clone();
+            move || {
+                official_cancel.cancel("parent cancelled");
+            }
+        });
+        let official_config = config.clone();
+        let official_query = query.to_string();
+        let official_archive = archive.clone();
+        let official_token = official_cancel.clone();
+        std::thread::spawn(move || {
+            let found = official_pages_for_query(
+                &official_config,
+                &official_query,
+                official_archive.as_ref(),
+                &official_token,
+                deadline,
+            );
+            let _ = official_tx.send(found);
+        });
+        let fetched = fetch_targets_until_covered(
+            config,
+            query,
+            &pages,
+            &targets,
+            archive.as_ref(),
+            cancel,
+            deadline,
+            max_chars,
+        );
+        let mut with_initial = pages.clone();
+        with_initial.extend(fetched.iter().cloned());
+        let candidate_readable = with_initial.iter().any(|page| page.text.is_some());
+        if coverage_complete(query, &with_initial, max_chars) {
+            official_cancel.cancel("coverage complete");
+        } else if !candidate_readable {
+            // Nothing else answered. Official routing is the only evidence
+            // source, so wait for it rather than returning an empty dossier.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(found) = official_rx.recv_timeout(remaining) {
+                official_pages = found;
+            }
+        } else if let Ok(found) = official_rx.try_recv() {
+            // Official routing is an enrichment beside readable candidates,
+            // not a gate: use it when it has already answered, otherwise
+            // cancel it and deliver the candidates instead of waiting for the
+            // whole source-lookup chain.
+            official_pages = found;
+        } else {
+            official_cancel.cancel("candidate reads complete");
+        }
+        fetched
     } else {
-        (
-            fetch_targets(config, &targets, archive.as_ref(), cancel, deadline),
-            Vec::new(),
+        fetch_targets_until_covered(
+            config,
+            query,
+            &pages,
+            &targets,
+            archive.as_ref(),
+            cancel,
+            deadline,
+            max_chars,
         )
     };
     pages.extend(fetched_pages);
@@ -181,54 +262,60 @@ pub(super) fn augment_search(
         pages.push(page);
     }
 
-    if let Some(archive) = archive.as_ref() {
-        for prior in archive.search(query, hits.len().max(1)) {
-            if !seen.insert(prior.meta.url.clone()) {
+    let covered_after_reads = coverage_complete(query, &pages, max_chars);
+    if !covered_after_reads {
+        if let Some(archive) = archive.as_ref() {
+            for prior in archive.search(query, hits.len().max(1)) {
+                if !seen.insert(prior.meta.url.clone()) {
+                    continue;
+                }
+                let source = if prior.meta.source.is_empty() {
+                    "archive".to_string()
+                } else {
+                    format!("archive ({})", prior.meta.source)
+                };
+                pages.push(page_from_archive(prior, &source, None, Some(archive)));
+            }
+        }
+
+        // A page that could not be read inside the budget still has the provider's
+        // received search text. Keep it, clearly labeled, instead of returning no
+        // evidence at all.
+        for hit in hits {
+            if hit.snippet.trim().is_empty()
+                || pages
+                    .iter()
+                    .any(|page| page.url == hit.url && page.text.is_some())
+            {
                 continue;
             }
-            let source = if prior.meta.source.is_empty() {
-                "archive".to_string()
-            } else {
-                format!("archive ({})", prior.meta.source)
-            };
-            pages.push(page_from_archive(prior, &source, None, Some(archive)));
+            pages.retain(|page| !(page.url == hit.url && page.text.is_none()));
+            pages.push(EvidencePage {
+                url: hit.url.clone(),
+                title: hit.title.clone(),
+                published: hit.published.clone(),
+                text: Some(hit.snippet.clone()),
+                failure: String::new(),
+                via: None,
+                source: "search snippet".into(),
+                archived: String::new(),
+            });
         }
-    }
 
-    // A page that could not be read inside the budget still has the provider's
-    // received search text. Keep it, clearly labeled, instead of returning no
-    // evidence at all.
-    for hit in hits {
-        if hit.snippet.trim().is_empty()
-            || pages
-                .iter()
-                .any(|page| page.url == hit.url && page.text.is_some())
-        {
-            continue;
-        }
-        pages.retain(|page| !(page.url == hit.url && page.text.is_none()));
-        pages.push(EvidencePage {
-            url: hit.url.clone(),
-            title: hit.title.clone(),
-            published: hit.published.clone(),
-            text: Some(hit.snippet.clone()),
-            failure: String::new(),
-            via: None,
-            source: "search snippet".into(),
-            archived: String::new(),
-        });
-    }
-
-    if depth == "deep" && Instant::now() < deadline {
-        let targets = deepen_targets(&pages, query, &mut seen);
-        if !targets.is_empty() {
-            pages.extend(fetch_targets(
-                config,
-                &targets,
-                archive.as_ref(),
-                cancel,
-                deadline,
-            ));
+        if depth == "deep" && Instant::now() < deadline {
+            let targets = deepen_targets(&pages, query, &mut seen);
+            if !targets.is_empty() {
+                pages.extend(fetch_targets_until_covered(
+                    config,
+                    query,
+                    &pages,
+                    &targets,
+                    archive.as_ref(),
+                    cancel,
+                    deadline,
+                    max_chars,
+                ));
+            }
         }
     }
 
@@ -308,6 +395,80 @@ fn fetch_targets(
     ordered
 }
 
+/// Read candidate pages until every query facet is covered or the deadline
+/// expires. All reads start together; the caller stops consuming as soon as
+/// `coverage_complete` is true and cancels the remaining reads. This is the
+/// self-hosted half of the same contract used by a content-bearing provider:
+/// both feed `EvidencePage` text into one coverage function.
+fn fetch_targets_until_covered(
+    config: &WebToolConfig,
+    query: &str,
+    initial_pages: &[EvidencePage],
+    targets: &[Target],
+    archive: Option<&EvidenceArchive>,
+    cancel: &CancelToken,
+    deadline: Instant,
+    max_chars: usize,
+) -> Vec<EvidencePage> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut readable: Vec<EvidencePage> = initial_pages
+        .iter()
+        .filter(|page| page.text.is_some())
+        .cloned()
+        .collect();
+    if coverage_complete(query, &readable, max_chars) {
+        return Vec::new();
+    }
+
+    let (tx, rx) = channel();
+    let child = CancelToken::new();
+    let _parent_guard = cancel.on_cancel({
+        let child = child.clone();
+        move || {
+            child.cancel("parent cancelled");
+        }
+    });
+    let archive = archive.cloned();
+    for (index, target) in targets.iter().cloned().enumerate() {
+        let tx = tx.clone();
+        let config = config.clone();
+        let archive = archive.clone();
+        let child = child.clone();
+        std::thread::spawn(move || {
+            let page = fetch_target(&config, &target, archive.as_ref(), &child, deadline);
+            let _ = tx.send((index, page));
+        });
+    }
+    drop(tx);
+
+    let mut ordered: Vec<Option<EvidencePage>> = vec![None; targets.len()];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok((index, page)) => {
+                let has_text = page.text.is_some();
+                if has_text {
+                    readable.push(page.clone());
+                }
+                if index < ordered.len() {
+                    ordered[index] = Some(page);
+                }
+                if coverage_complete(query, &readable, max_chars) {
+                    child.cancel("coverage complete");
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    ordered.into_iter().flatten().collect()
+}
+
 fn bounded_config(config: &WebToolConfig, deadline: Instant) -> Option<WebToolConfig> {
     let remaining = deadline.checked_duration_since(Instant::now())?;
     if remaining < Duration::from_secs(1) {
@@ -350,12 +511,9 @@ fn fetch_target(
             return failed_page(target, &format!("refused: {reason}"));
         }
         Err(error) => {
-            if let Some(page) = browser_page(&bounded, target, archive, cancel, deadline) {
-                return page;
-            }
-            if let Some(page) = wayback_page(&bounded, target, archive, cancel, deadline) {
-                return page;
-            }
+            // A cached exact page is already evidence. Prefer it over a
+            // slow browser/Wayback fallback that can consume the remaining
+            // budget and lose the page; the source label discloses staleness.
             if let Some(cached) = cached.as_ref() {
                 return page_from_archive(
                     cached.clone(),
@@ -363,6 +521,12 @@ fn fetch_target(
                     target.via.clone(),
                     archive,
                 );
+            }
+            if let Some(page) = browser_page(&bounded, target, archive, cancel, deadline) {
+                return page;
+            }
+            if let Some(page) = wayback_page(&bounded, target, archive, cancel, deadline) {
+                return page;
             }
             return failed_page(target, &error.to_string());
         }
@@ -378,12 +542,6 @@ fn fetch_target(
             return failed_page(target, "cancelled");
         }
         Err(error) => {
-            if let Some(page) = browser_page(&bounded, target, archive, cancel, deadline) {
-                return page;
-            }
-            if let Some(page) = wayback_page(&bounded, target, archive, cancel, deadline) {
-                return page;
-            }
             if let Some(cached) = cached.as_ref() {
                 return page_from_archive(
                     cached.clone(),
@@ -391,6 +549,12 @@ fn fetch_target(
                     target.via.clone(),
                     archive,
                 );
+            }
+            if let Some(page) = browser_page(&bounded, target, archive, cancel, deadline) {
+                return page;
+            }
+            if let Some(page) = wayback_page(&bounded, target, archive, cancel, deadline) {
+                return page;
             }
             return failed_page(target, &first_line(&error));
         }

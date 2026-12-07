@@ -74,6 +74,7 @@ fn generic_namespace(namespace: &str) -> io::Result<()> {
         || namespace == crate::model_continuation::CONTINUATION_NAMESPACE
         || namespace == crate::model_continuation::CONTINUATION_HEAD_NAMESPACE
         || namespace == crate::model_continuation::CONTINUATION_DELTA_NAMESPACE
+        || namespace == crate::search_dirty::TURN_SEARCH_DIRTY_HINT_NAMESPACE
         || MIGRATION_SESSION_EXCLUDED_NAMESPACES.contains(&namespace)
         || MIGRATION_SESSION_EXCLUDED_PREFIXES
             .iter()

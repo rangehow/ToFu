@@ -83,7 +83,8 @@ impl DiscoveredResources {
 
 pub fn discovered_resources(inventory: &Inventory, now: f64) -> DiscoveredResources {
     let mut workspaces = Vec::new();
-    let mut named: BTreeMap<ServiceId, BTreeMap<(NodeId, String), BTreeSet<String>>> = BTreeMap::new();
+    let mut named: BTreeMap<ServiceId, BTreeMap<(NodeId, String), BTreeSet<String>>> =
+        BTreeMap::new();
     for node in &inventory.nodes {
         if !node
             .access
@@ -121,14 +122,26 @@ pub fn discovered_resources(inventory: &Inventory, now: f64) -> DiscoveredResour
     let services = named
         .into_iter()
         .map(|(id, providers)| {
-            let first = providers.values().flatten().next().expect("offer group contains a destination");
-            let reviewable = providers.values().flatten().all(|endpoint| endpoint == first);
+            let first = providers
+                .values()
+                .flatten()
+                .next()
+                .expect("offer group contains a destination");
+            let reviewable = providers
+                .values()
+                .flatten()
+                .all(|endpoint| endpoint == first);
             NamedServiceOffer {
                 address: address(&id),
                 id,
-                providers: providers.into_iter().map(|((node_id, protocol), endpoints)| {
-                    ServiceOfferProvider { node_id, protocol, reviewable: !reviewable && endpoints.len() == 1 }
-                }).collect(),
+                providers: providers
+                    .into_iter()
+                    .map(|((node_id, protocol), endpoints)| ServiceOfferProvider {
+                        node_id,
+                        protocol,
+                        reviewable: !reviewable && endpoints.len() == 1,
+                    })
+                    .collect(),
                 reviewable,
             }
         })

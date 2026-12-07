@@ -26,6 +26,7 @@ pub mod bootstrap_providers;
 pub mod bootstrap_status;
 pub mod bounded_exec;
 pub mod ctl;
+pub mod desktop_launcher;
 pub mod dispatch;
 pub mod doctor;
 pub mod frontend_artifact;
@@ -242,6 +243,22 @@ Dispatched Rust subsystem binaries:
 
 /// Top-level `tofu` CLI dispatcher.
 pub fn run(args: &[String]) -> i32 {
+    if args
+        .first()
+        .is_some_and(|argv0| desktop_launcher::invoked_as_desktop(argv0))
+    {
+        // Bare `Tofu` and launcher flags start the app; an explicit CLI
+        // subcommand such as `Tofu ctl status` keeps the normal dispatcher.
+        let rest = match args.get(1).map(String::as_str) {
+            None => Some(&args[1..]),
+            Some("desktop") => Some(&args[2..]),
+            Some(flag) if flag.starts_with('-') => Some(&args[1..]),
+            Some(_) => None,
+        };
+        if let Some(rest) = rest {
+            return desktop_launcher::run(rest);
+        }
+    }
     let Some(command) = args.get(1).map(String::as_str) else {
         print_top_usage();
         return 0;

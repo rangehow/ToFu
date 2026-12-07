@@ -5,6 +5,7 @@ use super::{
     ceiling_tiers, fabric::observe_manifest, read_device_policy, read_node_row, require_owner_id,
     tenant_id_str, AuthContext, NativeRoutes, RouteStorageError, BRIDGE_SCOPE,
 };
+use crate::auth::PROCESS_AGENT_KEY_ID;
 use serde_json::{json, Map, Value};
 use tofu_desktop::state::AgentRegistration;
 
@@ -29,7 +30,7 @@ async fn pending_fingerprint(
     principal: &AuthContext,
     frame: &Map<String, Value>,
 ) -> Result<Option<String>, RouteStorageError> {
-    if !principal.scopes.contains(BRIDGE_SCOPE) {
+    if !principal.scopes.contains(BRIDGE_SCOPE) || principal.is_process_agent() {
         return Ok(None);
     }
     let (Some(owner), Some(node_id)) = (
@@ -54,7 +55,14 @@ pub(in crate::routes) async fn poll_device(
     batches: Option<(&[Value], &[Value])>,
     now: f64,
 ) -> Result<DevicePollReply, RouteStorageError> {
-    let observed = observe_manifest(routes, principal, frame, batches.is_some()).await?;
+    // The packaged app's in-process node has no registry record and never
+    // contributes a fabric manifest; it is the owner's own loopback device.
+    let process_agent = principal.key_id == PROCESS_AGENT_KEY_ID;
+    let observed = if process_agent {
+        Some(false)
+    } else {
+        observe_manifest(routes, principal, frame, batches.is_some()).await?
+    };
     if observed.is_none() && batches.is_some() {
         if let Some(fingerprint) = pending_fingerprint(routes, principal, frame).await? {
             return Ok(DevicePollReply {
@@ -74,12 +82,14 @@ pub(in crate::routes) async fn poll_device(
         return Ok(DevicePollReply::ready(resync, json!([])));
     };
     let (policy, _) = read_device_policy(routes, owner).await?;
-    // Re-read the binding after awaiting manifest and policy I/O.
-    let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
-        return Ok(DevicePollReply::ready(resync, json!([])));
-    };
-    if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
-        return Ok(DevicePollReply::ready(resync, json!([])));
+    if !process_agent {
+        // Re-read the binding after awaiting manifest and policy I/O.
+        let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
+            return Ok(DevicePollReply::ready(resync, json!([])));
+        };
+        if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
+            return Ok(DevicePollReply::ready(resync, json!([])));
+        }
     }
     let tenant = tenant_id_str(Some(principal));
     let binding = CommandBinding::new(owner, &tenant, node_id, &principal.key_id);
@@ -128,7 +138,7 @@ pub(in crate::routes) async fn poll_device(
             command["target_agent_id"] = Value::from(node_id);
         }
     }
-    if routes.task_execution().is_some() {
+    if routes.task_execution().is_some() && !process_agent {
         let connection = if connection.is_null() {
             engine.agent_snapshot(&binding.agent_key)
         } else {
@@ -250,6 +260,74 @@ mod tests {
             String::from_utf8_lossy(&bytes)
         );
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn process_agent_polls_without_a_registry_record() {
+        struct NoRegistry;
+        impl ApiStoragePort for NoRegistry {
+            fn query(
+                &self,
+                operation: &str,
+                _: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(operation, "record.get");
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                panic!("the in-process node never persists a manifest")
+            }
+        }
+
+        let routes = NativeRoutes::with_store(Arc::new(NoRegistry));
+        let binding = CommandBinding::new(1, "tenant-1", "gpu-01", PROCESS_AGENT_KEY_ID);
+        routes
+            .desktop_commands
+            .engine
+            .enqueue_command(NewCommand {
+                cmd_type: "desktop_list_files".to_owned(),
+                params: json!({"path":"."}),
+                target_agent_id: Some(binding.agent_key.clone()),
+                user_id: binding.owner_scope.clone(),
+                cmd_id: "process-cmd".to_owned(),
+                ttl: None,
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            })
+            .unwrap();
+
+        let mut process = principal(PROCESS_AGENT_KEY_ID, "tenant-1");
+        process.key_id = PROCESS_AGENT_KEY_ID.to_owned();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        let envelope = json!({
+            "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
+                "active_command_ids":[]},
+            "results": [], "streams": [],
+        });
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/desktop/poll",
+                None,
+                &headers,
+                Bytes::from(serde_json::to_vec(&envelope).unwrap()),
+                Some(&process),
+                "process-poll-test",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["commands"][0]["id"], "process-cmd");
     }
 
     #[tokio::test]

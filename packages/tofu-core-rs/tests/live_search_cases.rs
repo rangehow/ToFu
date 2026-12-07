@@ -24,44 +24,39 @@ use tofu_core_rs::engine::tools::McpHostClient;
 use tofu_core_rs::engine::types::ToolRun;
 
 struct Case {
-    id: &'static str,
-    query: &'static str,
-    expect: &'static [&'static str],
+    id: String,
+    query: String,
+    expect: Vec<String>,
 }
 
+/// Load the frozen case manifest. A different cohort is selected with
+/// `TOFU_LIVE_MANIFEST`, so widening coverage never edits the harness.
 fn cases() -> Vec<Case> {
-    vec![
-        Case {
-            id: "wcag-target",
-            query: "WCAG 2.2 Success Criterion 2.5.8 target size minimum spacing exception",
-            expect: &["24 by 24 CSS pixels", "spacing"],
-        },
-        Case {
-            id: "postgres-isolation",
-            query: "PostgreSQL Repeatable Read transaction isolation phantom reads serialization anomalies",
-            expect: &["phantom", "serialization"],
-        },
-        Case {
-            id: "boe-ley-39-2015",
-            query: "BOE Ley 39/2015 artículo 14 personas físicas canal electrónico administración",
-            expect: &["personas físicas", "electrónico"],
-        },
-        Case {
-            id: "hko-typhoon",
-            query: "香港天文台 一號 八號 熱帶氣旋警告 信號 方向",
-            expect: &["八號烈風或暴風信號", "方向"],
-        },
-        Case {
-            id: "eu-data-act",
-            query: "Regulation (EU) 2023/2854 Article 50 application date 12 September 2025 2026",
-            expect: &["12 September 2025", "12 September 2026"],
-        },
-        Case {
-            id: "databricks-university",
-            query: "Databricks university recruiting students new graduates internships",
-            expect: &["students", "new graduates"],
-        },
-    ]
+    let manifest_path = std::env::var("TOFU_LIVE_MANIFEST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../evaluations/search_quality/free-depth-cases.json")
+        });
+    let text = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", manifest_path.display()));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&text).expect("case manifest is valid JSON");
+    manifest["cases"]
+        .as_array()
+        .expect("case manifest has a cases array")
+        .iter()
+        .map(|case| Case {
+            id: case["id"].as_str().expect("case id").to_string(),
+            query: case["query"].as_str().expect("case query").to_string(),
+            expect: case["facts"]
+                .as_array()
+                .expect("case facts")
+                .iter()
+                .filter_map(|fact| fact.as_str().map(str::to_string))
+                .collect(),
+        })
+        .collect()
 }
 
 #[test]
@@ -95,9 +90,9 @@ fn live_search_depth_cases() {
     let mut records = String::new();
     for case in cases()
         .into_iter()
-        .filter(|case| filter.as_deref().is_none_or(|id| id == case.id))
+        .filter(|case| filter.as_deref().is_none_or(|id| id == case.id.as_str()))
     {
-        let case_root = root.join(case.id);
+        let case_root = root.join(&case.id);
         let archive_root = case_root.join("archive");
         fs::create_dir_all(&case_root).unwrap();
         let config = WebToolConfig {
@@ -117,7 +112,7 @@ fn live_search_depth_cases() {
             None,
             Some((client.as_ref(), 7)),
             &json!({
-                "query": case.query,
+                "query": &case.query,
                 "depth": depth,
                 "max_chars": 18000,
             }),
@@ -149,7 +144,7 @@ fn live_search_depth_cases() {
         fs::write(case_root.join("receipt.md"), &output).unwrap();
         records.push_str(
             &serde_json::to_string(&json!({
-                "case_id": case.id,
+                "case_id": &case.id,
                 "elapsed_ms": elapsed_ms,
                 "output": &output,
                 "error": is_error,

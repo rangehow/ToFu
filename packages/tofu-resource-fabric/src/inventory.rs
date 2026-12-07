@@ -1011,15 +1011,23 @@ mod tests {
         let inventory = build(&projection).unwrap();
         let rebuilt = build(&projection).unwrap();
         let workspace = |inventory: &Inventory, resource: &str| {
-            inventory.resource(&ResourceId::parse(resource).unwrap()).unwrap().1
-                .workspace_root().unwrap().clone()
+            inventory
+                .resource(&ResourceId::parse(resource).unwrap())
+                .unwrap()
+                .1
+                .workspace_root()
+                .unwrap()
+                .clone()
         };
         let home = workspace(&inventory, "home.deep");
         let paired = workspace(&inventory, "gpu-server-01.deep");
         assert_eq!(home.root.path, path);
         assert_eq!(home, workspace(&rebuilt, "home.deep"));
         assert_ne!(home.filesystem_id, paired.filesystem_id);
-        assert_eq!(workspace(&inventory, "home.docs").filesystem_id, "home:/srv/docs");
+        assert_eq!(
+            workspace(&inventory, "home.docs").filesystem_id,
+            "home:/srv/docs"
+        );
     }
 
     #[test]

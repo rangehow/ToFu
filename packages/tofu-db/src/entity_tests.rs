@@ -225,6 +225,7 @@
         let directory = tempfile::tempdir().unwrap();
         let mut database = EntityDatabase::initialize(directory.path()).unwrap();
         database.set_write_overlay_enabled(false);
+        database.set_tombstone_reclaim_override_for_test(Some(false));
         let mut seed = database.begin(7, 11).unwrap();
         for index in 0..64 {
             database
@@ -3786,10 +3787,10 @@
     }
 
     #[test]
-    fn tombstone_reclaim_flag_defaults_off_and_parses_explicit_enable() {
-        assert!(!parse_tombstone_reclaim_enabled(None));
+    fn tombstone_reclaim_flag_defaults_on_and_parses_explicit_disable() {
+        assert!(parse_tombstone_reclaim_enabled(None));
         assert!(!parse_tombstone_reclaim_enabled(Some("0".to_string())));
-        assert!(!parse_tombstone_reclaim_enabled(Some("true".to_string())));
+        assert!(parse_tombstone_reclaim_enabled(Some("true".to_string())));
         assert!(parse_tombstone_reclaim_enabled(Some("1".to_string())));
     }
 

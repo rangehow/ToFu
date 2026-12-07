@@ -1462,6 +1462,10 @@ pub(crate) fn dispatch_one_request_inner_mode(
                     }
                 }
                 let is_command = admitted.request.command_id.is_some();
+                // Request-scoped memo: rehearsal compresses chunks once off-lock;
+                // exclusive execution and any defer_spill replay reuse exact frames
+                // without re-running Zstd under the authority mutex.
+                let mut chunk_memo = Some(crate::blob_codec::ChunkEncodingMemoGuard::enter());
                 rehearse_exclusive_execution(stores, admitted, now_unix_ms());
                 let mut parks = 0_u8;
                 // Open from a deferred spill until its replay has committed.
@@ -1543,6 +1547,7 @@ pub(crate) fn dispatch_one_request_inner_mode(
                                     // physical write or fsync.
                                     let witness = barrier.witness(authority.wal_len()?)?;
                                     drop(authority);
+                                    chunk_memo.take();
                                     let _stage = crate::fsync_stats::StageTimer::new(
                                         crate::fsync_stats::STAGE_WAL_BARRIER_WAIT,
                                     );

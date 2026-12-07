@@ -1320,7 +1320,7 @@ the owning crate's test suite.
 ### Nodes and the node↔Home link
 
 the owning crate's test suite runs real node processes (the one node
-program, `python -m lib.desktop_agent`, on simulated host identities) against
+program, `tofu node`, on simulated host identities) against
 an isolated Home started in the production project topology
 (`ChaosInstance(shared_project=True)`: the manager, API host and execution
 host share one project, the instance's export of the runtime source, so the bridge

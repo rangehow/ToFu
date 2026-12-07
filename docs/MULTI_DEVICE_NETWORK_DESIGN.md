@@ -79,8 +79,7 @@ owner-scoped `agents:bridge` credential. The server sees nodes only through
 their polls (`setup_state` is `connected` or `pair`; no peer-address
 guessing). `GET /api/v1/desktop/nodes` lists `NodeListing`
 (`contracts/desktop_node_v1.schema.json`). Removal or revocation drops the node
-at once (`disconnect_credential`). Headless: `python -m lib.desktop_agent
---join '<link>'`. Server federation was explicitly **deferred** in that
+at once (`disconnect_credential`). Headless: `tofu node --join '<link>'`. Server federation was explicitly **deferred** in that
 design: "a node joining several servers covers the multi-server need without a
 trust relationship between servers".
 

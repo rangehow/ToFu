@@ -93,7 +93,12 @@ fn load_key(path: &Path) -> Result<String, String> {
     Ok(key.to_owned())
 }
 
-fn initialize_storage(project: &Path, environment: &envpolicy::Env) -> Result<(), String> {
+/// Initialize the selected native authority when the data root is empty.
+/// Shared with the desktop launcher's first-run path.
+pub(crate) fn initialize_storage(
+    project: &Path,
+    environment: &envpolicy::Env,
+) -> Result<(), String> {
     let backend = deployment_storage_backend(project, environment)?;
     if environment
         .get("TOFU_STORAGE_CONNECTION_FILE")

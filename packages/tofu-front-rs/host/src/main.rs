@@ -69,9 +69,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let Some(hub) = host.push_hub() {
                 native_routes = native_routes.with_push_hub(hub);
             }
-            host.with_auth(Arc::new(AuthGate::new(Arc::new(auth))))
-                .with_conversation_sse(sse)
-                .with_native_routes(native_routes)
+            let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
+            std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
+            host.with_auth(Arc::new(
+                AuthGate::new(Arc::new(auth)).with_process_agent_token(process_agent_token),
+            ))
+            .with_conversation_sse(sse)
+            .with_native_routes(native_routes)
         }
         None => host,
     };

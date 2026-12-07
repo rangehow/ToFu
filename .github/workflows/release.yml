@@ -62,38 +62,9 @@ jobs:
             exit 1
           fi
           asset="tofu-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz"
-          stage="dist/runtime"
           rm -rf dist
-          mkdir -p "${stage}"
-          git archive --format=tar HEAD | tar -x -C "${stage}"
-          # The build generated the validated Vite graph and composed sources
-          # in the working tree; the archive must carry those exact bytes.
-          rm -rf "${stage}/frontend" "${stage}/scripts" "${stage}/static"
-          cp -a frontend scripts static "${stage}/"
-          cp -a package.json package-lock.json tsconfig.json vite.config.mjs "${stage}/"
-          copy_bin() {
-            local destination="$1" source="$2"
-            [[ -x "${source}" ]] || { echo "missing binary ${source}" >&2; exit 1; }
-            mkdir -p "$(dirname -- "${stage}/${destination}")"
-            cp "${source}" "${stage}/${destination}"
-          }
-          copy_bin target/release/tofu target/release/tofu
-          copy_bin target/release/tofu-manager target/release/tofu-manager
-          copy_bin packages/tofu-db/target/release/tofu-db packages/tofu-db/target/release/tofu-db
-          copy_bin packages/tofu-sql-authority/target/release/tofu-sql-authority packages/tofu-sql-authority/target/release/tofu-sql-authority
-          copy_bin packages/tofu-core-rs/target/release/tofu-engine packages/tofu-core-rs/target/release/tofu-engine
-          copy_bin packages/tofu-server/target/release/tofu-server packages/tofu-server/target/release/tofu-server
-          copy_bin packages/tofu-mcp/target/release/tofu-mcp-host packages/tofu-mcp/target/release/tofu-mcp-host
-          copy_bin packages/tofu-project/target/release/tofu-project-cli packages/tofu-project/target/release/tofu-project-cli
-          copy_bin packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli
-          copy_bin target/release/tofu-overleaf-mcp target/release/tofu-overleaf-mcp
-          # The embedded engine library must sit beside the staged engine.
-          if [[ -f packages/tofu-db/target/release/libtofu_db.so ]]; then
-            cp packages/tofu-db/target/release/libtofu_db.so "${stage}/packages/tofu-db/target/release/libtofu_db.so"
-          elif [[ -f packages/tofu-db/target/release/libtofu_db.dylib ]]; then
-            cp packages/tofu-db/target/release/libtofu_db.dylib "${stage}/packages/tofu-db/target/release/libtofu_db.dylib"
-          fi
-          tar -C "${stage}" -czf "dist/${asset}" .
+          scripts/stage_native_bundle.sh dist/runtime "${version}"
+          tar -C dist/runtime -czf "dist/${asset}" .
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${asset}" > "${asset}.sha256")
           else

@@ -267,11 +267,12 @@ test is `a_wave_timeout_does_not_demote_the_engine_for_later_queries`.
 The WCAG gap that run exposed is now covered by a content lane and a shared
 coverage stop rather than a global timeout. The managed search retries a
 keyless engine through the ordinary HTTP client when the shared route authority
-has no route (Mwmbl was returning `RoutesExhausted`). Free discovery and
-keyless Exa MCP's `web_search_exa` content lane now run together: free content
-wins when it is ready, otherwise the content lane answers and the slow free
-wave is cancelled. The provider label stays on the evidence page, and explicit
-engine selections never use the lane. The evidence pipeline uses one stop
+has no route (Mwmbl was returning `RoutesExhausted`). Keyless Exa MCP's
+`web_search_exa` is called only when the free rows' content does not cover
+every query facet; it is a content supplement, not the ranking authority, and
+the provider label stays on the evidence page. Before any network call, the
+owner evidence archive is checked, and a query with complete prior coverage
+returns the exact archived dossier. The evidence pipeline uses one stop
 condition, `evidence::coverage_complete`: candidate reads start together and
 stop being consumed as soon as every facet has an exact passage, remaining
 reads are cancelled, standalone Markdown links do not count as coverage, and
@@ -280,11 +281,10 @@ gate.
 
 The twelve-case v2 cohort (v1 plus RFC 9110, Python 3.13, WHO malaria, NTA
 Japan, Grundgesetz Art. 1, SEC Rule 10b-5) returns 24/24 facts, 0 errors, and a
-3.0 s mean; Pi returns 24/24 at 2.7 s. Nine of twelve cases are at or below Pi's
-time. The v1 subset is 12/12 facts and 6/6 authority hosts at 3.1 s. The Exa
-free tier is rate-limited: when it is hit, the self-hosted wave and official
-chain still complete, and EU/WHO become the slow outliers. It is not a
-mandatory paid API.
+3.4 s mean; Pi returns 24/24 at 2.7 s. Tofu keeps 12/12 authority hosts; EU is
+8/8 at 2.4 s and WCAG is the slow case at 6.8 s. Repeat queries reuse exact
+archived evidence: EU 466 ms, PostgreSQL 46 ms. The Exa free tier is
+rate-limited and is not a mandatory paid API.
 
 A loopback HTTP proxy is treated as the local network authority: destination
 names are resolved inside its tunnel instead of by the system resolver. On this

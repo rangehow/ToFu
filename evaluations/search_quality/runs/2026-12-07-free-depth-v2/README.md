@@ -1,5 +1,10 @@
 # 2026-12-07 free-depth v2 (parallel content lane)
 
+> Superseded by `../2026-12-08-free-depth-v2/`. The race improved the mean but
+> lost evidence quality (EU 3/8 coverage, WHO/SEC authority hints), so it was
+> reverted in favor of a coverage-driven content supplement plus an exact
+> archive preflight.
+
 Manifest: `free-depth-cases-v2` (`../../free-depth-cases-v2.json`, frozen
 2026-12-07). Twelve cases: the six v1 questions plus RFC 9110, Python 3.13
 free-threading, WHO malaria, Japanese NTA filing, the German Grundgesetz, and

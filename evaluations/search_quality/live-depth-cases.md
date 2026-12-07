@@ -191,18 +191,19 @@ Python 3.13 free-threading, WHO malaria, Japanese NTA filing, Grundgesetz
 Article 1, and SEC Rule 10b-5. The harness loads `TOFU_LIVE_MANIFEST` directly;
 editing the case table is no longer part of widening coverage.
 
-The managed search now races free discovery against the keyless Exa MCP
-content lane. Free content wins when it is ready; otherwise the content lane
-answers and the slow free wave is cancelled. Both paths feed the same
-`EvidencePage` coverage function and keep provider labels.
+The first broad run raced free discovery against the keyless Exa MCP content
+lane. It was faster but lost evidence quality (EU 3/8 coverage, WHO/SEC host
+hints), so the race was reverted. The current flow calls keyless Exa MCP only
+when the free rows' content does not cover every facet, and checks the owner
+archive before any network call. Both paths feed the same `EvidencePage`
+coverage function and keep provider labels.
 
-Result: **24/24 facts, 0 errors, 3,017 ms mean**; Pi **24/24, 2,709 ms**. Nine of
-twelve cases are at or below Pi's time. The v1 subset is 12/12 facts and 6/6
-authority hosts at 3,063 ms versus Pi 2,714 ms. EU Data Act (10.1 s) and WHO
-malaria (8.7 s) are the outliers: the Exa free tier was rate-limited, so the
-self-hosted wave and official chain completed. WHO and SEC lose the
-authority-host hint when the content lane wins; both keep both literal facts.
-Raw records: `runs/2026-12-07-free-depth-v2/`.
+Result: **24/24 facts, 0 errors, 3,388 ms mean**; Pi **24/24, 2,709 ms**. Tofu
+keeps 12/12 authority hosts (Pi 11/12). The v1 subset is 12/12 facts and 6/6
+authority hosts at 3,970 ms versus Pi 2,714 ms. EU is 8/8 at 2.4 s; WCAG is the
+remaining slow case at 6.8 s with 9/10 coverage. Repeat queries reuse exact
+archived evidence: EU 466 ms, PostgreSQL 46 ms. Raw records:
+`runs/2026-12-08-free-depth-v2/`.
 
 ## What the cases exposed and changed
 

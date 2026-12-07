@@ -1,0 +1,217 @@
+{
+  "format": "tofu.free-depth-compare/v1",
+  "manifest": {
+    "name": "free-depth-cases-v1",
+    "frozen": "2026-12-06",
+    "cases": 6
+  },
+  "generated_at": "2026-12-07T19:12:44.625Z",
+  "arms": [
+    {
+      "arm": "tofu-free",
+      "cases": [
+        {
+          "id": "wcag-target",
+          "elapsed_ms": 6770,
+          "chars": 6150,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "w3.org"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "tofu-free",
+          "cost_usd": 0
+        },
+        {
+          "id": "postgres-isolation",
+          "elapsed_ms": 4056,
+          "chars": 11454,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "postgresql.org"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "tofu-free",
+          "cost_usd": 0
+        },
+        {
+          "id": "boe-ley-39-2015",
+          "elapsed_ms": 4730,
+          "chars": 18000,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "boe.es"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "tofu-free",
+          "cost_usd": 0
+        },
+        {
+          "id": "hko-typhoon",
+          "elapsed_ms": 3409,
+          "chars": 6228,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "hko.gov.hk"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "tofu-free",
+          "cost_usd": 0
+        },
+        {
+          "id": "eu-data-act",
+          "elapsed_ms": 2422,
+          "chars": 11512,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "eur-lex.europa.eu"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "tofu-free",
+          "cost_usd": 0
+        },
+        {
+          "id": "databricks-university",
+          "elapsed_ms": 2434,
+          "chars": 6739,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "databricks.com"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "tofu-free",
+          "cost_usd": 0
+        }
+      ],
+      "total_facts_present": 12,
+      "total_facts": 12,
+      "errors": 0,
+      "mean_elapsed_ms": 3970,
+      "declared_cost_usd": 0
+    },
+    {
+      "arm": "pi",
+      "cases": [
+        {
+          "id": "wcag-target",
+          "elapsed_ms": 2427,
+          "chars": 9367,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "w3.org"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "pi-web-access/exa",
+          "cost_usd": 0
+        },
+        {
+          "id": "postgres-isolation",
+          "elapsed_ms": 2932,
+          "chars": 17973,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "postgresql.org"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "pi-web-access/exa",
+          "cost_usd": 0
+        },
+        {
+          "id": "boe-ley-39-2015",
+          "elapsed_ms": 2059,
+          "chars": 17444,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "boe.es"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "pi-web-access/exa",
+          "cost_usd": 0
+        },
+        {
+          "id": "hko-typhoon",
+          "elapsed_ms": 2412,
+          "chars": 5235,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "hko.gov.hk"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "pi-web-access/exa",
+          "cost_usd": 0
+        },
+        {
+          "id": "eu-data-act",
+          "elapsed_ms": 3538,
+          "chars": 9998,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "eur-lex.europa.eu"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "pi-web-access/exa",
+          "cost_usd": 0
+        },
+        {
+          "id": "databricks-university",
+          "elapsed_ms": 2918,
+          "chars": 12976,
+          "error": false,
+          "facts_present": 2,
+          "facts_total": 2,
+          "missing_facts": [],
+          "authority_hosts_present": [
+            "databricks.com"
+          ],
+          "authority_hosts_total": 1,
+          "provider": "pi-web-access/exa",
+          "cost_usd": 0
+        }
+      ],
+      "total_facts_present": 12,
+      "total_facts": 12,
+      "errors": 0,
+      "mean_elapsed_ms": 2714,
+      "declared_cost_usd": 0
+    }
+  ],
+  "limits": [
+    "Literal facts are not semantic entailment or answer correctness.",
+    "Authority-host presence is a discovery hint, never document credit.",
+    "Each arm must use the same cases, model/tool surface and declared budget.",
+    "Missing or failed cases stay in the denominator."
+  ]
+}

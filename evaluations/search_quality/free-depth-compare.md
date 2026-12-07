@@ -94,18 +94,19 @@ when a free row has no content. This cut the self-hosted mean from 9,748 ms to
 time; HKO is 1.4 s slower; WCAG and EU still take longer. The content lane is a free-tier hosted
 dependency, not a mandatory paid API.
 
-`runs/2026-12-07-free-depth-v2/` keeps the broad twelve-case cohort (v1 plus
+`runs/2026-12-08-free-depth-v2/` keeps the broad twelve-case cohort (v1 plus
 RFC 9110, Python 3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1 and SEC Rule
-10b-5). Free discovery and the keyless Exa MCP content lane now run together;
-free content wins when ready, otherwise the content lane answers and the slow
-free wave is cancelled. Both arms returned 24/24 facts, 0 errors and $0. Tofu
-mean 3,017 ms, Pi mean 2,709 ms; the v1 subset is 3,063 ms versus 2,714 ms.
-Nine of twelve cases are at or below Pi's time. The two slow outliers expose the
-Exa free-tier rate limit: when it is hit, the self-hosted wave and official
-chain still complete. WHO and SEC lose the authority-host hint when the
-content lane wins, but keep both literal facts. `authority_hosts` is a hint,
-not document credit. The live harness now loads the manifest with
-`TOFU_LIVE_MANIFEST`, so widening coverage does not edit Rust case tables.
+10b-5). The first broad run raced free discovery against the content lane; it
+was faster but lost evidence quality (EU 3/8 coverage, WHO/SEC host hints), so
+the race was reverted. The current flow calls keyless Exa MCP only when the
+free rows' content does not cover every facet, and the owner archive is checked
+before any network call. Both arms returned 24/24 facts, 0 errors and $0. Tofu
+mean 3,388 ms, Pi mean 2,709 ms; the v1 subset is 3,970 ms versus 2,714 ms.
+Tofu keeps 12/12 authority hosts (Pi 11/12). EU is 8/8 at 2.4 s; WCAG is the
+remaining slow case at 6.8 s with 9/10 coverage. With repeat queries, exact
+archive reuse returns EU in 466 ms and PostgreSQL in 46 ms. The live harness
+loads the manifest with `TOFU_LIVE_MANIFEST`, so widening coverage does not
+edit Rust case tables.
 
 ## Limits
 

@@ -363,6 +363,8 @@ __pycache__/
 !/scripts/check_style_tokens.mjs
 !/scripts/style_token_policy.mjs
 !/scripts/gen_ui_nav_targets.mjs
+!/scripts/gen_frontend_map.mjs
+!/scripts/ui_lab_audit.mjs
 !/scripts/release_open.sh
 !/scripts/release_open_gates.sh
 # scripts/check_helm_render.py is the CI semantic gate for the rendered chart.
@@ -1128,6 +1130,8 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/gen_tool_result_query_contract.py
 !/scripts/gen_tool_result_surfaces.py
 !/scripts/gen_ui_nav_targets.mjs
+!/scripts/gen_frontend_map.mjs
+!/scripts/ui_lab_audit.mjs
 !/scripts/gen_wire_fixtures.py
 !/scripts/gen_worker_control.py
 !/scripts/gen_working_facts_contract.py

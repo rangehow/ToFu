@@ -282,10 +282,19 @@
 }
 
 /* ── 4. Clean Composer & Auto-Collapsing Empty Status Strip ────────────── */
+.input-area {
+  border-top: none;
+  background: transparent;
+}
 .conv-status-strip:has(#projectBar[data-active="false"]):has(#turnNav[data-empty="true"]):not(:has(.bg-activity-chip:not([style*="none"]):not([hidden]))) {
   display: none;
 }
+/* Eliminate duplicate "Attach project / Studio" button once a workspace project is already bound in #projectBar. */
+.input-box:has(#projectBar[data-active="true"]) #chatModeToggle {
+  display: none;
+}
 .input-area .input-box {
+  background: var(--surface-elevated);
   border-color: var(--border);
   border-radius: var(--s-radius-lg);
   box-shadow: var(--shadow-card);
@@ -304,6 +313,22 @@
 .input-actions :is(#presetToggle, #searchModeToggle):focus-visible {
   outline: var(--control-edge-inset) solid var(--accent);
   outline-offset: calc(-1 * var(--control-edge-inset));
+}
+.preset-toggle .ps-effort {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.preset-toggle .ps-effort[hidden] {
+  display: none;
 }
 .send-btn {
   min-width: var(--control-h-md);
@@ -328,6 +353,48 @@
 .md-content :not(pre) > code {
   border-radius: var(--radius-xs);
 }
+/* Code block editorial polish across all themes */
+.code-block-wrapper,
+.md-content pre {
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  overflow: hidden;
+}
+.code-block-wrapper pre {
+  border: none;
+  border-radius: 0;
+  margin: var(--space-0);
+  overflow-x: auto;
+  padding: var(--space-3) var(--space-4);
+}
+.code-block-wrapper .code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-secondary);
+  border-bottom: var(--control-edge-inset) solid var(--border-light);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+.code-block-wrapper .code-copy-btn {
+  padding: var(--space-0) var(--space-2);
+  min-height: var(--space-6);
+  border: var(--control-edge-inset) solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+.code-block-wrapper .code-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
 .message .message-actions {
   margin-top: var(--space-1);
   gap: var(--space-1);
@@ -344,11 +411,15 @@
 }
 @media (hover: hover) {
   .message .message-actions {
-    opacity: 0.74;
+    opacity: 0.28;
     transition: opacity var(--motion-fast) var(--ease-standard);
   }
+  .message:last-child .message-actions {
+    opacity: 0.62;
+  }
   .message:hover .message-actions,
-  .message:focus-within .message-actions {
+  .message:focus-within .message-actions,
+  .message.turn-failed .message-actions {
     opacity: 1;
   }
 }
@@ -435,9 +506,117 @@
   }
   .input-area .input-actions .attach-btn,
   .input-area .input-actions .mobile-more-btn,
+  .input-area .input-actions .conv-tools-trigger,
+  .input-area .input-actions .search-mode-toggle {
+    border: var(--control-edge-inset) solid transparent;
+    background: transparent;
+    border-radius: var(--radius-sm);
+    box-shadow: none;
+  }
+  .input-area .input-actions .search-mode-toggle.active,
+  .input-area .input-actions .mobile-more-btn.has-active,
+  .input-area .input-actions .conv-tools-trigger.has-active {
+    background: var(--accent-subtle);
+    border-color: var(--border);
+    color: var(--accent);
+  }
   .input-area .input-actions .preset-toggle,
-  .input-area .input-actions .search-mode-toggle,
   .input-area .input-actions .send-btn {
     border-radius: var(--radius-sm);
   }
+}
+
+/* ── 8. Unified Calm Connectivity Status Host ──────────────────────────── */
+.tofu-connectivity-host {
+  position: fixed;
+  top: calc(var(--space-12) + var(--space-2) + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  width: min(680px, calc(100vw - var(--space-8)));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+.tofu-connectivity-banner {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-popover);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  line-height: var(--leading-title);
+}
+.tofu-connectivity-banner--error {
+  border-color: var(--error-border);
+  border-left: 3px solid var(--error-text);
+  background: var(--surface-elevated);
+}
+.tofu-connectivity-banner--error .tofu-connectivity-banner__icon {
+  color: var(--error-text);
+}
+.tofu-connectivity-banner--warning {
+  border-color: var(--warning-border);
+  border-left: 3px solid var(--warning-text);
+  background: var(--surface-elevated);
+}
+.tofu-connectivity-banner--warning .tofu-connectivity-banner__icon {
+  color: var(--warning-text);
+}
+.tofu-connectivity-banner__icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.tofu-connectivity-banner__text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+}
+.tofu-connectivity-banner__text .bom-elapsed,
+.tofu-connectivity-banner__text .bom-desc,
+.tofu-connectivity-banner__text .saw-detail {
+  color: var(--text-secondary);
+}
+.tofu-connectivity-banner__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+.tofu-connectivity-banner__btn {
+  min-height: var(--control-h-sm);
+  padding: var(--space-0) var(--space-3);
+  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.tofu-connectivity-banner__btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-light);
+}
+.tofu-connectivity-banner__btn--primary {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border-color: transparent;
+}
+.tofu-connectivity-banner__btn--primary:hover {
+  background: var(--accent-hover);
+  color: var(--text-on-accent);
 }

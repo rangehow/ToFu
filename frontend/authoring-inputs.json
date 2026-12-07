@@ -16,7 +16,7 @@
     "scripts/check_note_presentation_parity.mjs",
     "lib/tasks_pkg/context_composer/registry.py",
     "scripts/check_frontend_tdz.mjs",
-    "scripts/frontend_bundle_canary.py",
+    "scripts/frontend_bundle_canary.mjs",
     "scripts/compose_frontend_runtime.mjs",
     "scripts/compose_frontend_styles.mjs",
     "scripts/compose_settings_panels.mjs",

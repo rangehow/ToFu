@@ -36,38 +36,14 @@
 }
 /* Conversation strip uses the composer card's single hairline. */
 [data-theme="tofu"] .conv-status-strip{box-shadow:inset 0 -1px 0 var(--border-light)}
-/* ── The composer card: a sheet of paper laid on the desk ──
-   A warm white face, one hairline, a letterpress highlight along the top edge
-   and a single soft drop shadow. Focus deepens the edge and adds a caramel
-   halo — never a coloured slab behind the textarea. */
-[data-theme="tofu"] .input-area .input-box{
-  /* Near-neutral paper: the sheet must be the one CLEAN surface in the room,
-     or the warm ground and a warm card read as two washes on top of each other. */
-  background:linear-gradient(180deg,#FFFEFA 0%,#FDFAF3 100%);
-  border:1px solid #E2D3B6;
-  border-radius:16px;
-  box-shadow:
-    inset 0 1px 0 #FFFFFF,
-    0 14px 30px -22px rgba(80,58,32,0.55),
-    0 2px 6px rgba(80,58,32,0.05);
-  transition:border-color .2s ease,box-shadow .2s ease
-}
-[data-theme="tofu"] .input-area .input-box:focus-within{
-  border-color:#D6B486;
-  box-shadow:
-    inset 0 1px 0 #FFFFFF,
-    0 0 0 3px rgba(143,81,38,0.12),
-    0 14px 30px -22px rgba(80,58,32,0.55)
-}
-/* The typing surface: warm ink on bare paper. No blur, no gradient, no
-   animation — nothing may move behind live text. */
+/* Composer card & send button use 39-shell-polish.css semantic tokens uniformly across themes. */
 [data-theme="tofu"] .input-box textarea{
   color:var(--text-primary);
   caret-color:var(--accent);
   font-family:var(--sans-body);
   line-height:1.6
 }
-[data-theme="tofu"] .input-box textarea::placeholder{color:#A2947C}
+[data-theme="tofu"] .input-box textarea::placeholder{color:var(--text-tertiary)}
 /* Quiet, static scene echo in the toolbar tray, never behind typing.
    The scene colour pools LOW as a soft watercolour bloom and the top band stays
    pale, so chip labels and the send button keep contrast. Colours are pulled
@@ -192,10 +168,7 @@
   border-radius: 0 0 var(--radius) var(--radius);
 }
 
-/* --- Apply button — hidden in tofu theme --- */
-[data-theme="tofu"] .code-header .apply-btn{
-  display: none !important;
-}
+/* Keep code-header actions consistent across Tofu, Dark and Light themes. */
 
 /* ── Table — pixel borders ── */
 [data-theme="tofu"] .md-table-wrapper{border-radius:0;border:1px solid #D8D1C0}
@@ -491,35 +464,7 @@
 
 /* Search toggle now uses the unified token-driven base layer (05-paper-report-media.css). */
 
-/* ── Send — the one solid object in the row (uses --accent #8F5126, 6.2:1 contrast) ── */
-[data-theme="tofu"] .send-btn{
-  background:var(--accent);
-  color:var(--text-on-accent);
-  border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm);
-  transition:background var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard),opacity var(--motion-fast) var(--ease-standard)
-}
-[data-theme="tofu"] .send-btn:hover:not(:disabled){
-  background:var(--accent-hover);
-  box-shadow:var(--clay-md)
-}
-[data-theme="tofu"] .send-btn:disabled{
-  background:var(--bg-tertiary);
-  color:var(--text-tertiary);
-  box-shadow:none
-}
-/* ── User bubble: a gently tinted note — hairline, one soft shadow ── */
-[data-theme="tofu"] .message.user-msg .message-content{
-  background:var(--user-bubble);
-  border:1px solid var(--border);
-  /* Match the base chat-bubble geometry (23-reading-responsive.css): flattened
-     top-right sender corner, narrower padding so a one-liner is a tight note. */
-  border-radius:var(--radius) var(--radius) var(--radius-xs) var(--radius);
-  padding:var(--space-3) var(--space-4);
-  box-shadow:var(--clay-sm);
-  position:relative
-}
-/* ── No speech tails ── */
+/* Send button and user bubble share the unified token layer in 39-shell-polish.css. */
 [data-theme="tofu"] .message.user-msg .message-content::after{
   display:none
 }

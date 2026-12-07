@@ -1,5 +1,6 @@
 /** Paper build HTTP boundary; generic TaskRuntime owns task lifecycle. */
-import { request, resolvePath } from './transport';
+import { request, resolvePath, observeHttpFailure } from './transport';
+import { readHttpFailure } from './errors';
 import type { PaperBuildAcceptedV1, PaperBuildInverseLocationRequestV1,
   PaperBuildInverseLocationV1, PaperBuildLayoutV1, PaperBuildRequestV1,
   PaperBuildResultV1, PaperBuildViewerRequestV1,
@@ -42,6 +43,17 @@ export const paperBuildApi: PaperBuildApi = {
   layout: (documentId, buildId, signal) => request(
     `/api/v4/paper/builds/${encodeURIComponent(documentId)}/${encodeURIComponent(buildId)}/layout`,
     { method: 'POST', signal, timeout: 15000 }),
-  bytes: async (url, signal) => (await request<Response>(url, { parse: 'response', signal })).arrayBuffer(),
+  bytes: async (url, signal) => {
+    const response = await request<Response>(url, { parse: 'response', signal });
+    if (!response.ok) {
+      throw await readHttpFailure(response, {
+        method: 'GET',
+        url: resolvePath(url),
+        requestId: response.headers.get('x-request-id') || '',
+        onFailure: observeHttpFailure,
+      });
+    }
+    return response.arrayBuffer();
+  },
   resolve: resolvePath,
 };

@@ -8,7 +8,12 @@ export function createEndpointPorts(transport: ApiTransport, readLanguage: () =>
   const request = <T = JsonObject | null>(path: string, supplied?: RequestOptions | null) => transport.request<T>(path, supplied || {});
   const failRetriedWrite = async (response: Response | null, path: string, requestId: string): Promise<never> => {
     if (response === null) throw new transport.ApiError('network error', { code: 'network' });
-    throw await readHttpFailure(response, { method: 'POST', url: transport.resolvePath(path), requestId });
+    throw await readHttpFailure(response, {
+      method: 'POST',
+      url: transport.resolvePath(path),
+      requestId,
+      onFailure: transport.observeHttpFailure,
+    });
   };
   const get = <T = JsonObject | null>(path: string, opts: RequestOptions = {}) => request<T>(path, { method: 'GET', ...opts });
   const post = <T = JsonObject | null>(path: string, json?: unknown, opts: RequestOptions = {}) => request<T>(path, { method: 'POST', json, ...opts });

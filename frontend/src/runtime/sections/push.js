@@ -585,15 +585,17 @@ const _push = (() => {
       // burn CPU reconnecting in a tight loop — onopen alone is not a
       // sufficient signal that the server is healthy.
       if (!_retireSocket(socket)) return;
-      if (e.code === 1000) return;                  // normal close
       // Policy refusal is terminal. RFC 6455's 1011 is an unexpected server
       // condition, not an authorization denial; it must recover like 1006.
       if (e.code === 1008) {
         console.warn(`[Push] Server closed with permanent code ${e.code} — not reconnecting`);
+        try {
+          window.dispatchEvent(new CustomEvent('tofu:push-policy-refused', { detail: { code: e.code } }));
+        } catch (_e) { /* ignore */ }
         return;
       }
-      // A latency observer may already own a replacement. The retired
-      // lifetime cannot schedule a retry behind that connection's verdict.
+      // Proxy idle timeouts and graceful server restarts send code 1000 on live
+      // tabs; reconnect cleanly instead of leaving push silently dead.
       if (!_ws) _scheduleReconnect();
     };
   }

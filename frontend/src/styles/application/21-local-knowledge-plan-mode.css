@@ -129,7 +129,7 @@
   justify-content: center;
   gap: var(--space-2);
   padding: 0 14px;
-  color: #fff;
+  color: var(--text-on-accent);
   background: var(--accent);
   border: 1px solid var(--accent);
   border-radius: 8px;

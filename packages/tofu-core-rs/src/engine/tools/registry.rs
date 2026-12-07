@@ -107,6 +107,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "list_artifacts"
         | "recall_span"
         | "resource_query"
+        | "read_tool_artifact"
         // Checklist read-only
         | "todo_list"
         // Knowledge, skills, paper, research, channels, router, orchestration read-only

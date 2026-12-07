@@ -699,4 +699,28 @@ mod tests {
             "an opening request larger than the history budget must not be installed"
         );
     }
+
+    #[test]
+    fn large_tool_result_offloads_to_artifact_and_preserves_head_and_tail() {
+        struct MockOffload;
+        impl ArtifactOffloadPort for MockOffload {
+            fn offload_tool_result(
+                &self,
+                id: &str,
+                _tool: &str,
+                _content: &str,
+            ) -> Result<String, String> {
+                Ok(format!("art-{id}"))
+            }
+        }
+        let big = format!("START-{}END", "A".repeat(30_000));
+        let notice =
+            maybe_offload_large_tool_result(Some(&MockOffload), "tc1", "run_command", &big, 10_000)
+                .unwrap();
+        assert_eq!(notice.artifact_id, "art-tc1");
+        assert!(notice.preview.starts_with("START-"));
+        assert!(notice.preview.ends_with("END"));
+        assert!(notice.preview.contains("read_artifact"));
+        assert!(notice.compacted_chars < notice.original_chars);
+    }
 }

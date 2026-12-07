@@ -7,13 +7,10 @@
 //! - `GET` / `HEAD` `/api/v4/oauth/usage` (scope `admin`, owner-scoped)
 //! - `GET` / `HEAD` `/api/v4/oauth/usage/quotas` (scope `admin`, owner-scoped)
 //!
-//! The subscription directory projects the owner's routing document, any
-//! verified personal Codex record and the catalog of a verified personal
-//! Antigravity CLI account. Remaining local providers require their own token
-//! authorities.
-//! Inventory projects durable subscription accounts at their routing revision.
-//! Account analytics attribute native receipts to exact current account IDs.
-//! Subscription usage aggregates native owner-scoped Turn receipts.
+//! Every owner-scoped document is projected natively through the
+//! `tofu-oauth` domain owner. Local token files (`data/config/oauth/*.json`)
+//! are read directly, so a configured login never falls through to the
+//! retired Python service.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -52,16 +49,54 @@ pub(super) fn find_spec(provider: &str) -> Option<&'static Map<String, Value>> {
         .find(|s| s.get("provider_id").and_then(Value::as_str) == Some(provider))
 }
 
-fn has_host_oauth_token_files(
+/// Namespace a subscription's `subscription_accounts` rows are stored under.
+/// The four vendor logins are their own namespace; plan subscriptions may fold
+/// into another account provider.
+fn account_namespace(provider: &str) -> String {
+    if matches!(provider, "codex" | "claude" | "kimi" | "antigravity") {
+        return provider.to_owned();
+    }
+    find_spec(provider)
+        .and_then(|spec| {
+            spec.get("account_provider")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .or_else(|| spec.get("provider_id").and_then(Value::as_str))
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Read the owner's model-routing aggregate for the subscription projections.
+/// A missing aggregate is an empty authority, never a route fallthrough.
+async fn load_routing_document(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
-    token_files: &[&str],
-) -> bool {
-    if !principal.is_some_and(|ctx| super::oauth::can_use_host_oauth_files(routes, ctx)) {
-        return false;
+    owner: i64,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<(i64, Map<String, Value>), Response<BoxBody>> {
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    payload.insert(
+        "tenant_id".to_owned(),
+        Value::String(tenant_id_str(principal)),
+    );
+    match routes.query("model_routing.get", payload).await {
+        Ok(Value::Object(row)) => {
+            let revision = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
+            let document = row
+                .get("document")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Ok((revision, document))
+        }
+        Ok(Value::Null) => Ok((0, Map::new())),
+        Ok(_) => Ok((0, Map::new())),
+        Err(err) => Err(v4_storage_problem(method, &err, path, request_id, false)),
     }
-    let oauth_dir = routes.config_dir().join("oauth");
-    token_files.iter().any(|name| oauth_dir.join(name).is_file())
 }
 
 pub async fn handle(
@@ -90,49 +125,38 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            let mut payload = Map::new();
-            payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
-            );
-            let routing = match routes.query("model_routing.get", payload).await {
-                Ok(row @ (Value::Object(_) | Value::Null)) => row,
-                Ok(_) => return None,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            };
-            let ctx = principal?;
-            let mut local_tokens = Map::new();
-            if let Some(status) =
-                super::oauth_ext::owned_host_codex_status(routes, owner, ctx).await
-            {
-                local_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
-            }
-            let personal_cli = super::oauth::supports_antigravity(routes, ctx)
-                && tofu_oauth::antigravity::verified_account(&routing).is_some();
-            let antigravity_count = if personal_cli {
-                super::oauth::read_cached_antigravity_models(&routes.data_dir())
+            let (revision, doc) =
+                match load_routing_document(routes, principal, owner, method, path, request_id)
                     .await
-                    .len()
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
+            let mut oauth_tokens = Map::new();
+            if let Some(status) =
+                super::oauth_ext::owned_host_codex_status(routes, owner, principal?).await
+            {
+                oauth_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
+            }
+            let routing = json!({"document": doc});
+            let personal_cli = principal.is_some_and(|ctx| super::oauth::supports_antigravity(routes, ctx))
+                && tofu_oauth::antigravity::verified_account(&routing).is_some();
+            let antigravity_model_count = if personal_cli {
+                super::oauth::read_cached_antigravity_models(&routes.data_dir()).await.len()
             } else {
                 0
             };
             let directory = tofu_oauth::accounts::project_directory(
                 &routing["document"],
-                routing["revision"].as_i64().unwrap_or(0),
+                revision,
                 all_specs(),
-                &local_tokens,
-                antigravity_count,
+                &oauth_tokens,
+                antigravity_model_count,
                 personal_cli,
                 now_seconds(),
             );
             Some(v4_conditional_read_response(
-                method,
-                headers,
-                &directory,
-                request_id,
+                method, headers, &directory, request_id,
             ))
         }
         "/api/v4/oauth/accounts" => {
@@ -165,54 +189,40 @@ pub async fn handle(
                     request_id,
                 ));
             };
-            let mut payload = Map::new();
-            payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
-            );
-            let (revision, doc) = match routes.query("model_routing.get", payload).await {
-                Ok(Value::Object(row)) => {
-                    let rev = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
-                    let d = row
-                        .get("document")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    (rev, d)
-                }
-                Ok(Value::Null) => (0, Map::new()),
-                Ok(_) => return None,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            };
-            let namespace = spec
-                .get("account_provider")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(provider);
-            let account_rows: Vec<Value> = doc
+            let (revision, doc) =
+                match load_routing_document(routes, principal, owner, method, path, request_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
+            let namespace = account_namespace(provider);
+            let rows: Vec<Value> = doc
                 .get("subscription_accounts")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|row| row.get("provider").and_then(Value::as_str) == Some(namespace))
-                .cloned()
-                .collect();
-            let access_method = spec
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("oauth");
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|row| {
+                            row.get("provider").and_then(Value::as_str) == Some(namespace.as_str())
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_plan = spec.get("method").and_then(Value::as_str) == Some("plan_key");
             let mut inventory = tofu_oauth::accounts::project_inventory(
                 &Value::Object(doc),
                 revision,
                 provider,
-                &account_rows,
-                access_method == "plan_key",
+                &rows,
+                is_plan,
                 now_seconds(),
             );
-            if matches!(access_method, "oauth" | "local_cli") {
+            let method_str = spec
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("oauth");
+            if matches!(method_str, "oauth" | "local_cli") {
                 let loaded = if tenant_id_str(principal).is_empty() {
                     usage::load_conversation_usage(routes, owner).await
                 } else {
@@ -237,10 +247,7 @@ pub async fn handle(
                 inventory["usage"] = usage;
             }
             Some(v4_conditional_read_response(
-                method,
-                headers,
-                &inventory,
-                request_id,
+                method, headers, &inventory, request_id,
             ))
         }
         "/api/v4/oauth/usage" => {
@@ -264,25 +271,13 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            let mut payload = Map::new();
-            payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            payload.insert("tenant_id".to_owned(), Value::String(tenant));
-            let (revision, doc) = match routes.query("model_routing.get", payload).await {
-                Ok(Value::Object(row)) => {
-                    let rev = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
-                    let d = row
-                        .get("document")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    (rev, d)
-                }
-                Ok(Value::Null) => (0, Map::new()),
-                Ok(_) => return None,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            };
+            let (revision, doc) =
+                match load_routing_document(routes, principal, owner, method, path, request_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
             let plan_ids: Vec<String> = doc
                 .get("providers")
                 .and_then(Value::as_array)
@@ -470,9 +465,6 @@ pub async fn handle(
                             path,
                             request_id,
                         ));
-                    }
-                    if routes.has_recent_oauth_accounts_command() {
-                        return None;
                     }
                     return Some(v4_not_found(
                         method,

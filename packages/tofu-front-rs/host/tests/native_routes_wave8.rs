@@ -522,7 +522,7 @@ fn fill_path_params(template: &str) -> String {
             } else if param.contains("month") {
                 out.push_str("12");
             } else {
-                out.push_str("1");
+                out.push('1');
             }
         } else if param.contains("date") {
             out.push_str("2026-12-02");
@@ -857,11 +857,18 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     let endpoints = idx["endpoints"].as_array().unwrap();
 
     let tmp = new_temp_dir("audit8");
+    // The coverage audit asserts the native handlers, not what optional
+    // checkout-built helpers the developer happens to have (for example
+    // `target/debug/tofu-fabric`, whose presence makes the fabric route proxy
+    // populated evidence). An isolated project root keeps the audit
+    // deterministic across machines.
+    let isolated_project_root = tmp.0.join("project");
+    std::fs::create_dir_all(&isolated_project_root).unwrap();
     let routes = NativeRoutes::with_store(Wave8MockStore::new())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root.clone());
+        .with_project_root(isolated_project_root);
 
     let (upstream, upstream_hits) = spawn_spy_upstream().await;
     let bridge_secret = "workspace-bridge-fixture";
@@ -2088,6 +2095,9 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         .with_project_root(&project_root);
 
     let token = "tofu_admin_standalone_token_0123456789ab";
+    let token_dir = tmp.0.join("data/config");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::write(token_dir.join(".first_run_token"), format!("{token}\n")).unwrap();
     let mut tokens = HashMap::new();
     tokens.insert(
         token.to_owned(),
@@ -2147,7 +2157,27 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     // 3. Unauthenticated GET / in Private mode returns 401 Sign-in HTML, authenticated returns 200 HTML
     let (st_unauth, _, body_unauth) = send_http_raw(addr, "GET", "/", &[], b"").await;
     assert_eq!(st_unauth, 401);
-    assert!(String::from_utf8_lossy(&body_unauth).contains("Sign in required"));
+    let unauth_html = String::from_utf8_lossy(&body_unauth);
+    assert!(unauth_html.contains("Sign in required"));
+    assert!(unauth_html.contains("Open Tofu on this device"));
+    assert!(unauth_html.contains(&format!("/?token={token}")));
+    assert!(!unauth_html.contains(".first_run_token"));
+
+    // The query token installs the session cookie and redirects to the clean URL.
+    let login_path = format!("/?token={token}");
+    let (st_login, login_headers, _) = send_http_raw(addr, "GET", &login_path, &[], b"").await;
+    assert_eq!(st_login, 303);
+    let set_cookie = login_headers.get("set-cookie").unwrap();
+    assert!(set_cookie.contains(&format!("tofu_session={token}")));
+    let (st_cookie, _, _) = send_http_raw(
+        addr,
+        "GET",
+        "/",
+        &[("Cookie", &format!("tofu_session={token}"))],
+        b"",
+    )
+    .await;
+    assert_eq!(st_cookie, 200);
 
     let (st_admin, _, _) = send_http_raw(addr, "GET", "/admin", &[], b"").await;
     assert_eq!(st_admin, 200);

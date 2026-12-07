@@ -728,6 +728,8 @@ mod tests {
             tool_calls: Vec::new(),
             finish_reason: "stop".to_string(),
             usage: serde_json::Value::Null,
+
+            reasoning_blocks: Vec::new(),
         }
     }
 
@@ -878,7 +880,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             tool_call_id: None,
-            steer_blocks: Vec::new(),
+            ..Message::default()
         });
         tool_loop.push(Message::tool_result("c1", "file body"));
         assert!(!state.retry_primary_for_messages(&tool_loop));
@@ -959,6 +961,8 @@ mod tests {
             tool_calls: Vec::new(),
             finish_reason: "length".into(),
             usage: serde_json::Value::Null,
+
+            reasoning_blocks: Vec::new(),
         };
         let mut truncated_state = new_state();
         assert_eq!(
@@ -1192,7 +1196,7 @@ mod refusal_skip_tests {
                     arguments: "{}".into(),
                 }],
                 tool_call_id: None,
-                steer_blocks: Vec::new(),
+                ..Message::default()
             },
             Message::tool_result(id, "ok"),
         ]

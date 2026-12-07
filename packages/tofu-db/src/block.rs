@@ -1133,10 +1133,7 @@ fn supported_block_version() -> u32 {
 /// predates a newer format would apply. Restores the previous value even when
 /// the specification panics.
 #[cfg(test)]
-pub(crate) fn with_supported_block_version_for_test<T>(
-    version: u32,
-    run: impl FnOnce() -> T,
-) -> T {
+pub(crate) fn with_supported_block_version_for_test<T>(version: u32, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<u32>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1153,11 +1150,7 @@ pub(crate) fn with_supported_block_version_for_test<T>(
 /// payload length) and no payload byte; the scan stops at the first newer
 /// block. Regular `blocks/<xx>/<id>.blk` and `blocks-overflow/<xx>/<yy>/<id>.blk`
 /// files are both covered. Returns how many block headers it read.
-fn scan_loose_block_headers(
-    data_dir: &Path,
-    vfs: &dyn Vfs,
-    supported: u32,
-) -> io::Result<u64> {
+fn scan_loose_block_headers(data_dir: &Path, vfs: &dyn Vfs, supported: u32) -> io::Result<u64> {
     let mut scanned = 0_u64;
     for entry in vfs.read_directory_entries(&data_dir.join("blocks"))? {
         let kind = directory_entry_kind(vfs, &entry)?;
@@ -1677,7 +1670,7 @@ thread_local! {
 }
 
 fn parse_v2_seek_table(raw_table: &[u8], compressed_bytes: usize) -> io::Result<Box<[u32]>> {
-    if raw_table.is_empty() || raw_table.len() % 4 != 0 {
+    if raw_table.is_empty() || !raw_table.len().is_multiple_of(4) {
         return Err(invalid_data("compressed loose block seek table malformed"));
     }
     let chunk_count = raw_table.len() / 4;
@@ -1958,8 +1951,7 @@ impl BlockStore {
         // open + one 1024-byte read, never walking cold shards or segments),
         // and fall back to scanning loose block headers only for legacy
         // unmarked stores created before `store-format.v1`.
-        let loaded_format =
-            crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
+        let loaded_format = crate::store_format::StoreFormatManifest::load(data_dir, vfs.as_ref())?;
         match &loaded_format {
             Some(manifest) => {
                 manifest.validate_loose_block_version(data_dir, supported_block_version())?;
@@ -4258,21 +4250,22 @@ impl BlockStore {
         // Opening and framing I/O never hold the cache mutex. Racing opens may
         // share the winner's verified handle; unused descriptors drop here.
         let primary_path = self.path(source);
-        let (file, source_path) = match crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &primary_path) {
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && self.shard_overflowed(source.0[0]) =>
-            {
-                let overflow_path = self.overflow_path(source);
-                (
-                    crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &overflow_path)?,
-                    overflow_path,
-                )
-            }
-            opened => (opened?, primary_path),
-        };
+        let (file, source_path) =
+            match crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &primary_path) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && self.shard_overflowed(source.0[0]) =>
+                {
+                    let overflow_path = self.overflow_path(source);
+                    (
+                        crate::vfs::SharedReadFile::open(self.vfs.as_ref(), &overflow_path)?,
+                        overflow_path,
+                    )
+                }
+                opened => (opened?, primary_path),
+            };
         let file_len = file.len()?;
-        if file_len < MIN_BLOCK_FILE_BYTES || file_len > MAX_BLOCK_FILE_BYTES {
+        if !(MIN_BLOCK_FILE_BYTES..=MAX_BLOCK_FILE_BYTES).contains(&file_len) {
             return Err(invalid_data("history payload source size mismatch"));
         }
         let mut header = [0_u8; HEADER_BYTES];
@@ -4299,8 +4292,7 @@ impl BlockStore {
         }
         let encoding = match version {
             FORMAT_VERSION => {
-                let expected =
-                    HEADER_BYTES as u64 + u64::from(source_bytes) + FOOTER_BYTES as u64;
+                let expected = HEADER_BYTES as u64 + u64::from(source_bytes) + FOOTER_BYTES as u64;
                 if file_len != expected {
                     return Err(invalid_data("history payload source size mismatch"));
                 }
@@ -6843,7 +6835,12 @@ mod tests {
             assert_eq!(actual, expected);
         }
         assert_eq!(
-            reopened.history_source_handles.lock().unwrap().entries.len(),
+            reopened
+                .history_source_handles
+                .lock()
+                .unwrap()
+                .entries
+                .len(),
             1,
             "history source handle should be reused across slices"
         );
@@ -6863,7 +6860,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(
-            reopened.history_source_handles.lock().unwrap().entries.is_empty(),
+            reopened
+                .history_source_handles
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty(),
             "corrupted handle must be evicted on read failure"
         );
         let cold = BlockStore::open(directory.path()).unwrap();
@@ -7006,8 +7008,7 @@ mod tests {
     #[test]
     fn an_authority_with_v1_blocks_opens_and_serves_them() {
         let directory = tempfile::tempdir().unwrap();
-        let authority =
-            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
+        let authority = crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
         let payload = b"a v1 loose block".to_vec();
         let id = authority.block_store_shared().put(&payload).unwrap();
         drop(authority);
@@ -7029,8 +7030,7 @@ mod tests {
     #[test]
     fn an_engine_that_predates_the_block_format_refuses_at_open_before_reading_payload() {
         let directory = tempfile::tempdir().unwrap();
-        let authority =
-            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
+        let authority = crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
         let payload = vec![b'a'; 128 * 1024];
         let id = authority.block_store_shared().put(&payload).unwrap();
         drop(authority);
@@ -7067,8 +7067,7 @@ mod tests {
     #[test]
     fn a_refused_open_leaves_no_partial_authority_behind() {
         let directory = tempfile::tempdir().unwrap();
-        let authority =
-            crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
+        let authority = crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap();
         let payload = vec![b'r'; 128 * 1024];
         let id = authority.block_store_shared().put(&payload).unwrap();
         drop(authority);
@@ -7109,7 +7108,10 @@ mod tests {
         let read_error = reopened.get(id).unwrap_err();
         let read_refusal = unsupported_block_format(&read_error).expect("typed read refusal");
         assert_eq!(read_refusal.found_version(), future);
-        assert_eq!(read_refusal.supported_version(), MAX_SUPPORTED_BLOCK_VERSION);
+        assert_eq!(
+            read_refusal.supported_version(),
+            MAX_SUPPORTED_BLOCK_VERSION
+        );
         drop(reopened);
 
         // When a future engine writes `store-format.v1`, open refuses in O(1).
@@ -7141,8 +7143,12 @@ mod tests {
 
         // Legacy unmarked store (without store-format.v1) falls back to header
         // scan and refuses at open too.
-        std::fs::remove_file(directory.path().join(crate::store_format::STORE_FORMAT_FILE))
-            .unwrap();
+        std::fs::remove_file(
+            directory
+                .path()
+                .join(crate::store_format::STORE_FORMAT_FILE),
+        )
+        .unwrap();
         let error = BlockStore::open(directory.path())
             .err()
             .expect("the current engine refuses an unmarked newer format");
@@ -7173,11 +7179,17 @@ mod tests {
         let operations = &trace[before..];
         assert_eq!(scanned, 9);
         assert_eq!(
-            operations.iter().filter(|op| **op == Operation::Open).count(),
+            operations
+                .iter()
+                .filter(|op| **op == Operation::Open)
+                .count(),
             9
         );
         assert_eq!(
-            operations.iter().filter(|op| **op == Operation::Read).count(),
+            operations
+                .iter()
+                .filter(|op| **op == Operation::Read)
+                .count(),
             9
         );
 

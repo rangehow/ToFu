@@ -23,36 +23,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == "/api/v4/dispatch/key-override"
 }
 
-async fn owner_has_zero_enabled_offerings(
-    routes: &NativeRoutes,
-    owner_user_id: i64,
-    tenant_id: &str,
-) -> Option<bool> {
-    let mut payload = Map::new();
-    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
-    match routes.query("model_routing.get", payload).await {
-        Ok(Value::Null) => Some(true),
-        Ok(Value::Object(obj)) => {
-            let offerings = obj
-                .get("document")
-                .and_then(Value::as_object)
-                .and_then(|d| d.get("offerings"))
-                .and_then(Value::as_array);
-            let any_enabled = offerings.is_some_and(|arr| {
-                arr.iter().any(|o| {
-                    o.as_object()
-                        .and_then(|m| m.get("enabled"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                })
-            });
-            Some(!any_enabled)
-        }
-        Ok(_) | Err(_) => None,
-    }
-}
-
 fn today_iso_local() -> String {
     let dt = local_now();
     format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)
@@ -314,10 +284,7 @@ pub(crate) async fn handle(
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let tenant_id = tenant_id_str(principal);
-    if owner_has_zero_enabled_offerings(routes, owner_user_id, &tenant_id).await != Some(true) {
-        return None;
-    }
+    let _tenant_id = tenant_id_str(principal);
 
     match path {
         "/api/v4/dispatch/quota" => Some(v4_conditional_read_response(
@@ -349,29 +316,45 @@ pub(crate) async fn handle(
             request_id,
         )),
         "/api/v4/dispatch/key-stats" => {
-            if routes.has_proxied_api_traffic() {
-                return None;
-            }
             let namespace = format!("owner:{owner_user_id}:");
             let today = today_iso_local();
-            let stats_path = routes.config_dir().join("key_stats.json");
-            if let Ok(text) = std::fs::read_to_string(&stats_path) {
+            let mut providers = Map::new();
+            if let Ok(text) = std::fs::read_to_string(routes.config_dir().join("key_stats.json")) {
                 if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) {
                     if root.get("day").and_then(Value::as_str) == Some(today.as_str()) {
-                        let has_owner_rows = root
-                            .get("keys")
-                            .and_then(Value::as_object)
-                            .is_some_and(|keys| keys.keys().any(|k| k.starts_with(&namespace)))
-                            || root
-                                .get("overrides")
-                                .and_then(Value::as_object)
-                                .is_some_and(|ov| ov.keys().any(|k| k.starts_with(&namespace)));
-                        if has_owner_rows {
-                            return None;
+                        let mut payload = root.clone();
+                        payload.insert("day".to_owned(), Value::String(today.clone()));
+                        if let Ok(Value::Object(projected)) =
+                            tofu_core_utils::key_stats::dispatch(
+                                &mut tofu_core_utils::rpc::RpcState::new(),
+                                "ks_project_all_stats",
+                                &Value::Object(payload),
+                            )
+                        {
+                            if let Some(keys) =
+                                projected.get("keys").and_then(Value::as_object)
+                            {
+                                for (pk, row) in keys {
+                                    let Some((bucket, credential_id)) = pk.split_once("::")
+                                    else {
+                                        continue;
+                                    };
+                                    if !bucket.starts_with(&namespace) {
+                                        continue;
+                                    }
+                                    let bucket_entry = providers
+                                        .entry(bucket.to_owned())
+                                        .or_insert_with(|| Value::Object(Map::new()));
+                                    if let Some(bucket_map) = bucket_entry.as_object_mut() {
+                                        bucket_map.insert(
+                                            credential_id.to_owned(),
+                                            row.clone(),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
-                } else {
-                    return None;
                 }
             }
             Some(v4_conditional_read_response(
@@ -381,7 +364,7 @@ pub(crate) async fn handle(
                     "day": today,
                     "min_attempts": MIN_ATTEMPTS,
                     "min_success_rate": MIN_SUCCESS_RATE,
-                    "providers": {},
+                    "providers": Value::Object(providers),
                     "key_namespace": namespace,
                 }),
                 request_id,

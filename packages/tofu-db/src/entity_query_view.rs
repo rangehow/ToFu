@@ -106,7 +106,11 @@ impl Template {
         self.build_with_pin(None, true)
     }
 
-    fn build_with_pin(&self, replica_pin: Option<Arc<SnapshotPin>>, cache_only: bool) -> EntityDatabase {
+    fn build_with_pin(
+        &self,
+        replica_pin: Option<Arc<SnapshotPin>>,
+        cache_only: bool,
+    ) -> EntityDatabase {
         EntityDatabase {
             persona: EntityPersona::Replica(ReplicaCore {
                 blocks: ReplicaBlockIo {

@@ -109,6 +109,17 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
+fn swarm_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "swarm_runtime_unavailable",
+        "This swarm control needs the resident swarm runtime",
+        path,
+        request_id,
+    )
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -163,7 +174,7 @@ pub(crate) async fn handle(
                 return Some(v4_unauthorized(method, path, request_id));
             }
             if is_split_execution() || routes.has_execution_activity() {
-                return None;
+                return Some(swarm_runtime_unavailable(method, path, request_id));
             }
             Some(v4_not_found(method, "Swarm not found", path, request_id))
         }
@@ -178,7 +189,7 @@ pub(crate) async fn handle(
                 return Some(v4_unauthorized(method, path, request_id));
             }
             if is_split_execution() || routes.has_execution_activity() {
-                return None;
+                return Some(swarm_runtime_unavailable(method, path, request_id));
             }
             Some(v4_problem_with_code(
                 method,

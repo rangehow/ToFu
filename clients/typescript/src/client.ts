@@ -6,6 +6,7 @@ import { parseSSE } from './streaming.js';
 import { TasksAPI } from './tasks.js';
 import { AgentsAPI } from './agents.js';
 import { KeysAPI, WebhooksAPI } from './accounts.js';
+import { ProjectDispatchAPI } from './project-dispatch.js';
 
 export class Tofu extends FetchTransport {
 
@@ -13,6 +14,7 @@ export class Tofu extends FetchTransport {
   readonly agents: AgentsAPI;
   readonly keys: KeysAPI;
   readonly webhooks: WebhooksAPI;
+  readonly projectDispatch: ProjectDispatchAPI;
 
   constructor(opts: TofuOptions) {
     super(opts);
@@ -20,6 +22,7 @@ export class Tofu extends FetchTransport {
     this.agents = new AgentsAPI(this);
     this.keys = new KeysAPI(this);
     this.webhooks = new WebhooksAPI(this);
+    this.projectDispatch = new ProjectDispatchAPI(this);
   }
 
 

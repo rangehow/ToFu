@@ -105,6 +105,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "subagent_status"
         | "read_artifact"
         | "list_artifacts"
+        | "recall_span"
         | "resource_query"
         | "read_tool_artifact"
         // Checklist read-only
@@ -164,7 +165,9 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | super::device_wait::NAME | super::coordinator_report::NAME | super::coordinator_board::NAME
         | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" | "resource_execute" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "recall_span" | "rule_board" | "resource_query" | "resource_change" | "resource_execute" => {
+            Some(ToolRoute::Storage)
+        }
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
@@ -613,6 +616,32 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
                 "max_results": {"type": "integer"}
             },
             "required": ["query"]
+        }),
+    );
+    map.insert(
+        "recall_span".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "seq_start": {"type": "integer", "minimum": 1},
+                "seq_end": {"type": "integer", "minimum": 1},
+                "child_frame_id": {"type": "integer", "minimum": 0},
+                "byte_offset": {"type": "integer", "minimum": 0},
+                "keyword_filter": {"type": "string"}
+            },
+            "required": ["seq_start"]
+        }),
+    );
+    map.insert(
+        "rule_board".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["set", "remove"]},
+                "key": {"type": "string"},
+                "value": {"type": "string"}
+            },
+            "required": ["op", "key"]
         }),
     );
     map.insert(

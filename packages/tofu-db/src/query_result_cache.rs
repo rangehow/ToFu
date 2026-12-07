@@ -280,7 +280,7 @@ impl QueryResultCache {
             return;
         }
         let replaced = state.remove(hash); // A hash collision can evict, never return another key.
-        // At most eight CLOCK probes; inability to cache never rejects a query.
+                                           // At most eight CLOCK probes; inability to cache never rejects a query.
         let mut probes = 0;
         while state.bytes > state.result_capacity().saturating_sub(bytes) && probes < 8 {
             let Some(candidate_key) = state.clock.pop_front() else {

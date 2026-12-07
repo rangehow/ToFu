@@ -23,8 +23,8 @@ mod install_zip;
 
 use crate::auth::AuthContext;
 use crate::routes::memory::{
-    coerce_str_list, has_pending_legacy_migration, has_pending_server_legacy_migration,
-    memory_fs_mutex, parse_frontmatter, py_title_case, value_as_py_str, which_binary,
+    coerce_str_list, memory_fs_mutex, parse_frontmatter, py_title_case, run_storage_migrations,
+    value_as_py_str, which_binary,
 };
 use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
@@ -868,11 +868,12 @@ fn scan_skills(
     include_shadowed: bool,
 ) -> Option<Vec<Map<String, Value>>> {
     if let Some(proj) = project_path {
-        if has_pending_legacy_migration(data_dir, Path::new(proj)) {
-            return None;
-        }
-    } else if has_pending_server_legacy_migration(data_dir) {
-        return None;
+        run_storage_migrations(data_dir, Path::new(proj));
+    } else {
+        let _ = tofu_memory::storage::migrate_server_store_packages(
+            &data_dir.join("memories").join("global"),
+            &data_dir.join("skills").join("global"),
+        );
     }
 
     let dirs = skill_scan_dirs(data_dir, project_path, owner_user_id);
@@ -1497,7 +1498,14 @@ async fn handle_files(
             method, headers, &data, request_id,
         )),
         Outcome::NotFound(msg) => Some(v4_not_found(method, msg, path, request_id)),
-        Outcome::Fallback => None,
+        Outcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_operation_unavailable",
+            "Skill package state cannot be read in this build",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -1598,7 +1606,14 @@ async fn handle_env_list(
             path,
             request_id,
         )),
-        Outcome::Fallback => None,
+        Outcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_operation_unavailable",
+            "Skill package state cannot be read in this build",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -1810,7 +1825,14 @@ async fn handle_env_delete(
             path,
             request_id,
         )),
-        Outcome::Fallback => None,
+        Outcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_operation_unavailable",
+            "Skill package state cannot be read in this build",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -1884,7 +1906,14 @@ async fn handle_toggle(
             path,
             request_id,
         )),
-        Outcome::Fallback => None,
+        Outcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_operation_unavailable",
+            "Skill package state cannot be read in this build",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -1964,7 +1993,14 @@ async fn handle_delete(
             path,
             request_id,
         )),
-        Outcome::Fallback => None,
+        Outcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_operation_unavailable",
+            "Skill package state cannot be read in this build",
+            path,
+            request_id,
+        )),
     }
 }
 
@@ -2120,7 +2156,14 @@ async fn handle_scope(
             path,
             request_id,
         )),
-        Outcome::Fallback => None,
+        Outcome::Fallback => Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "skill_operation_unavailable",
+            "Skill package state cannot be read in this build",
+            path,
+            request_id,
+        )),
     }
 }
 

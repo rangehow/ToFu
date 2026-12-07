@@ -14,9 +14,16 @@
 
 use crate::auth::AuthContext;
 use super::oauth_reachability::{self, OAuthEndpoint};
+use crate::routes::oauth_local_tokens::{
+    has_any_local_token, read_local_tokens, token_expiry, token_subject,
+};
+use crate::routes::providers_ext::{
+    commit_candidate_document, delete_secret_refs, load_authority_document,
+};
 use crate::routes::{
-    is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
+    is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, random_hex,
+    require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
+    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem,
     v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
@@ -206,6 +213,9 @@ fn is_valid_account_id(s: &str) -> bool {
 }
 
 async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContext) -> Option<bool> {
+    if super::oauth::can_use_host_oauth_files(routes, ctx) && has_any_local_token(routes) {
+        return Some(true);
+    }
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner));
     match routes.query("oauth_token.list", payload).await {
@@ -387,9 +397,7 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx)
-                .await
-                .unwrap_or(false);
+            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx).await.unwrap_or(false);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             let stored_rows: Vec<Map<String, Value>> = if has_tokens {
@@ -425,6 +433,13 @@ pub(crate) async fn handle(
             } else {
                 None
             };
+            let local_tokens = if provider != "codex"
+                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+            {
+                read_local_tokens(routes)
+            } else {
+                Map::new()
+            };
             let status_for = |p: &str| -> Value {
                 if let Some(row) = stored_rows
                     .iter()
@@ -440,12 +455,36 @@ pub(crate) async fn handle(
                             obj.insert("expires_at".to_owned(), exp.clone());
                         }
                     }
-                    st
-                } else if let Some(status) = local_codex.as_ref().filter(|_| p == "codex") {
-                    status.clone()
-                } else {
-                    unauthenticated_provider_status(p)
+                    return st;
                 }
+                if p == "codex" {
+                    return local_codex
+                        .clone()
+                        .unwrap_or_else(|| unauthenticated_provider_status(p));
+                }
+                // A local CLI login is a real login even when no managed
+                // `subscription_accounts` row exists: the token file is the
+                // authority tofu-oauth's directory reads.
+                if let Some(token) = local_tokens.get(p).and_then(Value::as_object) {
+                    let mut st = unauthenticated_provider_status(p);
+                    if let Some(obj) = st.as_object_mut() {
+                        obj.insert("authenticated".to_owned(), Value::Bool(true));
+                        let subject = token_subject(token);
+                        if !subject.is_empty() {
+                            obj.insert("email".to_owned(), Value::String(subject));
+                        }
+                        let expiry = token_expiry(token);
+                        if expiry > 0.0 {
+                            obj.insert("expires_at".to_owned(), json!(expiry));
+                            obj.insert(
+                                "access_token_expired".to_owned(),
+                                Value::Bool(expiry <= now_seconds()),
+                            );
+                        }
+                    }
+                    return st;
+                }
+                unauthenticated_provider_status(p)
             };
             let data = if !provider.is_empty() {
                 status_for(&provider)
@@ -802,35 +841,26 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
-                return None;
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "oauth_flow_unsupported",
+                    "Interactive OAuth authorization flows are not available in this build",
+                    path,
+                    request_id,
+                ));
             }
-            let Some(expected_revision) = parsed
+            if parsed
                 .get("expected_revision")
                 .and_then(is_strict_int)
-                .filter(|revision| *revision >= 0)
-            else {
+                .is_none_or(|v| v < 0)
+            {
                 return Some(v4_bad_request(
                     method,
                     "Expected a nonnegative JSON integer",
                     path,
                     request_id,
                 ));
-            };
-            if tier_command {
-                return Some(tier::commit(
-                    routes,
-                    method,
-                    path,
-                    request_id,
-                    tier::Selection {
-                        owner,
-                        tenant: &super::tenant_id_str(principal),
-                        provider,
-                        expected: expected_revision,
-                        tier: parsed.get("tier").and_then(Value::as_str),
-                        clear: action == "clear_tier",
-                    },
-                ).await);
             }
             if required.contains(&"account_id") {
                 let aid = parsed
@@ -855,8 +885,12 @@ pub(crate) async fn handle(
                 ));
             }
             if matches!(action, "rename" | "default" | "remove") {
-                return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
-                    .await;
+                if let Some(response) =
+                    account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
+                        .await
+                {
+                    return Some(response);
+                }
             }
             if matches!(action, "add" | "reauth") && provider == "kimi" && parsed["method"] == "api_key" {
                 return Some(kimi_plan_key::manage(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
@@ -864,7 +898,306 @@ pub(crate) async fn handle(
             if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
                 return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
-            None
+            let Some(expected) = parsed.get("expected_revision").and_then(is_strict_int) else {
+                return Some(v4_bad_request(
+                    method,
+                    "Expected a nonnegative JSON integer",
+                    path,
+                    request_id,
+                ));
+            };
+            if tier_command {
+                return Some(tier::commit(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    tier::Selection {
+                        owner,
+                        tenant: &super::tenant_id_str(principal),
+                        provider,
+                        expected,
+                        tier: parsed.get("tier").and_then(Value::as_str),
+                        clear: action == "clear_tier",
+                    },
+                ).await);
+            }
+            let (current_revision, current_document) = match load_authority_document(
+                routes,
+                method,
+                path,
+                request_id,
+                owner,
+                &tenant_id_str(principal),
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(response) => return Some(response),
+            };
+            if current_revision != expected {
+                return Some(v4_conflict(
+                    method,
+                    "model-routing revision changed",
+                    path,
+                    request_id,
+                ));
+            }
+            let mut candidate = current_document.clone();
+            let mut account_mutation = false;
+            let mut cleanup: Vec<String> = Vec::new();
+            match action {
+                "rename" | "default" | "remove" => {
+                    let rows: Vec<Value> = candidate
+                        .get("subscription_accounts")
+                        .and_then(Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .filter(|row| {
+                                    row.get("provider").and_then(Value::as_str) == Some(provider)
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let account_id = parsed
+                        .get("account_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let row = rows
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .find(|row| {
+                            row.get("account_id").and_then(Value::as_str) == Some(account_id)
+                        })
+                        .cloned();
+                    if action != "remove" && row.is_none() {
+                        return Some(v4_bad_request(
+                            method,
+                            "Subscription account unavailable",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    let method_str = row
+                        .as_ref()
+                        .and_then(|row| row.get("method"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("oauth");
+                    let branch = match method_str {
+                        "api_key" => "plan",
+                        "api_credit" => "credit",
+                        _ => "oauth",
+                    };
+                    let credential = row
+                        .as_ref()
+                        .and_then(|row| row.get("credential_id"))
+                        .and_then(Value::as_str)
+                        .and_then(|credential_id| {
+                            candidate
+                                .get("credentials")
+                                .and_then(Value::as_array)
+                                .and_then(|credentials| {
+                                    credentials.iter().find(|credential| {
+                                        credential.get("credential_id").and_then(Value::as_str)
+                                            == Some(credential_id)
+                                    })
+                                })
+                        })
+                        .and_then(Value::as_object)
+                        .cloned();
+                    let alias = parsed.get("alias");
+                    let legacy_subject = row
+                        .as_ref()
+                        .and_then(|row| row.get("subject_fingerprint"))
+                        .and_then(Value::as_str);
+                    let result = match tofu_oauth::accounts::accounts_apply_update(
+                        &candidate,
+                        &rows,
+                        provider,
+                        provider,
+                        account_id,
+                        action,
+                        alias,
+                        branch,
+                        credential.as_ref(),
+                        legacy_subject,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            return Some(v4_bad_request(
+                                method,
+                                error.message(),
+                                path,
+                                request_id,
+                            ))
+                        }
+                    };
+                    if let Some(Value::Object(document)) = result.get("document") {
+                        candidate = Value::Object(document.clone());
+                    }
+                    if let Some(rows) = result.get("rows") {
+                        if let Some(object) = candidate.as_object_mut() {
+                            object.insert("subscription_accounts".to_owned(), rows.clone());
+                        }
+                    }
+                    if let Some(remove_provider) =
+                        result.get("remove_provider_id").and_then(Value::as_str)
+                    {
+                        tofu_model_routing::providers::remove_provider_resources_in_place(
+                            &mut candidate,
+                            remove_provider,
+                        );
+                    }
+                    cleanup = result
+                        .get("cleanup_references")
+                        .and_then(Value::as_array)
+                        .map(|references| {
+                            references
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    account_mutation = true;
+                }
+                "add" => {
+                    let method_str = parsed
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !matches!(method_str, "api_key" | "api_credit") {
+                        return Some(v4_bad_request(
+                            method,
+                            "OAuth authorization flows are not available in this build",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    let Some(secret) = parsed
+                        .get("api_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    else {
+                        return Some(v4_bad_request(
+                            method,
+                            "api_key is required",
+                            path,
+                            request_id,
+                        ));
+                    };
+                    let staged = match crate::routes::providers::stage_model_routing_secret(
+                        routes,
+                        owner,
+                        &tenant_id_str(principal),
+                        secret,
+                        method,
+                        path,
+                        request_id,
+                    )
+                    .await
+                    {
+                        Ok(staged) => staged,
+                        Err(response) => return Some(response),
+                    };
+                    let is_credit = method_str == "api_credit";
+                    let subject = if is_credit {
+                        tofu_oauth::accounts::credit_subject_fingerprint(
+                            provider,
+                            secret,
+                            parsed.get("base_url").and_then(Value::as_str).unwrap_or(""),
+                        )
+                    } else {
+                        tofu_oauth::accounts::subject_fingerprint(provider, secret)
+                    };
+                    let credential_id = format!(
+                        "cred_{}",
+                        random_hex(16).unwrap_or_else(|_| "account".to_owned())
+                    );
+                    let rows: Vec<Value> = candidate
+                        .get("subscription_accounts")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let result = match tofu_oauth::accounts::accounts_apply_plan_add(
+                        &candidate,
+                        &rows,
+                        provider,
+                        provider,
+                        &subject,
+                        parsed.get("alias"),
+                        &credential_id,
+                        &staged.reference,
+                        &staged.key_hint,
+                        is_credit,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            delete_secret_refs(
+                                routes,
+                                owner,
+                                &tenant_id_str(principal),
+                                &[staged.reference],
+                            )
+                            .await;
+                            return Some(v4_bad_request(
+                                method,
+                                error.message(),
+                                path,
+                                request_id,
+                            ));
+                        }
+                    };
+                    candidate = result
+                        .get("document")
+                        .cloned()
+                        .unwrap_or(candidate);
+                    if let Some(rows) = result.get("rows") {
+                        if let Some(object) = candidate.as_object_mut() {
+                            object.insert("subscription_accounts".to_owned(), rows.clone());
+                        }
+                    }
+                    account_mutation = true;
+                }
+                _ => {
+                    return Some(v4_bad_request(
+                        method,
+                        "OAuth authorization flows are not available in this build",
+                        path,
+                        request_id,
+                    ))
+                }
+            }
+            let (revision, _committed) = match commit_candidate_document(
+                routes,
+                method,
+                path,
+                request_id,
+                owner,
+                &tenant_id_str(principal),
+                expected,
+                &current_document,
+                candidate,
+                account_mutation,
+                false,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(response) => {
+                    delete_secret_refs(routes, owner, &tenant_id_str(principal), &cleanup).await;
+                    return Some(response);
+                }
+            };
+            delete_secret_refs(routes, owner, &tenant_id_str(principal), &cleanup).await;
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"revision": revision}),
+                request_id,
+            ))
         }
     }
 }

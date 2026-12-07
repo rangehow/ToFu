@@ -364,6 +364,42 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    if body
+        .get("_tofuCompilerBreakpoints")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        // The four-layer compiler placed message/system breakpoints already.
+        // Still mark the final tool schema with the stable cache_control when
+        // the route honors cache markers so tools stay cached independently;
+        // `cap_anthropic_cache_controls` drops the tool marker first only if
+        // total blocks exceed Anthropic's 4-block ceiling (since system covers
+        // tools + system in Anthropic's prefix order).
+        if honors_cache_markers(&model, route.inference_profile, protocol) {
+            let stable = if route.extended_cache_ttl && is_claude(&model) {
+                json!({"type": "ephemeral", "ttl": "1h"})
+            } else {
+                json!({"type": "ephemeral"})
+            };
+            if let Some(Value::Array(tools)) = body.get_mut("tools") {
+                let already_marked = tools.iter().any(|tool| {
+                    tool.get("function")
+                        .and_then(|f| f.get("cache_control"))
+                        .is_some()
+                });
+                if !already_marked {
+                    if let Some(last) = tools.last_mut() {
+                        if let Some(Value::Object(function)) = last.get_mut("function") {
+                            if !function.is_empty() {
+                                function.insert("cache_control".to_owned(), stable);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     if !honors_cache_markers(&model, route.inference_profile, protocol) {
         return;
     }

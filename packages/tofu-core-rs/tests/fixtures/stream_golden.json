@@ -5391,6 +5391,7 @@
      "role": "assistant",
      "reasoning_content": "Visible part.",
      "thinking_signature": "sigA",
+        "redacted_thinking": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT",
      "content": "Done"
     },
     "provider_finish_reason": "stop",

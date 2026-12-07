@@ -172,7 +172,7 @@ async fn load_conversation_meta(
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("include_messages".to_owned(), Value::Bool(include_messages));
+    payload.insert("derive_messages".to_owned(), Value::Bool(include_messages));
     match routes.query("conversation.get", payload).await? {
         Value::Object(obj) => Ok(Some(obj)),
         _ => Ok(None),
@@ -541,7 +541,7 @@ pub(crate) async fn handle(
             turn_q.insert("user_id".to_owned(), Value::from(owner));
             match routes.query("turn.get", turn_q).await {
                 Ok(Value::Null) => Some(v4_not_found(method, "Turn not found", path, request_id)),
-                Ok(_) => None,
+                Ok(_) => Some(execution_owned_mutation(method, path, request_id)),
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
@@ -582,6 +582,17 @@ pub(crate) async fn handle(
             Some(stop::abort_before(routes, owner, &conv_id, method, path, request_id).await)
         }
     }
+}
+
+fn execution_owned_mutation(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "execution_operation_unsupported",
+        "This Turn command needs the resident execution host",
+        path,
+        request_id,
+    )
 }
 
 pub(super) async fn abort_attempt(

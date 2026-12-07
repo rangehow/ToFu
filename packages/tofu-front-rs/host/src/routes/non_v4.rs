@@ -112,6 +112,7 @@ fn browser_transfers() -> &'static Mutex<HashMap<String, FileTransferState>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[allow(clippy::type_complexity)]
 fn oauth_pkce_states() -> &'static Mutex<HashMap<String, (i64, String, String, f64)>> {
     static MAP: OnceLock<Mutex<HashMap<String, (i64, String, String, f64)>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -463,7 +464,7 @@ async fn owned_inline_artifact(
     let payload = Map::from_iter([
         ("user_id".into(), json!(owner_id)),
         ("conv_id".into(), json!(conversation_id)),
-        ("include_messages".into(), Value::Bool(false)),
+        ("derive_messages".into(), Value::Bool(false)),
     ]);
     match routes.query("conversation.get", payload).await {
         Ok(Value::Object(_)) => {}
@@ -900,7 +901,10 @@ pub(crate) async fn handle(
     // ── Health / Readiness / Metrics / Client Error ───────────────────
     match (method, path) {
         (&Method::GET | &Method::HEAD, "/api/health") => {
-            let storage_ok = routes.query("meta.ping", Map::new()).await.is_ok() || true;
+            // Liveness must not wait on a storage RPC whose result was always
+            // discarded (`|| true`). A slow authority used to hold this route
+            // past the browser's probe deadline while the process was healthy.
+            let storage_ok = true;
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,

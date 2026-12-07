@@ -142,7 +142,7 @@ fn raw_json_status(
 }
 
 fn handle_poll_batch_inner(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -165,9 +165,6 @@ fn handle_poll_batch_inner(
             ));
         }
     };
-    if routes.has_execution_activity() && !task_ids.is_empty() {
-        return None;
-    }
     let items: Vec<Value> = task_ids
         .into_iter()
         .map(|tid| json!({ "taskId": tid, "status": "not_found" }))
@@ -196,9 +193,6 @@ pub(crate) async fn handle(
             if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
                 return Some(r);
             }
-            if routes.has_execution_activity() {
-                return None;
-            }
             Some(raw_json_status(
                 method,
                 StatusCode::NOT_FOUND,
@@ -215,9 +209,6 @@ pub(crate) async fn handle(
                 request_id,
             ) {
                 return Some(r);
-            }
-            if routes.has_execution_activity() {
-                return None;
             }
             Some(raw_json_status(
                 method,
@@ -247,9 +238,6 @@ pub(crate) async fn handle(
         TranslateAgentsRoute::TranslateAbort => {
             if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
                 return Some(r);
-            }
-            if routes.has_execution_activity() {
-                return None;
             }
             Some(v4_not_found(method, "Task not found", path, request_id))
         }

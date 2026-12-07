@@ -628,8 +628,10 @@ pub(crate) fn execute(
                 .and_then(Value::as_str)
                 .filter(|run| !run.is_empty())
                 .ok_or_else(|| migration_invalid("invalid swarm lifecycle get request"))?;
-            Ok(super::lifecycle::lifecycle_row(database, &mut tx, run, None)?
-                .unwrap_or(Value::Null))
+            Ok(
+                super::lifecycle::lifecycle_row(database, &mut tx, run, None)?
+                    .unwrap_or(Value::Null),
+            )
         }
         "migration.swarm.lifecycle.scan" => {
             let request: CatalogScan = serde_json::from_value(payload)
@@ -763,9 +765,11 @@ mod tests {
             "updated_at": 100,
             "payload": "x".repeat(24_000),
         });
-        let payload = |receipt: &Value| json!({
-            "swarm_key": "swarm-a", "owner_id": 11, "receipt": receipt.clone(),
-        });
+        let payload = |receipt: &Value| {
+            json!({
+                "swarm_key": "swarm-a", "owner_id": 11, "receipt": receipt.clone(),
+            })
+        };
         assert_eq!(
             execute(
                 &mut database,
@@ -801,9 +805,7 @@ mod tests {
         );
         // The receipt row is compact; the large receipt lives in one bounded
         // versioned document rather than overflowing the 8 KiB entity value.
-        let mut transaction = database
-            .begin_with_identity_claim_scopes(7, 11)
-            .unwrap();
+        let mut transaction = database.begin_with_identity_claim_scopes(7, 11).unwrap();
         let (start, end) = EntityKey::prefix_range(
             7,
             TENANT_GLOBAL_OWNER_ID,
@@ -840,8 +842,7 @@ mod tests {
         assert_eq!(scan["rows"], json!([{"run_id": "run-large"}]));
         drop(database);
         vfs.crash().unwrap();
-        let mut database =
-            AuthorityDatabase::open_with_vfs(Path::new("/swarm"), vfs).unwrap();
+        let mut database = AuthorityDatabase::open_with_vfs(Path::new("/swarm"), vfs).unwrap();
         assert_eq!(
             execute(
                 &mut database,

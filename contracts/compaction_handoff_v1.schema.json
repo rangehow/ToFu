@@ -1,4 +1,5 @@
 {
+  "deprecated": true,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Tofu automatic local compaction handoff v1",
   "description": "Request-local continuation state, never a durable human Turn or tool execution. Private producer identity survives local replay; only content is provider-visible. Automatic handoffs do not use the manual assistant _isCompactionSummary flag. Native and manual compaction keep separate contracts.",

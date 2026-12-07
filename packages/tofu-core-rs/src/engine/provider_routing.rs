@@ -511,6 +511,100 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         })
     }
 
+    /// Resolve the owner's cheapest enabled, non-stale offering tagged with
+    /// the managed `"cheap"` capability tier (for background L2/L3 ledger
+    /// compaction). Returns `Ok(None)` when the owner has no `"cheap"` tier
+    /// offering configured so callers can fall back to the task's own route.
+    pub fn resolve_cheap_compaction_routes(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+    ) -> Result<Option<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        if owner_user_id == 0 {
+            return Ok(None);
+        }
+        let Some(row) = self.store.get_authority(owner_user_id, tenant_id)? else {
+            return Ok(None);
+        };
+        let Some(document) = row.get("document").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let models = collect_objects(document.get("models"));
+        let model_has_cheap = |creator_id: &str, model_id: &str| -> bool {
+            models.iter().any(|model| {
+                model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                    && model.get("model_id").and_then(Value::as_str) == Some(model_id)
+                    && model
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("cheap")))
+            })
+        };
+        let mut candidates: Vec<(u64, u64, String, String)> = Vec::new();
+        for offering in collect_objects(document.get("offerings")) {
+            if offering.get("enabled").and_then(Value::as_bool) == Some(false)
+                || offering.get("stale").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(offering_id) = offering.get("offering_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_obj) = offering.get("model").and_then(Value::as_object) else {
+                continue;
+            };
+            let creator_id = model_obj
+                .get("creator_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(model_id) = model_obj.get("model_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let offering_cheap = offering
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("cheap")));
+            if !offering_cheap && !model_has_cheap(creator_id, model_id) {
+                continue;
+            }
+            let price_score = offering
+                .get("actual_pricing")
+                .and_then(Value::as_object)
+                .map(|pricing| {
+                    let input = pricing.get("input").and_then(Value::as_f64).unwrap_or(1e6);
+                    let output = pricing.get("output").and_then(Value::as_f64).unwrap_or(1e6);
+                    ((input.max(0.0) + output.max(0.0)) * 1_000_000.0) as u64
+                })
+                .unwrap_or(u64::MAX);
+            let priority = offering
+                .get("priority")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            candidates.push((
+                price_score,
+                priority,
+                offering_id.to_owned(),
+                model_id.to_owned(),
+            ));
+        }
+        candidates.sort_by_key(|(price, priority, offering_id, _)| {
+            (*price, *priority, offering_id.clone())
+        });
+        for (_, _, offering_id, model_id) in candidates {
+            let lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                offering_id: Some(offering_id),
+                ..RouteLookup::for_model(owner_user_id, model_id.clone())
+            };
+            if let Ok(routes) = self.resolve_all(&lookup) {
+                if !routes.is_empty() {
+                    return Ok(Some((model_id, routes)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve ALL runnable authorized endpoints for a Turn's model selection
     /// in deterministic rank order so callers can perform bounded failover on
     /// transient 429/5xx upstream failures.

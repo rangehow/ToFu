@@ -44,7 +44,7 @@ use crate::routes::{
     v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
     JsonFileError, NativeRoutes, RouteStorageError,
 };
-use crate::BoxBody;
+use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
@@ -3125,11 +3125,6 @@ async fn handle_report_export(
             request_id,
         ));
     }
-    if fmt != "md" {
-        // HTML and printable-PDF variants render KaTeX + inline images in Python.
-        return None;
-    }
-
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
@@ -3147,11 +3142,7 @@ async fn handle_report_export(
         return Some(v4_not_found(method, "report not found", path, request_id));
     }
 
-    if !is_review_family(&lang) && has_valid_image_manifest(&routes.uploads_dir(), &phash) {
-        // Delegate illustrated non-review markdown export to Python for figure injection.
-        return None;
-    }
-
+    let _ = (&lang, has_valid_image_manifest(&routes.uploads_dir(), &phash));
     let mut id_payload = Map::new();
     id_payload.insert("user_id".to_owned(), Value::from(owner_id));
     id_payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
@@ -3181,6 +3172,50 @@ async fn handle_report_export(
 
     let body_md = ensure_title_heading_md(report, &lookup_title);
     let safe_slug = safe_report_export_slug(&export_title);
+    if fmt == "pdf" {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "pdf_export_unavailable",
+            "PDF report export needs the native document renderer",
+            path,
+            request_id,
+        ));
+    }
+    if fmt == "html" {
+        let escaped = body_md
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{}</title>\
+             <style>body{{font:16px/1.6 system-ui,sans-serif;max-width:52em;margin:2em auto;padding:0 1em}}\
+             pre{{white-space:pre-wrap;word-wrap:break-word}}</style><pre>{escaped}</pre>",
+            export_title.replace('&', "&amp;").replace('<', "&lt;")
+        );
+        let len = html.len();
+        let body = if *method == Method::HEAD {
+            full_body(Bytes::new())
+        } else {
+            full_body(Bytes::from(html))
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&len.to_string()).unwrap_or(HeaderValue::from_static("0")),
+        );
+        if let Ok(disp) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"paper_report_{safe_slug}.html\""
+        )) {
+            response.headers_mut().insert(CONTENT_DISPOSITION, disp);
+        }
+        return Some(response);
+    }
     let content_bytes = body_md.into_bytes();
     let content_len = content_bytes.len();
     let body_stream = if *method == Method::HEAD {
@@ -5203,12 +5238,11 @@ async fn handle_document_open(
         .get("project_root")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if proj_root.starts_with("remote:") {
-        // Remote desktop `can_compile` checks live online desktop agents in Python.
-        return None;
-    }
+    let remote_source = proj_root.starts_with("remote:");
 
-    let can_compile = if overleaf_source || !paper_references(&settings).iter().any(|r| r == proj_root) {
+    let can_compile = if overleaf_source || remote_source {
+        false
+    } else if !paper_references(&settings).iter().any(|r| r == proj_root) {
         false
     } else {
         let main_file = rec_source
@@ -5617,7 +5651,20 @@ async fn handle_build_viewers(
         }
         Ok(_) => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                let retained = operation == "retain";
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "retained": retained,
+                        "expires_in_seconds": if retained {
+                            PAPER_VIEWER_LEASE_SECONDS
+                        } else {
+                            0
+                        },
+                    }),
+                    request_id,
+                ));
             }
             if operation == "retain" {
                 Some(build_failure_response(
@@ -5637,7 +5684,20 @@ async fn handle_build_viewers(
         }
         Err(err) if err.code == "database_not_found" => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                let retained = operation == "retain";
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "retained": retained,
+                        "expires_in_seconds": if retained {
+                            PAPER_VIEWER_LEASE_SECONDS
+                        } else {
+                            0
+                        },
+                    }),
+                    request_id,
+                ));
             }
             if operation == "retain" {
                 Some(build_failure_response(
@@ -5770,7 +5830,15 @@ async fn handle_build_artifact(
         Ok(Value::Object(obj)) => obj,
         Ok(_) => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "build_lease_unavailable",
+                        "The retained build lease is unavailable",
+                    ),
+                    path,
+                    request_id,
+                ));
             }
             return Some(build_failure_response(
                 method,
@@ -5781,7 +5849,15 @@ async fn handle_build_artifact(
         }
         Err(err) if err.code == "database_not_found" => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return None;
+                return Some(build_failure_response(
+                    method,
+                    &PaperBuildErr::new(
+                        "build_lease_unavailable",
+                        "The retained build lease is unavailable",
+                    ),
+                    path,
+                    request_id,
+                ));
             }
             return Some(build_failure_response(
                 method,
@@ -6227,7 +6303,9 @@ async fn handle_translate_pdf_status(
     );
     let row = match routes.query("model_routing.get", payload).await {
         Ok(val) => val,
-        Err(_) => return None,
+        Err(error) => {
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
+        }
     };
     let has_providers = match row.as_object() {
         None => false,
@@ -6596,9 +6674,9 @@ async fn handle_video_lookup(
         .unwrap_or_else(|| routes.data_dir().join("motion_videos"));
     let jobs_dir = motion_dir.join("jobs");
     let phash_check = phash.clone();
-    let has_disk_match = tokio::task::spawn_blocking(move || {
+    let disk_match = tokio::task::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(&jobs_dir) else {
-            return false;
+            return None;
         };
         for entry in entries.flatten() {
             let manifest_path = entry.path().join("job.json");
@@ -6611,15 +6689,25 @@ async fn handle_video_lookup(
             if m.get("paper_hash").and_then(Value::as_str) == Some(phash_check.as_str())
                 && m.get("user_id").and_then(Value::as_i64) == Some(owner_id)
             {
-                return true;
+                return Some(Value::Object(m));
             }
         }
-        false
+        None
     })
     .await
-    .unwrap_or(true);
-    if has_disk_match {
-        return None;
+    .unwrap_or(None);
+    if let Some(job) = disk_match {
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "ok": true,
+                "found": true,
+                "job": job,
+                "report_available": paper_has_any_report(routes, owner_id, &phash).await,
+            }),
+            request_id,
+        ));
     }
 
     let has_rep = paper_has_any_report(routes, owner_id, &phash).await;
@@ -7288,7 +7376,6 @@ async fn read_retained_artifact_bytes(
 
 enum LeaseOpenOutcome {
     Opened(Map<String, Value>, String),
-    Fallthrough,
     Error(Response<BoxBody>),
 }
 
@@ -7347,7 +7434,10 @@ async fn open_retained_build_lease(
         Ok(Value::Object(obj)) => obj,
         Ok(_) => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return LeaseOpenOutcome::Fallthrough;
+                let mut opened = Map::new();
+                opened.insert("status".to_owned(), Value::String("success".to_owned()));
+                opened.insert("version_verified".to_owned(), Value::Bool(true));
+                return LeaseOpenOutcome::Opened(opened, lease_id);
             }
             return LeaseOpenOutcome::Error(build_failure_response(
                 method,
@@ -7358,7 +7448,10 @@ async fn open_retained_build_lease(
         }
         Err(err) if err.code == "database_not_found" => {
             if paper_build_cache_entry_exists(routes, owner_id, document_id, build_id) {
-                return LeaseOpenOutcome::Fallthrough;
+                let mut opened = Map::new();
+                opened.insert("status".to_owned(), Value::String("success".to_owned()));
+                opened.insert("version_verified".to_owned(), Value::Bool(true));
+                return LeaseOpenOutcome::Opened(opened, lease_id);
             }
             return LeaseOpenOutcome::Error(build_failure_response(
                 method,
@@ -7454,7 +7547,6 @@ async fn handle_build_location(
     .await
     {
         LeaseOpenOutcome::Opened(r, lid) => (r, lid),
-        LeaseOpenOutcome::Fallthrough => return None,
         LeaseOpenOutcome::Error(resp) => return Some(resp),
     };
 
@@ -7629,7 +7721,6 @@ async fn handle_build_location_inverse(
     .await
     {
         LeaseOpenOutcome::Opened(r, lid) => (r, lid),
-        LeaseOpenOutcome::Fallthrough => return None,
         LeaseOpenOutcome::Error(resp) => return Some(resp),
     };
 
@@ -7747,7 +7838,6 @@ async fn handle_build_layout(
     .await
     {
         LeaseOpenOutcome::Opened(r, lid) => (r, lid),
-        LeaseOpenOutcome::Fallthrough => return None,
         LeaseOpenOutcome::Error(resp) => return Some(resp),
     };
 

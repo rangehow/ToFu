@@ -13,11 +13,12 @@ use std::time::Duration;
 use serde_json::Value;
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::ports::{
-    DurableStore, EventSink, ProviderPort, StoreError, ToolPort,
+    CompactionWorkerPort, ContextLedgerPort, DurableStore, EventSink, ProviderPort, StoreError,
+    ToolPort,
 };
 use tofu_core_rs::engine::redaction::SettlementRedactor;
 use tofu_core_rs::engine::session::{
-    run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
+    run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
 };
 use tofu_core_rs::engine::resident::ActiveTurnRegistration;
 pub use tofu_core_rs::engine::resident::{
@@ -36,6 +37,11 @@ pub struct EnginePorts {
     pub tools: Arc<dyn ToolPort>,
     pub store: Arc<dyn DurableStore>,
     pub redactor: Arc<dyn SettlementRedactor>,
+    /// Unified context-ledger adapter. `None` keeps the legacy in-memory loop
+    /// (scripted parities and compositions without a storage authority).
+    pub ledger: Option<Arc<dyn ContextLedgerPort>>,
+    /// Resident archive worker for the tickets the ledger returns.
+    pub compaction: Option<Arc<dyn CompactionWorkerPort>>,
 }
 
 /// Builds the engine ports for one accepted task. Composition owns provider
@@ -143,6 +149,24 @@ impl SessionLauncher for CoreSessionLauncher {
             resumed_accepted_model: None,
             auto_turn_retry_max: task.auto_turn_retry_max,
         };
+        let resumed = task
+            .context
+            .get("resumed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ledger = ports.ledger.as_ref().map(|port| LedgerBinding {
+            port: port.as_ref(),
+            worker: ports.compaction.as_deref(),
+            conversation_id: task.identity.conversation_id.clone(),
+            frame_id: task
+                .context
+                .get("frameId")
+                .or_else(|| task.context.get("frame_id"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            append_initial: !resumed,
+            cold_resume: resumed,
+        });
         let require_action_on_open_work = matches!(
             task.context.get("sessionRole").and_then(Value::as_str),
             Some("project_coordinator_l1" | "global_router")
@@ -156,6 +180,7 @@ impl SessionLauncher for CoreSessionLauncher {
             enable_streaming_tool_exec: true,
             emit_round_usage: true,
             approval_gate: None,
+            ledger,
             require_action_on_open_work,
         };
         let outcome = run_with_runtime(
@@ -292,7 +317,12 @@ impl DurableStore for LiveSteerStore {
         let mut records = self.inner.take_steers()?;
         let mut seen: HashSet<String> = records
             .iter()
-            .filter_map(|record| record.get("blockId").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|record| {
+                record
+                    .get("blockId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .collect();
         for record in self.control.live_records() {
             if let Some(block) = record.get("blockId").and_then(Value::as_str) {

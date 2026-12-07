@@ -56,12 +56,18 @@ pub fn del_resolve_model_candidates(
     None
 }
 
-pub fn del_worker_profile(tools: &[String], mcp_servers: &[String]) -> Value {
+pub fn del_worker_profile(
+    tools: &[String],
+    mcp_servers: &[String],
+    write_scopes: &[String],
+) -> Value {
     let mut profile = json!({
         "mode": "project",
         "tools": tools,
         "readPaths": ["."],
-        "writePaths": ["."],
+        // Exact, DAG-declared write scopes only. Read-only tasks legitimately
+        // receive an empty list; nobody receives a repo-root grant by default.
+        "writePaths": write_scopes,
     });
     if !mcp_servers.is_empty() {
         profile["mcpServers"] = json!(mcp_servers);

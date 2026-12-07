@@ -720,6 +720,77 @@ fn valid_doc(data: &Value) -> Option<Map<String, Value>> {
     Some(doc)
 }
 
+fn migrate_legacy_context(
+    data_dir: &Path,
+    scope: &str,
+    body: &str,
+    cpath: &Path,
+) -> Option<Map<String, Value>> {
+    let _ = data_dir;
+    let now = utc_iso_micros_now();
+    let mut items: Vec<Value> = Vec::new();
+    for entry in parse_legacy_items(body) {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let header = obj.get("header").and_then(Value::as_str).unwrap_or("");
+        let text = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let raw = match header {
+            "About the user" => json!({"type": "identity", "text": text}),
+            "Work rules" => {
+                let (condition, action) = text
+                    .split_once('→')
+                    .map(|(c, a)| (c.trim(), a.trim()))
+                    .unwrap_or(("", text));
+                json!({"type": "work_rule", "condition": condition, "action": action})
+            }
+            _ => json!({"type": "response_preference", "text": text}),
+        };
+        if let Ok(Some(item)) =
+            normalize_context_item(&raw, "legacy_migration", Some(&now), true)
+        {
+            items.push(Value::Object(item));
+        }
+    }
+    let doc = json!({
+        "version": CONTEXT_VERSION,
+        "items": items,
+        "inactive_items": [],
+    });
+    let _ = scope;
+    let _ = write_json_pretty_atomic(cpath, &doc);
+    valid_doc(&doc)
+}
+
+fn inherit_context_doc(root: &Map<String, Value>) -> Map<String, Value> {
+    let now = utc_iso_micros_now();
+    let mut items: Vec<Value> = Vec::new();
+    for raw in root
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut copy = raw.clone();
+        if let Some(obj) = copy.as_object_mut() {
+            obj.remove("id");
+            obj.insert("source".to_owned(), Value::String("legacy_migration".to_owned()));
+        }
+        if let Ok(Some(item)) = normalize_context_item(&copy, "legacy_migration", Some(&now), true)
+        {
+            items.push(Value::Object(item));
+        }
+    }
+    let mut doc = Map::new();
+    doc.insert("version".to_owned(), json!(CONTEXT_VERSION));
+    doc.insert("items".to_owned(), Value::Array(items));
+    doc.insert("inactive_items".to_owned(), Value::Array(Vec::new()));
+    doc
+}
+
 /// Load a user's My Context document from disk.
 /// Returns `None` if a one-time legacy markdown migration or legacy open-mode
 /// inheritance needs to run in Python.
@@ -733,18 +804,28 @@ fn load_context_doc(data_dir: &Path, owner_id: i64) -> Option<Map<String, Value>
             }
         }
     }
-    // Check legacy markdown mirror migration guard.
+    // Migrate a legacy markdown mirror into the structured document once.
     let ppath = profile_path(data_dir, &scope);
     if let Ok(legacy) = std::fs::read_to_string(&ppath) {
         if !legacy.trim().is_empty() {
-            return None;
+            if let Some(doc) = migrate_legacy_context(data_dir, &scope, &legacy, &cpath) {
+                return Some(doc);
+            }
         }
     }
-    // Check legacy open-mode inheritance guard (`owner_id == 1`).
+    // Open-mode inheritance: owner 1 starts from the server root context.
     if owner_id == 1 {
         let root_ctx = context_path(data_dir, "");
-        if root_ctx.is_file() {
-            return None;
+        if let Ok(raw) = std::fs::read_to_string(&root_ctx) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(root_doc) = valid_doc(&parsed) {
+                    let inherited = inherit_context_doc(&root_doc);
+                    if let Some(doc) = valid_doc(&Value::Object(inherited.clone())) {
+                        let _ = write_json_pretty_atomic(&cpath, &Value::Object(inherited));
+                        return Some(doc);
+                    }
+                }
+            }
         }
     }
     let mut empty = Map::new();
@@ -2377,11 +2458,6 @@ async fn handle_owner_memory_explain(
     if let Err(detail) = parse_top_k_query(query) {
         return Some(v4_bad_request(method, &detail, path, request_id));
     }
-    // Fall through cleanly when `?conversation_id=` asks for Turn provenance scan.
-    if query_param(query, "conversation_id").is_some_and(|s| !s.trim().is_empty()) {
-        return None;
-    }
-
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
     let target_id = item_id.to_owned();

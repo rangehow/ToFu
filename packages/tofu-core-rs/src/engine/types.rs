@@ -14,6 +14,19 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// One structured reasoning block. Signatures and redacted payloads are
+/// provider protocol state: Anthropic requires the exact `signature` on a
+/// continuation after a tool call and Gemini requires `thought_signature`, so
+/// they are carried beside the visible text instead of being flattened into
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReasoningBlock {
+    pub text: Option<String>,
+    pub signature: Option<String>,
+    pub redacted_data: Option<String>,
+    pub provider_hint: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum MessageImage {
     Reference(ImageReference),
@@ -107,6 +120,19 @@ pub struct Message {
     pub(crate) retained_user_history: Vec<Value>,
     /// Local provenance for a steer carrier. The provider encoders omit it.
     pub steer_blocks: Vec<String>,
+    /// Structured thinking blocks that must be replayed even when the body is
+    /// rendered as an L1 skeleton.
+    pub reasoning_blocks: Vec<ReasoningBlock>,
+    /// This message ends a cache-stable prefix (the compiler's 1..=4 layers).
+    pub cache_breakpoint: bool,
+    /// Archive/rule/sub-frame projection rendered as a meta user message.
+    pub is_meta: bool,
+}
+
+impl Default for Message {
+    fn default() -> Self {
+        Self::text(Role::User, "")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +163,9 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning_blocks: Vec::new(),
+            cache_breakpoint: false,
+            is_meta: false,
             retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
         }
@@ -150,6 +179,9 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+            reasoning_blocks: Vec::new(),
+            cache_breakpoint: false,
+            is_meta: false,
             retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
         }
@@ -167,6 +199,8 @@ pub enum ProviderOutcome {
         tool_calls: Vec<ToolCall>,
         finish_reason: String,
         usage: Value,
+        /// Thinking blocks exactly as the provider streamed them.
+        reasoning_blocks: Vec<ReasoningBlock>,
     },
     /// The provider refused (`content_filter` finish or a refusal error).
     /// `partial_text` is what streamed before the refusal; it is discarded.

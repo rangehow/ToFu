@@ -865,6 +865,10 @@ async fn audit_endpoint_coverage_inventory() {
         }
     }
     assert_eq!(
+        claimed_only_writes, 0,
+        "claimed mutation routes returned None: {unmigrated_by_owner:?}"
+    );
+    assert_eq!(
         native_total, total_v4,
         "every documented /api/v4 endpoint must answer natively; got {native_total}/{total_v4}: {unmigrated_by_owner:?}"
     );
@@ -1191,11 +1195,17 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         }), 1),
     );
 
+    // The zero-upstream assertion must not depend on what the developer has
+    // built: an isolated project root keeps optional native helpers (for
+    // example `target/debug/tofu-fabric`) undiscovered, so every listed route
+    // must answer natively instead of proxying populated evidence.
+    let isolated_project_root = tmp.0.join("project");
+    std::fs::create_dir_all(&isolated_project_root).unwrap();
     let routes = NativeRoutes::with_store(store)
         .with_data_dir(data_dir.clone())
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root.clone());
+        .with_project_root(isolated_project_root);
 
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1292,6 +1302,29 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     .await;
     assert_eq!(st, 403);
 
+    // A configured Feishu bot and proxy pool must still answer natively: the
+    // retired Python fallthrough used to turn this settings read into a 404.
+    std::fs::write(
+        data_dir.join("config/server_config.json"),
+        serde_json::to_vec(&json!({
+            "feishu": {
+                "app_id": "cli_wave7_1234",
+                "app_secret": "test-secret",
+                "allowed_users": ["ou_wave7"],
+            },
+            "proxy_pool": [{
+                "id": "proxy-1",
+                "name": "Local proxy",
+                "url": "http://127.0.0.1:7890",
+                "scope": "global",
+                "enabled": true,
+                "credential_vault": "vault:proxy-1",
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
     // 3. Meta / Capabilities / Tools / Pricing / ServerConfig / Database / Motion / Router
     for get_path in [
         "/api/v4/boot",
@@ -1317,6 +1350,97 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         let (st, _, _) = send_raw(front_addr, "GET", get_path, &admin_hdr, b"").await;
         assert_eq!(st, 200, "GET {get_path} failed with status {st}");
     }
+
+    let (st, _, body) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/server-config",
+        &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let data = &body["data"];
+    assert_eq!(data["feishu"]["app_id_masked"], "***1234");
+    assert_eq!(data["feishu"]["has_secret"], true);
+    assert_eq!(data["feishu"]["enabled"], true);
+    assert_eq!(data["feishu"]["connected"], false);
+    assert_eq!(data["feishu"]["allowed_users"], json!(["ou_wave7"]));
+    assert!(data["feishu"].get("app_secret").is_none());
+    assert_eq!(data["network"]["proxy_pool"][0]["id"], "proxy-1");
+    assert_eq!(data["network"]["proxy_pool"][0]["has_credential"], true);
+    // Settings Save with every previously proxied key commits natively.
+    let save_body = json!({
+        "presets": {"opus": "gpt-5"},
+        "search": {
+            "skip_domains": ["example.com"],
+            "gateway": {
+                "enabled": true,
+                "id": "custom",
+                "endpoint": "https://search.example/v1",
+                "sources": ["web"],
+                "free_engines": "fallback",
+                "full_content": false,
+                "api_key": "gateway-secret",
+            },
+        },
+        "hidden_models": ["hidden-a"],
+        "hidden_ig_models": [],
+        "model_defaults": {"default_model": "gpt-5", "fallback_model": ""},
+        "cost_experiment": {"enabled": false},
+        "proxy_pool": [{
+            "id": "proxy-2",
+            "name": "Saved proxy",
+            "url": "http://127.0.0.1:7891",
+            "scope": "subscription",
+            "enabled": true,
+        }],
+        "proxy_bypass_domains": ["localhost", "127.0.0.1"],
+        "feishu": {
+            "app_id": "cli_wave7_5678",
+            "app_secret": "new-secret",
+            "allowed_users": ["ou_saved"],
+        },
+    });
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/server-config",
+        &admin_hdr,
+        serde_json::to_vec(&save_body).unwrap().as_slice(),
+    )
+    .await;
+    assert_eq!(st, 200, "settings save failed: {body}");
+    assert_eq!(body["data"]["needs_restart"], false);
+    let changes = body["data"]["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|c| c == "proxy_pool (1 entries)"));
+    assert!(changes.iter().any(|c| c == "feishu"));
+    assert!(changes.iter().any(|c| c == "proxy_bypass_domains"));
+    let (st, _, body) = send_raw(front_addr, "GET", "/api/v4/server-config", &admin_hdr, b"").await;
+    assert_eq!(st, 200);
+    let data = &body["data"];
+    assert_eq!(data["search"]["skip_domains"], json!(["example.com"]));
+    assert_eq!(data["search"]["gateway"]["id"], "custom");
+    assert_eq!(data["search"]["gateway"]["has_key"], true);
+    assert_eq!(data["network"]["proxy_pool"][0]["id"], "proxy-2");
+    assert_eq!(data["network"]["proxy_pool"][0]["url"], "http://127.0.0.1:7891");
+    assert_eq!(data["feishu"]["app_id_masked"], "***5678");
+    assert_eq!(data["feishu"]["allowed_users"], json!(["ou_saved"]));
+
+    // A later save that omits the write-only secret keeps the stored one.
+    let (st, _, body) = send_raw(
+        front_addr,
+        "POST",
+        "/api/v4/server-config",
+        &admin_hdr,
+        br#"{"feishu":{"app_id":"cli_wave7_5678","allowed_users":["ou_saved"]}}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "second settings save failed: {body}");
+    let (st, _, body) = send_raw(front_addr, "GET", "/api/v4/server-config", &admin_hdr, b"").await;
+    assert_eq!(st, 200);
+    assert_eq!(body["data"]["feishu"]["has_secret"], true);
+
     // DX channel returns 409 when not enabled in deployment/config; zero upstream hits.
     let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/channels/dx", &admin_hdr, b"").await;
     assert_eq!(st, 409);

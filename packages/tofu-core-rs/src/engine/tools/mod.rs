@@ -118,6 +118,9 @@ pub struct ProductionToolPort {
     pub owner_user_id: u64,
     pub task_id: String,
     pub conversation_id: String,
+    /// Context-ledger execution frame of this tool host.
+    pub frame_id: u64,
+    pending_subframe_folds: Mutex<Vec<(u64, String)>>,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
@@ -181,6 +184,8 @@ impl ProductionToolPort {
             owner_user_id,
             task_id: task_id.into(),
             conversation_id: String::new(),
+            frame_id: 0,
+            pending_subframe_folds: Mutex::new(Vec::new()),
             registry,
             human_gates: None,
             native_swarm: None,
@@ -288,6 +293,13 @@ impl ProductionToolPort {
     ) -> Self {
         self.storage_client = Some(client);
         self.conversation_id = conversation_id.into();
+        self
+    }
+
+    /// Bind the ledger frame of a sub-agent (`FrameId(k)`); a root
+    /// conversation keeps the default 0.
+    pub fn with_frame_id(mut self, frame_id: u64) -> Self {
+        self.frame_id = frame_id;
         self
     }
 
@@ -409,6 +421,8 @@ impl ProductionToolPort {
             conversation_id: &self.conversation_id,
             task_id: &self.task_id,
             call_id: "",
+            frame_id: 0,
+            pending_subframe_folds: None,
         })
     }
 
@@ -428,6 +442,8 @@ impl ProductionToolPort {
             conversation_id: &self.conversation_id,
             task_id: &self.task_id,
             call_id: &call.id,
+            frame_id: self.frame_id,
+            pending_subframe_folds: Some(&self.pending_subframe_folds),
         };
         f(&ctx)
     }
@@ -727,6 +743,14 @@ impl ToolPort for ProductionToolPort {
         let run = self.run_inner(call, cancel);
         self.pulse_tool_completion(call, &run);
         run
+    }
+
+    fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
+        let mut guard = self
+            .pending_subframe_folds
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *guard)
     }
 }
 
@@ -1175,6 +1199,12 @@ impl ProductionToolPort {
                 "list_artifacts" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_list_artifacts(ctx, &args, cancel)
                 }),
+                "recall_span" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_recall_span(ctx, &args, cancel)
+                }),
+                "rule_board" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_rule_board(ctx, &args, cancel)
+                }),
                 other => ToolRun::RefusedBeforeEntry {
                     reason: format!("unhandled storage tool {other:?}"),
                 },
@@ -1273,6 +1303,13 @@ impl ProductionToolPort {
     }
 }
 
+fn is_human_gate_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "ask_human" | "ask_user_question" | "request_approval"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,7 +1343,7 @@ mod tests {
             "glob",
             "grep_search",
             "search_files",
-            "read_tool_artifact",
+            "recall_span",
         ] {
             assert_eq!(port.effect_class(ro), EffectClass::ReadOnly, "{ro}");
         }
@@ -1341,6 +1378,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn ledger_tools_bind_the_execution_frame_and_hide_the_retired_tool() {
+        use tofu_storage_client::{ClientConfig, StorageV2Client};
+
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                1,
+                b"0123456789abcdef0123456789abcdef",
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv",
+            task_id: "task",
+            call_id: "call",
+            frame_id: 3,
+            pending_subframe_folds: None,
+        };
+        let recall =
+            storage_tools::recall_span_request(&ctx, 1, 2, ctx.frame_id, ctx.frame_id, 0, None);
+        assert_eq!(recall["frame_id"], 3);
+        assert_eq!(recall["owner_user_id"], 7);
+        let (command_id, rules) =
+            storage_tools::rule_board_request(&ctx, "set", "style", Some("compact".into()));
+        assert_eq!(rules["frame_id"], 3);
+        assert_eq!(rules["command_id"], command_id);
+        assert!(!command_id.is_empty());
+
+        assert_eq!(route_for_tool("read_tool_artifact"), None);
+        assert_eq!(route_for_tool("recall_span"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("rule_board"), Some(ToolRoute::Storage));
+        assert_eq!(effect_class_for_tool("recall_span"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("rule_board"), EffectClass::Mutating);
     }
 
     #[test]
@@ -2879,10 +2956,4 @@ done
         assert_eq!(l1_sink.count.load(Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&ws);
     }
-}
-fn is_human_gate_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "ask_human" | "ask_user_question" | "request_approval"
-    )
 }

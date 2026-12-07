@@ -227,13 +227,16 @@ pub(super) async fn submit(
             "tools",
             "_explicitToolSchemas",
             "providerRoute",
-            "autoTranslate",
         ]
         .iter()
         .any(|key| config.get(*key).is_some_and(meaningful))
     {
         return unsupported();
     }
+    // `autoTranslate` is a presentation preference, not an execution owner:
+    // a resume/regenerate reuses the submitted Turn's already-translated
+    // input projection, so carrying the conversation's setting must not turn
+    // every retry into a 501.
     let tenant = match attended_tenant(routes, principal, owner) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),

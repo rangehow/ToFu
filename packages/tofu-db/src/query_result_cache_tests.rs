@@ -142,7 +142,11 @@ fn query_result_cache_contention_and_poison_are_optional_misses() {
             .map(|_| {
                 let cache = cache.clone();
                 scope.spawn(move || {
-                    usize::from(cache.get((&self::request("key")).into(), snapshot(1)).is_some())
+                    usize::from(
+                        cache
+                            .get((&self::request("key")).into(), snapshot(1))
+                            .is_some(),
+                    )
                 })
             })
             .collect();

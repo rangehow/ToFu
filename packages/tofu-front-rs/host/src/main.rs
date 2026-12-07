@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // conversation SSE streams, and serves native API v4 domain routes
     // directly against storage over one shared session pool. Without it the
     // foundation keeps the legacy proxy-only behavior.
+    let mut dispatch_sweeper: Option<tokio::task::JoinHandle<()>> = None;
     let host = match std::env::var("TOFU_STORAGE_CONNECTION_FILE")
         .ok()
         .filter(|path| !path.trim().is_empty())
@@ -69,6 +70,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let Some(hub) = host.push_hub() {
                 native_routes = native_routes.with_push_hub(hub);
             }
+            // Project-dispatch liveness: retire expired/stale redline cards and
+            // re-queue stalled DAG workers on the owning 15 s Tick. The task is
+            // aborted with the process on shutdown below.
+            let sweeper_owner = i64::try_from(owner_id)
+                .map_err(|_| std::io::Error::other("configured owner id out of range"))?;
+            dispatch_sweeper = Some(tofu_front_host::project_dispatch_service::spawn_sweeper(
+                Arc::clone(&native_routes),
+                sweeper_owner,
+            ));
             let process_agent_token = std::env::var("TOFU_DESKTOP_AGENT_TOKEN").ok();
             std::env::remove_var("TOFU_DESKTOP_AGENT_TOKEN");
             host.with_auth(Arc::new(
@@ -91,5 +101,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = shutdown_tx.send(());
     });
     serve(listener, host, shutdown_rx).await?;
+    if let Some(handle) = dispatch_sweeper {
+        handle.abort();
+    }
     Ok(())
 }

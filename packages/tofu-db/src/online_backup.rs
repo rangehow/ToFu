@@ -855,9 +855,7 @@ impl OnlineBackupDriver {
             // interruption point, and the copy checks the stop flag before
             // every block, so a slow phase never stalls shutdown.
             let (done, cvar) = &*self.done;
-            let guard = done
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = done.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (finished, _) = cvar
                 .wait_timeout_while(guard, DRIVER_STOP_JOIN_BUDGET, |finished| !*finished)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

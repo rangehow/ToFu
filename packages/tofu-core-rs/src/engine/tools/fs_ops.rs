@@ -419,11 +419,25 @@ pub fn atomic_write_file(target: &Path, data: &[u8]) -> io::Result<()> {
 
 // ── Binary detection & bounded read ──────────────────────────────────────────
 
-/// Read a file with one brief retry on FUSE rename-window `ENOENT`.
+/// Read a file with `O_NOFOLLOW` (closing symlink TOCTOU escapes after
+/// [`resolve_confined_path`]) and one brief retry on FUSE rename-window `ENOENT`.
 fn read_bounded_bytes(path: &Path, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut attempt = 0;
     let file = loop {
-        match File::open(path) {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match opts.open(path) {
             Ok(f) => break f,
             Err(err) if err.kind() == io::ErrorKind::NotFound && attempt == 0 => {
                 attempt += 1;

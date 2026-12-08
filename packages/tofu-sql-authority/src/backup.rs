@@ -64,7 +64,11 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
     file.write_all(b"\n").map_err(io)?;
     file.sync_all().map_err(io)?;
     fs::rename(replacement, path).map_err(io)?;
-    sync_directory(path.parent().expect("manifest parent"))
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_directory(parent)
 }
 
 pub(crate) fn checksum(path: &Path, at: Instant) -> OpResult<String> {
@@ -286,6 +290,9 @@ pub fn backup_from_connection_with_mode(
         write_json(&manifest_path, &manifest)?;
         let pruned = policy::prune(&backups, &target)?;
         let relative = |path: &Path| {
+            if project_root == Path::new(".") && !path.is_absolute() {
+                return Ok(path.strip_prefix(project_root).unwrap_or(path).to_string_lossy().into_owned());
+            }
             path.strip_prefix(project_root)
                 .map(|p| p.to_string_lossy().into_owned())
                 .map_err(|e| Failure::Internal(e.to_string()))

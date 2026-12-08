@@ -44,13 +44,15 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
 use std::convert::Infallible;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use crate::push::PushFrontDoor;
 use tokio::net::TcpListener;
 
@@ -894,35 +896,136 @@ impl FrontHost {
     }
 }
 
+/// Connection lifecycle timeouts enforced by [`serve_with_timeouts`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServeTimeouts {
+    /// Maximum wait for the first byte on an accepted TCP connection before
+    /// closing it (guards `auto::Builder`'s `ReadVersion` phase from stalling
+    /// indefinitely on zero-byte connections).
+    pub first_byte: Duration,
+    /// Maximum wait for HTTP/1 request headers and idle keep-alive periods
+    /// between requests on a connection.
+    pub header_and_idle: Duration,
+    /// Maximum time to wait for active connections to drain after shutdown is
+    /// signaled.
+    pub shutdown_drain: Duration,
+}
+
+impl Default for ServeTimeouts {
+    fn default() -> Self {
+        Self {
+            first_byte: Duration::from_secs(30),
+            header_and_idle: Duration::from_secs(60),
+            shutdown_drain: Duration::from_secs(5),
+        }
+    }
+}
+
 /// Serve one bound listener until `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,
     host: Arc<FrontHost>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoxError> {
+    serve_with_timeouts(listener, host, shutdown, ServeTimeouts::default()).await
+}
+
+/// Serve one bound listener until `shutdown` resolves, enforcing explicit
+/// connection lifecycle timeouts and graceful shutdown draining.
+pub async fn serve_with_timeouts(
+    listener: TcpListener,
+    host: Arc<FrontHost>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    timeouts: ServeTimeouts,
+) -> Result<(), BoxError> {
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(timeouts.header_and_idle);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(20));
+    let builder = Arc::new(builder);
+    let graceful = GracefulShutdown::new();
+    let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
+
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                if let Some(push) = &host.push {
-                    push.shutdown();
-                }
-                return Ok(());
+                break;
             }
             accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        tokio::select! {
+                            _ = &mut shutdown => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                };
+
+                let _ = stream.set_nodelay(true);
+                let ka = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(60))
+                    .with_interval(Duration::from_secs(15));
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let ka = ka.with_retries(4);
+                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&ka);
+
                 let host = Arc::clone(&host);
+                let builder = Arc::clone(&builder);
+                let watcher = graceful.watcher();
+                let mut stop_rx = shutdown_watch_rx.clone();
+
                 tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    let ready = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => false,
+                        peeked = tokio::time::timeout(timeouts.first_byte, stream.peek(&mut first)) => {
+                            matches!(peeked, Ok(Ok(n)) if n > 0)
+                        }
+                    };
+                    if !ready {
+                        return;
+                    }
                     let service = service_fn(move |request| {
                         let host = Arc::clone(&host);
                         async move { host.handle(request, peer).await }
                     });
-                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    let conn = builder
                         .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                        .await;
+                        .into_owned();
+                    let _ = watcher.watch(conn).await;
                 });
             }
         }
     }
+
+    drop(listener);
+    let _ = shutdown_watch_tx.send(true);
+    if let Some(push) = &host.push {
+        push.shutdown();
+    }
+    tokio::select! {
+        _ = graceful.shutdown() => {}
+        _ = tokio::time::sleep(timeouts.shutdown_drain) => {}
+    }
+    Ok(())
 }
 
 fn rid_is_safe(value: &str) -> bool {

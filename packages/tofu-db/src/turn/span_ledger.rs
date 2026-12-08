@@ -209,6 +209,11 @@ pub struct FrameMeta {
     /// L3 cold-archive pointer: eras up to this id left the active view.
     pub evicted_era_upto: u64,
     pub evicted_seq_upto: SeqNo,
+    /// Highest `seq_no` whose heavy cold-horizon raw `SPAN_NAMESPACE` blobs
+    /// (`ToolResult` / `Assistant` with inline `SpanL1Preview`) were reclaimed
+    /// after sliding past `evicted_seq_upto`.
+    #[serde(default)]
+    pub reclaimed_blob_seq_upto: SeqNo,
     /// Layer 3 rule revision anchored by the last sweep. It trails
     /// `RuleBoard::revision` until the next sweep.
     pub anchored_rule_revision: u64,
@@ -241,6 +246,7 @@ impl FrameMeta {
             projected_era_covered_ep: 0,
             evicted_era_upto: 0,
             evicted_seq_upto: 0,
+            reclaimed_blob_seq_upto: 0,
             anchored_rule_revision: 0,
             anchored_rules_snapshot: BTreeMap::new(),
             pinned_tombstones: BTreeMap::new(),
@@ -442,26 +448,6 @@ pub fn build_episode_span_slice(
         items,
         actual_seq_end,
         truncated,
-    }
-}
-
-/// One span header as the write-time reconciler consumes it. Keeping this a
-/// separate projection of [`SpanRecord`] lets reconciliation run on a
-/// metadata-only read without materializing tool bodies.
-pub fn span_header(span: &SpanRecord) -> super::reconcile_watermarks::SpanHeader {
-    use super::reconcile_watermarks::{SpanHeader, SpanRoleKind};
-    let role = match &span.role {
-        SpanRole::User => SpanRoleKind::User,
-        SpanRole::Assistant => SpanRoleKind::Assistant,
-        SpanRole::ToolResult { .. } => SpanRoleKind::ToolResult,
-        SpanRole::SubFrameReceipt { .. } => SpanRoleKind::SubFrameReceipt,
-    };
-    SpanHeader {
-        seq_no: span.seq_no,
-        role,
-        lineage_key: span.lineage_key.clone(),
-        raw_token_cost: span.raw_token_cost,
-        l1_token_cost: span.l1_token_cost,
     }
 }
 

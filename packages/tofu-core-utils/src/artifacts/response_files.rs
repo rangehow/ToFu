@@ -3,7 +3,6 @@
 //! download header metadata derivation.
 
 use std::io::Read;
-use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -14,25 +13,12 @@ use sha2::{Digest, Sha256};
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::core::sanitize_public_meta;
-use super::{
-    is_lower_hex_sha256, is_valid_id, opt_bool, opt_str, parse_positive_user_id, pathlib_suffix,
-};
-
-const RESPONSE_FILE_CONTRACT_JSON: &str =
-    include_str!("../../../../contracts/response_file_v1.schema.json");
+use super::{is_lower_hex_sha256, is_valid_id, opt_bool, opt_str, pathlib_suffix};
 
 pub const WARNING: &str =
     "Original HTML/SVG may execute scripts when opened locally. Download only if you trust it.";
 
 const OLE_MAGIC: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
-
-fn contract_value() -> &'static Value {
-    static CONTRACT: OnceLock<Value> = OnceLock::new();
-    CONTRACT.get_or_init(|| {
-        serde_json::from_str(RESPONSE_FILE_CONTRACT_JSON)
-            .expect("embedded response_file_v1.schema.json must be valid JSON")
-    })
-}
 
 fn extension_spec(ext_lower: &str) -> Option<(&'static str, &'static str)> {
     match ext_lower {
@@ -516,28 +502,6 @@ fn validate_receipt_contract(receipt: &Map<String, Value>) -> CoreUtilsResult<()
     Ok(())
 }
 
-pub fn op_contract(_payload: &Value) -> CoreUtilsResult<Value> {
-    Ok(contract_value().clone())
-}
-
-pub fn op_safe_filename(payload: &Value) -> CoreUtilsResult<Value> {
-    let name = opt_str(payload, "name").unwrap_or("");
-    Ok(Value::String(safe_filename(name)))
-}
-
-pub fn op_file_info(payload: &Value) -> CoreUtilsResult<Value> {
-    let filename = opt_str(payload, "filename").unwrap_or("");
-    let data_b64 = opt_str(payload, "data_b64").unwrap_or("");
-    let data = STANDARD
-        .decode(data_b64)
-        .map_err(|_| CoreUtilsError::value_error("Invalid base64 payload"))?;
-    let (fmt, info) = compute_file_info(&data, filename)?;
-    Ok(json!({
-        "format": fmt,
-        "info": info,
-    }))
-}
-
 pub fn op_public_file_info(payload: &Value) -> CoreUtilsResult<Value> {
     let info = payload
         .get("info")
@@ -655,19 +619,6 @@ pub fn op_build_publish_receipt(payload: &Value) -> CoreUtilsResult<Value> {
     Ok(Value::Object(receipt))
 }
 
-pub fn op_check_delivery_args(payload: &Value) -> CoreUtilsResult<Value> {
-    if parse_positive_user_id(payload.get("user_id")).is_none() {
-        return Err(CoreUtilsError::new("ArtifactNotFoundError", "Unavailable"));
-    }
-    let Some(artifact_id) = opt_str(payload, "artifact_id") else {
-        return Err(CoreUtilsError::new("ArtifactNotFoundError", "Unavailable"));
-    };
-    if !is_valid_id(artifact_id) {
-        return Err(CoreUtilsError::new("ArtifactNotFoundError", "Unavailable"));
-    }
-    Ok(Value::Bool(true))
-}
-
 pub struct DecodedResponseFile {
     pub info: Map<String, Value>,
     pub bytes: Vec<u8>,
@@ -733,12 +684,6 @@ pub fn decode_response_file_row(payload: &Value) -> CoreUtilsResult<DecodedRespo
         info: public,
         bytes: data_bytes,
     })
-}
-
-pub fn op_decode_file_row(payload: &Value) -> CoreUtilsResult<Value> {
-    let decoded = decode_response_file_row(payload)?;
-    let raw_b64 = (decoded.info["kind"] == "attachment").then(|| STANDARD.encode(&decoded.bytes));
-    Ok(json!({"info":decoded.info,"raw_b64":raw_b64}))
 }
 
 pub fn op_download_metadata(payload: &Value) -> CoreUtilsResult<Value> {

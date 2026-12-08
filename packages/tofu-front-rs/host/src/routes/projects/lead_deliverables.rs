@@ -4,12 +4,16 @@ use super::{
     load_committed_history_entries, normalize_project_path, report_links_prefix, ProjectRouteError,
 };
 use crate::routes::{NativeRoutes, RouteStorageError};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use tofu_channels_router::router::relay_forwarding::notice_references;
 use tofu_contracts::coordinator_report;
 use tofu_turn_lifecycle::deliverables;
+
+const TURN_FACTS_CACHE_NAMESPACE: &str = "lead_deliverables_turn_facts_v1";
+const TURN_FACTS_CACHE_VERSION: u32 = 1;
 
 struct Contract {
     page_size: usize,
@@ -60,7 +64,7 @@ fn inaccessible(error: &RouteStorageError) -> bool {
     )
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct TurnFacts {
     items: Vec<Value>,
     seen: HashSet<String>,
@@ -69,40 +73,132 @@ struct TurnFacts {
     turn_of_artifact: Map<String, Value>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedTurnFacts {
+    version: u32,
+    owner: i64,
+    conversation_id: String,
+    project_path: String,
+    watermark_ordinal: i64,
+    watermark_turn_id: String,
+    facts: TurnFacts,
+}
+
+fn cache_key(owner: i64, conversation: &str) -> String {
+    format!("{owner}:{conversation}")
+}
+
+fn is_settled_turn(turn: &Value) -> bool {
+    match turn.get("status").and_then(Value::as_str) {
+        Some(
+            "completed" | "failed" | "interrupted" | "aborted" | "cancelled" | "truncated"
+            | "stopped" | "error",
+        ) => true,
+        Some(_) => false,
+        None => turn.get("settlement").is_some_and(Value::is_object),
+    }
+}
+
 impl TurnFacts {
-    fn record(&mut self, turn: Value, project: &str) {
+    /// Fold one turn in **ascending ordinal order**:
+    /// - Newer report receipts supersede older ones (`insert`).
+    /// - Artifact provenance keeps the earliest producing turn (`or_insert`).
+    /// - Report turn IDs are deduplicated via `seen`.
+    fn record_ascending(&mut self, turn: Value, project: &str) {
         let spec = contract();
         if !deliverables::report_kind(&turn, &spec.report_kinds).is_empty() {
             if let Some(id) = turn["turnId"].as_str() {
-                self.seen.insert(id.to_owned());
-                self.items.push(deliverables::report_item(
-                    &turn,
-                    project,
-                    &[],
-                    &[],
-                    &spec.report_kinds,
-                    spec.title_max,
-                    spec.summary_max,
-                ));
+                if self.seen.insert(id.to_owned()) {
+                    self.items.push(deliverables::report_item(
+                        &turn,
+                        project,
+                        &[],
+                        &[],
+                        &spec.report_kinds,
+                        spec.title_max,
+                        spec.summary_max,
+                    ));
+                }
             }
             return;
         }
         let projection = &turn["projection"];
         for (id, receipt) in deliverables::report_receipts(projection) {
-            self.receipts.entry(id).or_insert(receipt);
+            self.receipts.insert(id, receipt);
         }
         let mut artifact_ids = Vec::new();
         let mut texts = Vec::new();
         deliverables::scan_turn_projection(projection, &mut artifact_ids, &mut texts);
         for id in artifact_ids {
-            self.turn_of_artifact.insert(
-                id,
-                json!({"turnId": turn["turnId"], "ordinal": turn["ordinal"]}),
-            );
+            self.turn_of_artifact
+                .entry(id)
+                .or_insert_with(|| json!({"turnId": turn["turnId"], "ordinal": turn["ordinal"]}));
         }
         self.references
             .extend(texts.iter().flat_map(|text| notice_references(text)));
     }
+}
+
+async fn load_cached_turn_facts(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+    project: &str,
+) -> (Option<CachedTurnFacts>, u64) {
+    let payload = Map::from_iter([
+        ("namespace".into(), json!(TURN_FACTS_CACHE_NAMESPACE)),
+        ("key".into(), json!(cache_key(owner, conversation))),
+        ("user_id".into(), json!(owner)),
+    ]);
+    let Ok(Value::Object(row)) = routes.query("record.get", payload).await else {
+        return (None, 0);
+    };
+    let version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
+    let Some(value) = row.get("value") else {
+        return (None, version);
+    };
+    let Ok(cached) = serde_json::from_value::<CachedTurnFacts>(value.clone()) else {
+        return (None, version);
+    };
+    if cached.version != TURN_FACTS_CACHE_VERSION
+        || cached.owner != owner
+        || cached.conversation_id != conversation
+        || cached.project_path != project
+        || cached.watermark_turn_id.is_empty()
+    {
+        return (None, version);
+    }
+    (Some(cached), version)
+}
+
+async fn store_cached_turn_facts(
+    routes: &NativeRoutes,
+    owner: i64,
+    cached: &CachedTurnFacts,
+    expected_version: u64,
+) {
+    let Ok(value) = serde_json::to_value(cached) else {
+        return;
+    };
+    let payload = Map::from_iter([
+        ("namespace".into(), json!(TURN_FACTS_CACHE_NAMESPACE)),
+        ("key".into(), json!(cache_key(owner, &cached.conversation_id))),
+        ("user_id".into(), json!(owner)),
+        ("value".into(), value),
+        ("expected_version".into(), json!(expected_version)),
+    ]);
+    let cmd_id = format!(
+        "lead-deliverables-facts:{}:{}:{}:{}:{}",
+        owner,
+        cached.conversation_id,
+        cached.watermark_ordinal,
+        cached.watermark_turn_id,
+        expected_version,
+    );
+    // Best-effort materialized cache write: CAS races or read-only/mock stores
+    // never fail the read path.
+    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
 async fn turn_facts(
@@ -112,10 +208,14 @@ async fn turn_facts(
     project: &str,
 ) -> Result<TurnFacts, ProjectRouteError> {
     const OPERATION: &str = "turn.sync.page";
+    let (cached, cached_version) =
+        load_cached_turn_facts(routes, owner, conversation, project).await;
     let mut sequence = 0;
     let mut limit = contract().page_size;
     let mut before = None;
-    let mut facts = TurnFacts::default();
+    let mut delta_turns: Vec<Value> = Vec::new();
+    let mut active_cache = cached.as_ref();
+    let mut matched_watermark = false;
     let mut restarts = 0;
     loop {
         let mut payload = Map::from_iter([
@@ -160,7 +260,9 @@ async fn turn_facts(
             }
             sequence = observed;
             before = None;
-            facts = TurnFacts::default();
+            delta_turns.clear();
+            active_cache = cached.as_ref();
+            matched_watermark = false;
             continue;
         }
         sequence = observed;
@@ -181,12 +283,91 @@ async fn turn_facts(
             );
         }
         for turn in rows.into_iter().rev() {
-            facts.record(turn, project);
+            if let Some(cache) = active_cache {
+                let ord = turn.get("ordinal").and_then(Value::as_i64);
+                match ord {
+                    Some(ord) if ord > cache.watermark_ordinal => {
+                        delta_turns.push(turn);
+                    }
+                    Some(ord) if ord == cache.watermark_ordinal => {
+                        if turn.get("turnId").and_then(Value::as_str)
+                            == Some(cache.watermark_turn_id.as_str())
+                        {
+                            matched_watermark = true;
+                            break;
+                        }
+                        // Exact invalidation: ordinal was replaced/rewound.
+                        active_cache = None;
+                        delta_turns.push(turn);
+                    }
+                    _ => {
+                        // Skipped past watermark without seeing its turnId; rebuild cleanly.
+                        active_cache = None;
+                        delta_turns.push(turn);
+                    }
+                }
+            } else {
+                delta_turns.push(turn);
+            }
         }
-        if !has_more {
-            return Ok(facts);
+        if matched_watermark || !has_more {
+            break;
         }
     }
+
+    delta_turns.sort_by_key(|turn| turn.get("ordinal").and_then(Value::as_i64).unwrap_or(0));
+    let (mut facts, mut wm_ordinal, mut wm_turn_id) = match (matched_watermark, cached) {
+        (true, Some(cache)) => (
+            cache.facts,
+            Some(cache.watermark_ordinal),
+            cache.watermark_turn_id,
+        ),
+        _ => (TurnFacts::default(), None, String::new()),
+    };
+    let mut contiguous_settled = true;
+    let mut watermark_changed = !matched_watermark && cached_version > 0;
+    let mut unsettled_tail = Vec::new();
+    for turn in delta_turns {
+        let ord = turn.get("ordinal").and_then(Value::as_i64);
+        let tid = turn
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if contiguous_settled && is_settled_turn(&turn) {
+            if let (Some(ord), Some(tid)) = (ord, tid) {
+                facts.record_ascending(turn, project);
+                wm_ordinal = Some(ord);
+                wm_turn_id = tid;
+                watermark_changed = true;
+                continue;
+            }
+        }
+        contiguous_settled = false;
+        unsettled_tail.push(turn);
+    }
+
+    if watermark_changed {
+        if let Some(watermark_ordinal) = wm_ordinal {
+            if !wm_turn_id.is_empty() {
+                let updated = CachedTurnFacts {
+                    version: TURN_FACTS_CACHE_VERSION,
+                    owner,
+                    conversation_id: conversation.to_owned(),
+                    project_path: project.to_owned(),
+                    watermark_ordinal,
+                    watermark_turn_id: wm_turn_id,
+                    facts: facts.clone(),
+                };
+                store_cached_turn_facts(routes, owner, &updated, cached_version).await;
+            }
+        }
+    }
+
+    for turn in unsettled_tail {
+        facts.record_ascending(turn, project);
+    }
+    Ok(facts)
 }
 
 async fn report_links(
@@ -367,4 +548,198 @@ pub(super) async fn read(
         after,
         spec.page_size,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    struct MockDeliverablesStore {
+        turns: Mutex<Vec<Value>>,
+        records: Mutex<HashMap<(String, String), (Value, u64)>>,
+        page_queries: Mutex<usize>,
+        page_size: usize,
+    }
+
+    impl MockDeliverablesStore {
+        fn new(turns: Vec<Value>, page_size: usize) -> Self {
+            Self {
+                turns: Mutex::new(turns),
+                records: Mutex::new(HashMap::new()),
+                page_queries: Mutex::new(0),
+                page_size,
+            }
+        }
+    }
+
+    impl ApiStoragePort for MockDeliverablesStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "record.get" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+                    let key = payload["key"].as_str().unwrap_or_default().to_owned();
+                    let guard = self.records.lock().unwrap();
+                    match guard.get(&(ns, key)) {
+                        Some((val, ver)) => Ok(json!({"value": val, "version": ver})),
+                        None => Ok(Value::Null),
+                    }
+                }
+                "turn.sync.page" => {
+                    *self.page_queries.lock().unwrap() += 1;
+                    let before = payload.get("before_ordinal").and_then(Value::as_i64);
+                    let turns = self.turns.lock().unwrap();
+                    let eligible: Vec<Value> = turns
+                        .iter()
+                        .filter(|t| {
+                            before.is_none_or(|b| t["ordinal"].as_i64().unwrap_or(0) < b)
+                        })
+                        .cloned()
+                        .collect();
+                    let start = eligible.len().saturating_sub(self.page_size);
+                    let slice = eligible[start..].to_vec();
+                    let has_more = start > 0;
+                    let next_before = slice.first().and_then(|t| t["ordinal"].as_i64());
+                    Ok(json!({
+                        "syncSequence": 10,
+                        "stale": false,
+                        "turns": slice,
+                        "hasMore": has_more,
+                        "nextBeforeOrdinal": next_before,
+                    }))
+                }
+                other => Err(RouteStorageError::new(
+                    "unsupported",
+                    format!("unexpected query {other}"),
+                    false,
+                    None,
+                    None,
+                )),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "record.put" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+                    let key = payload["key"].as_str().unwrap_or_default().to_owned();
+                    let val = payload["value"].clone();
+                    let mut guard = self.records.lock().unwrap();
+                    let next_ver = guard.get(&(ns.clone(), key.clone())).map_or(1, |(_, v)| v + 1);
+                    guard.insert((ns, key), (val, next_ver));
+                    Ok(json!({"version": next_ver}))
+                }
+                other => Err(RouteStorageError::new(
+                    "unsupported",
+                    format!("unexpected command {other}"),
+                    false,
+                    None,
+                    None,
+                )),
+            }
+        }
+    }
+
+    fn report_turn(ordinal: i64, turn_id: &str, status: &str, title: &str) -> Value {
+        json!({
+            "turnId": turn_id,
+            "conversationId": "coord-1",
+            "ordinal": ordinal,
+            "actor": "assistant",
+            "kind": "coordinator_report.progress",
+            "status": status,
+            "createdAt": 1_700_000_000_000i64 + ordinal * 1000,
+            "projection": {
+                "content": title,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn incremental_watermark_avoids_full_rescan_and_invalidates_on_rewind() {
+        let store = Arc::new(MockDeliverablesStore::new(
+            vec![
+                report_turn(1, "t1", "completed", "Report 1"),
+                report_turn(2, "t2", "completed", "Report 2"),
+                report_turn(3, "t3", "completed", "Report 3"),
+                report_turn(4, "t4", "streaming", "Streaming 4"),
+            ],
+            2,
+        ));
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+
+        // 1. Cold read: traverses both pages, caches watermark at Turn 3 (skipping streaming Turn 4).
+        let f1 = turn_facts(&routes, 1, "coord-1", "/repo")
+            .await
+            .ok()
+            .expect("cold turn_facts");
+        assert_eq!(f1.items.len(), 4);
+        assert_eq!(*store.page_queries.lock().unwrap(), 2);
+        {
+            let recs = store.records.lock().unwrap();
+            let (cached, _) = recs
+                .get(&(TURN_FACTS_CACHE_NAMESPACE.to_owned(), "1:coord-1".to_owned()))
+                .expect("watermark cache persisted");
+            assert_eq!(cached["watermarkOrdinal"], 3);
+            assert_eq!(cached["watermarkTurnId"], "t3");
+        }
+
+        // 2. Warm read while Turn 4 is still streaming: reads ONLY 1 page and stops at Turn 3!
+        *store.page_queries.lock().unwrap() = 0;
+        let f2 = turn_facts(&routes, 1, "coord-1", "/repo")
+            .await
+            .ok()
+            .expect("warm turn_facts");
+        assert_eq!(f2.items.len(), 4);
+        assert_eq!(
+            *store.page_queries.lock().unwrap(),
+            1,
+            "warm read must stop at watermark on page 1"
+        );
+
+        // 3. Turn 4 settles: next read advances watermark to Turn 4 in 1 page!
+        store.turns.lock().unwrap()[3] = report_turn(4, "t4", "completed", "Report 4");
+        *store.page_queries.lock().unwrap() = 0;
+        let f3 = turn_facts(&routes, 1, "coord-1", "/repo")
+            .await
+            .ok()
+            .expect("settled turn_facts");
+        assert_eq!(f3.items.len(), 4);
+        assert_eq!(*store.page_queries.lock().unwrap(), 1);
+        {
+            let recs = store.records.lock().unwrap();
+            let (cached, _) = recs
+                .get(&(TURN_FACTS_CACHE_NAMESPACE.to_owned(), "1:coord-1".to_owned()))
+                .unwrap();
+            assert_eq!(cached["watermarkOrdinal"], 4);
+            assert_eq!(cached["watermarkTurnId"], "t4");
+        }
+
+        // 4. Rewind/replace Turn 4 with a different turnId: watermark invalidates and rebuilds cleanly!
+        store.turns.lock().unwrap()[3] = report_turn(4, "t4-rewound", "completed", "Rewound 4");
+        *store.page_queries.lock().unwrap() = 0;
+        let f4 = turn_facts(&routes, 1, "coord-1", "/repo")
+            .await
+            .ok()
+            .expect("rewound turn_facts");
+        assert_eq!(f4.items.len(), 4);
+        assert!(f4.seen.contains("t4-rewound"));
+        assert!(!f4.seen.contains("t4"));
+        assert_eq!(
+            *store.page_queries.lock().unwrap(),
+            2,
+            "mismatched watermark must rebuild across all pages"
+        );
+    }
 }

@@ -2656,7 +2656,7 @@ async fn handle_desktop_download(
 }
 
 fn append_client_diag_line(diag_path: &Path, line: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = diag_path.parent() {
+    if let Some(parent) = diag_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     if let Ok(meta) = fs::symlink_metadata(diag_path) {

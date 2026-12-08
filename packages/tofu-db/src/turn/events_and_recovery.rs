@@ -867,15 +867,32 @@ fn event_record_with_projection(
     }
     if request.terminal {
         merge_terminal_client_trace(&mut next_projection, &attempt, stored_task_id)?;
-        replay_patch = crate::turn_projection_patch::build_projection_patch(
+        // Resumable terminal states (`failed`, `interrupted`, `truncated`) keep
+        // their full provider replay items and segment payloads intact so a
+        // follow-up Continue/Resume attempt can replay losslessly; finalized
+        // non-resumable states (`completed`, `superseded`, `cancelled`) slim
+        // dead replay ciphertext, duplicated segment payloads, and verbose
+        // `apiRounds` telemetry at commit time.
+        if !matches!(
+            request.status.as_str(),
+            "failed" | "interrupted" | "truncated"
+        ) {
+            super::projection_slim::slim_terminal_projection(&mut next_projection);
+        }
+        replay_patch = match crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
             &next_projection,
             previous_revision,
             next_revision,
-        )
-        .map_err(|_| {
-            crate::resource_exhaustion::domain_bound("terminal Turn event patch exceeds its bound")
-        })?;
+        ) {
+            Ok(patch) => patch,
+            Err(_) => super::projection_slim::build_top_level_projection_patch(
+                &previous_projection,
+                &next_projection,
+                previous_revision,
+                next_revision,
+            ),
+        };
         attempt.insert("status".to_owned(), Value::String(request.status.clone()));
         if request.status == "superseded" {
             attempt.insert("supersededAt".to_owned(), Value::from(request.now_ms));

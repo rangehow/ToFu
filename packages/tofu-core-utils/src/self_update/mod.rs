@@ -4,22 +4,28 @@ mod version;
 
 pub use version::parse_semver;
 
+#[cfg(test)]
 use std::fmt::Write as _;
 
+#[cfg(test)]
 use serde_json::Value;
 
+#[cfg(test)]
 pub(crate) fn opt_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
 }
 
+#[cfg(test)]
 pub(crate) fn opt_i64(payload: &Value, key: &str) -> Option<i64> {
     payload.get(key).and_then(Value::as_i64)
 }
 
+#[cfg(test)]
 pub(crate) fn opt_bool(payload: &Value, key: &str) -> Option<bool> {
     payload.get(key).and_then(Value::as_bool)
 }
 
+#[cfg(test)]
 pub(crate) fn opt_str_vec(payload: &Value, key: &str) -> Vec<String> {
     payload
         .get(key)
@@ -33,10 +39,12 @@ pub(crate) fn opt_str_vec(payload: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+#[cfg(test)]
 pub(crate) fn py_repr_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');

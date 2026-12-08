@@ -105,7 +105,7 @@ pub(super) async fn handle_diagnostics(
         .unwrap_or_default();
     let log_dir = routes.logs_dir();
     let data_dir = routes.data_dir();
-    let report = tokio::task::spawn_blocking(move || {
+    let Some(report) = tokio::task::spawn_blocking(move || {
         diagnose_logs_native(
             &log_dir,
             &data_dir,
@@ -119,7 +119,14 @@ pub(super) async fn handle_diagnostics(
     })
     .await
     .ok()
-    .flatten()?;
+    .flatten() else {
+        return Some(crate::routes::v4_internal_error(
+            method,
+            "Failed to run native log diagnostics",
+            path,
+            request_id,
+        ));
+    };
     Some(v4_conditional_read_response(
         method, headers, &report, request_id,
     ))

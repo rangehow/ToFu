@@ -404,7 +404,9 @@ pub async fn handle(
                 request_id,
             ));
         }
-        let config = load_config(routes, owner)?;
+        let Some(config) = load_config(routes, owner) else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
         if !config.contains_key(&server_id) {
             return Some(v4_not_found(
                 method,
@@ -462,7 +464,9 @@ pub async fn handle(
                 request_id,
             ));
         }
-        let config = load_config(routes, owner)?;
+        let Some(config) = load_config(routes, owner) else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
         if let Some(existing) = config.get(&server_id).and_then(Value::as_object) {
             if existing
                 .get("enabled")

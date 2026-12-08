@@ -37,7 +37,8 @@ use crate::generated_tofudb_ir::{
     BILLING_REDEEM_COUNT_NAMESPACE, BILLING_REDEEM_CREATED_INDEX_NAMESPACE,
     BILLING_RESERVE_AGE_INDEX_NAMESPACE, BILLING_RESERVE_STATE_NAMESPACE,
     BILLING_USER_AGGREGATE_NAMESPACE, BILLING_USER_TIME_INDEX_NAMESPACE, BILLING_WALLET_NAMESPACE,
-    COMPACTION_ARCHIVE_ID_CLAIM_NAMESPACE, CONVERSATION_ID_CLAIM_NAMESPACE,
+    COMPACTION_ARCHIVE_ID_CLAIM_NAMESPACE, CONVERSATION_DOCUMENT_NAMESPACE,
+    CONVERSATION_ID_CLAIM_NAMESPACE,
     CREDENTIAL_CORE_NAMESPACE, CREDENTIAL_OWNER_COUNT_NAMESPACE, CREDENTIAL_OWNER_INDEX_NAMESPACE,
     CREDENTIAL_SECRET_INDEX_NAMESPACE, CREDENTIAL_SETTINGS_NAMESPACE, CREDENTIAL_STATE_NAMESPACE,
     INTEGRATION_ACTIVE_COUNT_NAMESPACE, INTEGRATION_EVENT_COUNT_NAMESPACE,
@@ -108,6 +109,24 @@ pub struct IntegrationCheckoutBackfillProgress {
     pub after_id: u64,
     pub complete: bool,
     pub committed: bool,
+    pub durable_sequence: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StorageSlimReport {
+    pub conversations_scanned: u64,
+    pub turns_scanned: u64,
+    pub turns_slimmed: u64,
+    pub turn_bytes_before: u64,
+    pub turn_bytes_after: u64,
+    pub turn_bytes_reclaimed: u64,
+    pub archives_scanned: u64,
+    pub archives_slimmed: u64,
+    pub archive_bytes_reclaimed: u64,
+    pub ledger_frames_scanned: u64,
+    pub ledger_blobs_reclaimed: u64,
+    pub ledger_bytes_reclaimed: u64,
+    pub executed: bool,
     pub durable_sequence: u64,
 }
 
@@ -1549,6 +1568,155 @@ impl AuthorityDatabase {
         })
     }
 
+    /// Operator-only offline storage slimming: rewrites bloated historical
+    /// settled Turn projections, reclaims redundant compaction archive
+    /// transcript snapshots, and reclaims already-evicted Cold-Horizon context
+    /// ledger raw blobs while preserving all visible content, billing/usage,
+    /// summaries, receipts, and counts. Crash-safe and idempotent.
+    pub fn slim_conversation_storage(
+        &mut self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        conversation_id: Option<&str>,
+        execute: bool,
+    ) -> io::Result<StorageSlimReport> {
+        if tenant_id == 0 || owner_user_id == 0 {
+            return Err(invalid_input("storage slimming scope IDs must be positive"));
+        }
+        let target_conversations = match conversation_id {
+            Some(id) => {
+                if id.trim().is_empty() {
+                    return Err(invalid_input("conversation_id must not be empty"));
+                }
+                vec![id.to_owned()]
+            }
+            None => self.list_active_conversation_ids(tenant_id, owner_user_id)?,
+        };
+        let committed_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut report = StorageSlimReport {
+            executed: execute,
+            ..StorageSlimReport::default()
+        };
+
+        for conv_id in &target_conversations {
+            report.conversations_scanned += 1;
+            let turn_report = crate::turn::projection_slim::slim_conversation_turns(
+                self,
+                tenant_id,
+                owner_user_id,
+                conv_id,
+                execute,
+            )?;
+            report.turns_scanned = report
+                .turns_scanned
+                .saturating_add(turn_report.turns_scanned);
+            report.turns_slimmed = report
+                .turns_slimmed
+                .saturating_add(turn_report.turns_slimmed);
+            report.turn_bytes_before = report
+                .turn_bytes_before
+                .saturating_add(turn_report.bytes_before);
+            report.turn_bytes_after = report
+                .turn_bytes_after
+                .saturating_add(turn_report.bytes_after);
+            report.turn_bytes_reclaimed = report
+                .turn_bytes_reclaimed
+                .saturating_add(turn_report.bytes_reclaimed);
+
+            let mut tx = self.begin(tenant_id, owner_user_id)?;
+            let archive_report = crate::compaction_archive::slim_conversation_archives(
+                self,
+                &mut tx,
+                conv_id,
+                committed_at_ms,
+                !execute,
+            )?;
+            let ledger_report = crate::turn::ledger_ops::slim_conversation_ledger(
+                self,
+                &mut tx,
+                tenant_id,
+                owner_user_id,
+                conv_id,
+                committed_at_ms,
+                !execute,
+            )?;
+            report.archives_scanned = report
+                .archives_scanned
+                .saturating_add(archive_report.archives_scanned);
+            report.archives_slimmed = report
+                .archives_slimmed
+                .saturating_add(archive_report.archives_slimmed);
+            report.archive_bytes_reclaimed = report
+                .archive_bytes_reclaimed
+                .saturating_add(archive_report.bytes_reclaimed);
+            report.ledger_frames_scanned = report
+                .ledger_frames_scanned
+                .saturating_add(ledger_report.frames_scanned);
+            report.ledger_blobs_reclaimed = report
+                .ledger_blobs_reclaimed
+                .saturating_add(ledger_report.blobs_reclaimed);
+            report.ledger_bytes_reclaimed = report
+                .ledger_bytes_reclaimed
+                .saturating_add(ledger_report.bytes_reclaimed);
+
+            if execute
+                && (archive_report.archives_slimmed > 0 || ledger_report.blobs_reclaimed > 0)
+            {
+                self.commit(tx)?;
+            } else {
+                drop(tx);
+            }
+        }
+
+        report.durable_sequence = self.entities.writer_engine()?.state().durable_sequence;
+        Ok(report)
+    }
+
+    fn list_active_conversation_ids(
+        &self,
+        tenant_id: u64,
+        owner_user_id: u64,
+    ) -> io::Result<Vec<String>> {
+        let mut tx = self.begin(tenant_id, owner_user_id)?;
+        let (mut start, end) = EntityKey::prefix_range(
+            tenant_id,
+            owner_user_id,
+            CONVERSATION_DOCUMENT_NAMESPACE,
+            b"",
+        )?;
+        let mut ids = Vec::new();
+        const PAGE_ROWS: usize = 1_000;
+        loop {
+            let rows = self.entity_scan(&mut tx, &start, &end, PAGE_ROWS)?;
+            if rows.is_empty() {
+                break;
+            }
+            for (_, raw) in &rows {
+                let id = crate::versioned_document::stored_document_logical_key(
+                    raw,
+                    "conversations",
+                )?;
+                ids.push(id);
+            }
+            if rows.len() < PAGE_ROWS {
+                break;
+            }
+            let last_key = &rows.last().expect("non-empty conversation page").0;
+            let mut next = last_key.key_bytes().to_vec();
+            next.push(0);
+            start = EntityKey::new(
+                tenant_id,
+                owner_user_id,
+                CONVERSATION_DOCUMENT_NAMESPACE,
+                &next,
+            )?;
+        }
+        Ok(ids)
+    }
+
     pub(crate) fn begin_with_identity_claim_scopes(
         &self,
         tenant_id: u64,
@@ -1840,10 +2008,6 @@ impl AuthorityDatabase {
         let prefix = EntityKey::new(transaction.tenant_id, owner_user_id, namespace, b"")?;
         self.entities
             .authorize_additional_scope_prefix(&mut transaction.entity, prefix.encoded().to_vec())
-    }
-
-    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
-        self.entities.publish_first_catalog_locations()
     }
 
     pub fn entity_scan(
@@ -2768,6 +2932,7 @@ impl AuthorityDatabase {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_snapshot(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -2791,6 +2956,7 @@ impl AuthorityDatabase {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_restore_snapshot(
         &self,
         transaction: &mut AuthorityTransaction,

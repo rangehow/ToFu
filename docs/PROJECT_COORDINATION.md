@@ -180,6 +180,38 @@ Turn, owner scope and optional budget. Recovery may reuse the receipt and the
 paid-round evidence; it does not re-run an unknown paid effect. A missing or
 corrupt receipt is a typed refusal, not an empty input.
 
+## Deliverables indexing and coordination route resilience (2026-12-08)
+
+**Problem:** Three route-layer defects caused chronic latency and false outage
+banners on long-lived Coordinator conversations: (1) `GET /api/v4/project/coordination/deliverables`
+re-scanned every historical Turn projection ($O(N)$) on every poll, spending
+4.16 s per idle poll on a 485-turn Coordinator; (2) `GET /api/v4/project/coordination/conversations`
+returned silent HTTP 404 whenever `conversations.list` returned the paginated
+`{items: [...]}` object shape instead of a bare array; and (3) `v4_storage_problem`
+classified unmapped `StatusCode::CONFLICT` (`database_conflict`) errors as
+`code: "storage_unavailable"`, tripping the global red storage-outage banner
+during normal optimistic-concurrency contention.
+
+**Decision:**
+- **`lead_deliverables.rs` incremental watermark index:** persist owner-scoped
+  `lead_deliverables_turn_facts_v1` (`watermarkOrdinal`, `watermarkTurnId`,
+  and extracted deliverable/report facts across contiguous settled Turns) via
+  `record.get`/`record.put`. Steady-state polls read only Turns after
+  `watermarkOrdinal` ($O(\Delta)$), folding unsettled/streaming tail turns in
+  memory without advancing the watermark and falling back to an exact full
+  rebuild on rewind, deletion, or `watermarkTurnId` mismatch.
+- **`history_and_continuity.rs`:** handle both `Value::Object` (`items`) and
+  legacy `Value::Array` list payloads and return typed `v4_storage_problem`
+  errors rather than silent 404s.
+- **`envelopes.rs`:** map `StatusCode::CONFLICT` to HTTP 409 `code: "conflict"`
+  regardless of `db_safe` so optimistic concurrency retries never trigger
+  `storage_unavailable`.
+
+**Alternatives rejected:** TTL-based in-memory caching of deliverables (stale
+reads plus tuning knobs prohibited by Principle 5) or suppressing the frontend
+banner on HTTP 503 (hides genuine storage outages instead of fixing error
+classification).
+
 ## Invariants
 
 - One Coordinator binding per project; one board; one dispatch authority.

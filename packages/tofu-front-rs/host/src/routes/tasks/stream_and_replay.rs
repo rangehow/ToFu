@@ -702,7 +702,33 @@ pub(in crate::routes) async fn handle_task_stream(
     let store = routes.store_arc();
     let task_id_owned = task_id.to_owned();
     tokio::spawn(async move {
-        let notifier = task_notifier(&task_id_owned);
+        struct TaskNotifierGuard {
+            task_id: String,
+            notifier: Option<Arc<Notify>>,
+        }
+
+        impl TaskNotifierGuard {
+            fn new(task_id: String) -> Self {
+                let notifier = task_notifier(&task_id);
+                Self {
+                    task_id,
+                    notifier: Some(notifier),
+                }
+            }
+
+            fn notify(&self) -> &Notify {
+                self.notifier.as_deref().expect("notifier held until drop")
+            }
+        }
+
+        impl Drop for TaskNotifierGuard {
+            fn drop(&mut self) {
+                self.notifier.take();
+                prune_dead_task_notifier(&self.task_id);
+            }
+        }
+
+        let notifier_guard = TaskNotifierGuard::new(task_id_owned.clone());
         let mut cursor = native_terminal.as_ref().map_or(requested_cursor, |snapshot| {
             requested_cursor.min(snapshot.next_cursor).max(snapshot.base_cursor)
         });
@@ -801,6 +827,10 @@ pub(in crate::routes) async fn handle_task_stream(
                 break;
             }
 
+            if tx.is_closed() {
+                break;
+            }
+
             // Check whether durable task record has settled to a terminal status.
             let tid_s = task_id_owned.clone();
             let store_s = Arc::clone(&store);
@@ -856,7 +886,9 @@ pub(in crate::routes) async fn handle_task_stream(
             }
 
             tokio::select! {
-                _ = notifier.notified() => {}
+                biased;
+                _ = tx.closed() => break,
+                _ = notifier_guard.notify().notified() => {}
                 _ = tokio::time::sleep(poll_interval) => {}
             }
         }

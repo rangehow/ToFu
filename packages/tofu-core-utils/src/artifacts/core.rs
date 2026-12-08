@@ -1,14 +1,19 @@
 //! Artifact format detection, row decoding, presentation projection, public
 //! metadata whitelist sanitization, and create/dedupe validation.
 
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::response_files::validate_public_file_info;
-use super::{opt_bool, opt_i64, opt_str, parse_positive_user_id, posix_splitext_ext};
+#[cfg(test)]
+use super::{opt_bool, opt_i64, opt_str, posix_splitext_ext};
 
+#[cfg(test)]
 const ALLOWED_FORMATS: &[&str] = &["markdown", "html", "svg", "rich", "file"];
 
 const PUBLIC_META_FIELDS: &[&str] = &[
@@ -29,6 +34,7 @@ const PUBLIC_META_FIELDS: &[&str] = &[
     "content",
 ];
 
+#[cfg(test)]
 pub(crate) fn detect_format_str(path: &str) -> Option<&'static str> {
     if path.is_empty() {
         return None;
@@ -40,179 +46,6 @@ pub(crate) fn detect_format_str(path: &str) -> Option<&'static str> {
         ".svg" => Some("svg"),
         _ => None,
     }
-}
-
-pub fn op_is_renderable_path(payload: &Value) -> CoreUtilsResult<Value> {
-    let path = opt_str(payload, "path").unwrap_or("");
-    Ok(Value::Bool(detect_format_str(path).is_some()))
-}
-
-pub fn op_detect_format(payload: &Value) -> CoreUtilsResult<Value> {
-    let path = opt_str(payload, "path").unwrap_or("");
-    Ok(match detect_format_str(path) {
-        Some(fmt) => Value::String(fmt.to_owned()),
-        None => Value::Null,
-    })
-}
-
-fn is_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .map(|i| i != 0)
-            .or_else(|| n.as_f64().map(|f| f != 0.0))
-            .unwrap_or(false),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
-}
-
-fn truthy_or_empty_str(v: Option<&Value>) -> Value {
-    match v {
-        Some(val) if is_truthy(Some(val)) => val.clone(),
-        _ => Value::String(String::new()),
-    }
-}
-
-fn int_or_default(v: Option<&Value>, default: i64) -> i64 {
-    if !is_truthy(v) {
-        return default;
-    }
-    match v {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .unwrap_or(default),
-        Some(Value::Bool(b)) => i64::from(*b),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
-        _ => default,
-    }
-}
-
-fn maybe_json(v: Option<&Value>) -> (Value, Option<String>) {
-    match v {
-        None | Some(Value::Null) => (Value::Object(Map::new()), None),
-        Some(Value::String(s)) if s.is_empty() => (Value::Object(Map::new()), None),
-        Some(val @ (Value::Object(_) | Value::Array(_))) => (val.clone(), None),
-        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
-            Ok(parsed) => (parsed, None),
-            Err(err) => (Value::Object(Map::new()), Some(err.to_string())),
-        },
-        Some(other) => (
-            Value::Object(Map::new()),
-            Some(format!("unsupported JSON value: {other}")),
-        ),
-    }
-}
-
-pub fn op_row_to_meta(payload: &Value) -> CoreUtilsResult<Value> {
-    let Some(row) = payload.get("row").and_then(Value::as_object) else {
-        return Ok(json!({ "meta": {}, "decode_errors": [] }));
-    };
-    let with_content = opt_bool(payload, "with_content").unwrap_or(false);
-    let mut decode_errors: Vec<String> = Vec::new();
-    let (source_ref, err1) = maybe_json(row.get("source_ref"));
-    if let Some(e) = err1 {
-        decode_errors.push(e);
-    }
-    let (meta_val, err2) = maybe_json(row.get("meta"));
-    if let Some(e) = err2 {
-        decode_errors.push(e);
-    }
-
-    let mut result = Map::new();
-    result.insert("id".into(), row.get("id").cloned().unwrap_or(Value::Null));
-    result.insert(
-        "conv_id".into(),
-        row.get("conv_id").cloned().unwrap_or(Value::Null),
-    );
-    result.insert("task_id".into(), truthy_or_empty_str(row.get("task_id")));
-    result.insert("msg_id".into(), truthy_or_empty_str(row.get("msg_id")));
-    result.insert(
-        "source".into(),
-        row.get("source").cloned().unwrap_or(Value::Null),
-    );
-    result.insert("source_ref".into(), source_ref);
-    result.insert(
-        "format".into(),
-        row.get("format").cloned().unwrap_or(Value::Null),
-    );
-    result.insert("title".into(), truthy_or_empty_str(row.get("title")));
-    result.insert(
-        "content_sha256".into(),
-        row.get("content_sha256").cloned().unwrap_or(Value::Null),
-    );
-    result.insert(
-        "size_bytes".into(),
-        Value::from(int_or_default(row.get("size_bytes"), 0)),
-    );
-    result.insert(
-        "version".into(),
-        Value::from(int_or_default(row.get("version"), 1)),
-    );
-    result.insert(
-        "parent_id".into(),
-        truthy_or_empty_str(row.get("parent_id")),
-    );
-    result.insert("pinned".into(), Value::Bool(is_truthy(row.get("pinned"))));
-    result.insert("meta".into(), meta_val);
-    result.insert(
-        "created_at".into(),
-        Value::from(int_or_default(row.get("created_at"), 0)),
-    );
-    if with_content {
-        result.insert("content".into(), truthy_or_empty_str(row.get("content")));
-    }
-    Ok(json!({ "meta": result, "decode_errors": decode_errors }))
-}
-
-pub(crate) fn compute_presentation_format(
-    source: Option<&str>,
-    format: Option<&Value>,
-    meta: Option<&Value>,
-) -> CoreUtilsResult<Value> {
-    let meta_obj = meta.and_then(Value::as_object);
-    if source == Some("rich_response")
-        && meta_obj
-            .and_then(|m| m.get("richResponse"))
-            .and_then(Value::as_object)
-            .is_some()
-    {
-        return Ok(Value::String("rich".into()));
-    }
-    if source == Some("response_file") {
-        let info_val = meta_obj.and_then(|m| m.get("responseFile"));
-        let Some(info_obj) = info_val.and_then(Value::as_object) else {
-            return Err(CoreUtilsError::new(
-                "ArtifactNotFoundError",
-                "Response file unavailable",
-            ));
-        };
-        validate_public_file_info(info_obj).map_err(|_| {
-            CoreUtilsError::new("ArtifactNotFoundError", "Response file unavailable")
-        })?;
-        if parse_positive_user_id(info_obj.get("ownerUserId")).is_none() {
-            return Err(CoreUtilsError::new(
-                "ArtifactNotFoundError",
-                "Response file unavailable",
-            ));
-        }
-        if info_obj.get("kind").and_then(Value::as_str) == Some("attachment") {
-            return Ok(Value::String("file".into()));
-        }
-    }
-    Ok(format.cloned().unwrap_or(Value::Null))
-}
-
-pub fn op_presentation_format(payload: &Value) -> CoreUtilsResult<Value> {
-    compute_presentation_format(
-        opt_str(payload, "source"),
-        payload.get("format"),
-        payload.get("meta"),
-    )
 }
 
 pub(crate) fn sanitize_public_meta(
@@ -263,6 +96,7 @@ pub(crate) fn sanitize_public_meta(
     Ok((result, keep_content))
 }
 
+#[cfg(test)]
 pub fn op_public_meta(payload: &Value) -> CoreUtilsResult<Value> {
     let has_content = opt_bool(payload, "has_content").unwrap_or(false);
     let Some(meta) = payload.get("meta").and_then(Value::as_object) else {
@@ -272,6 +106,7 @@ pub fn op_public_meta(payload: &Value) -> CoreUtilsResult<Value> {
     Ok(json!({ "result": result, "keep_content": keep_content }))
 }
 
+#[cfg(test)]
 pub fn op_prepare_create(payload: &Value) -> CoreUtilsResult<Value> {
     let conv_id = opt_str(payload, "conv_id").unwrap_or("");
     if conv_id.is_empty() {
@@ -339,78 +174,6 @@ pub fn op_prepare_create(payload: &Value) -> CoreUtilsResult<Value> {
             "created_at": created_at,
         },
     }))
-}
-
-pub fn op_finalize_create(payload: &Value) -> CoreUtilsResult<Value> {
-    let mut artifact = payload
-        .get("artifact")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| CoreUtilsError::value_error("artifact object is required"))?;
-    let created = opt_bool(payload, "created").unwrap_or(false);
-    let source = opt_str(payload, "source").unwrap_or("");
-    let format = opt_str(payload, "format").unwrap_or("");
-
-    let pres_fmt = compute_presentation_format(
-        artifact.get("source").and_then(Value::as_str),
-        artifact.get("format"),
-        artifact.get("meta"),
-    )?;
-    artifact.insert("format".into(), pres_fmt);
-
-    if !created {
-        const PROTECTED: &[&str] = &["response_file", "response_asset", "rich_response"];
-        let art_source = artifact.get("source").and_then(Value::as_str).unwrap_or("");
-        let art_format = artifact.get("format").and_then(Value::as_str).unwrap_or("");
-        if PROTECTED.contains(&source) || PROTECTED.contains(&art_source) {
-            let expected = payload.get("meta").and_then(Value::as_object);
-            let stored = artifact.get("meta").and_then(Value::as_object);
-            let mut compatible = art_source == source && art_format == format;
-            if compatible && source == "response_file" {
-                let s_rf = stored
-                    .and_then(|m| m.get("responseFile"))
-                    .and_then(Value::as_object);
-                let e_rf = expected
-                    .and_then(|m| m.get("responseFile"))
-                    .and_then(Value::as_object);
-                let fields = [
-                    "version",
-                    "kind",
-                    "mime",
-                    "sizeBytes",
-                    "sha256",
-                    "scriptRisk",
-                    "ownerUserId",
-                ];
-                compatible = fields
-                    .iter()
-                    .all(|k| s_rf.and_then(|m| m.get(*k)) == e_rf.and_then(|m| m.get(*k)));
-            } else if compatible && source == "response_asset" {
-                let s_ra = stored
-                    .and_then(|m| m.get("responseAsset"))
-                    .and_then(Value::as_object);
-                let e_ra = expected
-                    .and_then(|m| m.get("responseAsset"))
-                    .and_then(Value::as_object);
-                compatible = s_ra.and_then(|m| m.get("ownerUserId"))
-                    == e_ra.and_then(|m| m.get("ownerUserId"));
-            }
-            if !compatible {
-                return Err(CoreUtilsError::value_error(
-                    "Publication collided with incompatible artifact evidence",
-                ));
-            }
-        }
-    }
-    Ok(Value::Object(artifact))
-}
-
-pub fn op_clamp_library_limit(payload: &Value) -> CoreUtilsResult<Value> {
-    let limit = opt_i64(payload, "limit").unwrap_or(50);
-    if limit <= 0 {
-        return Ok(Value::from(0));
-    }
-    Ok(Value::from(limit.min(200)))
 }
 
 #[cfg(test)]

@@ -172,33 +172,3 @@ pub fn eval_is_key_enabled(
     }
     (false, false)
 }
-
-pub fn eval_is_key_refused(
-    entry: Option<&Map<String, Value>>,
-    override_val: Option<&Value>,
-    model: &str,
-    honor_override: bool,
-) -> bool {
-    if override_val == Some(&Value::Bool(false)) {
-        return true;
-    }
-    if is_truthy(entry.and_then(|e| e.get("exhausted"))) {
-        return true;
-    }
-    if honor_override
-        && override_val == Some(&Value::Bool(true))
-        && !managed_billing_stop(entry, model)
-    {
-        return false;
-    }
-    billing_stop_recorded(entry, model)
-}
-
-pub fn eval_probe_due(entry: Option<&Map<String, Value>>, override_val: Option<&Value>) -> bool {
-    if override_val == Some(&Value::Bool(false)) {
-        return false;
-    }
-    is_truthy(entry.and_then(|e| e.get("exhausted")))
-        && is_truthy(entry.and_then(|e| e.get("probe_due")))
-        && !managed_billing_stop(entry, "")
-}

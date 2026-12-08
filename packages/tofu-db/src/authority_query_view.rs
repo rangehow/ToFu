@@ -84,6 +84,7 @@ impl CachedQueryResult {
     pub(crate) fn into_response(self) -> crate::transaction_ir::IrResponse {
         (*self.response).clone()
     }
+    #[cfg(test)]
     pub(crate) fn payload_bytes(&self) -> &[u8] {
         &self.response
     }
@@ -156,6 +157,7 @@ impl PublishedQueryView {
     /// Runs `f` against a strictly non-blocking, zero-pin, cache-only replica
     /// of the current acknowledged snapshot. Returns `None` on any contention,
     /// health uncertainty, or if `f` declines (e.g. cold page miss).
+    #[cfg(test)]
     pub(crate) fn try_with_cache_only<T>(
         &self,
         f: impl FnOnce(crate::entity::EntitySnapshot, AuthorityDatabase) -> Option<T>,

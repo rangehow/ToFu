@@ -82,7 +82,7 @@ pub fn read_object(path: &Path) -> Object {
 
 /// `server_manager._atomic_json`.
 pub fn write_atomic(path: &Path, value: &Value) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let name = path
@@ -112,7 +112,7 @@ pub fn write_atomic(path: &Path, value: &Value) -> io::Result<()> {
 
 /// A private (0600) atomic JSON write, as `lib.json_store.write_json_atomic(mode=0o600)`.
 pub fn write_private_atomic(path: &Path, value: &Value) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let name = path

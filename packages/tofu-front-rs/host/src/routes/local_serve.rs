@@ -865,9 +865,14 @@ pub(crate) async fn handle(
     match path {
         "/api/v4/local-serve/hardware" => {
             let data_dir = routes.data_dir();
-            let hw = tokio::task::spawn_blocking(move || probe_hardware(&data_dir))
-                .await
-                .ok()?;
+            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to probe local serving hardware",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -881,9 +886,14 @@ pub(crate) async fn handle(
                 .trim()
                 .to_owned();
             let data_dir = routes.data_dir();
-            let hw = tokio::task::spawn_blocking(move || probe_hardware(&data_dir))
-                .await
-                .ok()?;
+            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to probe local serving hardware",
+                    path,
+                    request_id,
+                ));
+            };
             let (candidates, cloud_alt) = evaluate_hardware(&hw, &purpose);
             Some(v4_conditional_read_response(
                 method,

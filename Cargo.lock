@@ -3429,6 +3429,7 @@ dependencies = [
  "serde_yaml",
  "sha1",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
  "thiserror",
  "tofu-agent-runtime",

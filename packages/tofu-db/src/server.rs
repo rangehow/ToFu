@@ -455,32 +455,9 @@ pub struct StorageV2Session {
 
 #[path = "server_bindings.rs"]
 mod bindings;
-pub(crate) use bindings::{StorageV2Bindings, StorageV2Stores};
+pub(crate) use bindings::StorageV2Stores;
 
 impl StorageV2Session {
-    pub(crate) fn admit_owned(
-        &self,
-        request: Request,
-        now_unix_ms: u64,
-        streamed: bool,
-    ) -> Result<crate::semantic::OwnedAdmittedRequest, Response> {
-        crate::semantic::admit_owned_request_preserving_request(
-            request,
-            self.negotiated,
-            self.authenticated_scope,
-            now_unix_ms,
-            streamed,
-        )
-        .map_err(|refused| {
-            let (error, request) = *refused;
-            error_response(
-                &request,
-                self.negotiated.schema_id,
-                SessionDispatchError::Admission(error),
-            )
-        })
-    }
-
     pub const fn negotiated(&self) -> NegotiatedProtocol {
         self.negotiated
     }
@@ -509,30 +486,6 @@ impl StorageV2Session {
             AuthorityGarbageCollectionBudget::conservative(),
         )
         .into_response()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn admit_borrowed_query<'a>(
-        &self,
-        owner_id: u64,
-        tenant_id: Option<u64>,
-        schema_id: u32,
-        operation: &'a str,
-        payload_len: usize,
-        deadline_unix_ms: u64,
-        now_unix_ms: u64,
-    ) -> Option<(crate::semantic::AdmittedOperation<'a>, u64)> {
-        crate::semantic::admit_borrowed_query(
-            owner_id,
-            tenant_id,
-            schema_id,
-            operation,
-            payload_len,
-            deadline_unix_ms,
-            self.negotiated,
-            self.authenticated_scope,
-            now_unix_ms,
-        )
     }
 
     pub(crate) fn admit<'request>(
@@ -705,6 +658,7 @@ enum AuthorityPermit<'database> {
     Synchronous {
         _permit: crate::authority_admission::Permit<'database>,
     },
+    #[cfg(test)]
     Queued {
         _permit: crate::authority_admission::OwnedPermit,
     },
@@ -714,6 +668,7 @@ impl AuthorityPermit<'_> {
     fn admission(&self) -> &crate::authority_admission::AuthorityAdmission {
         match self {
             Self::Synchronous { _permit } => _permit.admission(),
+            #[cfg(test)]
             Self::Queued { _permit } => _permit.admission(),
         }
     }
@@ -783,6 +738,7 @@ fn acquire_authority_until<'database>(
     )
 }
 
+#[cfg(test)]
 fn acquire_authority_owned_until<'database>(
     database: &'database Mutex<AuthorityDatabase>,
     remaining_millis: u64,
@@ -1641,8 +1597,10 @@ pub(crate) fn dispatch_one_request_inner_mode(
 /// so hot keys cannot livelock through repeated optimistic retries.
 /// Owned phase boundary: preparation may leave its execution carrier while
 /// the transaction retains pins/private blobs until commit or cancellation.
+#[cfg(test)]
 #[path = "server_command_continuation.rs"]
 mod command_continuation;
+#[cfg(test)]
 pub(crate) use command_continuation::{
     CompiledOwnedCommand, OwnedCommandOutcome, PreparedOwnedCommand,
 };
@@ -1813,17 +1771,36 @@ fn finish_parallel_command(
     now_unix_ms: &mut impl FnMut() -> u64,
     connection_alive: &mut impl FnMut() -> bool,
 ) -> io::Result<Option<RequestDispatch>> {
-    finish_parallel_command_with_permit(
+    let request = admitted.request;
+    let remaining = request.deadline_unix_ms.saturating_sub(now_unix_ms());
+    if remaining == 0 {
+        return Ok(Some(RequestDispatch::Responded(session.finish_admitted(
+            admitted,
+            Err(SemanticExecutionError::DeadlineElapsed),
+            Vec::new(),
+        ))));
+    }
+    if prepared_commit_refused_off_lock(stores, &prepared) {
+        return Ok(None);
+    }
+    let acquisition = acquire_authority_until(
+        stores.authority,
+        remaining,
+        connection_alive,
+        &stores.authority_admission,
+    )?;
+    finish_parallel_command_acquired(
         stores,
         session,
         admitted,
         prepared,
-        None,
+        acquisition,
         now_unix_ms,
         connection_alive,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn finish_parallel_command_with_permit(
     stores: &StorageV2Stores<'_>,
     session: &StorageV2Session,
@@ -1862,6 +1839,27 @@ pub(crate) fn finish_parallel_command_with_permit(
             &stores.authority_admission,
         )?,
     };
+    finish_parallel_command_acquired(
+        stores,
+        session,
+        admitted,
+        prepared,
+        acquisition,
+        now_unix_ms,
+        connection_alive,
+    )
+}
+
+fn finish_parallel_command_acquired(
+    stores: &StorageV2Stores<'_>,
+    session: &StorageV2Session,
+    admitted: crate::semantic::AdmittedRequest<'_>,
+    prepared: crate::transaction_ir::PreparedTransactionIr,
+    acquisition: AuthorityAcquisition<'_>,
+    now_unix_ms: &mut impl FnMut() -> u64,
+    connection_alive: &mut impl FnMut() -> bool,
+) -> io::Result<Option<RequestDispatch>> {
+    let request = admitted.request;
     let mut authority = match acquisition {
         AuthorityAcquisition::Acquired(authority) => authority,
         AuthorityAcquisition::DeadlineElapsed => {

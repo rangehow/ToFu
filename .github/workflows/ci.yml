@@ -53,6 +53,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
+      - name: Prepare the standalone authority fixture
+        run: |
+          fixture="$(cargo run --quiet --locked --offline -p tofu-xtask -- server-test-authority)"
+          echo "TOFUDB_CERTIFICATION_BIN=${fixture}" >> "$GITHUB_ENV"
       - name: Run HTTP front-host, push and composed server suites
         run: >-
           RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast

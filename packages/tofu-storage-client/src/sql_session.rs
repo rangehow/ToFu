@@ -1114,12 +1114,13 @@ fn project_coordination_read_scope(
     let head = namespace == &progress["namespace"]
         || namespace == &reporting["headNamespace"]
         || namespace == crate::contract::project_shared_files_namespace();
-    if !head && namespace != &progress["historyNamespace"] && namespace != report_links {
+    let history = namespace == &progress["historyNamespace"];
+    if !head && !history && namespace != report_links {
         return None;
     }
     if !matches!(
         (head, operation),
-        (true, "record.get") | (false, "record.list")
+        (true, "record.get") | (false, "record.list") | (false, "record.get")
     ) {
         return None;
     }
@@ -1135,6 +1136,18 @@ fn project_coordination_read_scope(
         text("key")
             .and_then(|key| key.strip_prefix(&owner_prefix))
             .is_some_and(digest)
+    } else if history && operation == "record.get" {
+        payload.len() == 3
+            && text("key")
+                .and_then(|key| key.strip_prefix(&owner_prefix))
+                .and_then(|suffix| suffix.split_once(':'))
+                .is_some_and(|(history, task)| {
+                    digest(history)
+                        && task.len() == 32
+                        && task
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
     } else {
         text("prefix").is_some_and(|prefix| {
             prefix
@@ -4041,6 +4054,31 @@ mod tests {
                 assert_eq!(
                     project_coordination_read_scope(7, "record.list", request.as_object().unwrap()),
                     Some(expected)
+                );
+            }
+            if namespace
+                != &crate::contract::project_coordination()["taskProgress"]["historyNamespace"]
+            {
+                continue;
+            }
+            // The board fast path point-reads one exact owned history row
+            // instead of paging the whole archive. That single-record read is
+            // the same partition as the admitted list above.
+            let task = "b".repeat(32);
+            for (user, key, expected) in [
+                (7, format!("7:{digest}:{task}"), true),
+                (8, format!("7:{digest}:{task}"), false),
+                (7, format!("8:{digest}:{task}"), false),
+                (7, format!("7:{digest}:"), false),
+                (7, format!("7:{digest}:short"), false),
+                (7, format!("7:{digest}:{task}:extra"), false),
+                (7, format!("7:{digest}:{}", "B".repeat(32)), false),
+            ] {
+                let request = json!({"namespace": namespace, "user_id": user, "key": key});
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.get", request.as_object().unwrap()),
+                    Some(expected),
+                    "{request}"
                 );
             }
         }

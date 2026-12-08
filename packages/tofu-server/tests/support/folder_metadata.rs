@@ -72,8 +72,7 @@ fn tofudb_creates_folder_for_registered_project() {
 fn verify_registered_creation(root: &Path, connection: Value, seed: impl Fn(&str, Value, &str)) {
     let project = root.join("registered");
     let unregistered = root.join("unregistered");
-    let unavailable = root.join("unavailable");
-    for directory in [&project, &unregistered, &unavailable] {
+    for directory in [&project, &unregistered] {
         std::fs::create_dir(directory).unwrap();
     }
     let project_path = project.to_str().unwrap();
@@ -83,21 +82,16 @@ fn verify_registered_creation(root: &Path, connection: Value, seed: impl Fn(&str
         json!({"conv_id":router,"user_id":1,"settings":{"projectPath":project}}),
         "fixture-registered-project-router",
     );
-    for (path, id) in [
-        (&project, "fixture-registered-project-binding"),
-        (&unavailable, "fixture-unavailable-project-binding"),
-    ] {
-        let key = tofu_project::dispatch_repo_ext::seg_key(path.to_str().unwrap());
-        seed(
-            "record.put",
-            json!({
-                "namespace":"project.coordination.binding.v1","user_id":1,
-                "key":format!("1:{key}"),"expected_version":0,
-                "value":{"user_id":1,"projectPath":path,"conversationId":router},
-            }),
-            id,
-        );
-    }
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","user_id":1,
+            "key":format!("1:{}", tofu_project::dispatch_repo_ext::seg_key(project_path)),
+            "expected_version":0,
+            "value":{"user_id":1,"projectPath":project,"conversationId":router},
+        }),
+        "fixture-registered-project-binding",
+    );
     let server = start_server_at_connection(root.to_owned(), connection.clone(), |_, _| {});
     let binding_path = format!("/api/v4/project/coordination?path={project_path}");
     let binding = |server: &RunningServer| {
@@ -124,14 +118,25 @@ fn verify_registered_creation(root: &Path, connection: Value, seed: impl Fn(&str
     assert_eq!(created["readOnlyPaths"], json!([project]));
     assert_eq!(created["revision"], 1);
     assert_eq!(binding(&server), before);
-    create(&[&unregistered], &[], 404);
-    create(&[&unavailable], &[], 404);
-    create(&[&project, &unregistered], &[], 404);
+    // A preset may name any owner project root; the Router provisions that
+    // root separately, so folder creation never waits for a coordination
+    // binding and an unregistered root is stored natively.
+    let unregistered_folder = create(&[&unregistered], &[], 201)["data"].clone();
+    assert_eq!(unregistered_folder["projectPath"], json!(unregistered));
+    assert_eq!(unregistered_folder["readOnlyPaths"], json!([]));
+    assert_eq!(binding(&server), before);
+    let multi = create(&[&project, &unregistered], &[], 201)["data"].clone();
+    assert_eq!(multi["projectPath"], json!(project));
+    assert_eq!(multi["projectPaths"], json!([project, unregistered]));
+    assert_eq!(binding(&server), before);
     drop(server);
 
     let restarted = start_server_at_connection(root.to_owned(), connection, |_, _| {});
     let folders = json_response(&get(restarted.address, FOLDERS), 200);
-    assert_eq!(folders["data"]["items"], json!([created]));
+    assert_eq!(
+        folders["data"]["items"],
+        json!([created, unregistered_folder, multi])
+    );
     assert_eq!(binding(&restarted), before);
 }
 

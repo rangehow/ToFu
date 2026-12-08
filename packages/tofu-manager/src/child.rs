@@ -13,10 +13,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 const PROGRESS_INTERVAL_SECONDS: f64 = 5.0;
 
+#[derive(Debug)]
 pub struct Output {
     pub stdout: String,
     pub stderr: String,
@@ -31,6 +33,10 @@ pub struct Spec<'a> {
     pub termination_grace: f64,
     pub failure_subject: &'a str,
     pub stdin: Option<Vec<u8>>,
+    /// Optional cooperative cancellation. A restart sets this before waiting
+    /// for the preparation lock so a background prewarm cannot hold the
+    /// serving generation hostage for a stale revision.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 struct Scratch(PathBuf);
@@ -210,6 +216,13 @@ pub fn run(spec: Spec) -> Result<Output, String> {
     let mut next_progress = now() + PROGRESS_INTERVAL_SECONDS;
     let mut failure = String::new();
     let status = loop {
+        if spec.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            failure = format!(
+                "{} was cancelled because a restart needs the generation.",
+                spec.failure_subject
+            );
+            break None;
+        }
         if sizes() > MAX_LOG_BYTES {
             failure = format!("{} exceeded its log budget.", spec.failure_subject);
             break None;
@@ -314,7 +327,20 @@ mod tests {
             termination_grace: 1.0,
             failure_subject: "Probe",
             stdin: None,
+            cancel: None,
         }
+    }
+
+    #[test]
+    fn cancellation_stops_the_child_group_promptly() {
+        let env = crate::envpolicy::process_environment();
+        let cancel = AtomicBool::new(true);
+        let mut probe = spec(&["sh", "-c", "sleep 30"], &env, 30.0);
+        probe.cancel = Some(&cancel);
+        let started = std::time::Instant::now();
+        let error = run(probe).unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(started.elapsed().as_secs_f64() < 5.0);
     }
 
     #[test]

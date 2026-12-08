@@ -174,7 +174,10 @@ worker, the already-serving revision, an already-attempted revision and an
 in-flight restart, and records `prewarm: {status, revision, startedAt,
 finishedAt, durationS, generation, error}` in manager state. A checkout that
 moves during a build is marked `superseded`; the next monitor tick schedules
-the new revision. `/api/v4/update/check` reads
+the new revision. A restart sets the shared cancellation flag before waiting
+for the preparation lock, and the bounded child runner stops the prewarm
+process group, so a stale background build cannot delay the restart that needs
+the current revision. `/api/v4/update/check` reads
 `target/tofu-managed-server/generation.json` and exposes `runtime_prepared` so
 the UI can say whether restarting is already warm. Frontend preflight, resident
 preparation, drain and the actual swap remain the restart path's responsibility.

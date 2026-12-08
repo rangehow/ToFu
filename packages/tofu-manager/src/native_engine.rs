@@ -826,6 +826,7 @@ fn run_git(root: &Path, args: &[&str], failure_subject: &str) -> Result<String, 
         termination_grace: 5.0,
         failure_subject,
         stdin: None,
+        cancel: None,
     })
     .map(|out| out.stdout)
 }
@@ -957,6 +958,7 @@ fn build_identity_json(binary: &Path) -> Result<Object, String> {
         termination_grace: 5.0,
         failure_subject: "Storage engine preparation",
         stdin: None,
+        cancel: None,
     })?;
     let Value::Object(info) = serde_json::from_str::<Value>(&output.stdout).map_err(|_| {
         "Storage engine has no verifiable source identity; an engine update is required.".to_owned()

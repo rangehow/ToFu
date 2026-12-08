@@ -235,6 +235,7 @@ pub struct LifecycleManager {
     inner: Mutex<Inner>,
     restart_preparation: Mutex<()>,
     prewarm_active: AtomicBool,
+    prewarm_cancel: AtomicBool,
     closed: AtomicBool,
     /// `(closed, monitor_running)` synchronized with `close()` so the monitor
     /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
@@ -303,6 +304,7 @@ impl LifecycleManager {
             closed: AtomicBool::new(false),
             restart_preparation: Mutex::new(()),
             prewarm_active: AtomicBool::new(false),
+            prewarm_cancel: AtomicBool::new(false),
             monitor_sync: (Mutex::new((false, false)), Condvar::new()),
             project,
         };

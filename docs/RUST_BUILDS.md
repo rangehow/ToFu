@@ -12,8 +12,11 @@ startup requests. The Cargo commands use committed lockfiles and
 offline resolution. On a fresh runner, hydrate the unified workspace with
 `cargo fetch --locked` first. `make check-rust-locks`, also run by
 `make test-full`, verifies the single committed root `Cargo.lock` for the local
-host offline and rejects any per-crate lockfile. CI runs the unified workspace
-in parallel buckets; the split is the workflow, not a second crate list.
+host offline and rejects any per-crate lockfile. `make architecture-check`
+reads `cargo metadata` and rejects normal-dependency cycles, a normal
+`tofu-db` client edge, and reverse dependencies from the contract/tooling
+leaf layers. CI runs the unified workspace in parallel buckets; the split is
+the workflow, not a second crate list.
 
 The composed server and resident recovery targets (`make test-server` and
 `make test-engine-recovery`) launch several native processes per test. They set

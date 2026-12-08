@@ -17,6 +17,8 @@ jobs:
         run: cargo fetch --locked
       - name: Verify single root Cargo.lock
         run: make check-rust-locks
+      - name: Check architecture boundaries
+        run: cargo run --locked --offline -p tofu-xtask -- architecture
       - name: Check formatting across all crates
         run: cargo fmt --all -- --check
       - name: Check generated package map, docs paths and contracts

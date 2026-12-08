@@ -1595,6 +1595,11 @@ fn execute_conversation_attempt(
     ) || attempt_config.get("dagCoordinatorWake")
         == Some(&Value::Bool(true));
 
+    // The ledger is an append-only transcript: it cannot rewind to an edited
+    // submitted Turn. A regenerate rebuilds the prompt from canonical Turns
+    // (the edited input replaces the earlier one), so binding the ledger would
+    // replay the replaced prompt and the discarded reply before appending the
+    // edited input.
     let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
         // The ledger is an append-only model-message cache. Regenerate and
         // checkpoint resume rewrite the Turn projection (including edited
@@ -1605,6 +1610,7 @@ fn execute_conversation_attempt(
             Some("regenerate" | "checkpoint_resume")
         )
         && !conversation_id.is_empty()
+        && attempt["operation"] != "regenerate"
         && consultation.is_none()
         && file_worker.is_none()
         && !planner

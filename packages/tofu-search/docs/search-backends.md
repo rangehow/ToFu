@@ -85,12 +85,12 @@ claim passages with exact offsets. Sources:
 no API keys answered the twelve-case v2 cohort through Exa MCP. A single
 `web_search` per case with `numResults=6` and `includeContent=true` returned
 24/24 literal facts, 11/12 authority-host hints, 0 errors, declared cost $0 and
-a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 11/12 host hints, 0
-errors and $0 at **1,646 ms mean**; the v1 subset is 12/12 facts and 6/6 hosts
-at 1,691 ms versus Pi 2,714 ms. WCAG is 1.9 s at 10/10, EU 1.4 s at 8/8, and
-BOE 1.6 s at 9/9. The one missing host hint is SEC; every literal fact is
-present. A repeat query reuses exact archived evidence: EU 466 ms, PostgreSQL
-46 ms. Frozen manifests live under
+a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 12/12 host hints, 0
+errors and $0 at **1,890 ms mean**; the v1 subset is 12/12 facts and 6/6 hosts
+at 2,116 ms versus Pi 2,714 ms. WCAG is 2.0 s at 10/10, EU 1.6 s at 8/8, and
+BOE 2.7 s at 9/9. Free engine rows observed before the content-lane winner are
+merged, so their host hints are not lost. A repeat query reuses exact archived
+evidence: EU 466 ms, PostgreSQL 46 ms. Frozen manifests live under
 `packages/tofu-core-rs/tests/fixtures/`.
 
 **Coverage-gated content race (2026-12-08).** Free discovery and keyless Exa

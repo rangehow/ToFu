@@ -2122,6 +2122,14 @@ reconnect backoff, never the native retry, which would replay from the
 bootstrap URL; a refused response (HTTP error status) ends every stream as its
 own refusal would. Without members there is no response, timer or listener.
 
+A hidden page also releases this response (and the push socket): hidden tabs
+keep their cursors and membership, reconnect on the next effective-visibility
+signal, and replay from each stream's newest id. Several open Tofu tabs
+therefore hold at most one response per *visible* page, leaving the browser's
+per-origin connection pool for foreground snapshots, history and commands. A
+native shell's background visibility signal uses the same path as
+`document.visibilityState`.
+
 **Alternatives considered:** TLS on the app server for HTTP/2 cannot help
 behind a proxy that forwards to its plain-HTTP port; a per-origin connection
 budget makes the seventh conversation wait; a WebSocket adds a second transport

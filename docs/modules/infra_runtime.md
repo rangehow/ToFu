@@ -117,6 +117,45 @@ stage timings when a restart is slow. Binary SHA-256 values are cached in
 `data/manager-binary-fingerprints.json`, keyed by canonical path and complete
 file identity; any replacement invalidates the entry.
 
+## Self-update identity and the generated working tree
+
+**Problem.** The running server is built from one committed revision, while
+`/api/v4/update/check` originally compared the checkout's current `HEAD` and its
+`VERSION`. After a merge that did not bump `VERSION`, the UI reported "up to
+date" even though the process served older code; after a frontend build rewrote
+the tracked `static/vite/` graph, the same check reported a dirty source tree
+and refused every automatic update. Both answers described the checkout, not
+the process.
+
+**Decision.** The manager passes `TOFU_SERVER_SOURCE_REVISION` into the private
+runtime build, so the serving binary embeds the exact committed revision it was
+built from (a runtime `TOFU_RUNTIME_SOURCE_REVISION` covers manager launches
+without the compile-time value). `/update/check` compares that running revision
+against the upstream commit, so `update_available`/`behind_count` are commit
+answers even when `VERSION` is unchanged. `code_pending` compares the checkout
+`HEAD` with the running revision; a manually built binary without an embedded
+revision falls back to a boot-frozen `HEAD + git diff HEAD` digest. The check
+reads the local tracking ref immediately and refreshes the network fetch in the
+background; `?force=1` fetches synchronously. Applying runs an explicit
+`fetch` then `merge --ff-only`, and only restores the generated tracked paths
+that the incoming revision also changes, so a live frontend build does not
+block an update or get discarded wholesale.
+
+`tofu_core_utils::runtime_layout` owns the boundary: runtime state
+(`.tofu*`, `data/`, `logs/`, `uploads/`, `outputs/`, caches), generated output
+(`static/vite/`, `.vite-build-*` staging), and tracked source. The same
+classification drives the dirty check, the apply overlap restore, and overlay
+skips. A clean source tree is still required: generated output is tolerated
+because it is reproducible, never because it is disposable user data.
+
+The old process keeps serving — and the composer keeps accepting sends —
+through the whole preparation window. The browser closes its send gate only
+when the health probe confirms the old process is gone (or a new boot is
+booting), so a slow engine/build preparation is not presented as downtime.
+Generated-output publication therefore never blocks the update check, and the
+restart observer's explicit gate remains tied to the real cutover.
+
+
 ## Published server releases
 
 A checkout build output is a development artifact. For the serving binary the

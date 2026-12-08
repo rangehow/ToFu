@@ -7677,5 +7677,12 @@
   "devicesPage.hub.inspector.agentGeneric": "{name} est indexé dans le centre de ressources et automatiquement détectable par votre agent.",
   "devicesPage.hub.inspector.detailsTitle": "Connexion et accès",
   "devicesPage.hub.inspector.location": "Emplacement",
-  "devicesPage.hub.inspector.lastProbe": "Dernier test de santé"
+  "devicesPage.hub.inspector.lastProbe": "Dernier test de santé",
+  "update.applyBlocked": "The update cannot be applied automatically: the checkout cannot fast-forward to the update source.",
+  "update.behindCommits": "The running process is {n} commit(s) behind the update source.",
+  "update.commitChanged": "Commit {old} → {new}",
+  "update.commitPair": "Running {running} · update source {latest}",
+  "update.commitPending": "Running {running} · checked out {checkout}",
+  "update.diverged": "Local commits have diverged from the update source; merge them on the host before updating.",
+  "update.restartToLoad": "A newer checkout is on disk but not loaded. Restart to load it."
 }

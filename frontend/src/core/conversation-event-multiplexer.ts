@@ -71,6 +71,10 @@ export interface ConversationEventMultiplexerOptions {
   streamClientId: string;
   eventSourceFactory?: (url: string) => EventSource;
   onProtocolError?(error: Error): void;
+  /** Effective page visibility (native shell aware in production). */
+  isVisible?: () => boolean;
+  /** Visibility signal source; defaults to `document` when present. */
+  visibilityTarget?: EventTarget;
 }
 
 interface Connection {
@@ -130,6 +134,24 @@ export function createConversationEventMultiplexer(
   let connectQueued = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
+  const isVisible = options.isVisible ?? (() => {
+    if (typeof window !== 'undefined') {
+      const effective = (window as Window & {
+        __tofuEffectiveHidden?: () => boolean;
+      }).__tofuEffectiveHidden;
+      if (typeof effective === 'function') {
+        try { return !effective(); } catch { /* fall through */ }
+      }
+    }
+    if (typeof document !== 'undefined') return document.visibilityState !== 'hidden';
+    return true;
+  });
+  const visibilityTarget = options.visibilityTarget
+    ?? (typeof document !== 'undefined' ? document : null);
+  // A hidden tab releases its one long-lived response. With several tabs open,
+  // those held connections are what starve the next `/api/health` or fetch
+  // request; resuming replays every stream from its own cursor.
+  let suspended = !isVisible();
   // Every response supersedes the previous one's subscriptions server-side; a
   // late-arriving older request is then refused as a stale generation.
   let streamGeneration = 0;
@@ -157,15 +179,32 @@ export function createConversationEventMultiplexer(
   };
 
   const scheduleConnect = (): void => {
-    if (connectQueued || retryTimer) return;
+    if (suspended || connectQueued || retryTimer) return;
     connectQueued = true;
     queueMicrotask(() => {
       connectQueued = false;
       // A failure after queueing claimed a backed-off retry, which connects
       // the membership current at that time.
-      if (!retryTimer) connect();
+      if (!retryTimer && !suspended) connect();
     });
   };
+
+  const applyVisibility = (): void => {
+    const nextSuspended = !isVisible();
+    if (nextSuspended === suspended) return;
+    suspended = nextSuspended;
+    if (suspended) {
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+      closeConnection();
+      return;
+    }
+    if (members.size) scheduleConnect();
+  };
+
+  if (visibilityTarget) {
+    visibilityTarget.addEventListener('visibilitychange', applyVisibility);
+  }
 
   /** Members that lost their response: refused ones end like their own
    * stream would have; the rest wait for one backed-off replacement. */
@@ -241,7 +280,7 @@ export function createConversationEventMultiplexer(
 
   function connect(): void {
     closeConnection();
-    if (!members.size) return;
+    if (suspended || !members.size) return;
     const streams = [...members];
     streamGeneration += 1;
     let native: EventSource;

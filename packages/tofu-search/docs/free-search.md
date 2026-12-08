@@ -281,10 +281,11 @@ candidates rather than a gate.
 
 The twelve-case v2 cohort (v1 plus RFC 9110, Python 3.13, WHO malaria, NTA
 Japan, Grundgesetz Art. 1, SEC Rule 10b-5) returns 24/24 facts, 0 errors, and a
-**1.8 s mean**; Pi returns 24/24 at 2.7 s. Tofu keeps 12/12 authority hosts;
-WCAG is 1.8 s at 10/10, EU 1.3 s at 8/8, and BOE 4.5 s at 8/9 is the remaining
-slow case. Repeat queries reuse exact archived evidence: EU 466 ms, PostgreSQL
-46 ms. The Exa free tier is rate-limited and is not a mandatory paid API.
+**1.6 s mean**; Pi returns 24/24 at 2.7 s. Tofu keeps 11/12 authority hosts;
+WCAG is 1.9 s at 10/10, EU 1.4 s at 8/8, and BOE 1.6 s at 9/9. The one missing
+host hint is SEC; every literal fact is present. Repeat queries reuse exact
+archived evidence: EU 466 ms, PostgreSQL 46 ms. The Exa free tier is
+rate-limited and is not a mandatory paid API.
 
 A loopback HTTP proxy is treated as the local network authority: destination
 names are resolved inside its tunnel instead of by the system resolver. On this

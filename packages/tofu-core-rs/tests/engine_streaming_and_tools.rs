@@ -1999,6 +1999,7 @@ fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
         task_id: "t-swarm",
         call_id: "retained-roster",
         frame_id: 0,
+        pending_subframe_folds: None,
     };
     let spawned: Value = match tool_spawn_agents(&fixture, &roster, &cancel) {
         ToolRun::Finished { output, is_error } => {

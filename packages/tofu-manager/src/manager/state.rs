@@ -223,6 +223,11 @@ impl LifecycleManager {
                 self.project.to_string_lossy().into_owned(),
             ),
             ("PORT", port.to_string()),
+            // The browser restart/shutdown door lives in the server process but
+            // submits to this manager over loopback. Forward the manager's own
+            // bound port even when the supervisor started it without an explicit
+            // environment value (the default case).
+            ("TOFU_SUPERVISOR_PORT", crate::http::configured_port().to_string()),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))

@@ -412,7 +412,11 @@ pub fn is_sensitive_env_name(name: &str) -> bool {
 /// Build the scrubbed child environment from the current process environment,
 /// matching `lib/tools/process_environment.py::inherited_child_environment`.
 pub fn scrubbed_child_environment() -> BTreeMap<String, String> {
-    scrub_environment(std::env::vars())
+    let mut env = scrub_environment(std::env::vars());
+    for (k, v) in tofu_project::git_lanes_engine::shared_build_cache_env() {
+        env.entry(k).or_insert(v);
+    }
+    env
 }
 
 /// Pure helper for scrubbing an arbitrary key/value environment iterator.

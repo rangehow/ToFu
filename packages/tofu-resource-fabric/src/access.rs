@@ -165,6 +165,13 @@ pub struct SshAccess {
     pub host_key_sha256: String,
     #[serde(default = "default_connect_timeout_s")]
     pub connect_timeout_s: u32,
+    /// Optional OpenSSH `ProxyJump` bastion chain (`[user@]host[:port][,...]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+    /// Optional `ControlPersist` idle lifetime in seconds (`0` disables
+    /// ControlMaster multiplexing; `None` defaults to 120 s on Unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_persist_s: Option<u32>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -201,8 +208,46 @@ impl SshAccess {
                 "ssh connect_timeout_s must be positive",
             ));
         }
+        if let Some(jump) = &self.proxy_jump {
+            validate_proxy_jump(jump)?;
+        }
         Ok(())
     }
+}
+
+fn validate_proxy_jump(jump: &str) -> Result<()> {
+    let trimmed = jump.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(FabricError::new(
+            codes::INVALID,
+            "ssh proxy_jump must be 1..=512 bytes",
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(FabricError::new(
+            codes::INVALID,
+            "ssh proxy_jump must not start with '-'",
+        ));
+    }
+    for hop in trimmed.split(',') {
+        if hop.is_empty() || hop.starts_with('-') {
+            return Err(FabricError::new(
+                codes::INVALID,
+                "ssh proxy_jump contains an invalid jump hop",
+            ));
+        }
+        for &byte in hop.as_bytes() {
+            let ok = byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b'_' | b'@' | b':' | b'[' | b']');
+            if !ok {
+                return Err(FabricError::new(
+                    codes::INVALID,
+                    "ssh proxy_jump contains forbidden characters",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_host(host: &str) -> Result<()> {
@@ -416,6 +461,8 @@ mod tests {
             identity: None,
             host_key_sha256: "not-pinned".into(),
             connect_timeout_s: 15,
+            proxy_jump: None,
+            control_persist_s: None,
         };
         assert!(bad.validate().is_err());
         let good = SshAccess {
@@ -435,6 +482,8 @@ mod tests {
             identity: None,
             host_key_sha256: "SHA256:abcdefghijklmnop".into(),
             connect_timeout_s: 15,
+            proxy_jump: None,
+            control_persist_s: None,
         };
         assert!(host.validate().is_err());
         host.host = "-oProxyCommand=evil".into();

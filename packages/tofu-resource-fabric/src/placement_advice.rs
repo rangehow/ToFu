@@ -511,6 +511,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
             .then(|| workspace(OperationKind::Execute))
             .flatten(),
         required_runtimes: joint_runtimes,
+        min_accelerator_free_gib: None,
         model: request
             .model_resource_id
             .map(|id| placement(OperationKind::Infer, None, None, Some(id))),

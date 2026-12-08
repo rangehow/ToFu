@@ -53,7 +53,7 @@ const TASK_INPUT_REF_PREFIX: &str = "refs/tofu/inputs/";
 const SPARE_PREFIX: &str = ".spare-";
 const PREPARING_PREFIX: &str = ".preparing-";
 const CHECKPOINT_TRAILER: &str = "Tofu-Lane-Checkpoint:";
-const BRIDGED_DEPENDENCIES: &[&str] = &["node_modules", ".venv"];
+const BRIDGED_DEPENDENCIES: &[&str] = &["node_modules", ".venv", ".pnpm-store"];
 const IN_PROGRESS_MARKERS: &[&str] = &[
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
@@ -536,6 +536,63 @@ fn is_lane_path(path: &Path, lane_parents: &[String]) -> bool {
     };
     let parent_str = parent.to_string_lossy();
     lane_parents.iter().any(|p| p == parent_str.as_ref())
+}
+
+/// Unified worktree dependency bridging (`node_modules`, `.venv`, `.pnpm-store`)
+/// shared across all worktree creation paths (`git_lanes_engine`,
+/// `coordination_runtime`, and `dispatch_effects`).
+pub fn bridge_worktree_dependencies(top: &Path, checkout: &Path) {
+    let caller_env: HashMap<String, String> = std::env::vars().collect();
+    bridge_deps(top, checkout, &caller_env);
+}
+
+/// Shared cross-worktree compiler & package cache environment variables.
+///
+/// Auto-detects `sccache` on `PATH` for `RUSTC_WRAPPER=sccache` and anchors
+/// `CARGO_HOME`, `UV_CACHE_DIR`, `PNPM_STORE_DIR`, and `GOMODCACHE` to stable
+/// host cache paths so parallel worktree workers share warm compilation &
+/// dependency caches instead of cold-rebuilding per lane. Never overrides an
+/// environment variable already explicitly set by the caller.
+pub fn shared_build_cache_env() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if std::env::var_os("RUSTC_WRAPPER").is_none() {
+        if let Some(sccache) = find_executable_on_path("sccache") {
+            out.push((
+                "RUSTC_WRAPPER".to_owned(),
+                sccache.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(&home);
+        let cache_root = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_path.join(".cache"));
+        let defaults = [
+            ("CARGO_HOME", home_path.join(".cargo")),
+            ("UV_CACHE_DIR", cache_root.join("uv")),
+            ("PNPM_STORE_DIR", cache_root.join("pnpm-store")),
+            ("GOMODCACHE", home_path.join("go").join("pkg").join("mod")),
+        ];
+        for (key, path) in defaults {
+            if std::env::var_os(key).is_none() {
+                out.push((key.to_owned(), path.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn bridge_deps(top: &Path, checkout: &Path, caller_env: &HashMap<String, String>) {

@@ -738,6 +738,21 @@ impl DispatchEffectPort for NativeDispatchEffects {
             context["dagWorktreeBase"] = json!(base);
         }
         let fallback_model = conversations.fallback_model(owner_user_id, &conversation_id);
+        let mut messages = Vec::with_capacity(2);
+        if let Some(sys_prompt) = context.as_object().and_then(|cfg| {
+            tofu_core_rs::engine::tools::surface::compose_system_prompt(
+                tofu_core_rs::engine::tools::SessionRole::TaskWorkerL2,
+                cfg,
+                None,
+                &[],
+            )
+        }) {
+            messages.push(Message::text(Role::System, sys_prompt));
+        }
+        messages.push(Message::text(
+            Role::User,
+            command.frozen_task_prompt.clone(),
+        ));
         self.host
             .start(StartRequest {
                 identity: TaskIdentity {
@@ -750,10 +765,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 model,
                 fallback_model,
                 auto_turn_retry_max: tofu_core_rs::engine::fallback::AUTO_TURN_RETRY_MAX,
-                messages: vec![Message::text(
-                    Role::User,
-                    command.frozen_task_prompt.clone(),
-                )],
+                messages,
                 content: String::new(),
                 base_revision,
                 context,

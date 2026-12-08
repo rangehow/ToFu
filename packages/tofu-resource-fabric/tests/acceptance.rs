@@ -99,6 +99,8 @@ fn acceptance_01_ssh_node_without_model_credentials() {
                 identity: None,
                 host_key_sha256: "SHA256:abcdefghijklmnop".into(),
                 connect_timeout_s: 15,
+                proxy_jump: None,
+                control_persist_s: None,
             },
             roots: vec![tofu_resource_fabric::inventory::RootProjection {
                 resource_id: Some(ResourceId::parse("backend").unwrap()),
@@ -661,6 +663,8 @@ fn acceptance_14_existing_owners_still_match() {
         identity: None,
         host_key_sha256: "SHA256:abcdefghijklmnop".into(),
         connect_timeout_s: 15,
+        proxy_jump: None,
+        control_persist_s: None,
     };
     let command = build_command(
         &access,

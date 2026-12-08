@@ -56,7 +56,7 @@ pub(super) mod research_discovery;
 pub(crate) mod resource_download;
 mod resource_tools;
 pub(super) mod response_documents;
-mod router_channel_watchdog;
+pub(crate) mod router_channel_watchdog;
 pub mod search;
 pub mod storage_tools;
 pub mod surface;
@@ -1311,6 +1311,16 @@ impl ProductionToolPort {
                                     output.push('\n');
                                     output.push_str(&diag);
                                 }
+                                let repo_key = tofu_project::green_spine::IntegrationRadar::canonical_repo_key(&self.workspace);
+                                let actor = if self.conversation_id.is_empty() {
+                                    self.task_id.as_str()
+                                } else {
+                                    self.conversation_id.as_str()
+                                };
+                                if let Some(alert) = tofu_project::green_spine::IntegrationRadar::global().record_touch(&repo_key, actor, rel) {
+                                    output.push('\n');
+                                    output.push_str(&alert.format_advisory());
+                                }
                             }
                         }
                         ToolRun::Finished { output, is_error: false }
@@ -1350,10 +1360,20 @@ impl ProductionToolPort {
                         self.mutate_workspace_file(request, cancel)
                     });
                     if let ToolRun::Finished { mut output, is_error: false } = run {
-                        for (_, resolved) in &edit_paths {
+                        let repo_key = tofu_project::green_spine::IntegrationRadar::canonical_repo_key(&self.workspace);
+                        let actor = if self.conversation_id.is_empty() {
+                            self.task_id.as_str()
+                        } else {
+                            self.conversation_id.as_str()
+                        };
+                        for (rel, resolved) in &edit_paths {
                             if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
                                 output.push('\n');
                                 output.push_str(&diag);
+                            }
+                            if let Some(alert) = tofu_project::green_spine::IntegrationRadar::global().record_touch(&repo_key, actor, rel) {
+                                output.push('\n');
+                                output.push_str(&alert.format_advisory());
                             }
                         }
                         ToolRun::Finished { output, is_error: false }

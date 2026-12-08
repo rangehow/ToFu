@@ -242,7 +242,7 @@ fn execute(
     Ok(json!({"version": version}))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn execute_command(
     node: &str,
     base: &str,
@@ -251,11 +251,12 @@ fn execute_command(
     shares: &[Value],
     stop: crate::util::Stop,
 ) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
     use std::{
         io,
-        os::fd::AsRawFd,
         path::{Path, PathBuf},
-        sync::{mpsc, Arc},
+        sync::{mpsc, Arc, Mutex},
     };
     use tofu_resource_fabric::{
         migration::open_workspace_directory,
@@ -284,22 +285,38 @@ fn execute_command(
         let root_fd = open_workspace_directory(root, "").map_err(|error| error.to_string())?;
         let work_fd = open_workspace_directory(root, &command.operation.relative)
             .map_err(|error| error.to_string())?;
-        let descriptor_path = |fd: &std::os::fd::OwnedFd| {
-            PathBuf::from(format!(
-                "/proc/{}/fd/{}",
-                std::process::id(),
-                fd.as_raw_fd()
-            ))
+        #[cfg(target_os = "linux")]
+        let (root_canon, cwd, physical_cwd) = {
+            let descriptor_path = |fd: &std::os::fd::OwnedFd| {
+                PathBuf::from(format!(
+                    "/proc/{}/fd/{}",
+                    std::process::id(),
+                    fd.as_raw_fd()
+                ))
+            };
+            let root_canon = descriptor_path(&root_fd)
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            let cwd = descriptor_path(&work_fd);
+            let physical_cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
+            (root_canon, cwd, physical_cwd)
         };
-        let root = descriptor_path(&root_fd)
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        let cwd = descriptor_path(&work_fd);
-        let physical_cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
-        if !physical_cwd.starts_with(&root) || command.command.trim().is_empty() {
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let (root_canon, cwd, physical_cwd) = {
+            let _ = &root_fd;
+            let root_canon = root.canonicalize().map_err(|error| error.to_string())?;
+            let target = if command.operation.relative.is_empty() {
+                root_canon.clone()
+            } else {
+                root_canon.join(&command.operation.relative)
+            };
+            let physical_cwd = target.canonicalize().map_err(|error| error.to_string())?;
+            (root_canon, physical_cwd.clone(), physical_cwd)
+        };
+        if !physical_cwd.starts_with(&root_canon) || command.command.trim().is_empty() {
             return Err("The command working directory is outside the approved workspace.".into());
         }
-        super::project::verify_project_command(&command.command, &physical_cwd, &root)?;
+        super::project::verify_project_command(&command.command, &physical_cwd, &root_canon)?;
         Ok((cwd, work_fd))
     };
     let (cwd, work_fd) = match prepared() {
@@ -347,13 +364,38 @@ fn execute_command(
                 return Ok(Ok(None));
             }
             let (send, receive) = mpsc::channel();
+            // Capture bounded live stdout/stderr stream chunks so partial
+            // progress is retained even if a command cancels or times out.
+            let live_stdout = Arc::new(Mutex::new(String::new()));
+            let live_stderr = Arc::new(Mutex::new(String::new()));
+            let cb_out = Arc::clone(&live_stdout);
+            let cb_err = Arc::clone(&live_stderr);
+            let stream_cb: Arc<dyn Fn(&str, String) + Send + Sync> =
+                Arc::new(move |stream_name, chunk| {
+                    const MAX_LIVE_CAPTURE: usize = 64 * 1024;
+                    let target = if stream_name == "stderr" {
+                        &cb_err
+                    } else {
+                        &cb_out
+                    };
+                    if let Ok(mut buf) = target.lock() {
+                        if buf.len() < MAX_LIVE_CAPTURE {
+                            let avail = MAX_LIVE_CAPTURE - buf.len();
+                            let mut end = chunk.len().min(avail);
+                            while end > 0 && !chunk.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            buf.push_str(&chunk[..end]);
+                        }
+                    }
+                });
             if let Err(error) = super::exec::start_streamed_command_with_cancel(
                 &command.command,
                 &cwd,
                 command.timeout_seconds,
                 None,
                 &environment,
-                Arc::new(|_, _| {}),
+                stream_cb,
                 Box::new(move |result| {
                     let _ = send.send(result);
                 }),
@@ -361,8 +403,34 @@ fn execute_command(
             ) {
                 return Ok(Err(error));
             }
-            let result = receive.recv().map_err(io::Error::other)?;
+            let mut result = receive.recv().map_err(io::Error::other)?;
             drop(forwards);
+            if let Some(obj) = result.as_object_mut() {
+                if obj
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    if let Ok(buf) = live_stdout.lock() {
+                        if !buf.is_empty() {
+                            obj.insert("stdout".into(), Value::String(buf.clone()));
+                        }
+                    }
+                }
+                if obj
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    if let Ok(buf) = live_stderr.lock() {
+                        if !buf.is_empty() {
+                            obj.insert("stderr".into(), Value::String(buf.clone()));
+                        }
+                    }
+                }
+            }
             if !super::exec::has_terminal_receipt(&result) {
                 return Err(io::Error::other(
                     "The command supervisor did not confirm termination.",
@@ -382,18 +450,6 @@ fn execute_command(
     .map_err(|error| error.to_string())?;
     drop(work_fd);
     Ok(json!(receipt))
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn execute_command(
-    _: &str,
-    _: &str,
-    _: &str,
-    _: Value,
-    _: &[Value],
-    _: crate::util::Stop,
-) -> Result<Value, String> {
-    Err("Registered workspace commands require a Linux node.".into())
 }
 
 #[cfg(not(unix))]

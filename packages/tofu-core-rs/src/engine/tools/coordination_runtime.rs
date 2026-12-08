@@ -327,13 +327,12 @@ fn prepare_worker_workspace(
         &["worktree", "add", &wt_str, "-b", &branch, "HEAD"],
     ) {
         Ok(_) => {
-            // Symlink shared node_modules if present so frontend builds/tests work cleanly.
-            let shared_nm = project_path.join("node_modules");
-            let wt_nm = worktree_dir.join("node_modules");
-            #[cfg(unix)]
-            if shared_nm.exists() && !wt_nm.exists() {
-                let _ = std::os::unix::fs::symlink(&shared_nm, &wt_nm);
-            }
+            // Bridge ignored dependency directories (`node_modules`, `.venv`, `.pnpm-store`)
+            // via the single shared `tofu-project` helper so worker worktrees stay hot.
+            tofu_project::git_lanes_engine::bridge_worktree_dependencies(
+                project_path,
+                &worktree_dir,
+            );
             (worktree_dir, Some(branch), Some(base_sha))
         }
         Err(_) => (project_path.to_path_buf(), None, Some(base_sha)),

@@ -92,12 +92,21 @@ const DISCOVER_SCRIPT: &str = r#"os=$(uname -s 2>/dev/null | tr A-Z a-z)
 arch=$(uname -m 2>/dev/null)
 cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "")
 mem_kb=$(awk "/MemTotal:/ {print \$2; exit}" /proc/meminfo 2>/dev/null || echo "")
+if [ -z "$mem_kb" ] && command -v sysctl >/dev/null 2>&1; then
+  mem_b=$(sysctl -n hw.memsize 2>/dev/null || echo "")
+  [ -n "$mem_b" ] && mem_kb=$((mem_b / 1024))
+fi
 printf "os=%s\narch=%s\ncpus=%s\nmem_kb=%s\n" "$os" "$arch" "$cpus" "$mem_kb"
 for tool in python3 python uv node npm git cargo rustc java docker nvidia-smi; do
   if command -v "$tool" >/dev/null 2>&1; then
     printf "tool=%s\n" "$tool"
   fi
 done
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | while IFS=, read -r gname gtot gfree; do
+    [ -n "$gname" ] && printf "gpu=%s|%s|%s\n" "$gname" "$gtot" "$gfree"
+  done
+fi
 index=0
 for encoded in "$@"; do
   root=$(printf %s "$encoded" | base64 -d) || exit 90
@@ -342,6 +351,9 @@ pub fn parse_discovery_output(
     let mut memory_gib: Option<f64> = None;
     let mut toolchains: BTreeMap<String, ToolchainFact> = BTreeMap::new();
     let mut has_gpu = false;
+    let mut gpu_groups: BTreeMap<(String, u64), u32> = BTreeMap::new();
+    let mut total_free_vram_mib: f64 = 0.0;
+    let mut observed_free_vram = false;
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
@@ -383,12 +395,41 @@ pub fn parse_discovery_output(
                     },
                 );
             }
+            "gpu" if !value.is_empty() => {
+                let mut parts = value.splitn(3, '|');
+                let model = parts.next().unwrap_or("").trim().to_owned();
+                let tot_mib = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .map(|m| m.round() as u64)
+                    .unwrap_or(0);
+                if let Some(free_mib) = parts.next().and_then(|v| v.trim().parse::<f64>().ok()) {
+                    if free_mib.is_finite() && free_mib >= 0.0 {
+                        total_free_vram_mib += free_mib;
+                        observed_free_vram = true;
+                    }
+                }
+                if !model.is_empty() {
+                    has_gpu = true;
+                    *gpu_groups.entry((model, tot_mib)).or_insert(0) += 1;
+                }
+            }
             _ => {}
         }
     }
 
     let mut accelerators = Vec::new();
-    if has_gpu {
+    if !gpu_groups.is_empty() {
+        for ((model, mem_mib), count) in gpu_groups {
+            accelerators.push(AcceleratorFact {
+                kind: "gpu".into(),
+                model: Some(model),
+                count,
+                memory_gib_per_device: (mem_mib > 0)
+                    .then(|| ((mem_mib as f64 / 1024.0) * 10.0).round() / 10.0),
+            });
+        }
+    } else if has_gpu {
         accelerators.push(AcceleratorFact {
             kind: "gpu".into(),
             model: None,
@@ -396,6 +437,13 @@ pub fn parse_discovery_output(
             memory_gib_per_device: None,
         });
     }
+    let dynamic_state = observed_free_vram.then(|| crate::discovery::DynamicState {
+        cpu_load_1m: None,
+        memory_available_gib: None,
+        accelerator_free_gib: Some(((total_free_vram_mib / 1024.0) * 10.0).round() / 10.0),
+        active_tasks: None,
+        observed_at: collected_at,
+    });
     let manifest = NodeManifest {
         schema: MANIFEST_SCHEMA.into(),
         protocol: None,
@@ -429,7 +477,7 @@ pub fn parse_discovery_output(
         models: Vec::new(),
         services: Vec::new(),
         interaction: None,
-        dynamic_state: None,
+        dynamic_state,
         capabilities: BTreeSet::from([
             crate::capability::capability(crate::capability::WORKSPACE_READ),
             crate::capability::capability(crate::capability::WORKSPACE_SEARCH),
@@ -504,6 +552,24 @@ pub(crate) fn fixed_command(
         argv.push(identity.clone());
         argv.push("-o".into());
         argv.push("IdentitiesOnly=yes".into());
+    }
+    if let Some(jump) = &access.proxy_jump {
+        argv.push("-J".into());
+        argv.push(jump.trim().to_owned());
+    }
+    #[cfg(unix)]
+    {
+        let persist_s = access.control_persist_s.unwrap_or(120);
+        if persist_s > 0 {
+            let ctl_dir = std::env::temp_dir().join("tofu-ssh-ctl");
+            let _ = std::fs::create_dir_all(&ctl_dir);
+            argv.push("-o".into());
+            argv.push("ControlMaster=auto".into());
+            argv.push("-o".into());
+            argv.push(format!("ControlPersist={persist_s}"));
+            argv.push("-o".into());
+            argv.push(format!("ControlPath={}/%C", ctl_dir.display()));
+        }
     }
     argv.push("-p".into());
     argv.push(access.port.to_string());
@@ -987,6 +1053,8 @@ mod tests {
             identity: Some("/home/owner/.ssh/id_ed25519".into()),
             host_key_sha256: "SHA256:abcdefghijklmnop".into(),
             connect_timeout_s: 15,
+            proxy_jump: None,
+            control_persist_s: None,
         }
     }
 
@@ -1006,7 +1074,45 @@ mod tests {
         assert!(joined.contains("GlobalKnownHostsFile=/dev/null"));
         assert!(joined.contains("-p 2222"));
         assert!(joined.contains("dev@gpu.example.com"));
+        #[cfg(unix)]
+        {
+            assert!(joined.contains("ControlMaster=auto"));
+            assert!(joined.contains("ControlPersist=120"));
+            assert!(joined.contains("ControlPath="));
+        }
         assert!(command.argv.last().unwrap().starts_with("sh -c '"));
+
+        // ProxyJump bastion & explicit GPU discovery telemetry parsing
+        let mut via_bastion = access();
+        via_bastion.proxy_jump = Some("ops@bastion.internal:2200".into());
+        via_bastion.control_persist_s = Some(0);
+        let bastion_cmd = build_command(
+            &via_bastion,
+            &RemoteOp::ReadFile {
+                path: "/projects/backend/src/main.py".into(),
+            },
+        )
+        .unwrap();
+        let bastion_joined = bastion_cmd.argv.join(" ");
+        assert!(bastion_joined.contains("-J ops@bastion.internal:2200"));
+        assert!(!bastion_joined.contains("ControlMaster=auto"));
+
+        let parsed = parse_discovery_output(
+            NodeId::parse("ssh-gpu-1").unwrap(),
+            "GPU Box",
+            "os=linux\narch=x86_64\ncpus=32\nmem_kb=134217728\ntool=nvidia-smi\ngpu=NVIDIA H100 80GB|81920|65536\n",
+            1_700_000_000.0,
+            300.0,
+        )
+        .unwrap();
+        let acc = &parsed.compute.as_ref().unwrap().accelerators;
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc[0].model.as_deref(), Some("NVIDIA H100 80GB"));
+        assert_eq!(acc[0].memory_gib_per_device, Some(80.0));
+        assert_eq!(
+            parsed.dynamic_state.as_ref().unwrap().accelerator_free_gib,
+            Some(64.0)
+        );
     }
 
     #[test]

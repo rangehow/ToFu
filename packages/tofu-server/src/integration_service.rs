@@ -16,43 +16,135 @@ use crate::Logger;
 use crate::{composition::Composition, ServerError};
 
 pub(crate) struct IntegrationService {
-    stop: Arc<AtomicBool>,
+    stops: Vec<Arc<AtomicBool>>,
 }
 
 impl IntegrationService {
+    /// Start Landing Queue + Green Spine drivers across one or many configured
+    /// project checkouts (`TOFU_INTEGRATION_CHECKOUTS` colon/comma list, legacy
+    /// `TOFU_INTEGRATION_CHECKOUT`, plus registered git project bindings stored
+    /// in `project.coordination.binding.v1` when `TOFU_INTEGRATION_AUTODISCOVER=1`).
     pub(crate) fn from_environment(
         composition: &Composition,
         logger: Arc<Logger>,
     ) -> Result<Option<Self>, ServerError> {
-        let Some(path) =
+        let mut checkouts: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(multi) =
+            std::env::var_os("TOFU_INTEGRATION_CHECKOUTS").filter(|v| !v.is_empty())
+        {
+            for raw in multi.to_string_lossy().split([',', ':']) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    checkouts.push(std::path::PathBuf::from(trimmed));
+                }
+            }
+        }
+        if let Some(single) =
             std::env::var_os("TOFU_INTEGRATION_CHECKOUT").filter(|path| !path.is_empty())
-        else {
+        {
+            checkouts.push(std::path::PathBuf::from(single));
+        }
+        let autodiscover = std::env::var("TOFU_INTEGRATION_AUTODISCOVER")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        if checkouts.is_empty() && !autodiscover {
             return Ok(None);
-        };
+        }
         let storage = composition.integration_storage().ok_or_else(|| {
             ServerError::Serve(
                 "the integration driver requires the selected storage authority".into(),
             )
         })?;
-        Self::start(Path::new(&path), storage, logger)
-            .map(Some)
-            .map_err(ServerError::Serve)
+        if autodiscover {
+            let owner = storage.owner_id();
+            let list_payload = json!({
+                "namespace": "project.coordination.binding.v1",
+                "user_id": owner,
+                "prefix": format!("{owner}:"),
+                "limit": 200,
+            });
+            if let Ok(raw) = storage.query("record.list", list_payload.as_object(), None, None) {
+                let rows = raw
+                    .as_array()
+                    .or_else(|| raw.get("items").and_then(Value::as_array))
+                    .or_else(|| raw.get("records").and_then(Value::as_array))
+                    .cloned()
+                    .unwrap_or_default();
+                for row in rows {
+                    if let Some(proj) = row["value"]["projectPath"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let p = std::path::PathBuf::from(proj);
+                        if p.join(".git").exists() {
+                            checkouts.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if checkouts.is_empty() {
+            return Ok(None);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut stops = Vec::new();
+        for checkout in checkouts {
+            let canon = std::fs::canonicalize(&checkout).unwrap_or(checkout);
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
+            let stop = Self::start_one(&canon, Arc::clone(&storage), Arc::clone(&logger))
+                .map_err(ServerError::Serve)?;
+            stops.push(stop);
+        }
+        Ok(Some(Self { stops }))
     }
 
-    fn start(
+    fn start_one(
         checkout: &Path,
         client: Arc<StorageV2Client>,
         logger: Arc<Logger>,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<AtomicBool>, String> {
         let queue = LandingQueue::open_service(checkout, std::env::vars().collect())
             .map_err(|error| error.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
+        let checkout_owned = checkout.to_path_buf();
         std::thread::Builder::new()
             .name("tofu-integration".into())
             .spawn(move || {
                 if let Err(error) = queue.serve_with_dispatch(&stopping, &|request| {
-                    dispatch_repair(&queue, &client, request)
+                    let result = dispatch_repair(&queue, &client, request)?;
+                    if let Some(gs_cfg) =
+                        tofu_project::green_spine::load_green_spine_config(&checkout_owned)
+                    {
+                        if let Some(landed_sha) = request
+                            .get("landedCommit")
+                            .or_else(|| request.get("source"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let report = tofu_project::green_spine::verify_and_bisect_green_spine(
+                                &checkout_owned,
+                                &[landed_sha.to_owned()],
+                                &gs_cfg,
+                            );
+                            if !report.passed {
+                                logger.warn(
+                                    "integration.green_spine.regression",
+                                    &[
+                                        ("repo", report.repo_root),
+                                        (
+                                            "culprit",
+                                            report.bisect.culprit_commit.unwrap_or_default(),
+                                        ),
+                                        ("reverted", report.reverted_commit.unwrap_or_default()),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                    Ok(result)
                 }) {
                     logger.warn(
                         "integration.driver.stopped",
@@ -61,13 +153,15 @@ impl IntegrationService {
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self { stop })
+        Ok(stop)
     }
 }
 
 impl Drop for IntegrationService {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        for stop in &self.stops {
+            stop.store(true, Ordering::Release);
+        }
     }
 }
 

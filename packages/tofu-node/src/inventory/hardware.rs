@@ -52,6 +52,9 @@ pub fn dynamic_state(active_tasks: usize, observed_at: f64) -> Value {
     if let Some((_total, avail)) = memory_bytes() {
         obj.insert("memory_available_gib".into(), json!(gib(avail)));
     }
+    if let Some(free_vram) = free_accelerator_gib() {
+        obj.insert("accelerator_free_gib".into(), json!(free_vram));
+    }
     Value::Object(obj)
 }
 
@@ -103,7 +106,15 @@ fn load_avg_1m() -> Option<f64> {
     text.split_whitespace().next()?.parse::<f64>().ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn load_avg_1m() -> Option<f64> {
+    let mut avgs = [0.0f64; 3];
+    // SAFETY: valid 3-element f64 buffer for BSD getloadavg.
+    let rc = unsafe { libc::getloadavg(avgs.as_mut_ptr(), 3) };
+    (rc >= 1 && avgs[0].is_finite()).then_some(avgs[0])
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn load_avg_1m() -> Option<f64> {
     None
 }
@@ -179,4 +190,27 @@ fn detect_accelerators() -> Vec<Value> {
             Value::Object(fact)
         })
         .collect()
+}
+
+/// Live aggregate free GPU VRAM in GiB via read-only `nvidia-smi` query.
+fn free_accelerator_gib() -> Option<f64> {
+    let output = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut total_mib = 0.0f64;
+    let mut count = 0usize;
+    for line in stdout.lines() {
+        if let Ok(mib) = line.trim().parse::<f64>() {
+            if mib.is_finite() && mib >= 0.0 {
+                total_mib += mib;
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then(|| round1(total_mib / 1024.0))
 }

@@ -2000,6 +2000,86 @@ pub async fn sweep_active_projects(
 /// Claim and wake due built-in Router watchdog / portfolio cron tasks via the
 /// native storage scheduler (`scheduler.task.claim_due`), closing the post-Python
 /// scheduler execution gap.
+async fn run_bounded_scheduler_shell(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout_secs: u64,
+) -> (bool, String) {
+    if let Some(rule) = tofu_project::dangerous_cmd::dangerous_command_rule(command) {
+        return (
+            false,
+            format!("Refused dangerous scheduled command ({rule})"),
+        );
+    }
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Scrub sensitive server/credential environment variables before spawning.
+    cmd.env_clear();
+    for (k, v) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        let sensitive = upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("PASSWORD")
+            || upper.contains("API_KEY")
+            || upper.contains("PRIVATE_KEY")
+            || upper.starts_with("TOFU_STORAGE_");
+        if !sensitive {
+            cmd.env(k, v);
+        }
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs.clamp(5, 300)),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = if stderr.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else if stdout.trim().is_empty() {
+                stderr.trim().to_owned()
+            } else {
+                format!("{}\n{}", stdout.trim(), stderr.trim())
+            };
+            let truncated: String = combined.chars().take(4000).collect();
+            let code = output.status.code().unwrap_or(-1);
+            if output.status.success() {
+                (
+                    true,
+                    if truncated.is_empty() {
+                        "exit 0".to_owned()
+                    } else {
+                        truncated
+                    },
+                )
+            } else {
+                (
+                    false,
+                    if truncated.is_empty() {
+                        format!("exit {code}")
+                    } else {
+                        format!("exit {code}: {truncated}")
+                    },
+                )
+            }
+        }
+        Ok(Err(error)) => (false, format!("spawn failed: {error}")),
+        Err(_) => (false, format!("timed out after {timeout_secs}s")),
+    }
+}
+
+/// Sweep due `scheduler.task.*` entries (Router Watchdog, Portfolio Review, AND
+/// general user-scheduled `command`/`shell`/`agent`/`prompt`/`project_wake`
+/// cron jobs) via the native storage scheduler (`scheduler.task.claim_due`),
+/// recording each execution via `scheduler.task.record_result`.
 pub async fn sweep_due_router_scheduler_tasks(
     routes: &NativeRoutes,
     user_id: i64,
@@ -2013,6 +2093,11 @@ pub async fn sweep_due_router_scheduler_tasks(
     };
     let now = local_now();
     let now_iso = now.format_iso_no_micros();
+    let router_home_path = crate::routes::resolve_realpath_lexical(
+        &routes.data_dir().join("router").join(user_id.to_string()),
+    );
+    let _ = std::fs::create_dir_all(&router_home_path);
+    let router_home = router_home_path.to_string_lossy().into_owned();
     let mut executed = 0usize;
     for task in tasks {
         let enabled = task.get("enabled") == Some(&Value::Bool(true))
@@ -2020,7 +2105,42 @@ pub async fn sweep_due_router_scheduler_tasks(
         if !enabled {
             continue;
         }
+        if let Some(expires_at) = task
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if expires_at <= now_iso.as_str() {
+                continue;
+            }
+        }
+        let max_exec = task
+            .get("max_executions")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let exec_count = task
+            .get("execution_count")
+            .or_else(|| task.get("run_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if max_exec > 0 && exec_count >= max_exec {
+            continue;
+        }
         let system_key = task.get("system_key").and_then(Value::as_str).unwrap_or("");
+        let task_type = task
+            .get("task_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
+        // Tasks with dedicated native host schedules in `tofu-server` are skipped here
+        // so they never double-execute.
+        if matches!(
+            system_key,
+            "daily-optimizer" | "daily_optimizer" | "billing-reserve-reclaim"
+        ) || matches!(task_type, "reserve_reclaim" | "daily_optimizer")
+        {
+            continue;
+        }
         let is_watchdog = matches!(
             system_key,
             "router-watchdog-review" | "router_watchdog_review"
@@ -2029,9 +2149,6 @@ pub async fn sweep_due_router_scheduler_tasks(
             system_key,
             "router-portfolio-review" | "router_portfolio_review"
         );
-        if !is_watchdog && !is_portfolio {
-            continue;
-        }
         let Some(schedule) = task.get("schedule").and_then(Value::as_str) else {
             continue;
         };
@@ -2078,82 +2195,176 @@ pub async fn sweep_due_router_scheduler_tasks(
             continue;
         }
 
-        let router_home = crate::routes::resolve_realpath_lexical(
-            &routes.data_dir().join("router").join(user_id.to_string()),
-        )
-        .to_string_lossy()
-        .into_owned();
-        let watchdog_home = crate::routes::resolve_realpath_lexical(
-            &routes
-                .data_dir()
-                .join("router")
-                .join(user_id.to_string())
-                .join(".tofu-watchdog"),
-        )
-        .to_string_lossy()
-        .into_owned();
-        let (target_conv, wake_project) = if is_watchdog {
-            let norm = crate::routes::normalize_project_path(&watchdog_home);
-            let digest = crate::routes::sha256_hex(norm.as_bytes());
-            let mut q = Map::new();
-            q.insert(
-                "namespace".to_owned(),
-                Value::String("project.coordination.binding.v1".to_owned()),
-            );
-            q.insert("user_id".to_owned(), Value::from(user_id));
-            q.insert(
-                "key".to_owned(),
-                Value::String(format!("{user_id}:{digest}")),
-            );
-            let wd_conv = routes.query("record.get", q).await.ok().and_then(|rec| {
-                rec.get("value")
-                    .and_then(|v| v.get("conversationId").or_else(|| v.get("conversation_id")))
+        let max_runtime = task
+            .get("max_runtime")
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .clamp(5, 300);
+        let command_text = task
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let (success, result_msg) = if matches!(task_type, "command" | "shell")
+            && !is_watchdog
+            && !is_portfolio
+        {
+            if command_text.is_empty() {
+                (false, "Scheduled command task has empty command".to_owned())
+            } else {
+                let (ok, out) =
+                    run_bounded_scheduler_shell(command_text, &router_home_path, max_runtime).await;
+                if ok {
+                    executed += 1;
+                }
+                (ok, out)
+            }
+        } else {
+            // Optional pre-flight shell condition gate for agent/prompt tasks so
+            // unmet conditions skip LLM spend cleanly.
+            let condition_cmd = task
+                .get("condition_command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mut condition_met = true;
+            let mut condition_note = String::new();
+            if !condition_cmd.is_empty() {
+                let (ok, out) =
+                    run_bounded_scheduler_shell(condition_cmd, &router_home_path, 30).await;
+                let cond_regex = task
+                    .get("condition_regex")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !cond_regex.is_empty() {
+                    match regex::Regex::new(cond_regex) {
+                        Ok(re) => {
+                            condition_met = ok && re.is_match(&out);
+                        }
+                        Err(err) => {
+                            condition_met = false;
+                            condition_note = format!("invalid condition_regex: {err}");
+                        }
+                    }
+                } else {
+                    condition_met = ok;
+                }
+                if !condition_met && condition_note.is_empty() {
+                    condition_note = "condition_command did not match; skipped agent wake".into();
+                }
+            }
+
+            if !condition_met {
+                (true, condition_note)
+            } else {
+                let watchdog_home = crate::routes::resolve_realpath_lexical(
+                    &routes
+                        .data_dir()
+                        .join("router")
+                        .join(user_id.to_string())
+                        .join(".tofu-watchdog"),
+                )
+                .to_string_lossy()
+                .into_owned();
+                let explicit_target = task
+                    .get("target_conv_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-            match wd_conv {
-                Some(id) => (Some(id), watchdog_home),
-                None => (
-                    crate::routes::router::global_router_conversation_id(routes, user_id).await,
-                    router_home,
-                ),
+                    .map(str::to_owned);
+                let (target_conv, wake_project) = if is_watchdog {
+                    let norm = crate::routes::normalize_project_path(&watchdog_home);
+                    let digest = crate::routes::sha256_hex(norm.as_bytes());
+                    let mut q = Map::new();
+                    q.insert(
+                        "namespace".to_owned(),
+                        Value::String("project.coordination.binding.v1".to_owned()),
+                    );
+                    q.insert("user_id".to_owned(), Value::from(user_id));
+                    q.insert(
+                        "key".to_owned(),
+                        Value::String(format!("{user_id}:{digest}")),
+                    );
+                    let wd_conv = routes.query("record.get", q).await.ok().and_then(|rec| {
+                        rec.get("value")
+                            .and_then(|v| {
+                                v.get("conversationId").or_else(|| v.get("conversation_id"))
+                            })
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                    match wd_conv {
+                        Some(id) => (Some(id), watchdog_home),
+                        None => (
+                            crate::routes::router::global_router_conversation_id(routes, user_id)
+                                .await,
+                            router_home.clone(),
+                        ),
+                    }
+                } else if is_portfolio {
+                    (
+                        crate::routes::router::global_router_conversation_id(routes, user_id).await,
+                        router_home.clone(),
+                    )
+                } else if let Some(target_id) = explicit_target {
+                    (Some(target_id), router_home.clone())
+                } else {
+                    (
+                        crate::routes::router::global_router_conversation_id(routes, user_id).await,
+                        router_home.clone(),
+                    )
+                };
+                if let Some(router_conv) = target_conv {
+                    let wake_key = format!("sched-wake:{task_id}:{now_iso}");
+                    let brief = if !command_text.is_empty() {
+                        command_text.to_owned()
+                    } else if is_watchdog {
+                        "Scheduled Watchdog review due; call watchdog_snapshot and inspect stalled leads or open fault signals.".to_owned()
+                    } else if is_portfolio {
+                        "Scheduled Router portfolio review due; inspect bound projects, open boards, and pending opportunities.".to_owned()
+                    } else {
+                        format!(
+                            "Scheduled task '{}' is due.",
+                            task.get("name").and_then(Value::as_str).unwrap_or(task_id)
+                        )
+                    };
+                    let wake_port = Arc::clone(&port);
+                    let wake_conv = router_conv.clone();
+                    let wake_res = tokio::task::spawn_blocking(move || {
+                        wake_port.wake_coordinator(
+                            user_id,
+                            &wake_project,
+                            &wake_conv,
+                            &wake_key,
+                            &brief,
+                        )
+                    })
+                    .await;
+                    match wake_res {
+                        Ok(Ok(())) => {
+                            routes.notify_conv_changed(user_id, &router_conv, None, false);
+                            executed += 1;
+                            let label = if !system_key.is_empty() {
+                                system_key
+                            } else {
+                                task_id
+                            };
+                            (true, format!("Woke {label} on {router_conv}"))
+                        }
+                        Ok(Err(error)) => (false, format!("wake failed: {error}")),
+                        Err(error) => (false, format!("wake task panicked: {error}")),
+                    }
+                } else {
+                    (
+                        false,
+                        "No target or global router conversation available".to_owned(),
+                    )
+                }
             }
-        } else {
-            (
-                crate::routes::router::global_router_conversation_id(routes, user_id).await,
-                router_home,
-            )
-        };
-        let Some(router_conv) = target_conv else {
-            continue;
-        };
-        let wake_key = format!("sched-wake:{task_id}:{now_iso}");
-        let brief = task
-            .get("command")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(if is_watchdog {
-                "Scheduled Watchdog review due; call watchdog_snapshot and inspect stalled leads or open fault signals."
-            } else {
-                "Scheduled Router portfolio review due; inspect bound projects, open boards, and pending opportunities."
-            })
-            .to_owned();
-        let wake_port = Arc::clone(&port);
-        let wake_conv = router_conv.clone();
-        let wake_res = tokio::task::spawn_blocking(move || {
-            wake_port.wake_coordinator(user_id, &wake_project, &wake_conv, &wake_key, &brief)
-        })
-        .await;
-        let (success, result_msg) = match wake_res {
-            Ok(Ok(())) => {
-                routes.notify_conv_changed(user_id, &router_conv, None, false);
-                executed += 1;
-                (true, format!("Woke {system_key} on {router_conv}"))
-            }
-            Ok(Err(error)) => (false, format!("wake failed: {error}")),
-            Err(error) => (false, format!("wake task panicked: {error}")),
         };
         let mut record_payload = Map::new();
         record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));

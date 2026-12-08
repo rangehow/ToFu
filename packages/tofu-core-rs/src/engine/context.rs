@@ -72,6 +72,10 @@ pub struct ContextBudgetConfig {
     pub tool_schema_tokens: u64,
     pub max_inline_tool_chars: usize,
     pub checklist: Option<ChecklistSnapshot>,
+    /// True for long-running dispatch coordinators (`GlobalRouterL0`,
+    /// `ProjectCoordinatorL1`) so the 180K history cap guard stays active even
+    /// on 1M-window models.
+    pub is_dispatch_coordinator: bool,
 }
 
 impl ContextBudgetConfig {
@@ -87,7 +91,16 @@ impl ContextBudgetConfig {
             tool_schema_tokens: 0,
             max_inline_tool_chars: DEFAULT_MAX_INLINE_TOOL_CHARS,
             checklist: None,
+            is_dispatch_coordinator: false,
         }
+    }
+
+    pub fn admission_budget(&self) -> AdmissionBudget {
+        AdmissionBudget::resolve_with_cost_guards(
+            self.context_window,
+            self.max_output_tokens,
+            self.is_dispatch_coordinator,
+        )
     }
 }
 
@@ -423,7 +436,7 @@ pub fn enforce_context_before_round(
     scheduled: Option<&ScheduledSummary<'_>>,
 ) -> ContextEnforcement {
     restore_checklist(messages, cfg.checklist.as_ref());
-    let budget = AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
+    let budget = cfg.admission_budget();
     let tokens_before = estimate_messages_tokens(messages) + cfg.tool_schema_tokens;
     let measured = PromptMeasurement {
         total_tokens: tokens_before,
@@ -653,7 +666,7 @@ fn scheduled_summary_prompt(
 }
 
 pub(super) fn can_schedule_summary(cfg: &ContextBudgetConfig, messages: &[Message]) -> bool {
-    let budget = AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
+    let budget = cfg.admission_budget();
     let measured = PromptMeasurement {
         total_tokens: estimate_messages_tokens(messages) + cfg.tool_schema_tokens,
         tool_schema_tokens: cfg.tool_schema_tokens,

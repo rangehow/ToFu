@@ -277,6 +277,7 @@ impl ProductionToolPort {
                         background,
                         expose_reviews,
                         &self.extra_workspace_roots,
+                        self.data_root.as_deref(),
                     );
                     return match (workspace, run) {
                         (Some(address), ToolRun::Finished { output, is_error }) => {

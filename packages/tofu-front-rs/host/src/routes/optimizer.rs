@@ -10,7 +10,7 @@ mod run;
 mod scheduled;
 
 pub use scheduled::run_scheduled_optimizer;
-pub use tofu_scheduler::manager::daily_optimizer_clock;
+pub use tofu_scheduler::manager::{daily_optimizer_catchup_date, daily_optimizer_clock};
 
 use crate::auth::AuthContext;
 use crate::routes::capabilities::optimizer_enabled;
@@ -716,6 +716,56 @@ async fn handle_approve_proposal(
             )
             .await,
         );
+    }
+    // Permit explicit manual administrator approval for all 10 bounded action
+    // types proposed by Daily Optimizer (previously 9/10 were unconditionally
+    // force-rejected with HTTP 400).
+    let bounded_manual_actions = [
+        "suggest_model_fallback",
+        "extend_cache_ttl",
+        "disable_failing_scheduled_task",
+        "relax_proactive_poll_schedule",
+        "tighten_compaction_threshold",
+        "promote_memory_note",
+        "raise_rate_limit_cooldown",
+        "flag_expensive_model_pair",
+        "other",
+    ];
+    if bounded_manual_actions.contains(&action_type) {
+        let mut update_payload = Map::new();
+        update_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        update_payload.insert(
+            "proposal_id".to_owned(),
+            Value::String(proposal_id.to_owned()),
+        );
+        update_payload.insert("status".to_owned(), Value::String("applied".to_owned()));
+        update_payload.insert("expected_status".to_owned(), json!("pending_review"));
+        update_payload.insert(
+            "reason".to_owned(),
+            Value::String(format!(
+                "manually approved by administrator ({action_type})"
+            )),
+        );
+        let cmd_id = random_hex(12)
+            .ok()
+            .map(|s| format!("optimizer.proposal.approve:{s}"));
+        if let Err(err) = routes
+            .command("optimizer.proposal.update", update_payload, cmd_id)
+            .await
+        {
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "status": "applied",
+                "proposal_id": proposal_id,
+                "action_type": action_type,
+                "detail": "approved by administrator",
+            }),
+            request_id,
+        ));
     }
     let mut update_payload = Map::new();
     update_payload.insert("user_id".to_owned(), Value::from(owner_id));

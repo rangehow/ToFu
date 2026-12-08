@@ -515,13 +515,24 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
     }
 
     /// Resolve the owner's cheapest enabled, non-stale offering tagged with
-    /// the managed `"cheap"` capability tier (for background L2/L3 ledger
-    /// compaction). Returns `Ok(None)` when the owner has no `"cheap"` tier
-    /// offering configured so callers can fall back to the task's own route.
+    /// the managed `"cheap"` capability tier using input-weighted `aa-cheapest`
+    /// scoring (`0.85 * input + 0.15 * output`, matching compaction's ~85/15
+    /// input-heavy workload).
     pub fn resolve_cheap_compaction_routes(
         &self,
         owner_user_id: u64,
         tenant_id: &str,
+    ) -> Result<Option<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
+        self.resolve_cheap_compaction_routes_vs_main(owner_user_id, tenant_id, None)
+    }
+
+    /// Resolve the owner's cheapest input-weighted `"cheap"` offering that is
+    /// strictly cheaper than `main_model_id` (when provided and priced).
+    pub fn resolve_cheap_compaction_routes_vs_main(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        main_model_id: Option<&str>,
     ) -> Result<Option<(String, Vec<ResolvedProviderRoute>)>, RouteResolveError> {
         if owner_user_id == 0 {
             return Ok(None);
@@ -532,6 +543,29 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let Some(document) = row.get("document").and_then(Value::as_object) else {
             return Ok(None);
         };
+        let weighted_price = |offering: &serde_json::Map<String, Value>| -> Option<u64> {
+            let pricing = offering.get("actual_pricing").and_then(Value::as_object)?;
+            let input = pricing.get("input").and_then(Value::as_f64)?.max(0.0);
+            let output = pricing.get("output").and_then(Value::as_f64)?.max(0.0);
+            Some(((0.85 * input + 0.15 * output) * 1_000_000.0) as u64)
+        };
+        let offerings = collect_objects(document.get("offerings"));
+        let main_weighted_floor: Option<u64> = main_model_id.and_then(|target_model| {
+            offerings
+                .iter()
+                .filter(|off| {
+                    off.get("enabled").and_then(Value::as_bool) != Some(false)
+                        && off
+                            .get("model")
+                            .and_then(|m| m.get("model_id"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|mid| {
+                                mid == target_model || target_model.ends_with(&format!("/{mid}"))
+                            })
+                })
+                .filter_map(|off| weighted_price(off))
+                .min()
+        });
         let models = collect_objects(document.get("models"));
         let model_has_cheap = |creator_id: &str, model_id: &str| -> bool {
             models.iter().any(|model| {
@@ -544,7 +578,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             })
         };
         let mut candidates: Vec<(u64, u64, String, String)> = Vec::new();
-        for offering in collect_objects(document.get("offerings")) {
+        for offering in offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false)
                 || offering.get("stale").and_then(Value::as_bool) == Some(true)
             {
@@ -570,15 +604,13 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             if !offering_cheap && !model_has_cheap(creator_id, model_id) {
                 continue;
             }
-            let price_score = offering
-                .get("actual_pricing")
-                .and_then(Value::as_object)
-                .map(|pricing| {
-                    let input = pricing.get("input").and_then(Value::as_f64).unwrap_or(1e6);
-                    let output = pricing.get("output").and_then(Value::as_f64).unwrap_or(1e6);
-                    ((input.max(0.0) + output.max(0.0)) * 1_000_000.0) as u64
-                })
-                .unwrap_or(u64::MAX);
+            let price_score = weighted_price(&offering).unwrap_or(u64::MAX);
+            // Enforce strict savings when the main model's weighted price is known.
+            if let Some(main_price) = main_weighted_floor {
+                if main_price > 0 && price_score >= main_price {
+                    continue;
+                }
+            }
             let priority = offering
                 .get("priority")
                 .and_then(Value::as_u64)

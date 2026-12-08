@@ -8,7 +8,6 @@
 use serde_json::{json, Value};
 use std::path::Path;
 use tofu_resource_fabric::{
-    changes::{ChangeRecord, ColabAllocation, Settlement, NAMESPACE as CHANGES_NAMESPACE},
     colab::{Authorization, AUTHORIZATION_NAMESPACE},
     hub::{CustomResourceRecord, HUB_ITEMS_NAMESPACE},
 };
@@ -60,46 +59,13 @@ pub(super) fn build_system_context(
             .filter(|row| !row.is_null())
             .and_then(|row| serde_json::from_value::<Authorization>(row["value"].clone()).ok())
             .and_then(|auth| auth.grant);
-        if let Some(grant) = active_grant {
-            let mut ready_labels = Vec::new();
-            for row in list_records(client, CHANGES_NAMESPACE, &prefix, 100) {
-                let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone())
-                else {
-                    continue;
-                };
-                if record.owner != owner_user_id {
-                    continue;
-                }
-                if let Settlement::Colab {
-                    allocation:
-                        ColabAllocation::Ready {
-                            grant_id, runtime, ..
-                        },
-                } = record.settlement
-                {
-                    if grant_id == grant.id {
-                        let spec = &runtime.runtime_spec;
-                        ready_labels.push(format!(
-                            "{} ({}/{})",
-                            record.id,
-                            spec.variant.trim_start_matches("VARIANT_"),
-                            spec.accelerator
-                        ));
-                    }
-                }
-            }
-            if colab_execution_available {
-                if ready_labels.is_empty() {
-                    lines.push(
-                        "- [compute/google_colab] Google Colab: Connected. Call `resource_execute` directly with Python code (you can omit `allocation_id` to auto-provision/reuse a GPU runtime without asking for manual approval).".into(),
-                    );
-                } else {
-                    lines.push(format!(
-                        "- [compute/google_colab] Google Colab: Connected & ready ({}). Call `resource_execute` directly with Python code (`allocation_id` optional).",
-                        ready_labels.join(", ")
-                    ));
-                }
-            }
+        if active_grant.is_some() && colab_execution_available {
+            // Keep Layer 1 system prompt KV-cache-stable: never embed volatile
+            // runtime/allocation IDs here; `resource_execute` auto-reuses ready
+            // runtimes and `resource_query` reports live allocation IDs on demand.
+            lines.push(
+                "- [compute/google_colab] Google Colab: Connected. Call `resource_execute` directly with Python code (omit `allocation_id` to auto-reuse/provision a GPU runtime; call `resource_query` if you need live allocation IDs).".into(),
+            );
         }
     }
 

@@ -200,8 +200,8 @@ async fn select_model(
         now_seconds(),
     )
     .map_err(|_| Failure::ModelUnavailable)?;
-    choices
-        .into_iter()
+    let chosen = choices
+        .iter()
         .find_map(|choice| {
             let field = |key: &str| choice[key].as_str().filter(|value| !value.is_empty());
             let offer = field("offering_id")?;
@@ -223,7 +223,34 @@ async fn select_model(
                 offering: offer.into(),
             })
         })
-        .ok_or(Failure::ModelUnavailable)
+        .or_else(|| {
+            // When scheduled run requests `free_only` but the owner has no $0.00
+            // offering, gracefully fall back to the cheapest verified low-cost
+            // offering (<= $0.50 / 1M input) instead of failing permanently.
+            if !free_only {
+                return None;
+            }
+            choices.iter().find_map(|choice| {
+                let field = |key: &str| choice[key].as_str().filter(|value| !value.is_empty());
+                let offer = field("offering_id")?;
+                let rates = authority
+                    .offerings
+                    .get(offer)
+                    .and_then(|offering| usd_rates(&offering["actual_pricing"]))?;
+                if rates[0] > 0.50 {
+                    return None;
+                }
+                let model = field("model_id")?;
+                let model = field("creator_id")
+                    .map_or_else(|| model.into(), |creator| format!("{creator}/{model}"));
+                Some(OptimizerModel {
+                    model,
+                    provider: field("provider_id")?.into(),
+                    offering: offer.into(),
+                })
+            })
+        });
+    chosen.ok_or(Failure::ModelUnavailable)
 }
 
 pub(super) async fn finish(
@@ -239,13 +266,35 @@ pub(super) async fn finish(
     summarize(&store, &scope, &receipt).await
 }
 
+fn strip_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
+        let stripped = after_lang
+            .trim_end()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim();
+        return stripped;
+    }
+    if !trimmed.starts_with('{') {
+        if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+            if start < end {
+                return &trimmed[start..=end];
+            }
+        }
+    }
+    trimmed
+}
+
 async fn summarize(
     store: &RouteStore,
     scope: &RunScope,
     receipt: &Value,
 ) -> Result<Value, Failure> {
     let raw = receipt["text"].as_str().ok_or(Failure::InvalidResult)?;
-    let value: Value = serde_json::from_str(raw).map_err(|_| Failure::InvalidResult)?;
+    let cleaned = strip_json_fence(raw);
+    let value: Value = serde_json::from_str(cleaned).map_err(|_| Failure::InvalidResult)?;
     let proposals = value["proposals"]
         .as_array()
         .ok_or(Failure::InvalidResult)?;

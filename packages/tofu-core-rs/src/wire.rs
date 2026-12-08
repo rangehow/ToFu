@@ -114,6 +114,15 @@ fn to_chat(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
     {
         projected.shift_remove("tool_choice");
     }
+    if !projected.contains_key("prompt_cache_key") {
+        if let Some(key) = body
+            .get("_prompt_cache_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            projected.insert("prompt_cache_key".to_owned(), json!(key));
+        }
+    }
     let wire: Vec<Value> = messages
         .iter()
         .map(|message| {
@@ -646,6 +655,14 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
     out.insert("store".to_owned(), json!(false));
     out.insert("stream".to_owned(), json!(true));
     out.insert("parallel_tool_calls".to_owned(), json!(true));
+    if let Some(key) = body
+        .get("prompt_cache_key")
+        .or_else(|| body.get("_prompt_cache_key"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("prompt_cache_key".to_owned(), json!(key));
+    }
     if let Some(choice) = body.get("tool_choice") {
         out.insert(
             "tool_choice".to_owned(),

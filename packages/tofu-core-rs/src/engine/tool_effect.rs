@@ -727,6 +727,122 @@ pub fn repeatable_cut_call(
         || (tool_name == "run_command" && run_command_repeatable)
 }
 
+/// Conservative AST-backed shell classifier for `run_command` restart recovery.
+/// Returns `CutEffectClass::ReadOnly` ONLY when every top-level command segment
+/// has zero output redirections, zero heredocs, zero command substitutions or
+/// dynamic shell syntax, and invokes an explicitly verified read-only/test-only
+/// utility or read-only `git` command. Everything else fails closed to `Unknown`.
+pub fn run_command_effect_class(command: &str) -> CutEffectClass {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return CutEffectClass::Unknown;
+    }
+    let Ok(items) = tofu_project::command_structure::parse_shell_structure(trimmed) else {
+        return CutEffectClass::Unknown;
+    };
+    if items.is_empty() {
+        return CutEffectClass::Unknown;
+    }
+    for item in &items {
+        if !item.nested().is_empty() || !item.heredocs().is_empty() {
+            return CutEffectClass::Unknown;
+        }
+        // Only allow read-only fd duplications like `2>&1` or `/dev/null` discards;
+        // any file output redirection (`>`, `>>`, `<>`, `&>`) fails closed.
+        for (op, target) in item.redirects() {
+            let safe_redir = matches!(op.as_str(), "<" | "0<")
+                || (matches!(op.as_str(), ">&" | "2>&" | "1>&")
+                    && matches!(target.as_str(), "1" | "2"))
+                || (matches!(op.as_str(), ">" | "2>" | "1>") && target == "/dev/null");
+            if !safe_redir {
+                return CutEffectClass::Unknown;
+            }
+        }
+        let tofu_project::command_structure::ShellItem::SimpleCommand { words, .. } = item else {
+            return CutEffectClass::Unknown;
+        };
+        // Reject unquoted command/parameter substitutions inside any word.
+        if words.iter().any(|w| {
+            let single_quoted = w.starts_with('\'') && w.ends_with('\'') && w.len() >= 2;
+            !single_quoted && (w.contains("$(") || w.contains('`'))
+        }) {
+            return CutEffectClass::Unknown;
+        }
+        // Strip leading `KEY=VAL` env assignments and `env` / `timeout` wrappers?
+        // Fail closed on arbitrary wrappers except plain `KEY=VAL` assignments.
+        let mut idx = 0usize;
+        while idx < words.len() {
+            let w = &words[idx];
+            if w.contains('=')
+                && w.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx >= words.len() {
+            return CutEffectClass::Unknown;
+        }
+        let cmd_words = &words[idx..];
+        let bin = std::path::Path::new(&cmd_words[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&cmd_words[0]);
+        let args = &cmd_words[1..];
+        let is_safe = match bin {
+            "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "printf" | "which"
+            | "type" | "stat" | "file" | "id" | "uname" | "date" | "env" | "printenv"
+            | "whoami" | "hostname" | "rg" | "grep" | "egrep" | "fgrep" | "fd" | "tree" | "du"
+            | "df" | "ps" | "pgrep" | "diff" | "cmp" | "sha256sum" | "md5sum" | "readlink"
+            | "realpath" | "basename" | "dirname" | "true" | "false" | "test" | "[" | "jq"
+            | "sort" | "uniq" | "cut" | "tr" => true,
+            "sed" => !args
+                .iter()
+                .any(|a| a == "-i" || a.starts_with("-i") || a == "--in-place"),
+            "awk" => !args
+                .iter()
+                .any(|a| a == "-i" || a.contains("system(") || a.contains("getline")),
+            "find" => !args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fls"
+                        | "-fprint"
+                        | "-fprintf"
+                        | "-fprint0"
+                )
+            }),
+            "git" => {
+                let reconstructed = cmd_words.join(" ");
+                tofu_project::git_classify::lease_free_git_command(&reconstructed).is_some()
+            }
+            "cargo" => args.first().is_some_and(|sub| {
+                matches!(
+                    sub.as_str(),
+                    "check" | "test" | "clippy" | "metadata" | "tree"
+                )
+            }),
+            "pytest" | "vitest" | "jest" => true,
+            "go" => args
+                .first()
+                .is_some_and(|sub| matches!(sub.as_str(), "test" | "vet" | "list")),
+            "npm" | "pnpm" | "yarn" => args.first().is_some_and(|sub| sub == "test"),
+            _ => false,
+        };
+        if !is_safe {
+            return CutEffectClass::Unknown;
+        }
+    }
+    CutEffectClass::ReadOnly
+}
+
 // ── Stored occurrences: lost-executor receipts and new-write admission ──
 
 /// One retained tool occurrence of the Turn projection (`toolRounds` row).
@@ -1990,6 +2106,48 @@ mod tests {
         assert_eq!(
             project_failure(&incomplete, None, &stop).error.code,
             "tool_execution_cancelled"
+        );
+    }
+
+    #[test]
+    fn run_command_effect_class_is_strict_and_fails_closed() {
+        assert_eq!(run_command_effect_class("ls -la"), CutEffectClass::ReadOnly);
+        assert_eq!(
+            run_command_effect_class("git status --short"),
+            CutEffectClass::ReadOnly
+        );
+        assert_eq!(
+            run_command_effect_class("cargo test --lib 2>&1"),
+            CutEffectClass::ReadOnly
+        );
+        assert_eq!(
+            run_command_effect_class("grep -rn foo src/ | head -n 20"),
+            CutEffectClass::ReadOnly
+        );
+        // Any output redirect, subshell expansion, or mutating command fails closed.
+        assert_eq!(
+            run_command_effect_class("echo hi > out.txt"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("rm -rf build/"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("git commit -m test"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("ls $(touch pwned)"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("sed -i 's/a/b/' file.txt"),
+            CutEffectClass::Unknown
+        );
+        assert_eq!(
+            run_command_effect_class("find . -delete"),
+            CutEffectClass::Unknown
         );
     }
 }

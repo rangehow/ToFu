@@ -189,6 +189,11 @@ pub trait ToolPort: Send + Sync {
 
     fn effect_class(&self, name: &str) -> EffectClass;
 
+    /// Recovery policy declared for `name` (defaults to `RecoveryPolicy::from(effect_class)`).
+    fn recovery_policy(&self, name: &str) -> super::tool_effect::RecoveryPolicy {
+        super::tool_effect::RecoveryPolicy::from(self.effect_class(name))
+    }
+
     /// A read that needs a committed interaction event starts only after the
     /// provider round ends and the live event publisher is available.
     fn requires_live_events(&self, _name: &str) -> bool {

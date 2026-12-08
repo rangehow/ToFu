@@ -865,6 +865,16 @@ pub fn daily_optimizer_clock(now_unix_seconds: i64) -> Option<DailyOptimizerCloc
     daily_optimizer_clock_in(now_unix_seconds, &Local)
 }
 
+/// Return today's local date (`YYYY-MM-DD`) once wall-clock time is at or past
+/// `03:30` local time so a server started or busy across the exact `03:30`
+/// minute still runs today's idempotent Daily Optimizer catchup.
+pub fn daily_optimizer_catchup_date(now_unix_seconds: i64) -> Option<String> {
+    let local = DateTime::from_timestamp(now_unix_seconds, 0)?.with_timezone(&Local);
+    let past_target = local.hour() > DAILY_OPTIMIZER_HOUR
+        || (local.hour() == DAILY_OPTIMIZER_HOUR && local.minute() >= DAILY_OPTIMIZER_MINUTE);
+    past_target.then(|| local.date_naive().to_string())
+}
+
 fn daily_optimizer_clock_in(
     now_unix_seconds: i64,
     zone: &impl TimeZone,

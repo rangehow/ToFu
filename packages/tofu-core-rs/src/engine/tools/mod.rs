@@ -1495,6 +1495,7 @@ impl ProductionToolPort {
                         background,
                         self.exposes_resource_reviews(),
                         &self.extra_workspace_roots,
+                        self.data_root.as_deref(),
                     )
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),

@@ -86,11 +86,11 @@ mod execute_job;
 mod resource_context;
 mod signals_and_leases;
 
-pub use adapters::LiveProjection;
 use adapters::{
     ConversationWakeSink, HeartbeatGuard, NoopRequeue, ResidentApprovalGate, ResidentDurableStore,
-    ResidentStreamingProvider, StorageArtifactOffloader,
+    ResidentStreamingProvider,
 };
+pub use adapters::{LiveProjection, StorageArtifactOffloader};
 use bootstrap_turn::{
     attended_recovery_usage, build_lookup_from_config, build_provider_from_config,
     build_provider_with_context_window, finish_worker_job, is_attended_checkpoint_recovery,
@@ -176,6 +176,107 @@ pub use attachment_input::load_claimed_knowledge_image;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
+const RESTART_HISTORY_FILE: &str = "engine_restart_history.json";
+const RESTART_STORM_WINDOW_MS: u64 = 120_000;
+const RESTART_STORM_THRESHOLD: usize = 4;
+
+/// Load the previous run's shutdown/crash history, evaluate the
+/// `tofu_turn_lifecycle::restart_session::pause_reason` guard (detecting both
+/// crash-loop restart storms and clean manual owner shutdowns), and atomically
+/// record the start of the current process as an in-flight run until clean exit.
+pub(super) fn evaluate_and_record_boot_history(
+    data_root: &Path,
+    pid: u32,
+    started_at_ms: u64,
+) -> Option<Value> {
+    let path = data_root.join(RESTART_HISTORY_FILE);
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let mut recent_starts: Vec<u64> = existing
+        .get("recentStartMs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .filter(|&ts| started_at_ms.saturating_sub(ts) <= RESTART_STORM_WINDOW_MS)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let prev_verdict = existing
+        .pointer("/lastRun/verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let prev_reason = existing
+        .pointer("/lastRun/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    // A clean manual shutdown resets the crash-loop counter; otherwise keep
+    // recent start timestamps so repeated SIGKILL/crash loops trip the guard.
+    if prev_verdict == "clean" && prev_reason == "manual" {
+        recent_starts.clear();
+    }
+    recent_starts.push(started_at_ms);
+
+    let restart_storm = prev_verdict != "clean" && recent_starts.len() >= RESTART_STORM_THRESHOLD;
+    let previous_shutdown = json!({
+        "verdict": prev_verdict,
+        "reason": prev_reason,
+        "restart_storm": restart_storm,
+    });
+    let pause_guard = tofu_turn_lifecycle::restart_session::pause_reason(&previous_shutdown);
+
+    let next_state = json!({
+        "version": 1,
+        "recentStartMs": recent_starts,
+        "lastRun": {
+            "pid": pid,
+            "startedAtMs": started_at_ms,
+            "verdict": "crash",
+            "reason": "unclear",
+        }
+    });
+    let _ = write_control_file_atomic(&path, &next_state);
+    pause_guard
+}
+
+pub(super) fn record_clean_shutdown_history(
+    data_root: &Path,
+    pid: u32,
+    started_at_ms: u64,
+    shutdown_reason: &str,
+) {
+    let path = data_root.join(RESTART_HISTORY_FILE);
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    let recent_starts = existing
+        .get("recentStartMs")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let normalized_reason = match shutdown_reason {
+        "manual" | "owner_stop" => "manual",
+        other if !other.is_empty() => other,
+        _ => "signal",
+    };
+    let next_state = json!({
+        "version": 1,
+        "recentStartMs": recent_starts,
+        "lastRun": {
+            "pid": pid,
+            "startedAtMs": started_at_ms,
+            "finishedAtMs": now_unix_ms(),
+            "verdict": "clean",
+            "reason": normalized_reason,
+        }
+    });
+    let _ = write_control_file_atomic(&path, &next_state);
+}
 
 /// CLI configuration for `tofu-engine serve`.
 #[derive(Debug, Clone)]
@@ -279,6 +380,20 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     let pid = std::process::id();
     let started_at_ms = now_unix_ms();
+
+    // Reap any orphaned foreground command process groups left behind by a
+    // crashed parent before recovering or claiming any durable jobs.
+    let reaped_fg = super::tools::command::sweep_orphaned_foreground_commands(&config.data_root);
+    if reaped_fg > 0 {
+        eprintln!(
+            "tofu-engine serve: reaped {reaped_fg} orphaned foreground command process group(s)"
+        );
+    }
+    let auto_resume_pause_guard =
+        evaluate_and_record_boot_history(&config.data_root, pid, started_at_ms);
+    if let Some(ref guard) = auto_resume_pause_guard {
+        eprintln!("tofu-engine serve: automatic restart resume paused: {guard}");
+    }
     let worker_id = config
         .worker_id
         .clone()
@@ -514,18 +629,26 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     handler.bind_endpoint(endpoint.clone());
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let manager_eof = Arc::new(AtomicBool::new(false));
     let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
     let watch_wake = WatchWake::new(Arc::clone(&wake_state));
 
     let trigger_shutdown: Arc<dyn Fn(&str) + Send + Sync> = {
         let stop_flag = Arc::clone(&shutdown);
+        let stop_reason = Arc::clone(&shutdown_reason);
         let stop_watch = Arc::clone(&watch_wake);
         let stop_registry = Arc::clone(&registry);
         let stop_swarms = Arc::clone(&handler.swarms);
         let stop_browser = Arc::clone(&browser);
         let stop_channels = channel_stop.clone();
         Arc::new(move |reason: &str| {
+            {
+                let mut slot = stop_reason.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(reason.to_owned());
+                }
+            }
             stop_flag.store(true, Ordering::SeqCst);
             stop_watch.wake();
             stop_registry.cancel_all(reason);
@@ -733,6 +856,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         skill_transfer_scratch: std::sync::OnceLock::new(),
         compaction_pool: std::sync::OnceLock::new(),
+        auto_resume_pause_guard,
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -923,6 +1047,48 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
     }
 
+    let recorded_reason = shutdown_reason
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| "signal".to_owned());
+    record_clean_shutdown_history(&config.data_root, pid, started_at_ms, &recorded_reason);
+
     authority.client.close();
     Ok(())
+}
+
+#[cfg(test)]
+mod restart_guard_tests {
+    use super::*;
+
+    #[test]
+    fn restart_history_detects_storm_and_manual_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-restart-guard-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let base = 1_700_000_000_000u64;
+        // Boots 1..3 after crash stay below the 4-boot storm threshold.
+        assert!(evaluate_and_record_boot_history(&dir, 101, base).is_none());
+        assert!(evaluate_and_record_boot_history(&dir, 102, base + 5_000).is_none());
+        assert!(evaluate_and_record_boot_history(&dir, 103, base + 10_000).is_none());
+        // Boot 4 within 120s trips the restart_storm guard.
+        let storm = evaluate_and_record_boot_history(&dir, 104, base + 15_000)
+            .expect("4th rapid crash must trip restart_storm guard");
+        assert_eq!(storm["guard"], "restart_storm");
+
+        // A clean manual shutdown trips manual_shutdown on the next boot and
+        // resets the crash counter so a subsequent normal boot resumes cleanly.
+        record_clean_shutdown_history(&dir, 104, base + 15_000, "manual");
+        let manual = evaluate_and_record_boot_history(&dir, 105, base + 20_000)
+            .expect("clean manual stop must pause auto-resume");
+        assert_eq!(manual["guard"], "manual_shutdown");
+        assert!(evaluate_and_record_boot_history(&dir, 106, base + 25_000).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

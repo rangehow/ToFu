@@ -105,6 +105,25 @@ impl AdmissionBudget {
             hard_ceiling,
         }
     }
+
+    /// Resolve dispatch budget with the 272K long-context pricing-tier cliff
+    /// guard and optional 180K dispatch-only coordinator ceiling.
+    pub fn resolve_with_cost_guards(
+        context_window: u64,
+        output_tokens: u64,
+        is_dispatch_coordinator: bool,
+    ) -> Self {
+        let guarded_window =
+            context_window.min(super::ledger_runtime::LONG_CONTEXT_PRICE_CLIFF_TOKENS);
+        let mut budget = Self::resolve(guarded_window, output_tokens);
+        budget.context_window = context_window;
+        if is_dispatch_coordinator {
+            let cap = super::ledger_runtime::DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS;
+            budget.hard_ceiling = budget.hard_ceiling.min(cap);
+            budget.window_safety = budget.window_safety.min(cap);
+        }
+        budget
+    }
 }
 
 /// One full-prompt measurement (messages plus tool schemas), from the token
@@ -880,5 +899,27 @@ mod tests {
             .carrier_text()
             .contains("The accepted todo list is empty."));
         assert!(!restore_checklist(&mut receipt_history, None));
+    }
+
+    #[test]
+    fn cost_guards_cap_long_context_price_cliff_and_dispatch_coordinators() {
+        let regular_1m = AdmissionBudget::resolve_with_cost_guards(1_000_000, 16_000, false);
+        assert!(
+            regular_1m.hard_ceiling <= 272_000,
+            "1M regular session must compact before 272K long-context cliff, got {}",
+            regular_1m.hard_ceiling
+        );
+        let coord_1m = AdmissionBudget::resolve_with_cost_guards(1_000_000, 16_000, true);
+        assert!(
+            coord_1m.hard_ceiling <= 180_000,
+            "dispatch coordinator must compact at or below 180K history cap, got {}",
+            coord_1m.hard_ceiling
+        );
+        let small = AdmissionBudget::resolve_with_cost_guards(128_000, 8_000, true);
+        assert_eq!(
+            small,
+            AdmissionBudget::resolve(128_000, 8_000),
+            "models already below 180K keep their natural physical budget"
+        );
     }
 }

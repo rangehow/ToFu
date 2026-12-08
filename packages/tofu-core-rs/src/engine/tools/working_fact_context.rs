@@ -94,7 +94,8 @@ fn fit(view: &Value, tokens_available: u64) -> Option<(Message, Map<String, Valu
     for selected in (1..=count).rev() {
         request["selected_count"] = selected.into();
         let block = plan_working_facts_text(&request);
-        let message = Message::text(Role::System, context_section(block["content"].as_str()?));
+        let mut message = Message::text(Role::User, context_section(block["content"].as_str()?));
+        message.is_meta = true;
         if estimate_message_tokens(&message) <= budget {
             let references =
                 validate_consumer_references(&block["dependencies"], max_facts()).ok()?;

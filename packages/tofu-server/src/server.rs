@@ -121,21 +121,34 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let lifecycle = Arc::clone(&composition.lifecycle);
     let stop_timer_recovery = Arc::new(crate::timer_schedule::Stop::default());
     let stop_optimizer = Arc::new(crate::timer_schedule::Stop::default());
+    let stop_billing_reaper = Arc::new(crate::timer_schedule::Stop::default());
     #[cfg(unix)]
     let stop_knowledge = Arc::new(crate::timer_schedule::Stop::default());
     let stopping = Arc::clone(&stop_timer_recovery);
     let stopping_optimizer = Arc::clone(&stop_optimizer);
+    let stopping_billing_reaper = Arc::clone(&stop_billing_reaper);
     #[cfg(unix)]
     let stopping_knowledge = Arc::clone(&stop_knowledge);
     tokio::spawn(async move {
         shutdown_signal().await;
         stopping.cancel();
         stopping_optimizer.cancel();
+        stopping_billing_reaper.cancel();
         #[cfg(unix)]
         stopping_knowledge.cancel();
         lifecycle.transition(LifecycleState::Draining);
         let _ = shutdown_tx.send(());
     });
+
+    let reaped_fg = tofu_core_rs::engine::tools::command::sweep_orphaned_foreground_commands(
+        &composition.data_dir,
+    );
+    if reaped_fg > 0 {
+        logger.info(
+            "server.foreground_orphan_sweep",
+            &[("reaped", reaped_fg.to_string())],
+        );
+    }
 
     let host = Arc::clone(&composition.host);
     let composition = Arc::new(composition);
@@ -150,6 +163,16 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let logger = Arc::clone(&logger);
         let stopping = Arc::clone(&stop_optimizer);
         tokio::spawn(async move { composition.run_optimizer_schedule(&logger, stopping).await })
+    };
+    let billing_reaper = {
+        let composition = Arc::clone(&composition);
+        let logger = Arc::clone(&logger);
+        let stopping = Arc::clone(&stop_billing_reaper);
+        tokio::spawn(async move {
+            composition
+                .run_billing_reserve_reaper(&logger, stopping)
+                .await
+        })
     };
     let dispatch_sweeper = composition
         .storage_owner_id
@@ -172,10 +195,12 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
     stop_timer_recovery.cancel();
     stop_optimizer.cancel();
+    stop_billing_reaper.cancel();
     #[cfg(unix)]
     stop_knowledge.cancel();
     let _ = timer_recovery.await;
     let _ = optimizer_schedule.await;
+    let _ = billing_reaper.await;
     #[cfg(unix)]
     if let Some(worker) = knowledge_worker {
         let _ = worker.await;

@@ -1,8 +1,10 @@
-/** Single-owner interactive controller for Cinema Director UX:
- * - Delegated click handling on pure `motion-card/cinema.ts` cards (`zoom` lightbox,
- *   one-click `approve-quote`, `use-cheaper`, visual candidate tasting grid, `quick-prompt`)
- * - Live Cinema Director Toolbar (`#cinemaModeToolbar`) 6-stage pipeline progress,
- *   cumulative spend badge, starter prompt chips, and collapsible Workspace Artifacts drawer.
+/** Single-owner interactive controller for the unified, modeless Deliverable Studio UX:
+ * - Delegated click handling on pure `motion-card/{cinema,production}.ts` cards
+ *   (`zoom` lightbox, one-click `approve-quote`, `use-cheaper`, visual candidate tasting grid,
+ *   `quick-prompt` revision & cross-deliverable handoffs for Video, Slides/PPTX, and Reports)
+ * - Auto-surfacing Deliverable Studio Bar (`#deliverableStudioBar`) that stays completely hidden
+ *   on ordinary chat and automatically appears whenever a conversation (plain chat, project chat,
+ *   or delegated Worker session) produces Cinema, Slides/PPTX, or Document deliverables.
  */
 import { escapeHtml } from "../../../html-safety";
 
@@ -15,11 +17,11 @@ export interface CinemaApiFacade {
 
 export interface CinemaDirectorPorts {
   getConvId(): string;
-  isCinemaMode(): boolean;
   getApi(): CinemaApiFacade | null;
   sendPrompt(text: string): void;
   fillPrompt(text: string): void;
   showToast?(message: string, type?: string): void;
+  onVisibilityChange?(): void;
 }
 
 interface WorkspaceStage {
@@ -38,6 +40,10 @@ interface WorkspaceSnapshot {
   conv_id?: string;
   workspace_exists?: boolean;
   project_dir?: string;
+  has_deliverables?: boolean;
+  has_cinema?: boolean;
+  has_slides?: boolean;
+  has_documents?: boolean;
   stages?: WorkspaceStage[];
   cut_versions?: number[];
   latest_video?: string | null;
@@ -48,6 +54,8 @@ interface WorkspaceSnapshot {
     entries?: number;
     approved_quotes?: { quote_hash?: string; max_usd?: number }[];
   };
+  slides?: WorkspaceArtifact[];
+  documents?: WorkspaceArtifact[];
   artifacts?: WorkspaceArtifact[];
 }
 
@@ -79,9 +87,27 @@ function unwrapData<T>(resp: unknown): T | null {
 export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
   let installed = false;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshSeq = 0;
   let drawerOpen = false;
+  let lastConvId = "";
+  let dismissedConvId = "";
   let lastSnapshot: WorkspaceSnapshot | null = null;
   let approvedHashes = new Set<string>();
+
+  function setBarVisibility(doc: Document, visible: boolean): void {
+    const box = doc.querySelector<HTMLElement>(".input-box");
+    if (!box) return;
+    const prev = box.classList.contains("deliverables-active");
+    if (prev !== visible) {
+      box.classList.toggle("deliverables-active", visible);
+      if (!visible) {
+        drawerOpen = false;
+        doc.getElementById("cinemaArtifactsDrawer")?.classList.remove("open");
+        doc.getElementById("cinemaDrawerToggleBtn")?.classList.remove("active");
+      }
+      ports.onVisibilityChange?.();
+    }
+  }
 
   function closeLightbox(doc: Document): void {
     const lb = doc.getElementById("cinemaLightbox");
@@ -131,29 +157,70 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
 
   function renderToolbarSnapshot(doc: Document, snap: WorkspaceSnapshot | null): void {
     const stepper = doc.getElementById("cinemaStageStepper");
+    const summaryPills = doc.getElementById("deliverableSummaryPills");
     const spendEl = doc.getElementById("cinemaSpendPill");
     const countEl = doc.getElementById("cinemaArtifactsCount");
-    const starters = doc.getElementById("cinemaStarterChips");
     const drawer = doc.getElementById("cinemaArtifactsDrawer");
 
-    const stages = Array.isArray(snap?.stages) && snap.stages.length
-      ? snap.stages
-      : Object.keys(STAGE_LABELS).map((id, idx) => ({ id, status: idx === 0 ? "active" : "pending" }));
+    const artifacts = Array.isArray(snap?.artifacts) ? snap.artifacts : [];
+    const slides = Array.isArray(snap?.slides)
+      ? snap.slides
+      : artifacts.filter((a) => a.kind === "slides");
+    const documents = Array.isArray(snap?.documents)
+      ? snap.documents
+      : artifacts.filter((a) => a.kind === "document");
+    const totalUsd = typeof snap?.spend?.total_usd === "number" ? snap.spend.total_usd : 0;
+    const hasCinema = Boolean(snap?.has_cinema);
+    const hasDeliverables = Boolean(
+      snap?.has_deliverables || hasCinema || slides.length > 0 || documents.length > 0 || artifacts.length > 0,
+    );
+    const activeConv = String(snap?.conv_id || ports.getConvId() || "").trim();
+    const shouldShow = Boolean(activeConv) && hasDeliverables && dismissedConvId !== activeConv;
+    setBarVisibility(doc, shouldShow);
+
     if (stepper) {
-      stepper.innerHTML = stages
-        .map((st) => {
-          const id = String(st.id || "");
-          const status = String(st.status || "pending");
-          const label = STAGE_LABELS[id] || id;
-          return `<span class="cinema-stage-pill cinema-stage-${escapeHtml(status)}" data-stage="${escapeHtml(id)}">${escapeHtml(label)}</span>`;
-        })
-        .join("");
+      stepper.hidden = !hasCinema;
+      if (hasCinema) {
+        const stages = Array.isArray(snap?.stages) && snap.stages.length
+          ? snap.stages
+          : Object.keys(STAGE_LABELS).map((id, idx) => ({ id, status: idx === 0 ? "active" : "pending" }));
+        stepper.innerHTML = stages
+          .map((st) => {
+            const id = String(st.id || "");
+            const status = String(st.status || "pending");
+            const label = STAGE_LABELS[id] || id;
+            return `<span class="cinema-stage-pill cinema-stage-${escapeHtml(status)}" data-stage="${escapeHtml(id)}">${escapeHtml(label)}</span>`;
+          })
+          .join("");
+      }
     }
 
-    const totalUsd = typeof snap?.spend?.total_usd === "number" ? snap.spend.total_usd : 0;
+    if (summaryPills) {
+      const pills: string[] = [];
+      if (slides.length > 0) {
+        pills.push(
+          `<button type="button" class="deliverable-pill deliverable-pill-slides" data-cinema-action="toggle-drawer">📊 PPT (${slides.length})</button>`,
+        );
+      }
+      if (documents.length > 0) {
+        pills.push(
+          `<button type="button" class="deliverable-pill deliverable-pill-doc" data-cinema-action="toggle-drawer">📄 报告 (${documents.length})</button>`,
+        );
+      }
+      const mediaCount = artifacts.filter((a) => a.kind === "video" || a.kind === "image" || a.kind === "audio").length;
+      if (!hasCinema && mediaCount > 0) {
+        pills.push(
+          `<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="toggle-drawer">🎬 媒体 (${mediaCount})</button>`,
+        );
+      }
+      summaryPills.innerHTML = pills.join("");
+      summaryPills.hidden = pills.length === 0;
+    }
+
     if (spendEl) {
+      spendEl.hidden = !(hasCinema || totalUsd > 0);
       spendEl.textContent = `$${totalUsd.toFixed(2)}`;
-      spendEl.title = `本项目累计生成花费 $${totalUsd.toFixed(4)} USD`;
+      spendEl.title = `本会话累计生成花费 $${totalUsd.toFixed(4)} USD`;
     }
 
     approvedHashes = new Set(
@@ -163,16 +230,12 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     );
     syncApprovedQuoteBars(doc);
 
-    const artifacts = Array.isArray(snap?.artifacts) ? snap.artifacts : [];
     if (countEl) {
       countEl.textContent = String(artifacts.length);
     }
-    if (starters) {
-      starters.style.display = artifacts.length === 0 ? "flex" : "none";
-    }
     if (drawer) {
-      drawer.classList.toggle("open", drawerOpen);
-      if (drawerOpen) {
+      drawer.classList.toggle("open", drawerOpen && shouldShow);
+      if (drawerOpen && shouldShow) {
         renderArtifactsDrawer(drawer, snap);
       }
     }
@@ -183,7 +246,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     const convId = snap?.conv_id || ports.getConvId();
     const artifacts = Array.isArray(snap?.artifacts) ? snap.artifacts : [];
     if (!artifacts.length || !api || !convId) {
-      drawer.innerHTML = `<div class="cinema-drawer-empty">工作区暂无素材。点击下方快捷起手式或直接描述你想拍的短片即可开始。</div>`;
+      drawer.innerHTML = `<div class="cinema-drawer-empty">工作区暂无交付物。直接在对话中要求生成视频、PPT 或报告即可自动收纳到这里。</div>`;
       return;
     }
     const itemsHtml = artifacts
@@ -192,6 +255,26 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         const name = String(art.name || p);
         const kind = String(art.kind || "");
         const url = api.cinemaFileUrl(convId, p);
+        if (kind === "slides") {
+          const restylePrompt = `请对演示稿 ${p} 换一套更高级的视觉风格并保留原有核心内容。`;
+          return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
+            + `<div class="cinema-drawer-doc-badge">📊 PPTX</div>`
+            + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
+            + `<div class="cinema-drawer-doc-actions">`
+            + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
+            + `<button type="button" class="cinema-link-btn" data-cinema-action="quick-prompt" data-cinema-prompt="${escapeHtml(restylePrompt)}">换风格</button>`
+            + `</div></div>`;
+        }
+        if (kind === "document") {
+          const toSlidesPrompt = `请将报告 ${p} 的核心结论提炼成一份 8 页以内的 PPT 演示稿（先 slides_plan 再 produce_slides）。`;
+          return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
+            + `<div class="cinema-drawer-doc-badge">📄 PDF</div>`
+            + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
+            + `<div class="cinema-drawer-doc-actions">`
+            + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
+            + `<button type="button" class="cinema-link-btn" data-cinema-action="quick-prompt" data-cinema-prompt="${escapeHtml(toSlidesPrompt)}">转 PPT</button>`
+            + `</div></div>`;
+        }
         if (kind === "image") {
           return `<button type="button" class="cinema-drawer-item cinema-drawer-img-item" data-cinema-action="zoom"`
             + ` data-cinema-src="${escapeHtml(url)}" data-cinema-caption="${escapeHtml(p)}">`
@@ -216,8 +299,14 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
 
   async function refresh(explicitConvId?: string): Promise<void> {
     if (typeof document === "undefined") return;
-    const convId = (explicitConvId || ports.getConvId() || "").trim();
+    const convId = (explicitConvId !== undefined ? explicitConvId : (ports.getConvId() || "")).trim();
+    if (convId !== lastConvId) {
+      lastConvId = convId;
+      dismissedConvId = "";
+      drawerOpen = false;
+    }
     const api = ports.getApi();
+    const seq = ++refreshSeq;
     if (!convId || !api) {
       lastSnapshot = null;
       renderToolbarSnapshot(document, null);
@@ -225,22 +314,24 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     }
     try {
       const resp = await api.cinemaWorkspace(convId);
+      if (seq !== refreshSeq) return;
       const snap = unwrapData<WorkspaceSnapshot>(resp);
       lastSnapshot = snap;
       renderToolbarSnapshot(document, snap);
     } catch {
-      // Non-fatal: toolbar degrades gracefully to default 6-stage pills.
-      renderToolbarSnapshot(document, lastSnapshot);
+      if (seq !== refreshSeq) return;
+      // Non-fatal: keep bar hidden if workspace cannot be inspected.
+      renderToolbarSnapshot(document, null);
     }
   }
 
   function scheduleRefresh(): void {
+    // A fresh deliverable card rendered — re-surface the bar even if previously collapsed.
+    dismissedConvId = "";
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
-      if (ports.isCinemaMode() || document.querySelector("[data-cinema-quote-bar], .ptool-cinema-block")) {
-        void refresh();
-      }
+      void refresh();
     }, 350);
   }
 
@@ -423,6 +514,12 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         const key = target.dataset.cinemaStarter || "";
         const prompt = STARTER_PROMPTS[key] || "";
         if (prompt) ports.fillPrompt(prompt);
+        return;
+      }
+      if (action === "dismiss-bar") {
+        ev.preventDefault();
+        dismissedConvId = (ports.getConvId() || lastConvId || "").trim();
+        setBarVisibility(doc, false);
         return;
       }
       if (action === "toggle-drawer") {

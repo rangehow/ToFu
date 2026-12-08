@@ -1561,7 +1561,6 @@ let fetchEnabled = true,
   activeFlow = "",   // "" | "builtin:autopilot" | <orchestration id>
   imageGenEnabled = false,
   imageGenMode = false,
-  cinemaMode = false,
   humanGuidanceEnabled = false,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar
@@ -2778,7 +2777,6 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
     if (settings[key] !== undefined) conv[key] = settings[key];
   }
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
-  if (settings.cinemaMode !== undefined) conv.cinemaMode = settings.cinemaMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
   if (settings.disabledTools !== undefined) {
     conv.disabledTools = Array.isArray(settings.disabledTools)
@@ -8533,8 +8531,10 @@ const _motionCardPorts = Object.freeze({
 });
 function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
   const tn = round?.toolName || '';
-  if (tn.startsWith('cinema_') || tn === 'generate_image' || tn === 'generate_video'
-      || tn === 'generate_audio_stem' || tn === 'inspect_image' || tn === 'inspect_video') {
+  if (tn.startsWith('cinema_') || tn.startsWith('slides_') || tn.startsWith('motion_video_')
+      || tn.startsWith('produce_') || tn === 'generate_image' || tn === 'generate_video'
+      || tn === 'generate_audio_stem' || tn === 'inspect_image' || tn === 'inspect_video'
+      || tn === 'patch_slides' || tn === 'restyle_slides' || tn === 'edit_slides' || tn === 'revert_slides') {
     if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.scheduleRefresh();
   }
   return renderMotionCard(round, svg, badgeHtml, _motionCardPorts);
@@ -12471,7 +12471,6 @@ function newChat() {
     prevConv.activeFlow = activeFlow || '';
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
-    prevConv.cinemaMode = typeof cinemaMode !== 'undefined' ? !!cinemaMode : false;
     if (imageGenMode) {
       prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
@@ -12498,6 +12497,7 @@ function newChat() {
   runtimeScope.PaperPreviewPresentation?.activateConversation(null);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(null);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.('');
   /* Show folder context in topbar when creating a new chat from folder view */
   const selectedFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
   // New draft identity owns confirmed folder defaults once, even with text.
@@ -12588,9 +12588,6 @@ function loadConversation(id, options = {}) {
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
-    if (typeof cinemaMode !== 'undefined' && Boolean(prevConv.cinemaMode) !== !!cinemaMode) {
-      outgoingSettings.cinemaMode = !!cinemaMode;
-    }
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
@@ -13193,7 +13190,6 @@ function _buildToolbarOverrides() {
     browserEnabled,
     imageGenEnabled,
     imageGenMode,
-    cinemaMode: typeof cinemaMode !== 'undefined' ? !!cinemaMode : false,
     imageGenModel: _igSelectedModel,
     imageGenProviderId: _igSelectedProviderId,
     imageGenCount: _igSelectedCount,
@@ -15078,7 +15074,7 @@ function updateSubmenuCounts() {
   // (Scheduler, Swarm and Browser are default tools — no toggles — so they
   // don't count.)
   const extrasCount = (autoTranslate ? 1 : 0) + (humanGuidanceEnabled ? 1 : 0)
-    + (imageGenEnabled ? 1 : 0) + (cinemaMode ? 1 : 0);
+    + (imageGenEnabled ? 1 : 0);
   _setCount(document.getElementById("submenuExtrasCount"), extrasCount);
   const extrasTrigger = document.querySelector("#submenuExtras .submenu-trigger");
   if (extrasTrigger) extrasTrigger.classList.toggle("has-active", extrasCount > 0);
@@ -17305,9 +17301,6 @@ let _lastImageGenMode = null;   // track previous state to skip redundant reflow
 function _applyImageGenUI(enabled) {
   const prev = imageGenMode;
   imageGenMode = !!enabled;
-  if (imageGenMode && cinemaMode) {
-    _applyCinemaModeUI(false);
-  }
   const box = document.querySelector('.input-box');
   if (box) box.classList.toggle('ig-active', imageGenMode);
   document.getElementById('imageGenModeBtn')?.classList.toggle('active', imageGenMode);
@@ -17315,9 +17308,7 @@ function _applyImageGenUI(enabled) {
   const textarea = document.getElementById('userInput');
   if (textarea) textarea.placeholder = imageGenMode
     ? t('ig.placeholder')
-    : (cinemaMode
-      ? '描述你的短片主题、风格、时长，或粘贴参考视频路径…（导演模式已开启）'
-      : t('chat.messagePlaceholder'));
+    : t('chat.messagePlaceholder');
   const hint = document.getElementById('inputHint');
   if (hint) hint.innerHTML = _renderHintHtml(imageGenMode
     ? t('ig.hint')
@@ -17333,7 +17324,6 @@ function _applyImageGenUI(enabled) {
 
 const _cinemaDirectorController = createCinemaDirectorController({
   getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
-  isCinemaMode: () => Boolean(cinemaMode),
   getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
   sendPrompt: (promptText) => {
     const input = document.getElementById('userInput');
@@ -17352,56 +17342,14 @@ const _cinemaDirectorController = createCinemaDirectorController({
   showToast: (msg, type) => {
     if (typeof showToast === 'function') showToast(msg, type);
   },
+  onVisibilityChange: () => {
+    if (typeof _scheduleReflow === 'function') _scheduleReflow();
+  },
 });
 if (typeof document !== 'undefined') {
   _cinemaDirectorController.install(document);
 }
 
-function _applyCinemaModeUI(enabled) {
-  const prev = cinemaMode;
-  cinemaMode = !!enabled;
-  if (cinemaMode && imageGenMode) {
-    _applyImageGenUI(false);
-  }
-  const box = document.querySelector('.input-box');
-  if (box) box.classList.toggle('cinema-active', cinemaMode);
-  document.getElementById('cinemaModeBtn')?.classList.toggle('active', cinemaMode);
-  const textarea = document.getElementById('userInput');
-  if (textarea && !imageGenMode) {
-    textarea.placeholder = cinemaMode
-      ? '描述你的短片主题、风格、时长，或粘贴参考视频路径…（导演模式已开启）'
-      : t('chat.messagePlaceholder');
-  }
-  if (!cinemaMode) {
-    _cinemaDirectorController.closeDrawer();
-  } else {
-    void _cinemaDirectorController.refresh();
-  }
-  if (prev !== cinemaMode) {
-    _scheduleReflow();
-  }
-}
-
-function enterCinemaMode() {
-  _applyCinemaModeUI(true);
-  captureActiveConversationSettings();
-  if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
-  document.getElementById('userInput')?.focus();
-}
-
-function exitCinemaMode() {
-  _applyCinemaModeUI(false);
-  captureActiveConversationSettings();
-  if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
-}
-
-function toggleCinemaMode() {
-  if (cinemaMode) {
-    exitCinemaMode();
-  } else {
-    enterCinemaMode();
-  }
-}
 function captureActiveConversationSettings() {
   const conv = getActiveConv();
   if (!conv) return;
@@ -17435,7 +17383,6 @@ function captureActiveConversationSettings() {
   conv.activeFlow = activeFlow || '';
   conv.imageGenEnabled = !!imageGenEnabled;
   conv.imageGenMode = !!imageGenMode;
-  conv.cinemaMode = !!cinemaMode;
   conv.humanGuidanceEnabled = !!humanGuidanceEnabled;
   conv.chatMode = chatMode || 'chat';
   conv.planMode = !!planMode;
@@ -17520,7 +17467,6 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyFlowUI(_restoredInteraction.activeFlow);
   _applyImageGenToolUI(!!conv.imageGenEnabled);
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
-  if (typeof _applyCinemaModeUI === 'function') _applyCinemaModeUI(!!conv.cinemaMode && !imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
   /* Per-conv write-mode override; absent means the global default (Auto). */
@@ -22554,7 +22500,6 @@ const runtimeActions = Object.freeze({
   copyCode,
   copyTableMarkdown,
   cycleSearchMode,
-  exitCinemaMode,
   handleAgentModeMenuTriggerKey,
   handleFileUpload,
   handleKeyDown,
@@ -22586,7 +22531,6 @@ const runtimeActions = Object.freeze({
   toggleAutoApply,
   toggleAutoTranslate,
   toggleChatModeMenu,
-  toggleCinemaMode,
   toggleCodeBlock,
   toggleConversationToolDisabled,
   toggleHumanGuidance,

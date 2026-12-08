@@ -1292,11 +1292,6 @@ fn execute_conversation_attempt(
     }
     let disabled_tools = super::super::tools::surface::disabled_tool_set(&attempt_config);
     let caller_supplied_tools = attempt["config"].get("tools").is_some();
-    let cinema_mode = attempt_config
-        .get("cinemaMode")
-        .or_else(|| attempt_config.get("cinema_mode"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let explicit_workspace_path = attempt_config
         .get("workspace")
         .or_else(|| attempt_config.get("projectPath"))
@@ -1306,29 +1301,10 @@ fn execute_conversation_attempt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let auto_cinema_workspace =
-        if cinema_mode && response_publication.is_none() && explicit_workspace_path.is_none() {
-            let slug: String = conversation_id
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(96)
-                .collect();
-            if slug.is_empty() {
-                None
-            } else {
-                let dir = ctx.data_root.join("cinema_projects").join(slug);
-                let _ = std::fs::create_dir_all(&dir);
-                Some(dir)
-            }
-        } else {
-            None
-        };
     let workspace_preview = response_publication
         .as_ref()
         .map(|publication| publication.path.clone())
         .or_else(|| explicit_workspace_path.clone())
-        .or_else(|| auto_cinema_workspace.clone())
         .unwrap_or_else(|| ctx.data_root.clone());
     let canonical_data_root = ctx
         .data_root
@@ -1349,8 +1325,7 @@ fn execute_conversation_attempt(
         || attempt_config
             .get("projectPath")
             .and_then(Value::as_str)
-            .is_some_and(is_external_project_path)
-        || auto_cinema_workspace.is_some();
+            .is_some_and(is_external_project_path);
     let has_git_workspace = workspace_preview.join(".git").exists();
     let is_ledger_cold_resume = has_resume_source
         || matches!(
@@ -1447,8 +1422,16 @@ fn execute_conversation_attempt(
             .or_else(|| attempt_config.get("compactionEpoch"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let projection = super::super::tools::surface::reconcile_turn_tool_surface(
+        let deferred_deliverables = if session_role == super::super::tools::SessionRole::Unspecified
+            && !has_project_workspace
+        {
+            super::super::tools::surface::deferred_deliverable_tool_specs(session_role)
+        } else {
+            Vec::new()
+        };
+        let projection = super::super::tools::surface::reconcile_turn_tool_surface_with_deferred(
             specs,
+            &deferred_deliverables,
             &attempt_config,
             ctx.owner_user_id,
             conversation_id,
@@ -1631,7 +1614,6 @@ fn execute_conversation_attempt(
         .as_ref()
         .map(|publication| publication.path.clone())
         .or(explicit_workspace_path)
-        .or(auto_cinema_workspace)
         .unwrap_or_else(|| ctx.data_root.clone());
     let extra_workspace_roots: Vec<PathBuf> = attempt_config
         .get("projectPaths")

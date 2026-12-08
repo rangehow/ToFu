@@ -87,6 +87,19 @@ fn execute(database: &mut AuthorityDatabase, op: &LedgerOp) -> io::Result<Value>
     Ok(value)
 }
 
+/// The semantic authority admits identity-claim namespaces for commands that
+/// mirror into the compaction archive; the storage-level test opens the same
+/// scopes explicitly.
+fn execute_with_identity_scopes(
+    database: &mut AuthorityDatabase,
+    op: &LedgerOp,
+) -> io::Result<Value> {
+    let mut transaction = database.begin_with_identity_claim_scopes(TENANT, OWNER)?;
+    let value = op.execute(database, &mut transaction)?;
+    database.commit(transaction)?;
+    Ok(value)
+}
+
 fn read(database: &mut AuthorityDatabase, op: &LedgerOp) -> io::Result<Value> {
     let mut transaction = database.begin(TENANT, OWNER)?;
     op.execute(database, &mut transaction)
@@ -111,6 +124,248 @@ fn all_text(view: &Value) -> String {
         .map(message_text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn reset(database: &mut AuthorityDatabase, frame: u64) -> io::Result<u64> {
+    let mut transaction = database.begin_with_identity_claim_scopes(TENANT, OWNER)?;
+    let removed = reset_frame(database, &mut transaction, &owner(frame), 2)?;
+    database.commit(transaction)?;
+    Ok(removed)
+}
+
+fn create_conversation(database: &mut AuthorityDatabase) {
+    let mut transaction = database
+        .begin_with_identity_claim_scopes(TENANT, OWNER)
+        .unwrap();
+    crate::conversation_header::create(
+        database,
+        &mut transaction,
+        &crate::conversation_header::CreateRequest {
+            conversation_id: "conv-ledger".to_owned(),
+            title: "Ledger fixture".to_owned(),
+            settings_json: b"{}".to_vec(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            committed_at_ms: 1,
+        },
+    )
+    .unwrap();
+    database.commit(transaction).unwrap();
+}
+
+#[test]
+fn reset_frame_retires_every_derived_row_and_matches_a_fresh_frame() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    execute(
+        &mut database,
+        &append(
+            0,
+            vec![
+                user("replaced tomato prompt"),
+                assistant("discarded basil reply"),
+            ],
+            100_000,
+        ),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
+            owner: owner(0),
+            key: "style".to_owned(),
+            value: Some("compact".to_owned()),
+            updated_by_seq: 1,
+        }),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::SettleColdResume,
+            created_at_ms: 1,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+    let before = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert!(all_text(&before).contains("replaced tomato prompt"));
+    assert!(all_text(&before).contains("discarded basil reply"));
+    assert!(all_text(&before).contains("style = compact"));
+
+    assert_eq!(reset(&mut database, 0).unwrap(), 0);
+    // A retried rewrite boundary must observe the same fresh frame.
+    assert_eq!(reset(&mut database, 0).unwrap(), 0);
+
+    let after = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert_eq!(messages(&after).len(), 1, "only the system layer remains");
+    assert!(!all_text(&after).contains("style = compact"));
+    let recall = read(
+        &mut database,
+        &LedgerOp::RecallSpan(RecallSpanRequest {
+            owner: owner(0),
+            caller_frame_id: None,
+            seq_start: 1,
+            seq_end: 2,
+            byte_offset: 0,
+            keyword_filter: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(recall["span_count"], 0);
+    assert!(!recall["page_text"]
+        .as_str()
+        .unwrap()
+        .contains("discarded basil reply"));
+
+    // Retired term postings must not survive into the next ledger epoch,
+    // where seq numbers are reused by different content.
+    let prefix = term_prefix("conv-ledger", FrameId(0), "tomato").unwrap();
+    let mut transaction = database.begin(TENANT, OWNER).unwrap();
+    let (start, end) = record_prefix_range(&transaction, SPAN_TERM_NAMESPACE, &prefix).unwrap();
+    assert!(database
+        .entity_scan(&mut transaction, &start, &end, 1)
+        .unwrap()
+        .is_empty());
+    drop(transaction);
+
+    let rewritten = vec![user("edited tomato prompt"), assistant("fresh basil reply")];
+    execute(&mut database, &append(0, rewritten.clone(), 100_000)).unwrap();
+    execute(&mut database, &append(9, rewritten, 100_000)).unwrap();
+    let reset_view = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    let fresh_view = read(&mut database, &compile(9, CompileMode::Normal)).unwrap();
+    assert_eq!(
+        reset_view["messages"], fresh_view["messages"],
+        "a reset frame must compile exactly like a fresh frame over the same transcript"
+    );
+}
+
+#[test]
+fn reset_frame_forgets_archived_episodes_and_rule_board() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    create_conversation(&mut database);
+    execute(
+        &mut database,
+        &append(
+            0,
+            vec![
+                user("first epoch objective"),
+                assistant("old archived answer"),
+            ],
+            100_000,
+        ),
+    )
+    .unwrap();
+    let seal = |expected_prev_sealed_seq: u64| {
+        LedgerOp::SealEpisode(SealEpisodeRequest {
+            owner: owner(0),
+            expected_prev_sealed_seq,
+            covered_seq_range: (1, 2),
+            fallback_deterministic: true,
+            episode_payload: None,
+            created_at_ms: 2,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        })
+    };
+    let first = execute_with_identity_scopes(&mut database, &seal(0)).unwrap();
+    assert_eq!(first["episode_id"], 1);
+
+    assert_eq!(reset(&mut database, 0).unwrap(), 1);
+
+    execute(
+        &mut database,
+        &append(
+            0,
+            vec![
+                user("second epoch objective"),
+                assistant("new archived answer"),
+            ],
+            100_000,
+        ),
+    )
+    .unwrap();
+    // The episode id restarts at 1, so a surviving compatibility mirror would
+    // reject this seal with a conflicting archive payload.
+    let second = execute_with_identity_scopes(&mut database, &seal(0)).unwrap();
+    assert_eq!(second["episode_id"], 1);
+    let view = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert!(all_text(&view).contains("second epoch objective"));
+    assert!(!all_text(&view).contains("first epoch objective"));
+}
+
+#[test]
+fn reset_frame_keeps_child_frames_and_drops_the_parent_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let entered = execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::Enter {
+                parent_frame_id: FrameId(0),
+                child_frame_id: None,
+            },
+            created_at_ms: 1,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+    let child = entered["frame_id"].as_u64().unwrap();
+    execute(
+        &mut database,
+        &append(child, vec![user("child evidence")], 100_000),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::Fold {
+                child_frame_id: FrameId(child),
+                receipt_text: Some("first parent receipt".to_owned()),
+            },
+            created_at_ms: 2,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+    let before = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert!(all_text(&before).contains("first parent receipt"));
+
+    assert_eq!(reset(&mut database, 0).unwrap(), 0);
+    let after = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert_eq!(messages(&after).len(), 1);
+    let mut transaction = database.begin(TENANT, OWNER).unwrap();
+    assert!(!has_subframe_receipt(&database, &mut transaction, &owner(0), FrameId(child)).unwrap());
+    drop(transaction);
+    // The child frame is an independent transcript: its own view survives.
+    let child_view = read(&mut database, &compile(child, CompileMode::Normal)).unwrap();
+    assert!(all_text(&child_view).contains("child evidence"));
+    // With the receipt index retired, folding the same child again appends a
+    // fresh receipt instead of answering the discarded one as a duplicate.
+    execute(
+        &mut database,
+        &LedgerOp::FoldFrame(FoldFrameRequest {
+            owner: owner(0),
+            op: FoldOp::Fold {
+                child_frame_id: FrameId(child),
+                receipt_text: Some("second parent receipt".to_owned()),
+            },
+            created_at_ms: 3,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+    let refolded = read(&mut database, &compile(0, CompileMode::Normal)).unwrap();
+    assert!(all_text(&refolded).contains("second parent receipt"));
+    assert!(!all_text(&refolded).contains("first parent receipt"));
 }
 
 #[test]

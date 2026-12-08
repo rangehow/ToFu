@@ -3251,6 +3251,33 @@ pub(crate) fn attempt_create(
     {
         projection.insert("thinking".to_owned(), Value::String(String::new()));
     }
+    if matches!(
+        request.operation.as_str(),
+        "regenerate" | "checkpoint_resume"
+    ) {
+        // The same transaction commits this canonical rewrite and retires the
+        // frame's append-only ledger rows. A crash can no longer leave the
+        // rewritten Turn visible beside pre-rewrite ledger spans, so the next
+        // ledger-bound Attempt backfills from canonical Turns instead of
+        // replaying replaced input or a discarded reply.
+        let frame_id = request
+            .config
+            .get("frameId")
+            .or_else(|| request.config.get("frame_id"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let ledger_owner = crate::turn::ledger_ops::LedgerOwner {
+            owner_user_id: transaction.owner_user_id(),
+            conversation_id: request.conversation_id.clone(),
+            frame_id: crate::turn::span_ledger::FrameId(frame_id),
+        };
+        crate::turn::ledger_ops::reset_frame(
+            database,
+            transaction,
+            &ledger_owner,
+            request.committed_at_ms,
+        )?;
+    }
 
     if let Some(response) = late_answer {
         let rounds = projection

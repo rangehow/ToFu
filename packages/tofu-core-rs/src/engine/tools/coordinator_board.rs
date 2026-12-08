@@ -320,18 +320,20 @@ fn run(
     let next_commitments =
         commitments::merge_commitments(old_board, &board, &head["commitments"], updated as i64)
             .map_err(|error| reject(error.message))?;
-    if !binding.accepts_board_deadlines && next_commitments.iter().any(|next| {
-        next["state"] == "open"
-            && !head["commitments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|old| {
-                    old["title"] == next["title"]
-                        && old["dueAt"] == next["dueAt"]
-                        && old["state"] == "open"
-                })
-    }) {
+    if !binding.accepts_board_deadlines
+        && next_commitments.iter().any(|next| {
+            next["state"] == "open"
+                && !head["commitments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|old| {
+                        old["title"] == next["title"]
+                            && old["dueAt"] == next["dueAt"]
+                            && old["state"] == "open"
+                    })
+        })
+    {
         return Err(reject(
             "New or rescheduled task deadlines require a Coordinator deadline scheduler",
         ));
@@ -358,7 +360,8 @@ fn run(
         // require scanning full history for returning-key resolution.
         let matched = task_history::plan_transition_match_existing(old_board, &keys, &board);
         let mut indexed = if matched.iter().all(Option::is_some) {
-            read_keys(ctx, scope, &keys, &cancellation).map_err(|error| storage_err_run(NAME, error))?
+            read_keys(ctx, scope, &keys, &cancellation)
+                .map_err(|error| storage_err_run(NAME, error))?
         } else {
             read_index(ctx, scope, &cancellation).map_err(|error| storage_err_run(NAME, error))?
         };

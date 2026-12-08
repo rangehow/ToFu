@@ -812,8 +812,10 @@ fn knowledge_document_patch(session: &Session<'_>, payload: &Payload) -> OpResul
     if payload.contains_key("expected_scope") || payload.contains_key("expected_sha256") {
         let expected_scope = required_text(payload, "expected_scope", 32)?;
         let digest = required_text(payload, "expected_sha256", 64)?.to_ascii_lowercase();
-        if !DOCUMENT_SCOPES.contains(&expected_scope.as_str()) || !is_sha256(&digest)
-            || normalized.len() != 1 || normalized[0].0 != "scope"
+        if !DOCUMENT_SCOPES.contains(&expected_scope.as_str())
+            || !is_sha256(&digest)
+            || normalized.len() != 1
+            || normalized[0].0 != "scope"
         {
             return Err(protocol_error("Invalid knowledge sharing precondition"));
         }
@@ -936,7 +938,9 @@ fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpRes
         &params![user_id, document_id],
     )?;
     if let Some(expected) = payload.get("expected_updated_at") {
-        let expected = expected.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+        let expected = expected
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
             .ok_or_else(|| protocol_error("Invalid knowledge document reindex condition"))?;
         if col_float(&current, "updated_at")? != expected
             || col_str(&current, "sha256")? != document.sha256
@@ -946,11 +950,10 @@ fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpRes
             || col_str(&current, "name")? != document.name
             || i128::from(current.int("size_bytes")?) != document.size_bytes
             || col_str_or(&current, "media_metadata_json", "{}") != document.media_metadata_json
-            || !old_assets.is_empty() || !document.assets.is_empty()
+            || !old_assets.is_empty()
+            || !document.assets.is_empty()
         {
-            return Err(StorageError::new(
-                "database_conflict", "Knowledge document changed before reindex",
-            ).into());
+            return Err(StorageError::new("database_conflict", "Knowledge document changed before reindex").into());
         }
         document.updated_at = now_seconds().max(expected.next_up());
     }
@@ -1011,25 +1014,27 @@ pub(super) fn retain_turn_attachments(
     for id in lock_order {
         session.lock_key("knowledge.document", &format!("{user_id}:{id}"));
     }
-    let unavailable = || Failure::from(StorageError::new(
-        "database_conflict", kind.unavailable_message(),
-    ));
-    ids.into_iter().map(|id| {
-        let metadata = Value::Object(document_metadata_by_id(session, user_id, id)?
-            .ok_or_else(unavailable)?);
-        let projection = kind.projection(id, &metadata).ok_or_else(unavailable)?;
-                let retained_scope = match metadata["scope"].as_str() {
-            Some("draft") => Some("attachment"),
-            Some("library") => Some("shared"),
-            _ => None,
-        };
-        if let Some(retained_scope) = retained_scope {
-            knowledge_document_patch(session, &into_map(json!({
-                "user_id":user_id, "document_id":id, "updates":{"scope":retained_scope},
-            })))?;
-        }
-        Ok(projection)
-    }).collect()
+    let unavailable = || Failure::from(StorageError::new("database_conflict", kind.unavailable_message()));
+    ids.into_iter()
+        .map(|id| {
+            let metadata = Value::Object(document_metadata_by_id(session, user_id, id)?.ok_or_else(unavailable)?);
+            let projection = kind.projection(id, &metadata).ok_or_else(unavailable)?;
+            let retained_scope = match metadata["scope"].as_str() {
+                Some("draft") => Some("attachment"),
+                Some("library") => Some("shared"),
+                _ => None,
+            };
+            if let Some(retained_scope) = retained_scope {
+                knowledge_document_patch(
+                    session,
+                    &into_map(json!({
+                        "user_id":user_id, "document_id":id, "updates":{"scope":retained_scope},
+                    })),
+                )?;
+            }
+            Ok(projection)
+        })
+        .collect()
 }
 
 fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -1040,7 +1045,9 @@ fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResu
         return Ok(json!({"deleted": false, "document": null}));
     };
     if let Some(scope) = payload.get("expected_scope") {
-        let scope = scope.as_str().filter(|scope| DOCUMENT_SCOPES.contains(scope))
+        let scope = scope
+            .as_str()
+            .filter(|scope| DOCUMENT_SCOPES.contains(scope))
             .ok_or_else(|| protocol_error("Invalid knowledge document delete condition"))?;
         if document["scope"] != scope {
             return Ok(json!({"deleted": false, "scope_mismatch": true}));
@@ -1048,12 +1055,18 @@ fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResu
     }
     if payload.get("expected_scope").and_then(Value::as_str) == Some("library")
         && super::turns::has_owned_document_attachment(
-            session, user_id, &document_id, document["sha256"].as_str().unwrap_or_default(),
+            session,
+            user_id,
+            &document_id,
+            document["sha256"].as_str().unwrap_or_default(),
         )?
     {
-        let updated = knowledge_document_patch(session, &into_map(json!({
-            "user_id":user_id,"document_id":document_id,"updates":{"scope":"attachment"},
-        })))?;
+        let updated = knowledge_document_patch(
+            session,
+            &into_map(json!({
+                "user_id":user_id,"document_id":document_id,"updates":{"scope":"attachment"},
+            })),
+        )?;
         if updated["scope"] != "attachment" {
             return internal("Referenced knowledge document disappeared");
         }
@@ -1225,8 +1238,7 @@ fn knowledge_asset_claim(session: &Session<'_>, payload: &Payload) -> OpResult<V
     if !settings_get(session, payload)?.1 {
         return Ok(Value::Null);
     }
-    let stale_before =
-        now_seconds() - tofu_contracts::knowledge_enrichment::CLAIM_LEASE_SECONDS as f64;
+    let stale_before = now_seconds() - tofu_contracts::knowledge_enrichment::CLAIM_LEASE_SECONDS as f64;
     let row = session.fetch_one(
         "SELECT a.*,d.name AS document_name FROM storage_knowledge_assets a \
          JOIN storage_knowledge_documents d \
@@ -1285,16 +1297,14 @@ fn knowledge_asset_update(session: &Session<'_>, payload: &Payload) -> OpResult<
         return Ok(json!({"updated": false}));
     };
     if let Some(value) = payload.get("expected_claim_updated_at") {
-        let expected = value.as_f64().filter(|timestamp| timestamp.is_finite() && *timestamp > 0.0)
+        let expected = value
+            .as_f64()
+            .filter(|timestamp| timestamp.is_finite() && *timestamp > 0.0)
             .ok_or_else(|| protocol_error("Invalid knowledge asset claim timestamp"))?;
-        if current["enrichment_status"] != "running"
-            || current["updated_at"].as_f64() != Some(expected)
-        {
-            return Err(StorageError::new(
-                "database_conflict",
-                "Knowledge asset claim changed before settlement",
-            )
-            .into());
+        if current["enrichment_status"] != "running" || current["updated_at"].as_f64() != Some(expected) {
+            return Err(
+                StorageError::new("database_conflict", "Knowledge asset claim changed before settlement").into()
+            );
         }
     }
     let current_document_id = match current.get("document_id") {

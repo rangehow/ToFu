@@ -652,7 +652,8 @@ impl ApiStoragePort for MockApiStore {
             }
             tofu_contracts::account_patch::ADMIN_USER_PATCH => {
                 use tofu_contracts::account_patch::AccountPatch;
-                let patch: AccountPatch = serde_json::from_value(Value::Object(payload.clone())).unwrap();
+                let patch: AccountPatch =
+                    serde_json::from_value(Value::Object(payload.clone())).unwrap();
                 assert!(patch.valid());
                 let mut users = self.tenant_users.lock().unwrap();
                 let Some(row) = users.get_mut(&patch.user_id) else {
@@ -772,7 +773,9 @@ impl ApiStoragePort for MockApiStore {
                     return Ok(json!({"changed": false}));
                 };
                 if let Some(obj) = row.as_object_mut() {
-                    if let Some(control) = tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload) {
+                    if let Some(control) =
+                        tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload)
+                    {
                         obj.extend(control.updates(obj));
                         return Ok(json!({"changed": true}));
                     }
@@ -1609,7 +1612,10 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
     assert_eq!(legacy.status, 200);
     assert_eq!(legacy.headers.get("x-proxied-by"), None);
     let legacy_body = legacy.json();
-    assert_eq!(legacy_body["contract"], "tofu.conversation-sync.turn-read/v1");
+    assert_eq!(
+        legacy_body["contract"],
+        "tofu.conversation-sync.turn-read/v1"
+    );
     assert_eq!(legacy_body["turn"]["presentationId"], "turn-legacy");
     assert_eq!(legacy_body["turn"]["projection"]["content"], "legacy");
     assert_eq!(
@@ -1919,7 +1925,6 @@ async fn users_and_ui_language_routes_enforce_cas_validation_and_isolation() {
     assert_eq!(patch_ok.json()["data"]["role"], "admin");
     assert_eq!(patch_ok.json()["data"]["status"], "suspended");
 
-
     // 5. Login/signup/logout/create-user are now native in Wave 6 (`users.rs` 12/12);
     // verify `POST /api/v4/users/login` validates natively without touching upstream.
     let login_native = send_body(
@@ -2168,11 +2173,20 @@ async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
     let github = "github-fixture-token-for-legacy-import";
     let pypi = "pypi-fixture-token-for-legacy-import";
     std::fs::write(secrets.join("github_token"), format!("  {github}\n")).unwrap();
-    std::fs::write(secrets.join("pypirc"), format!("[pypi]\npassword = {pypi}\n")).unwrap();
+    std::fs::write(
+        secrets.join("pypirc"),
+        format!("[pypi]\npassword = {pypi}\n"),
+    )
+    .unwrap();
     let tokens = HashMap::from([("tofu_admin_owner1".into(), auth_ctx(1, &["admin"]))]);
     let server = spawn_host_with_dirs(
-        MockApiStore::new(), AuthMode::Private, tokens, Some(data_dir.clone()), None,
-    ).await;
+        MockApiStore::new(),
+        AuthMode::Private,
+        tokens,
+        Some(data_dir.clone()),
+        None,
+    )
+    .await;
     let headers = [("Authorization", "Bearer tofu_admin_owner1")];
     let listed = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
     assert_eq!(listed.status, 200);
@@ -2182,9 +2196,13 @@ async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
     let explicit = "github-fixture-token-saved-explicitly";
     let request = json!({"name":"github_token","value":explicit}).to_string();
     let saved = send_body(
-        server.addr, "POST", "/api/v4/credentials",
-        &[headers[0], ("Content-Type", "application/json")], request.as_bytes(),
-    ).await;
+        server.addr,
+        "POST",
+        "/api/v4/credentials",
+        &[headers[0], ("Content-Type", "application/json")],
+        request.as_bytes(),
+    )
+    .await;
     assert_eq!(saved.status, 200);
     let stored = std::fs::read_to_string(&vault).unwrap();
     assert!(!stored.contains(explicit));
@@ -2198,8 +2216,13 @@ async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
     assert!(!list.to_string().contains(explicit));
     assert_eq!(std::fs::read_to_string(vault).unwrap(), stored);
     let revealed = send_body(
-        server.addr, "POST", "/api/v4/credentials/github_token/reveal", &headers, b"",
-    ).await;
+        server.addr,
+        "POST",
+        "/api/v4/credentials/github_token/reveal",
+        &headers,
+        b"",
+    )
+    .await;
     assert_eq!(revealed.status, 200);
     assert_eq!(revealed.json()["data"]["value"], explicit);
 }
@@ -2525,7 +2548,6 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
     assert_eq!(wf2["status"], "needs_review");
     assert_eq!(wf2["sourceStates"], json!(["owner_asserted"]));
 
-
     // 4. Turn-provenance owner-memory lookup is served from the stored item.
     let post_mem = send(
         server.addr,
@@ -2609,11 +2631,18 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
         "tmr_1",
         json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1", "tools_config": {"model": "ignored-timer-model"}}),
     );
-    store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 42, "settings": {
-        "model": "gpt-4.1", "planMode": true
-    }}}));
+    store.seed_conversation(
+        1,
+        "conv-1",
+        json!({"metadata": {"rev": 42, "settings": {
+            "model": "gpt-4.1", "planMode": true
+        }}}),
+    );
     store.push_override("timer.update", Ok(json!({"outcome": "busy"})));
-    store.push_override("timer.update", Ok(json!({"outcome": "started", "execution_task_id": "timer-job"})));
+    store.push_override(
+        "timer.update",
+        Ok(json!({"outcome": "started", "execution_task_id": "timer-job"})),
+    );
     store.seed_timer_poll_log(1, "tmr_1", vec![json!({"decision": "wait"})]);
 
     let mut tokens = HashMap::new();
@@ -2627,10 +2656,16 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     std::fs::write(
         data_dir.join("config/server_config.json"),
         r#"{"model_defaults":{"default_model":"configured-default"}}"#,
-    ).unwrap();
+    )
+    .unwrap();
     let server = spawn_host_with_dirs(
-        Arc::clone(&store), AuthMode::Private, tokens, Some(data_dir.clone()), None,
-    ).await;
+        Arc::clone(&store),
+        AuthMode::Private,
+        tokens,
+        Some(data_dir.clone()),
+        None,
+    )
+    .await;
 
     // 1. List enabled-only vs include_disabled=true.
     let list_en = send(
@@ -2794,26 +2829,42 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     assert_eq!(tstat_other.status, 404);
 
     let history = send(
-        server.addr, "GET", "/api/v4/scheduler/tasks/task_agent/history",
+        server.addr,
+        "GET",
+        "/api/v4/scheduler/tasks/task_agent/history",
         &[("Authorization", "Bearer tofu_admin_owner1")],
-    ).await;
+    )
+    .await;
     assert_eq!(history.status, 200);
     assert_eq!(history.headers.get("x-proxied-by"), None);
-    assert_eq!(history.json()["data"]["history"][0]["execution_task_id"], "exec-99");
+    assert_eq!(
+        history.json()["data"]["history"][0]["execution_task_id"],
+        "exec-99"
+    );
     let trigger = send(
-        server.addr, "POST", "/api/v4/scheduler/tasks/task_agent/trigger",
+        server.addr,
+        "POST",
+        "/api/v4/scheduler/tasks/task_agent/trigger",
         &[("Authorization", "Bearer tofu_admin_owner1")],
-    ).await;
+    )
+    .await;
     assert_eq!(trigger.status, 409);
     assert_eq!(trigger.json()["code"], "scheduler_trigger_unavailable");
     for (status, task) in [(409, Value::Null), (200, json!("timer-job"))] {
         if status == 200 {
-            store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 43, "settings": {}}}));
+            store.seed_conversation(
+                1,
+                "conv-1",
+                json!({"metadata": {"rev": 43, "settings": {}}}),
+            );
         }
         let triggered = send(
-            server.addr, "POST", "/api/v4/timer/tmr_1/trigger",
+            server.addr,
+            "POST",
+            "/api/v4/timer/tmr_1/trigger",
             &[("Authorization", "Bearer tofu_admin_owner1")],
-        ).await;
+        )
+        .await;
         assert_eq!(triggered.status, status, "{}", triggered.json());
         assert_eq!(triggered.headers.get("x-proxied-by"), None);
         if status == 409 {
@@ -2823,13 +2874,23 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
         }
     }
     let commands = store.recorded_commands();
-    let delivery = commands.iter().find(|command| command.operation == "timer.update").unwrap();
+    let delivery = commands
+        .iter()
+        .find(|command| command.operation == "timer.update")
+        .unwrap();
     assert_eq!(delivery.payload["user_id"], 1);
     assert_eq!(delivery.payload["delivery"]["config"]["model"], "gpt-4.1");
     assert_eq!(delivery.payload["delivery"]["config"]["planMode"], true);
     assert_eq!(delivery.payload["delivery"]["expected_revision"], 42);
-    let fallback = commands.iter().filter(|command| command.operation == "timer.update").nth(1).unwrap();
-    assert_eq!(fallback.payload["delivery"]["config"]["model"], "configured-default");
+    let fallback = commands
+        .iter()
+        .filter(|command| command.operation == "timer.update")
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        fallback.payload["delivery"]["config"]["model"],
+        "configured-default"
+    );
     assert_eq!(fallback.payload["delivery"]["expected_revision"], 43);
     let cancelled = send(
         server.addr,
@@ -3006,7 +3067,6 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
     assert_eq!(diag_503.status, 503);
     assert_eq!(diag_503.json()["code"], "diagnostic_upgrade_required");
 
-
     // 4. Populated `/api/v4/model-routing` is projected natively;
     // `/providers/templates` is native too. No route reaches the upstream.
     let templates = send(
@@ -3043,8 +3103,7 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
     );
     assert!(resp.json()["data"]["reasoning_controls"].is_array());
     assert_eq!(
-        resp.json()["data"]["model_routing"]
-            .get("subscription_accounts"),
+        resp.json()["data"]["model_routing"].get("subscription_accounts"),
         None
     );
 }

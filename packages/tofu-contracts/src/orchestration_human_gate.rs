@@ -88,13 +88,14 @@ fn branch_events(
 }
 
 pub fn same_branch_events(expected: &[Value], actual: &[Value]) -> bool {
-    expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| {
-        let mut actual = actual.clone();
-        if let Some(object) = actual.as_object_mut() {
-            object.remove("seq");
-        }
-        *expected == actual
-    })
+    expected.len() == actual.len()
+        && expected.iter().zip(actual).all(|(expected, actual)| {
+            let mut actual = actual.clone();
+            if let Some(object) = actual.as_object_mut() {
+                object.remove("seq");
+            }
+            *expected == actual
+        })
 }
 
 /// A run that has entered exactly one human effect and no other effects.
@@ -175,7 +176,10 @@ impl HumanGateDecision {
     }
 
     pub fn terminal_status(
-        &self, definition: &Value, page: &Value, now_seconds: f64,
+        &self,
+        definition: &Value,
+        page: &Value,
+        now_seconds: f64,
     ) -> Option<&'static str> {
         if page["caught_up"] != true
             || page["cursor_reset"] != false
@@ -196,7 +200,9 @@ impl HumanGateDecision {
             return None;
         }
         let [before, after] = branch_events(
-            definition.as_object()?, request["node_id"].as_str()?, self.first_edge_branch,
+            definition.as_object()?,
+            request["node_id"].as_str()?,
+            self.first_edge_branch,
         )?;
         if !same_branch_events(&before, &opening[3..opening.len() - 2]) {
             return None;

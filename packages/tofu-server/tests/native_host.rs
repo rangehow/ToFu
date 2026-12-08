@@ -368,11 +368,16 @@ fn abort_accepts_a_stop_and_settles_the_active_provider_wait() {
     host.start(start_request(7, "task-abort", "attempt-abort"))
         .unwrap();
     entered.wait();
-    let conversation = start_request(7, "task-abort", "attempt-abort").identity.conversation_id;
+    let conversation = start_request(7, "task-abort", "attempt-abort")
+        .identity
+        .conversation_id;
     let stop = SystemTime::now();
     assert_eq!(host.abort_conversation_before(8, &conversation, stop), 0);
     assert_eq!(host.abort_conversation_before(7, "other", stop), 0);
-    assert_eq!(host.abort_conversation_before(7, &conversation, UNIX_EPOCH), 0);
+    assert_eq!(
+        host.abort_conversation_before(7, &conversation, UNIX_EPOCH),
+        0
+    );
     assert_eq!(host.abort_conversation_before(7, &conversation, stop), 1);
     assert_eq!(host.abort_conversation_before(7, &conversation, stop), 0);
     let report = wait(&host, "task-abort");

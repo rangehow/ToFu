@@ -186,18 +186,24 @@ fn node_fetch_borrows_only_after_its_ordinary_connection_fails() {
         if as_json {
             command.arg("--json");
         }
-        command.env("TOFU_DESKTOP_CONFIG", &config)
+        command
+            .env("TOFU_DESKTOP_CONFIG", &config)
             .env("http_proxy", proxy)
             .env("no_proxy", "127.0.0.1")
             .output()
             .unwrap()
     };
 
-    let payload = (0..MAX_REPLY_BYTES * 2).map(|offset| (offset % 251) as u8).collect::<Vec<_>>();
+    let payload = (0..MAX_REPLY_BYTES * 2)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
     let fixture_payload = payload.clone();
     let provider = thread::spawn(move || {
         for (wants_stream, complete, legacy) in [
-            (false, true, true), (true, true, false), (true, false, false), (true, false, true),
+            (false, true, true),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
         ] {
             let (mut socket, _) = home.accept().unwrap();
             socket
@@ -220,7 +226,9 @@ fn node_fetch_borrows_only_after_its_ordinary_connection_fails() {
                 if name.eq_ignore_ascii_case("content-length") {
                     length = Some(value.trim().parse::<usize>().unwrap());
                 }
-                if name.eq_ignore_ascii_case("accept") { negotiated = value.trim() == STREAM_MEDIA_TYPE; }
+                if name.eq_ignore_ascii_case("accept") {
+                    negotiated = value.trim() == STREAM_MEDIA_TYPE;
+                }
                 if name.eq_ignore_ascii_case("x-bridge-secret") {
                     authorized = value.trim() == "fixture-secret";
                 }
@@ -237,13 +245,16 @@ fn node_fetch_borrows_only_after_its_ordinary_connection_fails() {
                 let reply = json!({
                     "status":200, "content_type":"text/plain", "location":null,
                     "body_b64":"c2hhcmVk", "truncated":!complete
-                }).to_string();
+                })
+                .to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
                 continue;
             }
             let head = PublicPageHead {
-                status: 200, content_type: "application/octet-stream".into(),
-                location: None, content_length: Some(fixture_payload.len() as u64),
+                status: 200,
+                content_type: "application/octet-stream".into(),
+                location: None,
+                content_length: Some(fixture_payload.len() as u64),
             };
             let prefix = head.encode().unwrap();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {STREAM_MEDIA_TYPE}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", prefix.len() + fixture_payload.len()).unwrap();
@@ -262,7 +273,11 @@ fn node_fetch_borrows_only_after_its_ordinary_connection_fails() {
     assert_eq!(response["route"], "shared");
     assert_eq!(response["response"]["body_b64"], "c2hhcmVk");
     let downloaded = run(&unavailable, false);
-    assert!(downloaded.status.success(), "{}", String::from_utf8_lossy(&downloaded.stderr));
+    assert!(
+        downloaded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&downloaded.stderr)
+    );
     assert_eq!(downloaded.stdout, payload);
     let interrupted = run(&unavailable, false);
     assert_eq!(interrupted.status.code(), Some(1));

@@ -14,8 +14,6 @@
 
 mod binding;
 mod headless;
-pub use headless::{is_scoped_headless_tool_task_id, owns_sqlite_headless_tool_record, owns_tofudb_headless_tool_record, paid_headless_round_id, HeadlessTaskStore, PaidHeadlessProtocol, PaidHeadlessRoute, PAID_CONTEXT};
-pub(crate) use binding::{commit_human_guidance_answer, start_attempt_with_project_grant};
 pub use binding::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_all_task_events,
@@ -23,6 +21,12 @@ pub use binding::{
     retire_attempt_interrupted, start_attempt, verify_worker_claim_state, CheckpointArchive,
     PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
     WorkerClaim,
+};
+pub(crate) use binding::{commit_human_guidance_answer, start_attempt_with_project_grant};
+pub use headless::{
+    is_scoped_headless_tool_task_id, owns_sqlite_headless_tool_record,
+    owns_tofudb_headless_tool_record, paid_headless_round_id, HeadlessTaskStore,
+    PaidHeadlessProtocol, PaidHeadlessRoute, PAID_CONTEXT,
 };
 
 use std::sync::Arc;

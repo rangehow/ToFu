@@ -8,10 +8,10 @@
 
 use crate::datapaths;
 use crate::envpolicy::Env;
+use crate::flock::FlockLease;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
 use crate::process_owner::{self, RecordExitError};
 use crate::procfs;
-use crate::flock::FlockLease;
 use crate::timing::{sleep, Deadline};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -194,11 +194,7 @@ pub fn owned_control_descriptor(record: &Object) -> Option<i32> {
     manager_control_matches(record, descriptor, true).then_some(descriptor as i32)
 }
 
-fn host_matches_kind(
-    record: &Object,
-    allow_rust_engine: bool,
-    allow_rust_storage: bool,
-) -> bool {
+fn host_matches_kind(record: &Object, allow_rust_engine: bool, allow_rust_storage: bool) -> bool {
     if record.str_of("host") != procfs::hostname() {
         return false;
     }
@@ -1155,7 +1151,11 @@ impl ResidentService {
     }
 
     pub fn host_matches(&self, record: &Object) -> bool {
-        host_matches_kind(record, self.kind == Kind::Execution, self.kind == Kind::Storage)
+        host_matches_kind(
+            record,
+            self.kind == Kind::Execution,
+            self.kind == Kind::Storage,
+        )
     }
 
     pub fn process_environment(&self, environment: &Env) -> Env {

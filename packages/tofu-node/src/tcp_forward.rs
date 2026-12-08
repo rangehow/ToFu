@@ -102,7 +102,11 @@ fn forward(target: Target, port: u16, home: Option<&str>) -> Result<(), String> 
     }
 }
 
-fn listen_tcp(service_id: ServiceId, port: u16, home: Arc<peer_page::PairedHome>) -> Result<(), String> {
+fn listen_tcp(
+    service_id: ServiceId,
+    port: u16,
+    home: Arc<peer_page::PairedHome>,
+) -> Result<(), String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .map_err(|error| format!("Could not bind the loopback listener: {error}"))?;
     println!(

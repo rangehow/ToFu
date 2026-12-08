@@ -17,9 +17,9 @@ use super::conversations::{native_turn_command_error, raw_v3_ok};
 use crate::auth::AuthContext;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_segment, require_owner_id, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -36,14 +36,16 @@ mod managed_undo;
 #[cfg(unix)]
 pub(super) use managed_undo::attach_legacy_file_history_resume;
 #[cfg(unix)]
-pub(super) use managed_undo::{apply as apply_managed_file_history, UndoError as ManagedFileHistoryError};
+pub(super) use managed_undo::{
+    apply as apply_managed_file_history, UndoError as ManagedFileHistoryError,
+};
 #[cfg(unix)]
 mod managed_write_effect;
 #[cfg(unix)]
 pub(super) use managed_write_effect::inspect_managed_file_effect;
-mod stop;
 mod live_guidance;
 mod plan_execute;
+mod stop;
 mod turn_attempt;
 mod turn_submit;
 #[cfg(unix)]
@@ -62,10 +64,20 @@ enum ConvExtRoute {
     DebugMessages(String),
     GenerateTitle(String),
     TurnCreate(String),
-    AttemptCreate { conv_id: String, turn_id: String },
+    AttemptCreate {
+        conv_id: String,
+        turn_id: String,
+    },
     AttemptAbort(String),
-    FileChanges { conv_id: String, turn_id: String, operation: &'static str },
-    PlanExecute { conv_id: String, turn_id: String },
+    FileChanges {
+        conv_id: String,
+        turn_id: String,
+        operation: &'static str,
+    },
+    PlanExecute {
+        conv_id: String,
+        turn_id: String,
+    },
     ChatAbortConv(String),
 }
 
@@ -446,18 +458,28 @@ pub(crate) async fn handle(
                 Ok(Some(mut document)) => {
                     let Some(Value::Array(messages)) = document.remove("messages") else {
                         return Some(v4_internal_error(
-                            method, "Conversation messages are malformed", path, request_id,
+                            method,
+                            "Conversation messages are malformed",
+                            path,
+                            request_id,
                         ));
                     };
                     if messages.is_empty() {
                         return Some(v4_bad_request(
-                            method, "Conversation has no messages", path, request_id,
+                            method,
+                            "Conversation has no messages",
+                            path,
+                            request_id,
                         ));
                     }
-                    let title = tofu_turn_lifecycle::search_title::fallback_title(&Value::Array(messages));
-                    Some(super::conversations::persist_title(
-                        routes, owner, &conv_id, method, path, headers, title, request_id,
-                    ).await)
+                    let title =
+                        tofu_turn_lifecycle::search_title::fallback_title(&Value::Array(messages));
+                    Some(
+                        super::conversations::persist_title(
+                            routes, owner, &conv_id, method, path, headers, title, request_id,
+                        )
+                        .await,
+                    )
                 }
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
@@ -474,8 +496,20 @@ pub(crate) async fn handle(
             let Some(principal) = principal else {
                 return Some(v4_unauthorized(method, path, request_id));
             };
-            Some(turn_submit::submit(routes, method, path, request_id, principal, owner,
-                &conv_id, parsed, request_started_at_ms).await)
+            Some(
+                turn_submit::submit(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    principal,
+                    owner,
+                    &conv_id,
+                    parsed,
+                    request_started_at_ms,
+                )
+                .await,
+            )
         }
         ConvExtRoute::AttemptCreate { conv_id, turn_id } => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
@@ -492,18 +526,36 @@ pub(crate) async fn handle(
                 let Some(principal) = principal else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                return Some(live_guidance::answer(
-                    routes, method, path, request_id, principal, owner, &conv_id, &turn_id, parsed,
-                ).await);
+                return Some(
+                    live_guidance::answer(
+                        routes, method, path, request_id, principal, owner, &conv_id, &turn_id,
+                        parsed,
+                    )
+                    .await,
+                );
             }
-            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue" | "checkpoint_resume" | "answer_guidance")) {
+            if matches!(
+                parsed.get("operation").and_then(Value::as_str),
+                Some("regenerate" | "continue" | "checkpoint_resume" | "answer_guidance")
+            ) {
                 let Some(principal) = principal else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                return Some(turn_attempt::submit(
-                    routes, method, path, request_id, principal, owner, &conv_id, &turn_id, parsed,
-                    request_started_at_ms,
-                ).await);
+                return Some(
+                    turn_attempt::submit(
+                        routes,
+                        method,
+                        path,
+                        request_id,
+                        principal,
+                        owner,
+                        &conv_id,
+                        &turn_id,
+                        parsed,
+                        request_started_at_ms,
+                    )
+                    .await,
+                );
             }
             let has_cmd = parsed
                 .get("commandId")
@@ -547,13 +599,31 @@ pub(crate) async fn handle(
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
-        ConvExtRoute::PlanExecute { conv_id, turn_id } => Some(plan_execute::execute(
-            routes, method, path, headers, body, principal, request_id, request_started_at_ms, &conv_id, &turn_id,
-        ).await),
-        ConvExtRoute::FileChanges { conv_id, turn_id, operation } => Some(
+        ConvExtRoute::PlanExecute { conv_id, turn_id } => Some(
+            plan_execute::execute(
+                routes,
+                method,
+                path,
+                headers,
+                body,
+                principal,
+                request_id,
+                request_started_at_ms,
+                &conv_id,
+                &turn_id,
+            )
+            .await,
+        ),
+        ConvExtRoute::FileChanges {
+            conv_id,
+            turn_id,
+            operation,
+        } => Some(
             file_changes::mutate_or_replay(
-                routes, method, path, headers, body, principal, request_id, &conv_id, &turn_id, operation,
-            ).await,
+                routes, method, path, headers, body, principal, request_id, &conv_id, &turn_id,
+                operation,
+            )
+            .await,
         ),
         ConvExtRoute::AttemptAbort(attempt_id) => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
@@ -572,9 +642,18 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            Some(abort_attempt(
-                routes, owner, &attempt_id, method, path, request_id, AttemptAbortView::Attempt,
-            ).await)
+            Some(
+                abort_attempt(
+                    routes,
+                    owner,
+                    &attempt_id,
+                    method,
+                    path,
+                    request_id,
+                    AttemptAbortView::Attempt,
+                )
+                .await,
+            )
         }
         ConvExtRoute::ChatAbortConv(conv_id) => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
@@ -668,7 +747,9 @@ pub(super) async fn abort_attempt(
     };
     let latest_terminal = || async {
         match routes.query("turn.attempt.get", query.clone()).await {
-            Ok(latest) if expected_task(&latest) => terminal_response(&latest).unwrap_or_else(conflict),
+            Ok(latest) if expected_task(&latest) => {
+                terminal_response(&latest).unwrap_or_else(conflict)
+            }
             Ok(_) => not_found(),
             Err(error) => v4_storage_problem(method, &error, path, request_id, false),
         }

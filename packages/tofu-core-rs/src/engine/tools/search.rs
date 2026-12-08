@@ -160,7 +160,11 @@ pub(super) fn tool_list_dir_with(
         .clamp(1, MAX_DIRECTORY_ENTRIES);
 
     if raw_path.starts_with(WORKSPACE_URI_PREFIX) {
-        let options = DirectoryOptions { recursive, include_ignored, max_entries };
+        let options = DirectoryOptions {
+            recursive,
+            include_ignored,
+            max_entries,
+        };
         return match list_workspace(raw_path, options) {
             Ok(listing) => (format_workspace_directory(raw_path, listing), false),
             Err(error) => (format!("Error listing {raw_path}: {error}"), true),
@@ -222,7 +226,9 @@ fn format_workspace_directory(uri: &str, listing: DirectoryListing) -> String {
         });
     }
     if listing.truncated {
-        lines.push("[truncated directory listing. List a subdirectory or use recursive=false.]".into());
+        lines.push(
+            "[truncated directory listing. List a subdirectory or use recursive=false.]".into(),
+        );
     }
     if lines.is_empty() {
         "(empty directory)".into()

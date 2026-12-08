@@ -448,8 +448,7 @@ fn framed_request_negotiates_dispatches_and_preserves_correlation() {
         .unwrap();
     let mut response_frame = Vec::new();
     write_frame(&mut response_frame, &response).unwrap();
-    let Message::Response(response) = read_frame(&mut Cursor::new(response_frame)).unwrap()
-    else {
+    let Message::Response(response) = read_frame(&mut Cursor::new(response_frame)).unwrap() else {
         panic!("server response was not a response message");
     };
     assert_eq!(response.status, 0);
@@ -466,8 +465,7 @@ fn authentication_and_cross_owner_fail_before_storage_io() {
     vfs.create_dir(std::path::Path::new("/data")).unwrap();
     vfs.sync_directory(std::path::Path::new("/")).unwrap();
     let mut database =
-        AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/data"), vfs.clone())
-            .unwrap();
+        AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/data"), vfs.clone()).unwrap();
     let authenticator = authenticator();
     let mut wrong_token = hello();
     wrong_token.auth_token = [8; crate::protocol::AUTH_TOKEN_BYTES];
@@ -480,8 +478,7 @@ fn authentication_and_cross_owner_fail_before_storage_io() {
     assert!(!rendered.contains("9, 9"));
 
     let session = authenticator.authenticate(&hello()).unwrap();
-    let cross_owner_request =
-        request("desktop.egress_agent.get", 12, json!({"owner_user_id": 12}));
+    let cross_owner_request = request("desktop.egress_agent.get", 12, json!({"owner_user_id": 12}));
     vfs.arm_fault(None).unwrap();
     let response = session.dispatch(&mut database, &cross_owner_request, 1_000);
     assert_eq!(response.status, STATUS_FORBIDDEN);
@@ -491,8 +488,7 @@ fn authentication_and_cross_owner_fail_before_storage_io() {
     );
     assert!(vfs.trace().unwrap().is_empty());
 
-    let mut wrong_schema =
-        request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
+    let mut wrong_schema = request("desktop.egress_agent.get", 11, json!({"owner_user_id": 11}));
     wrong_schema.schema_id += 1;
     let response = session.dispatch(&mut database, &wrong_schema, 1_000);
     assert_eq!(response.status, STATUS_BAD_REQUEST);
@@ -1007,20 +1003,19 @@ fn streamed_transport_defers_operation_and_command_admission_to_semantics() {
 fn streamed_request_rejects_gaps_and_reserves_declared_total_once() {
     let session = authenticator().authenticate(&hello()).unwrap();
     let budget = FrameAdmissionBudget::maximum();
-    let make_chunk =
-        |chunk_index, final_chunk, total_payload_bytes| crate::protocol::BlobChunk {
-            correlation_id: [7; 16],
-            deadline_unix_ms: 10_000,
-            owner_id: 11,
-            tenant_id: Some(7),
-            command_id: Some("stream-budget".to_owned()),
-            schema_id: STORAGE_SCHEMA_VERSION,
-            payload: vec![1],
-            stream_id: [8; 16],
-            chunk_index,
-            final_chunk,
-            total_payload_bytes,
-        };
+    let make_chunk = |chunk_index, final_chunk, total_payload_bytes| crate::protocol::BlobChunk {
+        correlation_id: [7; 16],
+        deadline_unix_ms: 10_000,
+        owner_id: 11,
+        tenant_id: Some(7),
+        command_id: Some("stream-budget".to_owned()),
+        schema_id: STORAGE_SCHEMA_VERSION,
+        payload: vec![1],
+        stream_id: [8; 16],
+        chunk_index,
+        final_chunk,
+        total_payload_bytes,
+    };
 
     let mut pending = None;
     assert_eq!(
@@ -1141,8 +1136,7 @@ fn maximum_streamed_request_has_owned_accounting_without_raw_buffer_quota() {
 
     let constrained = FrameAdmissionBudget::new(MAX_FRAME_BODY_BYTES).unwrap();
     let mut requested = None;
-    PendingStreamedRequest::append(&mut requested, chunk(), &session, &constrained, 1_000)
-        .unwrap();
+    PendingStreamedRequest::append(&mut requested, chunk(), &session, &constrained, 1_000).unwrap();
     assert_eq!(
         constrained.metrics().unwrap().owned_payload_bytes,
         (70 * 1024 * 1024)
@@ -1153,8 +1147,7 @@ fn maximum_streamed_request_has_owned_accounting_without_raw_buffer_quota() {
 
     let sufficient = FrameAdmissionBudget::maximum();
     let mut accepted = None;
-    PendingStreamedRequest::append(&mut accepted, chunk(), &session, &sufficient, 1_000)
-        .unwrap();
+    PendingStreamedRequest::append(&mut accepted, chunk(), &session, &sufficient, 1_000).unwrap();
     let accepted_state = accepted.as_ref().unwrap();
     assert_eq!(accepted_state.payload.capacity(), (70 * 1024 * 1024));
     assert_eq!(accepted_state.payload.len(), 1);
@@ -1323,11 +1316,9 @@ fn connection_streams_large_artifact_get_without_expanding_frame_limit() {
 fn conversation_search_uses_projection_without_acquiring_authority() {
     let authority_directory = tempfile::tempdir().unwrap();
     let projection_directory = tempfile::tempdir().unwrap();
-    let database =
-        Mutex::new(AuthorityDatabase::initialize(authority_directory.path()).unwrap());
+    let database = Mutex::new(AuthorityDatabase::initialize(authority_directory.path()).unwrap());
     let mut projection =
-        TurnSearchProjection::initialize(projection_directory.path(), 128 * 1024 * 1024)
-            .unwrap();
+        TurnSearchProjection::initialize(projection_directory.path(), 128 * 1024 * 1024).unwrap();
     projection
         .replace_conversation(
             7,
@@ -1516,8 +1507,7 @@ fn connection_rejects_wrong_token_without_ack_or_storage_io() {
     vfs.create_dir(std::path::Path::new("/data")).unwrap();
     vfs.sync_directory(std::path::Path::new("/")).unwrap();
     let database = Mutex::new(
-        AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/data"), vfs.clone())
-            .unwrap(),
+        AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/data"), vfs.clone()).unwrap(),
     );
     let mut invalid_hello = hello();
     invalid_hello.auth_token = [8; crate::protocol::AUTH_TOKEN_BYTES];
@@ -1588,9 +1578,9 @@ fn resource_exhaustion_retry_flag_follows_its_contract_reason() {
     );
     for (execution, retryable, message) in [
         (
-            crate::semantic_executor::map_storage_error(
-                crate::resource_exhaustion::domain_bound("turn list exceeds 10000 rows"),
-            ),
+            crate::semantic_executor::map_storage_error(crate::resource_exhaustion::domain_bound(
+                "turn list exceeds 10000 rows",
+            )),
             false,
             "turn list exceeds 10000 rows",
         ),
@@ -1646,8 +1636,7 @@ fn a_full_volume_answers_a_retryable_unavailable_naming_storage_full() {
         (
             crate::engine::reopen_required(
                 io::ErrorKind::Other,
-                "tofu-db authority outcome is uncertain; close and reopen the engine"
-                    .to_owned(),
+                "tofu-db authority outcome is uncertain; close and reopen the engine".to_owned(),
             ),
             "database_unavailable",
         ),
@@ -1722,15 +1711,13 @@ fn zero_memory_hint_round_trips_real_frames_through_anonymous_files() {
         Ok(plan)
     })
     .unwrap();
-    let restored = crate::protocol::read_frame_or_eof_with_buffer_plan(
-        &mut Cursor::new(encoded),
-        |bytes| {
+    let restored =
+        crate::protocol::read_frame_or_eof_with_buffer_plan(&mut Cursor::new(encoded), |bytes| {
             let plan = budget.plan_frame(bytes)?;
             assert!(plan.spilled);
             Ok(plan)
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     assert_eq!(restored.unwrap(), message);
     let metrics = budget.metrics().unwrap();
     assert_eq!(metrics.in_flight_frames, 0);
@@ -1902,8 +1889,7 @@ fn queued_permit(
     gate: &Arc<crate::authority_admission::AuthorityAdmission>,
 ) -> crate::authority_admission::OwnedPermit {
     let ticket = gate.enqueue(std::task::Waker::noop().clone()).unwrap();
-    let crate::authority_admission::AdmissionPoll::Entered(permit) =
-        ticket.try_enter().unwrap()
+    let crate::authority_admission::AdmissionPoll::Entered(permit) = ticket.try_enter().unwrap()
     else {
         panic!("test queue must be empty")
     };
@@ -1974,8 +1960,7 @@ fn queued_permit_from_another_gate_is_denied_and_released() {
     let expected = Arc::new(crate::authority_admission::AuthorityAdmission::default());
     let other = Arc::new(crate::authority_admission::AuthorityAdmission::default());
     let permit = queued_permit(&other);
-    let Err(error) =
-        acquire_authority_owned_until(&database, 100, &mut || true, &expected, permit)
+    let Err(error) = acquire_authority_owned_until(&database, 100, &mut || true, &expected, permit)
     else {
         panic!("another admission gate must be refused")
     };
@@ -2019,8 +2004,7 @@ fn queued_guard_unlocks_authority_before_notifying_next_claimant() {
         .unwrap();
     drop(guard);
     assert!(observer.observed.load(std::sync::atomic::Ordering::Relaxed));
-    let crate::authority_admission::AdmissionPoll::Entered(next) = next.try_enter().unwrap()
-    else {
+    let crate::authority_admission::AdmissionPoll::Entered(next) = next.try_enter().unwrap() else {
         panic!("successor was stranded")
     };
     drop(next);
@@ -2053,9 +2037,7 @@ fn owned_command_phases_cross_workers_and_cancel_without_wal_or_pin_leaks() {
         let permit = queued_permit(&stores.authority_admission);
         let prepared = std::thread::scope(|threads| {
             threads
-                .spawn(|| {
-                    compiled.prepare(&stores, &session, permit, &mut || 1_000, &mut || true)
-                })
+                .spawn(|| compiled.prepare(&stores, &session, permit, &mut || 1_000, &mut || true))
                 .join()
                 .unwrap()
                 .unwrap()
@@ -2076,8 +2058,7 @@ fn owned_command_phases_cross_workers_and_cancel_without_wal_or_pin_leaks() {
                     .unwrap()
                     .unwrap()
             });
-            let OwnedCommandOutcome::Finished(RequestDispatch::Responded(response)) = result
-            else {
+            let OwnedCommandOutcome::Finished(RequestDispatch::Responded(response)) = result else {
                 panic!("must respond")
             };
             assert_eq!(response.status, 0);
@@ -2379,14 +2360,10 @@ fn metadata_and_worker_settlement_prepare_without_writer_and_revalidate_conflict
             let stores = StorageV2Stores::new(&database, None);
             let admitted = session.admit(&command, 1000).unwrap();
             let wal_before = database.lock().unwrap().wal_len().unwrap();
-            let ParallelPreparationOutcome::Prepared(prepared) = prepare_parallel_command(
-                &stores,
-                &session,
-                admitted,
-                &mut || 1000,
-                &mut || true,
-            )
-            .unwrap() else {
+            let ParallelPreparationOutcome::Prepared(prepared) =
+                prepare_parallel_command(&stores, &session, admitted, &mut || 1000, &mut || true)
+                    .unwrap()
+            else {
                 panic!("{} must prepare outside the writer", command.operation)
             };
             assert_eq!(database.try_lock().unwrap().wal_len().unwrap(), wal_before);
@@ -2420,8 +2397,7 @@ fn metadata_and_worker_settlement_prepare_without_writer_and_revalidate_conflict
                     finished.is_none(),
                     "changed owner must invalidate preparation"
                 );
-                let result =
-                    dispatched(&mut database.lock().unwrap(), &session, &command, 1000);
+                let result = dispatched(&mut database.lock().unwrap(), &session, &command, 1000);
                 if operation == "integration.workspace.set_meta" {
                     assert_eq!(result["origin"]["concurrent"], true);
                 } else {
@@ -2545,10 +2521,8 @@ fn retention_prunes_prepare_outside_writer_beside_live_writes_and_match_serial()
             let admitted = session.admit(prune, now).unwrap();
             let wal_before = database.lock().unwrap().wal_len().unwrap();
             let ParallelPreparationOutcome::Prepared(prepared) =
-                prepare_parallel_command(&stores, &session, admitted, &mut || now, &mut || {
-                    true
-                })
-                .unwrap()
+                prepare_parallel_command(&stores, &session, admitted, &mut || now, &mut || true)
+                    .unwrap()
             else {
                 panic!("{} must prepare on the snapshot lane", prune.operation)
             };
@@ -2598,8 +2572,7 @@ fn retention_prunes_prepare_outside_writer_beside_live_writes_and_match_serial()
 }
 
 #[test]
-fn prepared_retention_prune_commits_across_older_merges_and_retries_on_writer_after_newer_ones()
-{
+fn prepared_retention_prune_commits_across_older_merges_and_retries_on_writer_after_newer_ones() {
     // A drain merge and the next deferred write physically replace the
     // witnessed root. A merge of only writes older than the snapshot leaves
     // what the prune read unchanged, so the prepared prune commits. A merge
@@ -2755,8 +2728,7 @@ fn prepared_attempt_event_prune_refused_by_a_new_reference_keeps_the_stream_on_w
     );
     let admitted = session.admit(&prune, 5_000).unwrap();
     let ParallelPreparationOutcome::Prepared(prepared) =
-        prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true)
-            .unwrap()
+        prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true).unwrap()
     else {
         panic!("turn.events.prune must prepare on the snapshot lane")
     };
@@ -2850,8 +2822,7 @@ fn prepared_task_event_prune_refuses_concurrent_append_to_its_task() {
     );
     let admitted = session.admit(&prune, 5_000).unwrap();
     let ParallelPreparationOutcome::Prepared(prepared) =
-        prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true)
-            .unwrap()
+        prepare_parallel_command(&stores, &session, admitted, &mut || 5_000, &mut || true).unwrap()
     else {
         panic!("event.prune must prepare on the snapshot lane")
     };

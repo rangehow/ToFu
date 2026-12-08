@@ -1013,4 +1013,3 @@ pub(super) async fn handle_patch_resolved_settings(
     routes.notify_conv_changed(owner_id, conv_id, None, false);
     v4_json_response(method, StatusCode::OK, &json!({}), request_id)
 }
-

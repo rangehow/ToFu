@@ -305,7 +305,8 @@ pub fn cl_index_records(steps: &[Value], oid_length: usize) -> String {
     out
 }
 
-pub(crate) const LOCAL_ADDITION_COLLISION: &str = "an untracked or uncommitted file already exists here";
+pub(crate) const LOCAL_ADDITION_COLLISION: &str =
+    "an untracked or uncommitted file already exists here";
 
 pub fn cl_classify_step(
     old: Option<(&str, &str)>,

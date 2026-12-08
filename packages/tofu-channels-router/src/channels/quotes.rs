@@ -408,7 +408,9 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                         "attachments".into(),
                         s.get("attachments").cloned().unwrap_or_else(|| json!([])),
                     );
-                    let copy_ts = copy.and_then(|c| c.get("sent_at_ms")).filter(|v| !v.is_null());
+                    let copy_ts = copy
+                        .and_then(|c| c.get("sent_at_ms"))
+                        .filter(|v| !v.is_null());
                     let sent_ts = s.get("sent_at_ms").filter(|v| !v.is_null());
                     obj.insert(
                         "sent_at_ms".into(),

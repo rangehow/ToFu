@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 
-use serde_json::value::RawValue;
 use serde_json::json;
+use serde_json::value::RawValue;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -22,10 +22,22 @@ use crate::generated_tofudb_ir::TURN_LANE_INDEX_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_TOMBSTONE_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_UPDATED_INDEX_NAMESPACE;
 
-use super::{metadata_read, metadata_summary, snapshot_phase, sync_attempt_reference};
-use super::keys_and_indexes::{DELTA_OVERLAP_MS, DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, MAX_DELTA_ROWS, MAX_LIST_ROWS, MAX_SCAN_PAGES, PROJECTION_HEAD_DOCUMENT_IDENTITY, SEARCH_PROJECTION_PAGE_BYTES, after_key, conversation_prefix, decode_activity_index_value, decode_tombstone_turn_id, decode_u64, decode_updated_index_value, effective_activity_timestamp, encode_response_raw, entity_key, insert_sync_lineage, invalid_data, invalid_input, lane_compaction_index_key, lane_compaction_index_value, lane_count_key, lane_count_of, lane_index_key, lane_prefix, read_lane_state, sync_change_digest, sync_change_digest_at, sync_lineage_hex, tombstone_index_key, turn_key, turn_logical_key, updated_index_key};
-use super::projection::{encode_response, materialize_turn, materialize_turn_at, projection_checkpoint_key, projection_head_from_document, public_turn};
 use super::attempts::attempt_get;
+use super::keys_and_indexes::{
+    after_key, conversation_prefix, decode_activity_index_value, decode_tombstone_turn_id,
+    decode_u64, decode_updated_index_value, effective_activity_timestamp, encode_response_raw,
+    entity_key, insert_sync_lineage, invalid_data, invalid_input, lane_compaction_index_key,
+    lane_compaction_index_value, lane_count_key, lane_count_of, lane_index_key, lane_prefix,
+    read_lane_state, sync_change_digest, sync_change_digest_at, sync_lineage_hex,
+    tombstone_index_key, turn_key, turn_logical_key, updated_index_key, DELTA_OVERLAP_MS,
+    DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, MAX_DELTA_ROWS, MAX_LIST_ROWS, MAX_SCAN_PAGES,
+    PROJECTION_HEAD_DOCUMENT_IDENTITY, SEARCH_PROJECTION_PAGE_BYTES,
+};
+use super::projection::{
+    encode_response, materialize_turn, materialize_turn_at, projection_checkpoint_key,
+    projection_head_from_document, public_turn,
+};
+use super::{metadata_read, metadata_summary, snapshot_phase, sync_attempt_reference};
 
 pub(crate) fn exists(
     database: &AuthorityDatabase,

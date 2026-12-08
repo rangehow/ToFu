@@ -28,12 +28,15 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use tofu_contracts::account_patch::{AccountPatch, AccountPatchActor, ADMIN_USER_PATCH, USER_ROLES, USER_STATUSES};
-use tofu_contracts::account_read::{AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD};
+use tofu_contracts::account_patch::{
+    AccountPatch, AccountPatchActor, ADMIN_USER_PATCH, USER_ROLES, USER_STATUSES,
+};
+use tofu_contracts::account_read::{
+    AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD,
+};
 use tofu_contracts::ui_language::{ui_languages, UI_LANGUAGE_NAMESPACE};
 
 const RESERVED_USER_SEGMENTS: [&str; 4] = ["me", "login", "logout", "signup"];
-
 
 fn match_user_id_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/users/")?;
@@ -140,9 +143,10 @@ pub(crate) async fn handle(
             Method::GET | Method::HEAD => {
                 Some(handle_list_users(routes, method, query, headers, principal, request_id).await)
             }
-            Method::POST => {
-                Some(handle_admin_create_user(routes, method, headers, body, principal, request_id).await)
-            }
+            Method::POST => Some(
+                handle_admin_create_user(routes, method, headers, body, principal, request_id)
+                    .await,
+            ),
             _ => None,
         };
     }
@@ -151,16 +155,25 @@ pub(crate) async fn handle(
             return None;
         }
         return Some(
-            handle_mint_user_key(routes, method, path, &user_id, headers, body, principal, request_id).await,
+            handle_mint_user_key(
+                routes, method, path, &user_id, headers, body, principal, request_id,
+            )
+            .await,
         );
     }
     if let Some(user_id) = match_user_id_path(path) {
         return match *method {
-            Method::GET | Method::HEAD => {
-                Some(handle_get_user(routes, method, path, &user_id, headers, principal, request_id).await)
-            }
+            Method::GET | Method::HEAD => Some(
+                handle_get_user(
+                    routes, method, path, &user_id, headers, principal, request_id,
+                )
+                .await,
+            ),
             Method::PATCH => Some(
-                handle_patch_user(routes, method, path, &user_id, headers, body, principal, request_id).await,
+                handle_patch_user(
+                    routes, method, path, &user_id, headers, body, principal, request_id,
+                )
+                .await,
             ),
             _ => None,
         };
@@ -638,7 +651,12 @@ async fn handle_list_users(
         return v4_unauthorized(method, instance, request_id);
     };
     if principal.is_none_or(|actor| !actor.has_scope(ADMIN_SCOPE)) {
-        return v4_forbidden(method, "Missing required scope: admin", instance, request_id);
+        return v4_forbidden(
+            method,
+            "Missing required scope: admin",
+            instance,
+            request_id,
+        );
     }
     let limit = match query_param(query, "limit").filter(|s| !s.is_empty()) {
         None => 100i64,
@@ -686,13 +704,20 @@ async fn handle_list_users(
     payload.insert("status".to_owned(), Value::String(status));
     if routes.store.bound_sqlite_owner().is_some() {
         payload.insert("user_id".to_owned(), Value::from(owner));
-        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), sqlite_admin_user_scope(owner));
+        payload.insert(
+            ADMIN_USER_SCOPE_FIELD.into(),
+            sqlite_admin_user_scope(owner),
+        );
     }
     let rows = match routes.query(ADMIN_USER_LIST, payload).await {
         Ok(Value::Array(items)) => items,
         Ok(_) => {
             let error = RouteStorageError::new(
-                "database_integrity", "tenant.user.list returned non-array", false, None, None,
+                "database_integrity",
+                "tenant.user.list returned non-array",
+                false,
+                None,
+                None,
             );
             return v4_storage_problem(method, &error, instance, request_id, false);
         }
@@ -713,11 +738,18 @@ async fn handle_list_users(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-fn admin_user_lookup_payload(routes: &NativeRoutes, owner: i64, user_id: &str) -> Map<String, Value> {
+fn admin_user_lookup_payload(
+    routes: &NativeRoutes,
+    owner: i64,
+    user_id: &str,
+) -> Map<String, Value> {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
     if routes.store.bound_sqlite_owner().is_some() {
-        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), sqlite_admin_user_scope(owner));
+        payload.insert(
+            ADMIN_USER_SCOPE_FIELD.into(),
+            sqlite_admin_user_scope(owner),
+        );
     }
     payload
 }
@@ -795,14 +827,25 @@ async fn handle_patch_user(
         }
     }
 
-    let role = parsed.get("role").and_then(Value::as_str).map(str::to_owned);
-    let status = parsed.get("status").and_then(Value::as_str).map(str::to_owned);
+    let role = parsed
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let status = parsed
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let changes_account = role.is_some() || status.is_some();
     if changes_account
         && (actor.tenant_id.is_some()
             || (actor.via_open_mode && routes.store.bound_sqlite_owner().is_some()))
     {
-        return v4_forbidden(method, "Account updates require an administrator in the supported tenant", path, request_id);
+        return v4_forbidden(
+            method,
+            "Account updates require an administrator in the supported tenant",
+            path,
+            request_id,
+        );
     }
     let lookup = admin_user_lookup_payload(routes, owner, user_id);
     let current_row = match routes.query(ADMIN_USER_GET, lookup).await {
@@ -811,11 +854,17 @@ async fn handle_patch_user(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     let updated_row = if changes_account {
-        let Some(target_owner_user_id) = current_row.get("owner_user_id").and_then(Value::as_u64)
+        let Some(target_owner_user_id) = current_row
+            .get("owner_user_id")
+            .and_then(Value::as_u64)
             .filter(|owner| *owner > 0 && i64::try_from(*owner).is_ok())
         else {
             let error = RouteStorageError::new(
-                "database_integrity", "Invalid account target owner", false, None, None,
+                "database_integrity",
+                "Invalid account target owner",
+                false,
+                None,
+                None,
             );
             return v4_storage_problem(method, &error, path, request_id, false);
         };
@@ -828,7 +877,13 @@ async fn handle_patch_user(
                 tenant_id: actor.tenant_id.clone().unwrap_or_default(),
             }
         };
-        let request = AccountPatch { user_id: user_id.to_owned(), target_owner_user_id, actor, role, status };
+        let request = AccountPatch {
+            user_id: user_id.to_owned(),
+            target_owner_user_id,
+            actor,
+            role,
+            status,
+        };
         let suffix = match random_hex(16) {
             Ok(hex) => hex,
             Err(msg) => {
@@ -840,7 +895,14 @@ async fn handle_patch_user(
         let Value::Object(payload) = json!(request) else {
             unreachable!("account patches serialize as objects");
         };
-        match routes.command(ADMIN_USER_PATCH, payload, Some(format!("{ADMIN_USER_PATCH}:{suffix}"))).await {
+        match routes
+            .command(
+                ADMIN_USER_PATCH,
+                payload,
+                Some(format!("{ADMIN_USER_PATCH}:{suffix}")),
+            )
+            .await
+        {
             Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
             Ok(row) => row,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -951,11 +1013,14 @@ async fn handle_mint_user_key(
                 request_id,
             );
         }
-        Some((owner, AccountPatchActor::Credential {
-            owner_user_id: owner as u64,
-            credential_id: actor.key_id.clone(),
-            tenant_id: String::new(),
-        }))
+        Some((
+            owner,
+            AccountPatchActor::Credential {
+                owner_user_id: owner as u64,
+                credential_id: actor.key_id.clone(),
+                tenant_id: String::new(),
+            },
+        ))
     } else {
         None
     };
@@ -1103,8 +1168,13 @@ async fn handle_mint_user_key(
     let Value::Object(payload) = request else {
         unreachable!("user key requests serialize as objects");
     };
-    let row = match routes.command(operation, payload, Some(format!("{operation}:{key_id}"))).await {
-        Ok(Value::Null) if sqlite => return v4_not_found(method, "user not found", path, request_id),
+    let row = match routes
+        .command(operation, payload, Some(format!("{operation}:{key_id}")))
+        .await
+    {
+        Ok(Value::Null) if sqlite => {
+            return v4_not_found(method, "user not found", path, request_id)
+        }
         Ok(row) if !row.is_null() => row,
         Ok(_) => {
             let err = RouteStorageError::new(
@@ -1248,7 +1318,13 @@ async fn mint_session_key_for_user(
         let Value::Object(payload) = json!(request) else {
             unreachable!("session key requests serialize as objects");
         };
-        let row = routes.command("credential.create", payload, Some(format!("credential.create:{key_id}"))).await?;
+        let row = routes
+            .command(
+                "credential.create",
+                payload,
+                Some(format!("credential.create:{key_id}")),
+            )
+            .await?;
         return Ok((row, plaintext));
     }
 
@@ -1263,7 +1339,10 @@ async fn mint_session_key_for_user(
     payload.insert("name".to_owned(), Value::String(format!("session:{email}")));
     payload.insert("prefix".to_owned(), Value::String(prefix));
     payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
-    payload.insert("scopes".to_owned(), json!(tofu_contracts::password_session::scopes(role, model_relay)));
+    payload.insert(
+        "scopes".to_owned(),
+        json!(tofu_contracts::password_session::scopes(role, model_relay)),
+    );
     payload.insert("rate_limit_rpm".to_owned(), Value::from(60));
     payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
     payload.insert("created_at".to_owned(), Value::from(created_at));
@@ -1381,7 +1460,12 @@ async fn handle_admin_create_user(
             return v4_unauthorized(method, instance, request_id);
         };
         if actor.via_open_mode || actor.tenant_id.is_some() {
-            return v4_forbidden(method, "Account creation requires an administrator in the supported tenant", instance, request_id);
+            return v4_forbidden(
+                method,
+                "Account creation requires an administrator in the supported tenant",
+                instance,
+                request_id,
+            );
         }
         Some(AccountPatchActor::Credential {
             owner_user_id: owner as u64,
@@ -1425,12 +1509,14 @@ async fn handle_admin_create_user(
             request_id,
         );
     }
-    let row = match create_tenant_user_record(routes, &email, &password, &display_name, &role, actor).await
-    {
-        Ok(r) => r,
-        Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
-        Err(Err(err)) => return v4_storage_problem(method, &err, instance, request_id, false),
-    };
+    let row =
+        match create_tenant_user_record(routes, &email, &password, &display_name, &role, actor)
+            .await
+        {
+            Ok(r) => r,
+            Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
+            Err(Err(err)) => return v4_storage_problem(method, &err, instance, request_id, false),
+        };
     let projected = match user_payload(&row) {
         Ok(p) => p,
         Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
@@ -1496,7 +1582,8 @@ async fn handle_signup(
         .filter(|r| USER_ROLES.contains(r))
         .unwrap_or("user");
 
-    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role, None).await
+    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role, None)
+        .await
     {
         Ok(r) => r,
         Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
@@ -1584,10 +1671,7 @@ async fn handle_login(
     if let Some(owner) = sqlite_owner {
         auth_payload.insert("user_id".to_owned(), json!(owner));
     }
-    let material = match routes
-        .query(AUTHENTICATION, auth_payload)
-        .await
-    {
+    let material = match routes.query(AUTHENTICATION, auth_payload).await {
         Ok(Value::Null) => {
             return Some(v4_problem_with_code(
                 method,
@@ -1646,11 +1730,9 @@ async fn handle_login(
     let hash_owned = stored_hash.to_owned();
     let verified = if let Some(legacy_hash) = hash_owned.strip_prefix("bcrypt$") {
         let hash = legacy_hash.to_owned();
-        tokio::task::spawn_blocking(move || {
-            bcrypt::verify(&pw_owned, &hash).unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
+        tokio::task::spawn_blocking(move || bcrypt::verify(&pw_owned, &hash).unwrap_or(false))
+            .await
+            .unwrap_or(false)
     } else {
         tokio::task::spawn_blocking(move || {
             verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
@@ -1681,12 +1763,17 @@ async fn handle_login(
             "last_login_at".to_owned(),
             Value::from(now_seconds() as i64),
         );
-        if let Err(err) = routes.command(
-            "tenant.user.record_login",
-            rec_payload,
-            Some(format!("tenant.user.record_login:{login_suffix}")),
-        ).await {
-            return Some(v4_storage_problem(method, &err, instance, request_id, false));
+        if let Err(err) = routes
+            .command(
+                "tenant.user.record_login",
+                rec_payload,
+                Some(format!("tenant.user.record_login:{login_suffix}")),
+            )
+            .await
+        {
+            return Some(v4_storage_problem(
+                method, &err, instance, request_id, false,
+            ));
         }
     }
     let projected = match user_payload(user_row) {
@@ -1697,19 +1784,25 @@ async fn handle_login(
             ))
         }
     };
-    let (key_row, token) = match mint_session_key_for_user(routes, user_row, password_record_digest).await {
-        Ok((Value::Null, _)) if sqlite_owner.is_some() => {
-            return Some(v4_problem_with_code(
-                method, StatusCode::UNAUTHORIZED, "unauthorized", "Invalid email or password", instance, request_id,
-            ));
-        }
-        Ok(pair) => pair,
-        Err(err) => {
-            return Some(v4_storage_problem(
-                method, &err, instance, request_id, false,
-            ))
-        }
-    };
+    let (key_row, token) =
+        match mint_session_key_for_user(routes, user_row, password_record_digest).await {
+            Ok((Value::Null, _)) if sqlite_owner.is_some() => {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Invalid email or password",
+                    instance,
+                    request_id,
+                ));
+            }
+            Ok(pair) => pair,
+            Err(err) => {
+                return Some(v4_storage_problem(
+                    method, &err, instance, request_id, false,
+                ))
+            }
+        };
     let mut response = v4_json_response(
         method,
         StatusCode::OK,

@@ -321,12 +321,8 @@ pub(crate) fn slim_conversation_turns(
     execute: bool,
 ) -> io::Result<TurnSlimReport> {
     let prefix = super::keys_and_indexes::conversation_prefix(conversation_id)?;
-    let (mut start, end) = EntityKey::prefix_range(
-        tenant_id,
-        owner_user_id,
-        TURN_DOCUMENT_NAMESPACE,
-        &prefix,
-    )?;
+    let (mut start, end) =
+        EntityKey::prefix_range(tenant_id, owner_user_id, TURN_DOCUMENT_NAMESPACE, &prefix)?;
     let mut report = TurnSlimReport::default();
     let wal_flush_threshold = crate::wal::MAX_TRANSACTION_BYTES / 2;
 
@@ -375,13 +371,8 @@ pub(crate) fn slim_conversation_turns(
             let Some(turn_obj) = value.as_object_mut() else {
                 continue;
             };
-            let status = turn_obj
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(status, "pending" | "running")
-                || turn_obj.contains_key("_projectionHead")
-            {
+            let status = turn_obj.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "pending" | "running") || turn_obj.contains_key("_projectionHead") {
                 continue;
             }
             let lane_id = match turn_obj.get("laneId").and_then(Value::as_str) {
@@ -398,8 +389,9 @@ pub(crate) fn slim_conversation_turns(
             if !stats.changed {
                 continue;
             }
-            let next_bytes = serde_json::to_vec(&value)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "slimmed Turn cannot be encoded"))?;
+            let next_bytes = serde_json::to_vec(&value).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "slimmed Turn cannot be encoded")
+            })?;
             if next_bytes.len() >= raw_bytes.len() {
                 continue;
             }
@@ -443,12 +435,8 @@ pub(crate) fn slim_conversation_turns(
                 },
                 MAX_TURN_SNAPSHOT_BYTES,
             )?;
-            let lane_key = super::keys_and_indexes::lane_index_key(
-                &tx,
-                conversation_id,
-                &lane_id,
-                ordinal,
-            )?;
+            let lane_key =
+                super::keys_and_indexes::lane_index_key(&tx, conversation_id, &lane_id, ordinal)?;
             if database.entity_get(&mut tx, &lane_key)?.is_some() {
                 let staged = database.entity_get(&mut tx, key)?.ok_or_else(|| {
                     io::Error::new(
@@ -607,10 +595,15 @@ mod tests {
         assert!(arch_stats.changed);
         assert!(arch_stats.compacted_timing_trace);
         assert_eq!(arch_stats.compacted_tool_results, 1);
-        assert!(projection["timingTrace"].get("clientObservations").is_none());
+        assert!(projection["timingTrace"]
+            .get("clientObservations")
+            .is_none());
         assert!(projection["timingTrace"].get("statusHistory").is_none());
         assert_eq!(projection["timingTrace"]["totalMs"], 1500);
-        assert_eq!(projection["timingTrace"]["spans"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            projection["timingTrace"]["spans"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(projection["timingTrace"]["spans"][0]["kind"], "compaction");
         assert_eq!(projection["toolRounds"][0]["results"][0]["badge"], "ok");
         assert!(projection["toolRounds"][0]["results"][0]
@@ -861,7 +854,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let arch1: Value = serde_json::from_slice(&arch1_bytes).unwrap();
-        assert_eq!(arch1["archive"]["summary"], "Preserved archive summary arch-1");
+        assert_eq!(
+            arch1["archive"]["summary"],
+            "Preserved archive summary arch-1"
+        );
         assert_eq!(arch1["archive"]["msgsBefore"], 120);
         assert_eq!(arch1["archive"]["tokensBefore"], 80_000);
         assert_eq!(arch1["messages"], json!([]));
@@ -881,7 +877,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let arch2: Value = serde_json::from_slice(&arch2_bytes).unwrap();
-        assert_eq!(arch2["archive"]["summary"], "Preserved archive summary arch-2");
+        assert_eq!(
+            arch2["archive"]["summary"],
+            "Preserved archive summary arch-2"
+        );
         assert_eq!(arch2["messages"], json!([]));
         assert!(arch2["postMessages"].is_array());
         drop(verify_tx);

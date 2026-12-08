@@ -81,12 +81,9 @@ fn disables_knowledge_visual_enrichment_through_tofu_db() {
         "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
     });
     verify_visual_optout(root, connection, |client, operation, payload, command| {
-        client.command(
-            operation,
-            payload.as_object(),
-            Some(command),
-            None,
-        ).unwrap()
+        client
+            .command(operation, payload.as_object(), Some(command), None)
+            .unwrap()
     });
 }
 
@@ -96,18 +93,35 @@ fn verify_visual_optout(
     storage_command: impl Fn(&StorageV2Client, &str, Value, &str) -> Value,
 ) {
     let client = fixture_storage(&root.join("owner-storage.json"), &connection);
-    let consent = storage_command(&client, "knowledge.settings.patch",
-        json!({"user_id":1,"enabled":true,"visual_enrichment":true}), "saved-visual-consent");
+    let consent = storage_command(
+        &client,
+        "knowledge.settings.patch",
+        json!({"user_id":1,"enabled":true,"visual_enrichment":true}),
+        "saved-visual-consent",
+    );
     assert_eq!(consent["visual_enrichment"], true);
-    seed_activity_document(&client, 1, "visual-activity", "library", &["pending", "running", "failed"]);
+    seed_activity_document(
+        &client,
+        1,
+        "visual-activity",
+        "library",
+        &["pending", "running", "failed"],
+    );
 
     let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
     let before = json_response(&get(server.address, ACTIVITY), 200);
-    assert_eq!(before["data"], json!({"pending_assets":2,"asset_issues":1,"visual_enrichment":true}));
+    assert_eq!(
+        before["data"],
+        json!({"pending_assets":2,"asset_issues":1,"visual_enrichment":true})
+    );
 
     for _ in 0..2 {
         let response = request_with_body(
-            server.address, "POST", SETTINGS, None, r#"{"visual_enrichment":false}"#,
+            server.address,
+            "POST",
+            SETTINGS,
+            None,
+            r#"{"visual_enrichment":false}"#,
         );
         let saved = json_response(&response, 200);
         assert_eq!(saved["data"]["enabled"], true);
@@ -119,13 +133,20 @@ fn verify_visual_optout(
     // A worker may already have read the owner from the queue before opt-out.
     // Its next storage transaction must refuse even a previously running row
     // old enough for recovery. The opt-out route preserves that row for review.
-    let claim = storage_command(&client, "knowledge.asset.claim", json!({"user_id":1}),
-        "claim-after-visual-consent-revoked");
+    let claim = storage_command(
+        &client,
+        "knowledge.asset.claim",
+        json!({"user_id":1}),
+        "claim-after-visual-consent-revoked",
+    );
     assert!(claim.is_null(), "{claim}");
 
     let reopened = start_server_at_connection(root, connection, |_, _| {});
     let activity = json_response(&get(reopened.address, ACTIVITY), 200);
-    assert_eq!(activity["data"], json!({"pending_assets":1,"asset_issues":1,"visual_enrichment":false}));
+    assert_eq!(
+        activity["data"],
+        json!({"pending_assets":1,"asset_issues":1,"visual_enrichment":false})
+    );
     let state = json_response(&get(reopened.address, "/api/v4/knowledge"), 200);
     assert_eq!(state["data"]["enabled"], true);
     assert_eq!(state["data"]["visual_enrichment"], false);
@@ -328,20 +349,28 @@ fn seed_activity_document(
 fn serves_native_visual_enrichment_through_sqlite() {
     let root = scratch("knowledge-vision-worker-sqlite");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
-    verify_native_visual_worker(root, json!({
-        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
-        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
-    }));
+    verify_native_visual_worker(
+        root,
+        json!({
+            "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        }),
+    );
 }
 
 #[test]
 fn serves_native_visual_enrichment_through_tofu_db() {
     let root = scratch("knowledge-vision-worker-tofudb");
-    let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&root.join("authority")).unwrap()));
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
     let authority = authority_with_database(Some(database));
-    verify_native_visual_worker(root, json!({
-        "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
-    }));
+    verify_native_visual_worker(
+        root,
+        json!({
+            "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
+        }),
+    );
 }
 
 fn verify_native_visual_worker(root: PathBuf, connection: Value) {
@@ -388,7 +417,14 @@ fn verify_native_visual_worker(root: PathBuf, connection: Value) {
                 "enrichment_status":"pending","created_at":100,"updated_at":100}],
         }
     });
-    client.command("knowledge.document.create", document.as_object(), Some("vision-document-fixture"), None).unwrap();
+    client
+        .command(
+            "knowledge.document.create",
+            document.as_object(),
+            Some("vision-document-fixture"),
+            None,
+        )
+        .unwrap();
     std::fs::create_dir_all(root.join("data/config")).unwrap();
     std::fs::write(root.join("data/config/server_config.json"), "{}").unwrap();
     let server = start_server_at_connection(root, connection, |_, _| {});
@@ -399,10 +435,15 @@ fn verify_native_visual_worker(root: PathBuf, connection: Value) {
         let mut reader = loop {
             match port.accept() {
                 Ok((socket, _)) => {
-                    socket.set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT)).unwrap();
+                    socket
+                        .set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT))
+                        .unwrap();
                     break BufReader::new(socket);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
                     thread::sleep(Duration::from_millis(15));
                 }
                 Err(error) => panic!("No native vision request: {error}"),
@@ -412,7 +453,9 @@ fn verify_native_visual_worker(root: PathBuf, connection: Value) {
         loop {
             let mut line = String::new();
             assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" { break; }
+            if line == "\r\n" {
+                break;
+            }
             if let Some((field, value)) = line.split_once(':') {
                 if field.eq_ignore_ascii_case("content-length") {
                     size = value.trim().parse().unwrap();
@@ -423,9 +466,14 @@ fn verify_native_visual_worker(root: PathBuf, connection: Value) {
         reader.read_exact(&mut body).unwrap();
         let request: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(request["model"], "fixture-vision-wire");
-        assert!(request["messages"][0]["content"].as_array().unwrap().iter().any(|part| {
-            part["image_url"]["url"] == format!("data:image/png;base64,{PNG}")
-        }), "{request}");
+        assert!(
+            request["messages"][0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| { part["image_url"]["url"] == format!("data:image/png;base64,{PNG}") }),
+            "{request}"
+        );
         let delta = json!({"choices":[{"index":0,"delta":{"content":DESCRIPTION},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":16,"completion_tokens":12,"total_tokens":28}});
         let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
@@ -433,26 +481,53 @@ fn verify_native_visual_worker(root: PathBuf, connection: Value) {
         port
     });
 
-    let enabled = json_response(&request_with_body(server.address, "POST", SETTINGS, None,
-        r#"{"visual_enrichment":true}"#), 200);
+    let enabled = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            SETTINGS,
+            None,
+            r#"{"visual_enrichment":true}"#,
+        ),
+        200,
+    );
     assert_eq!(enabled["data"]["visual_enrichment"], true);
     let asset = json!({"user_id":1,"asset_id":"local-vision"});
     let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     let ready = loop {
-        let row = client.query("knowledge.asset.get", asset.as_object(), None, None).unwrap();
-        if row["enrichment_status"] == "ready" { break row; }
+        let row = client
+            .query("knowledge.asset.get", asset.as_object(), None, None)
+            .unwrap();
+        if row["enrichment_status"] == "ready" {
+            break row;
+        }
         assert_ne!(row["enrichment_status"], "failed", "{row}");
-        assert!(Instant::now() < deadline, "Awaiting the native vision worker: {row}");
+        assert!(
+            Instant::now() < deadline,
+            "Awaiting the native vision worker: {row}"
+        );
         thread::sleep(Duration::from_millis(30));
     };
     assert_eq!(ready["description"], DESCRIPTION);
     let index = json!({"user_id":1,"document_id":"vision-document","tokens":["blue"],"limit":4});
-    let candidates = client.query("knowledge.search.candidates", index.as_object(), None, None).unwrap();
-    assert!(candidates.to_string().contains("vision-document"), "{candidates}");
+    let candidates = client
+        .query("knowledge.search.candidates", index.as_object(), None, None)
+        .unwrap();
+    assert!(
+        candidates.to_string().contains("vision-document"),
+        "{candidates}"
+    );
     let mut stale = asset;
     stale["expected_claim_updated_at"] = ready["updated_at"].clone();
     stale["updates"] = json!({"description":"stale overwrite","enrichment_status":"ready"});
-    let conflict = client.command("knowledge.asset.update", stale.as_object(), Some("stale-vision-holder"), None).unwrap_err();
+    let conflict = client
+        .command(
+            "knowledge.asset.update",
+            stale.as_object(),
+            Some("stale-vision-holder"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(conflict.code, "database_conflict");
     let port = provider.join().unwrap();
     assert!(matches!(port.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));

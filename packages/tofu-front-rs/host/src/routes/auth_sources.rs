@@ -493,19 +493,26 @@ pub async fn handle(
             if let Some(raw_dom) = rest.strip_suffix("/live-session") {
                 if !raw_dom.is_empty() && !raw_dom.contains('/') {
                     let domain = normalize_domain(&percent_decode_segment(raw_dom)?);
-                    let Some(owner) = require_owner_id(principal).and_then(|id| u64::try_from(id).ok()) else {
+                    let Some(owner) =
+                        require_owner_id(principal).and_then(|id| u64::try_from(id).ok())
+                    else {
                         return Some(v4_unauthorized(method, path, request_id));
                     };
                     let catalog = pack_auth_catalog(routes);
                     let rows = read_merged_rows(routes, &catalog);
                     let spec = find_spec(&domain, &catalog, &rows);
-                    let fields: Vec<_> = spec.get("fields").and_then(Value::as_array)
-                        .into_iter().flatten().filter_map(|field| {
+                    let fields: Vec<_> = spec
+                        .get("fields")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|field| {
                             let importance = field["importance"].as_str()?;
                             let name = field["name"].as_str()?;
                             matches!(importance, "required" | "recommended")
                                 .then_some((name, importance == "required"))
-                        }).collect();
+                        })
+                        .collect();
                     let presence = if let (Some(bridge), false) =
                         (routes.browser_bridge.clone(), domain.is_empty())
                     {
@@ -514,15 +521,30 @@ pub async fn handle(
                             names: fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
                             client_id: crate::routes::query_param(query, "clientId"),
                         };
-                        match tokio::task::spawn_blocking(move || bridge.cookie_presence(owner, request)).await {
+                        match tokio::task::spawn_blocking(move || {
+                            bridge.cookie_presence(owner, request)
+                        })
+                        .await
+                        {
                             Ok(Ok(presence)) => presence,
                             Ok(Err(tofu_browser::bridge::PollError::Invalid)) => {
-                                return Some(v4_bad_request(method, "Invalid browser session probe", path, request_id));
+                                return Some(v4_bad_request(
+                                    method,
+                                    "Invalid browser session probe",
+                                    path,
+                                    request_id,
+                                ));
                             }
-                            _ => return Some(crate::routes::v4_problem_with_code(
-                                method, StatusCode::SERVICE_UNAVAILABLE, "browser_bridge_unavailable",
-                                "The browser bridge owner is unavailable", path, request_id,
-                            )),
+                            _ => {
+                                return Some(crate::routes::v4_problem_with_code(
+                                    method,
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "browser_bridge_unavailable",
+                                    "The browser bridge owner is unavailable",
+                                    path,
+                                    request_id,
+                                ))
+                            }
                         }
                     } else {
                         tofu_browser::bridge::CookiePresence::default()
@@ -531,7 +553,11 @@ pub async fn handle(
                     let mut missing = Vec::new();
                     if presence.extension {
                         for (name, required) in &fields {
-                            if presence.matched.iter().any(|observed| observed.as_str() == *name) {
+                            if presence
+                                .matched
+                                .iter()
+                                .any(|observed| observed.as_str() == *name)
+                            {
                                 matched.push(*name);
                             } else if *required {
                                 missing.push(*name);

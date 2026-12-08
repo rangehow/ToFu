@@ -1,39 +1,86 @@
 //! Execution arms for paper, raw archive, research, optimizer, and knowledge domain steps.
 
-use std::io;
-use super::super::types::{TransactionIrStep};
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
     step: &TransactionIrStep,
 ) -> io::Result<()> {
     match step {
-        TransactionIrStep::ResearchDiscoveryBirth { request, updated_at_ms, slot } => {
+        TransactionIrStep::ResearchDiscoveryBirth {
+            request,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::research::discovery_birth::admit(
-                ctx.database, ctx.transaction, request, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::ResearchDiscoveryHarvest { task, claim, updated_at_ms, slot } => {
+        TransactionIrStep::ResearchDiscoveryHarvest {
+            task,
+            claim,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::research::discovery_birth::harvest(
-                ctx.database, ctx.transaction, task, claim, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                task,
+                claim,
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::ResearchSurveyMap { task, claim, command, updated_at_ms, slot } => {
+        TransactionIrStep::ResearchSurveyMap {
+            task,
+            claim,
+            command,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::research::survey_map::transition(
-                ctx.database, ctx.transaction, task, claim, command.clone(), *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                task,
+                claim,
+                command.clone(),
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::ResearchReviewTransition { task, command, updated_at_ms, slot } => {
-            ctx.slots[*slot] = Some(Some(crate::research::discovery_publication::transition_review(
-                ctx.database, ctx.transaction, task, command, *updated_at_ms,
-            )?));
+        TransactionIrStep::ResearchReviewTransition {
+            task,
+            command,
+            updated_at_ms,
+            slot,
+        } => {
+            ctx.slots[*slot] = Some(Some(
+                crate::research::discovery_publication::transition_review(
+                    ctx.database,
+                    ctx.transaction,
+                    task,
+                    command,
+                    *updated_at_ms,
+                )?,
+            ));
         }
         TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
-            crate::research::discovery_publication::verify(ctx.database, ctx.transaction, task, evidence)?;
+            crate::research::discovery_publication::verify(
+                ctx.database,
+                ctx.transaction,
+                task,
+                evidence,
+            )?;
         }
         TransactionIrStep::Paper { request, slot } => {
-            ctx.slots[*slot] = Some(crate::paper::execute(ctx.database, ctx.transaction, request)?);
+            ctx.slots[*slot] = Some(crate::paper::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
         }
         TransactionIrStep::PaperLibrary { request, slot } => {
             ctx.slots[*slot] = Some(crate::paper_library::execute(

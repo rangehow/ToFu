@@ -5,7 +5,8 @@ use tofu_search_native::json_lite;
 
 #[test]
 fn dispatch_query_plan_and_fuse_rank() {
-    let payload = json_lite::parse(r#"{"query":"site:docs.rs rust tokio","language":"en"}"#).unwrap();
+    let payload =
+        json_lite::parse(r#"{"query":"site:docs.rs rust tokio","language":"en"}"#).unwrap();
     let val = dispatch_op("query-plan", &payload).unwrap();
     assert_eq!(val.get_str("subject"), Some("rust tokio"));
     assert_eq!(val.get_bool("has_web_operators"), Some(true));

@@ -82,7 +82,10 @@ The browser registers and decides a lifecycle approval before requesting a
 restart. The front host consumes the approval once and submits the restart to
 the loopback `tofu-manager`. The manager owns preparation, replacement and
 refusal; the browser retrieves a preparation refusal through the approval
-record. Preparation leaves the current server available.
+record. Preparation leaves the current server available. The manager forwards
+the supervisor's effective loopback port (default `15001`) to the managed
+worker, so the browser door attaches even when the supervisor was started
+without an explicit `TOFU_SUPERVISOR_PORT`.
 
 For a Git source installation, the manager selects the committed revision when
 the restart begins. A private Git index materializes that revision under

@@ -152,7 +152,13 @@ fn check_record_key(key: &str) -> OpResult<()> {
 }
 
 // private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_put_owned; shared owner: core
-pub(super) fn record_put(session: &Session<'_>, namespace: &str, key: &str, expected: i64, value: &Value) -> OpResult<Value> {
+pub(super) fn record_put(
+    session: &Session<'_>,
+    namespace: &str,
+    key: &str,
+    expected: i64,
+    value: &Value,
+) -> OpResult<Value> {
     check_record_key(key)?;
     let encoded = codec::dump_param(value)?;
     let now = now_ms();
@@ -378,16 +384,16 @@ fn require_turn_witnesses(session: &Session<'_>, owner: i64, witnesses: &Value) 
 fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner, project, key) = scope(payload)?;
     if let Some(value) = payload.get(tofu_contracts::project_file_grant::FIELD) {
-        let effect: tofu_contracts::project_file_grant::FileGrantEffect = serde_json::from_value(value.clone())
-            .map_err(|_| invalid_message("Invalid project file effect"))?;
+        let effect: tofu_contracts::project_file_grant::FileGrantEffect =
+            serde_json::from_value(value.clone()).map_err(|_| invalid_message("Invalid project file effect"))?;
         if payload.len() != 3 || !effect.valid() {
             return Err(invalid_message("Invalid project file effect").into());
         }
         return super::turns::project_birth::apply_file_grant_effect(session, owner, &project, &key, &effect);
     }
     if let Some(value) = payload.get(tofu_contracts::project_model_settlement::FIELD) {
-        let settlement: tofu_contracts::project_model_settlement::ModelSettlement = serde_json::from_value(value.clone())
-            .map_err(|_| invalid_message("Invalid project model settlement"))?;
+        let settlement: tofu_contracts::project_model_settlement::ModelSettlement =
+            serde_json::from_value(value.clone()).map_err(|_| invalid_message("Invalid project model settlement"))?;
         if payload.len() != 3 || !settlement.valid() {
             return Err(invalid_message("Invalid project model settlement").into());
         }
@@ -430,7 +436,10 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         let collection = collection(change)?;
         let identity = identity(get(change, "id"), false)?;
         let child_key = format!("{key}:{collection}:{identity}");
-        if verify_linked_rework && collection == "assignments" && change.get("expected_version").and_then(Value::as_u64) == Some(0) {
+        if verify_linked_rework
+            && collection == "assignments"
+            && change.get("expected_version").and_then(Value::as_u64) == Some(0)
+        {
             let assignment = &get(change, "value")["record"];
             if !assignment["request"]["reworkOf"].is_null() {
                 super::turns::project_birth::verify_linked_rework(session, owner, &project, &key, assignment)?;
@@ -527,9 +536,9 @@ fn require_due_witness(
     payload: &Payload,
 ) -> OpResult<()> {
     use tofu_contracts::coordinator_deadline::ProposedWake;
-    let proposal = ProposedWake::from_dispatch(
-        payload, owner as u64, project, |value| hex::encode(Sha256::digest(value)),
-    ).ok_or_else(|| invalid_message("Invalid Coordinator continuation due witness"))?;
+    let proposal =
+        ProposedWake::from_dispatch(payload, owner as u64, project, |value| hex::encode(Sha256::digest(value)))
+            .ok_or_else(|| invalid_message("Invalid Coordinator continuation due witness"))?;
     let witness = &proposal.witness;
     let changed = || StorageError::new("database_conflict", "Coordinator continuation due evidence changed");
     if !super::turns::coordinator_deadline::require_current_due_items(session, witness)? {
@@ -552,22 +561,26 @@ fn require_due_witness(
 fn cutover(session: &Session<'_>, owner: i64, project: &str, key: &str) -> OpResult<Value> {
     use tofu_contracts::project_dispatch::{segmented_ready, LEGACY_NAMESPACE};
     let head = record_get(session, HEADS, key)?;
-    let source = if segmented_ready(&head["value"]) {
-        Value::Null
-    } else {
-        record_get(session, LEGACY_NAMESPACE, key)?
-    };
+    let source =
+        if segmented_ready(&head["value"]) { Value::Null } else { record_get(session, LEGACY_NAMESPACE, key)? };
     let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
     let plan = tofu_contracts::project_dispatch_cutover::plan(
-        owner as u64, project, &head, &source, (COMMIT_CHANGES, COMMIT_BYTES - HEAD_BYTES), hash,
-    ).map_err(|detail| StorageError::new("database_integrity", detail))?;
+        owner as u64,
+        project,
+        &head,
+        &source,
+        (COMMIT_CHANGES, COMMIT_BYTES - HEAD_BYTES),
+        hash,
+    )
+    .map_err(|detail| StorageError::new("database_integrity", detail))?;
     if let Some(write) = plan.freeze_or_compact {
         record_put(session, LEGACY_NAMESPACE, key, write.expected_version as i64, &write.value)?;
     }
     if let Some(write) = plan.head {
         for change in &plan.changes {
             if let Some(collection @ ("assignments" | "batches")) = change["collection"].as_str() {
-                let direct = change["value"]["record"]["id"].as_str()
+                let direct = change["value"]["record"]["id"]
+                    .as_str()
                     .ok_or_else(|| invalid_message("Missing project dispatch cutover identity"))?;
                 let document = record_get(session, DOCUMENTS, &format!("{key}:{collection}:{direct}"))?;
                 if !document.is_null() {
@@ -632,8 +645,7 @@ mod witness_tests {
     /// mirrored on the other side fails here instead of at runtime.
     #[test]
     fn collections_match_the_dispatch_storage_contract() {
-        const CONTRACT: &str =
-            include_str!("../../../../contracts/project_dispatch_storage_v2.json");
+        const CONTRACT: &str = include_str!("../../../../contracts/project_dispatch_storage_v2.json");
         let parsed: Value = serde_json::from_str(CONTRACT).expect("contract JSON parses");
         let declared: Vec<&str> = parsed["collections"]
             .as_array()
@@ -642,7 +654,8 @@ mod witness_tests {
             .map(|value| value.as_str().expect("collection names are strings"))
             .collect();
         assert_eq!(
-            COLLECTIONS, declared.as_slice(),
+            COLLECTIONS,
+            declared.as_slice(),
             "project_dispatch collection whitelist drifted from the storage contract"
         );
     }

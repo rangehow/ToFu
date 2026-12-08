@@ -174,7 +174,12 @@ pub(super) async fn handle_podcast_audio(
         return v4_bad_request(method, "invalid paper_hash", path, request_id);
     }
     if !valid_podcast_variant(mode, lang) {
-        return v4_bad_request(method, "Unsupported podcast mode or language", path, request_id);
+        return v4_bad_request(
+            method,
+            "Unsupported podcast mode or language",
+            path,
+            request_id,
+        );
     }
     let voice = if raw_voice == "-" { "" } else { raw_voice };
     let mut payload = Map::new();
@@ -947,7 +952,10 @@ pub(super) async fn handle_report_export(
         return Some(v4_not_found(method, "report not found", path, request_id));
     }
 
-    let _ = (&lang, has_valid_image_manifest(&routes.uploads_dir(), &phash));
+    let _ = (
+        &lang,
+        has_valid_image_manifest(&routes.uploads_dir(), &phash),
+    );
     let mut id_payload = Map::new();
     id_payload.insert("user_id".to_owned(), Value::from(owner_id));
     id_payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
@@ -1048,4 +1056,3 @@ pub(super) async fn handle_report_export(
             .unwrap_or_else(|_| v4_internal_error(method, "response error", path, request_id)),
     )
 }
-

@@ -15,9 +15,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, query_param, require_owner_id, sha256_hex,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    percent_decode_segment, query_param, require_owner_id, sha256_hex, v4_bad_request,
+    v4_conditional_read_response, v4_internal_error, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -134,7 +134,9 @@ async fn load_action_terminal(
     owner: i64,
     task_id: &str,
 ) -> Result<Option<Value>, RouteStorageError> {
-    let Ok(prefix) = task_prefix(owner, task_id) else { return Ok(None); };
+    let Ok(prefix) = task_prefix(owner, task_id) else {
+        return Ok(None);
+    };
     let payload = Map::from_iter([
         ("namespace".to_owned(), json!(TERMINAL_NAMESPACE)),
         ("key".to_owned(), json!(prefix)),
@@ -145,7 +147,11 @@ async fn load_action_terminal(
     }
     let value = extract_v1_record_value(&row)?;
     let consistent_result = value.get("result").is_none_or(|result| {
-        let digest = if result.is_null() { Value::Null } else { json!(canonical_digest(result)) };
+        let digest = if result.is_null() {
+            Value::Null
+        } else {
+            json!(canonical_digest(result))
+        };
         value.get("result_digest") == Some(&digest)
     });
     if value.get("user_id").and_then(Value::as_i64) != Some(owner)
@@ -153,7 +159,11 @@ async fn load_action_terminal(
         || !consistent_result
     {
         return Err(RouteStorageError::new(
-            "database_integrity", "Research terminal identity or result is invalid", false, None, None,
+            "database_integrity",
+            "Research terminal identity or result is invalid",
+            false,
+            None,
+            None,
         ));
     }
     Ok(Some(Value::Object(value.clone())))
@@ -510,7 +520,10 @@ fn project_research_record(raw: &Value) -> Option<Value> {
     {
         return Some(tofu_contracts::research_discovery_birth::index(raw));
     }
-    if !matches!(status, "pending" | "running" | "done" | "degraded" | "interrupted" | "error" | "aborted") {
+    if !matches!(
+        status,
+        "pending" | "running" | "done" | "degraded" | "interrupted" | "error" | "aborted"
+    ) {
         return None;
     }
     let mut projected = raw.clone();
@@ -661,7 +674,12 @@ pub(crate) async fn handle(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".to_owned());
             if lang.chars().count() > 32 || lang.contains(':') {
-                return Some(v4_bad_request(method, "Invalid Research language", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid Research language",
+                    path,
+                    request_id,
+                ));
             }
 
             let mut out = Map::new();
@@ -692,8 +710,17 @@ pub(crate) async fn handle(
                         break;
                     }
                     Ok(Value::Array(_)) => {}
-                    Ok(_) => return Some(v4_internal_error(method, "internal_error", path, request_id)),
-                    Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+                    Ok(_) => {
+                        return Some(v4_internal_error(
+                            method,
+                            "internal_error",
+                            path,
+                            request_id,
+                        ))
+                    }
+                    Err(error) => {
+                        return Some(v4_storage_problem(method, &error, path, request_id, false))
+                    }
                 }
             }
 
@@ -855,8 +882,17 @@ pub(crate) async fn handle(
             payload.insert("limit".to_owned(), Value::from(limit));
             let items = match routes.query("research.directions.list", payload).await {
                 Ok(Value::Array(list)) => list,
-                Ok(_) => return Some(v4_internal_error(method, "internal_error", path, request_id)),
-                Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+                Ok(_) => {
+                    return Some(v4_internal_error(
+                        method,
+                        "internal_error",
+                        path,
+                        request_id,
+                    ))
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false))
+                }
             };
             let total = items.len();
             Some(v4_conditional_read_response(
@@ -885,21 +921,32 @@ pub(crate) async fn handle(
             let cursor = match query_param(query, "history_cursor") {
                 None => None,
                 Some(raw) => {
-                    let parsed = (!raw.is_empty() && raw.len() <= 20 && raw.bytes().all(|b| b.is_ascii_digit()))
-                        .then(|| raw.parse::<u64>().ok())
-                        .flatten();
+                    let parsed = (!raw.is_empty()
+                        && raw.len() <= 20
+                        && raw.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| raw.parse::<u64>().ok())
+                    .flatten();
                     let Some(cursor) = parsed else {
-                        return Some(v4_bad_request(method, "Invalid research history cursor", path, request_id));
+                        return Some(v4_bad_request(
+                            method,
+                            "Invalid research history cursor",
+                            path,
+                            request_id,
+                        ));
                     };
                     Some(cursor)
                 }
             };
-            let response = workspace_read::snapshot(routes, owner_id, &direction, &lang, cursor).await;
+            let response =
+                workspace_read::snapshot(routes, owner_id, &direction, &lang, cursor).await;
             Some(match response {
                 Ok(view) => v4_conditional_read_response(method, headers, &view, request_id),
-                Err(workspace_read::Error::BadCursor) => {
-                    v4_bad_request(method, "Research history cursor is not a committed page boundary", path, request_id)
-                }
+                Err(workspace_read::Error::BadCursor) => v4_bad_request(
+                    method,
+                    "Research history cursor is not a committed page boundary",
+                    path,
+                    request_id,
+                ),
                 Err(workspace_read::Error::InvalidWorkspace) => {
                     v4_internal_error(method, "internal_error", path, request_id)
                 }
@@ -1031,7 +1078,12 @@ pub(crate) async fn handle(
             let mut items = Vec::with_capacity(rows.len());
             for row in &rows {
                 let Some(projected) = row.get("value").and_then(project_research_record) else {
-                    return Some(v4_internal_error(method, "internal_error", path, request_id));
+                    return Some(v4_internal_error(
+                        method,
+                        "internal_error",
+                        path,
+                        request_id,
+                    ));
                 };
                 items.push(projected);
             }
@@ -1081,10 +1133,20 @@ pub(crate) async fn handle(
                 ));
             }
             let Some(val) = row.get("value").filter(|value| value["task_id"] == task_id) else {
-                return Some(v4_internal_error(method, "internal_error", path, request_id));
+                return Some(v4_internal_error(
+                    method,
+                    "internal_error",
+                    path,
+                    request_id,
+                ));
             };
             let Some(mut projected) = project_research_record(val) else {
-                return Some(v4_internal_error(method, "internal_error", path, request_id));
+                return Some(v4_internal_error(
+                    method,
+                    "internal_error",
+                    path,
+                    request_id,
+                ));
             };
             if row["version"].as_u64().is_some_and(|version| version > 0)
                 && super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
@@ -1094,7 +1156,10 @@ pub(crate) async fn handle(
             if let Some((candidate, mapped_papers)) =
                 tofu_contracts::research_survey_map::retained_synthesis_candidate(&task_id, val)
             {
-                if let Some(detail) = tofu_research::research::survey::pending_evidence_detail(&candidate, &mapped_papers) {
+                if let Some(detail) = tofu_research::research::survey::pending_evidence_detail(
+                    &candidate,
+                    &mapped_papers,
+                ) {
                     projected["survey_evidence"] = detail;
                 }
             }
@@ -1197,9 +1262,7 @@ pub(crate) async fn handle(
                                         == Some(owner_id)
                                         && term_val.get("task_id").and_then(Value::as_str)
                                             == Some(tid)
-                                        && term_val
-                                            .get("direction_hash")
-                                            .and_then(Value::as_str)
+                                        && term_val.get("direction_hash").and_then(Value::as_str)
                                             == Some(scope.as_str())
                                         && term_val.get("lang").and_then(Value::as_str)
                                             == Some(lang.as_str())
@@ -1969,17 +2032,24 @@ pub(crate) async fn handle(
                     let principal = principal.clone();
                     let port = port.clone();
                     tokio::task::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
-                        .await.ok().flatten()
+                        .await
+                        .ok()
+                        .flatten()
                 }
                 _ => None,
             };
             let Some(rows) = rows else {
                 return Some(v4_problem_with_code(
-                    method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-                    "The owner MCP catalog is unavailable.", path, request_id,
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mcp_runtime_unavailable",
+                    "The owner MCP catalog is unavailable.",
+                    path,
+                    request_id,
                 ));
             };
-            let catalog = tofu_research::research::discovery_lit::build_capability_catalog_from_rows(&rows);
+            let catalog =
+                tofu_research::research::discovery_lit::build_capability_catalog_from_rows(&rows);
             Some(v4_conditional_read_response(
                 method,
                 headers,

@@ -545,13 +545,24 @@ pub(crate) fn execute(
     request: &Request,
 ) -> io::Result<Option<Vec<u8>>> {
     request.validate()?;
-    let exact_run = |field: &str| request.payload.get(field).and_then(Value::as_str)
-        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some();
-    if (exact_run("run_id") && matches!(request.operation.as_str(),
-        "swarm.agent.save" | "swarm.agent.append" | "swarm.agent.checkpoint.mark"))
+    let exact_run = |field: &str| {
+        request
+            .payload
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+            .is_some()
+    };
+    if (exact_run("run_id")
+        && matches!(
+            request.operation.as_str(),
+            "swarm.agent.save" | "swarm.agent.append" | "swarm.agent.checkpoint.mark"
+        ))
         || (exact_run("task_id") && request.operation == "swarm.session.save")
     {
-        return Err(conflict("Native Swarm membership and results require their exact Worker"));
+        return Err(conflict(
+            "Native Swarm membership and results require their exact Worker",
+        ));
     }
     match request.operation.as_str() {
         "swarm.session.save" => match request.payload.get("save_mode").and_then(Value::as_str) {
@@ -567,7 +578,9 @@ pub(crate) fn execute(
                 native_dispatch::launch(database, tx, request)
             }
             Some("native_worker_start") => native_dispatch::worker_start(database, tx, request),
-            Some("native_worker_complete") => native_dispatch::worker_complete(database, tx, request),
+            Some("native_worker_complete") => {
+                native_dispatch::worker_complete(database, tx, request)
+            }
             Some("admit") => lifecycle::admit(database, tx, request),
             Some("continue_rebind") => lifecycle::rebind_continue(database, tx, request),
             Some(_) => lifecycle::session_save_exact(database, tx, request),

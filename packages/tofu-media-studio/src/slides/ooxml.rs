@@ -402,8 +402,8 @@ impl ZipWriter {
         if name_bytes.len() > u16::MAX as usize {
             return Err(format!("zip entry name too long: {name}"));
         }
-        let uncomp_size = u32::try_from(data.len())
-            .map_err(|_| format!("zip entry too large: {name}"))?;
+        let uncomp_size =
+            u32::try_from(data.len()).map_err(|_| format!("zip entry too large: {name}"))?;
         let crc = crc32fast::hash(data);
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         encoder
@@ -472,7 +472,8 @@ impl ZipWriter {
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk start
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
             self.buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-            self.buf.extend_from_slice(&entry.local_offset.to_le_bytes());
+            self.buf
+                .extend_from_slice(&entry.local_offset.to_le_bytes());
             self.buf.extend_from_slice(&entry.name);
         }
         let cd_end =
@@ -993,10 +994,7 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1037,7 +1035,11 @@ pub fn detect_image_ext(path_or_url: &str, bytes: &[u8]) -> &'static str {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return ".webp";
     }
-    let lower = path_or_url.split('?').next().unwrap_or("").to_ascii_lowercase();
+    let lower = path_or_url
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         ".jpg"
     } else if lower.ends_with(".gif") {

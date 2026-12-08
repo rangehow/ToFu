@@ -1,8 +1,9 @@
-use std::collections::HashSet;
-use std::io;
-use serde::Deserialize;
-use serde::Serialize;
-use serde_json::Value;
+use super::{
+    asset_entity_key, chunk_entity_key, document_chunk_logical_key, document_entity_key,
+    invalid_data, invalid_input, is_python_whitespace, owner_key, python_casefold,
+    ASSET_LOGICAL_NAMESPACE, CHUNK_LOGICAL_NAMESPACE, DOCUMENT_LOGICAL_NAMESPACE, DOCUMENT_SCOPES,
+    ENRICHMENT_STATUSES, SETTINGS_KEY,
+};
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::generated_tofudb_ir::KNOWLEDGE_SETTINGS_NAMESPACE;
@@ -36,7 +37,11 @@ use crate::generated_tofudb_ir::MAX_KNOWLEDGE_STORED_NAME_CHARACTERS;
 use crate::generated_tofudb_ir::MAX_KNOWLEDGE_TERM_CHARACTERS;
 use crate::versioned_document;
 use crate::versioned_document::PutRequest;
-use super::{ASSET_LOGICAL_NAMESPACE, CHUNK_LOGICAL_NAMESPACE, DOCUMENT_LOGICAL_NAMESPACE, DOCUMENT_SCOPES, ENRICHMENT_STATUSES, SETTINGS_KEY, asset_entity_key, chunk_entity_key, document_chunk_logical_key, document_entity_key, invalid_data, invalid_input, is_python_whitespace, owner_key, python_casefold};
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::io;
 
 // ---------------------------------------------------------------------------
 // Stored records.
@@ -61,7 +66,6 @@ pub(super) struct DocumentRecord {
     pub(super) updated_at: f64,
     pub(super) sequence: u64,
 }
-
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct AssetRecord {
@@ -89,7 +93,6 @@ pub(super) struct AssetRecord {
     pub(super) updated_at: f64,
 }
 
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct ChunkRecord {
     pub(super) ordinal: u64,
@@ -100,14 +103,12 @@ pub(super) struct ChunkRecord {
     pub(super) terms: Vec<String>,
 }
 
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct SettingsRecord {
     pub(super) enabled: bool,
     pub(super) visual_enrichment: bool,
     pub(super) updated_at: f64,
 }
-
 
 // ---------------------------------------------------------------------------
 // Compile-facing validated payloads: a structural port of legacy
@@ -121,7 +122,6 @@ pub(crate) struct ValidatedAssetRef {
     pub(crate) relation: String,
 }
 
-
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedChunk {
     pub(crate) section: String,
@@ -131,7 +131,6 @@ pub(crate) struct ValidatedChunk {
     pub(crate) refs: Vec<ValidatedAssetRef>,
     pub(crate) terms: Vec<String>,
 }
-
 
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedAsset {
@@ -157,7 +156,6 @@ pub(crate) struct ValidatedAsset {
     pub(crate) updated_at: f64,
 }
 
-
 #[derive(Clone, Debug)]
 pub struct ValidatedDocument {
     pub(crate) id: String,
@@ -178,7 +176,6 @@ pub struct ValidatedDocument {
     pub(crate) chunks: Vec<ValidatedChunk>,
     pub(crate) assets: Vec<ValidatedAsset>,
 }
-
 
 fn nested_text(
     row: &serde_json::Map<String, Value>,
@@ -205,7 +202,6 @@ fn nested_text(
     Ok(text.to_owned())
 }
 
-
 fn nested_integer(
     row: &serde_json::Map<String, Value>,
     key: &str,
@@ -219,7 +215,6 @@ fn nested_integer(
     }
 }
 
-
 fn nested_number(row: &serde_json::Map<String, Value>, key: &str) -> io::Result<f64> {
     let value = row
         .get(key)
@@ -232,7 +227,6 @@ fn nested_number(row: &serde_json::Map<String, Value>, key: &str) -> io::Result<
     Ok(if value == 0.0 { 0.0 } else { value })
 }
 
-
 fn json_array_text(
     row: &serde_json::Map<String, Value>,
     key: &str,
@@ -244,7 +238,6 @@ fn json_array_text(
         _ => Err(invalid_input("knowledge JSON field is not an array")),
     }
 }
-
 
 fn json_object_text(
     row: &serde_json::Map<String, Value>,
@@ -259,7 +252,6 @@ fn json_object_text(
     }
 }
 
-
 fn safe_stored_name(row: &serde_json::Map<String, Value>) -> io::Result<String> {
     let value = nested_text(
         row,
@@ -272,7 +264,6 @@ fn safe_stored_name(row: &serde_json::Map<String, Value>) -> io::Result<String> 
     }
     Ok(value)
 }
-
 
 pub(super) fn sha256_digest(text: String) -> io::Result<String> {
     let digest = text.to_lowercase();
@@ -288,7 +279,6 @@ pub(super) fn sha256_digest(text: String) -> io::Result<String> {
         ))
     }
 }
-
 
 pub(super) fn search_terms(search_text: &str) -> io::Result<Vec<String>> {
     let mut terms = Vec::new();
@@ -307,7 +297,6 @@ pub(super) fn search_terms(search_text: &str) -> io::Result<Vec<String>> {
     }
     Ok(terms)
 }
-
 
 pub(crate) fn validate_document(source: &Value) -> io::Result<ValidatedDocument> {
     let source = source
@@ -527,7 +516,6 @@ pub(crate) fn validate_document(source: &Value) -> io::Result<ValidatedDocument>
     })
 }
 
-
 impl ValidatedDocument {
     pub(super) fn invariants_hold(&self) -> bool {
         !self.id.is_empty()
@@ -543,7 +531,6 @@ impl ValidatedDocument {
                 .all(|asset| ENRICHMENT_STATUSES.contains(&asset.enrichment_status.as_str()))
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Record I/O.
@@ -575,7 +562,6 @@ pub(super) fn read_document_record(
     Ok(Some(record))
 }
 
-
 pub(super) fn write_document_record(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -600,7 +586,6 @@ pub(super) fn write_document_record(
     )
     .map(|_| ())
 }
-
 
 pub(super) fn read_asset_record(
     database: &AuthorityDatabase,
@@ -628,7 +613,6 @@ pub(super) fn read_asset_record(
     Ok(Some(record))
 }
 
-
 pub(super) fn write_asset_record(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -653,7 +637,6 @@ pub(super) fn write_asset_record(
     )
     .map(|_| ())
 }
-
 
 pub(super) fn read_chunk_record(
     database: &AuthorityDatabase,
@@ -682,7 +665,6 @@ pub(super) fn read_chunk_record(
     Ok(Some(record))
 }
 
-
 pub(super) fn write_chunk_record(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -709,7 +691,6 @@ pub(super) fn write_chunk_record(
     .map(|_| ())
 }
 
-
 pub(super) fn read_settings(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -722,7 +703,6 @@ pub(super) fn read_settings(
         .map_err(|_| invalid_data("knowledge settings record is malformed"))?;
     Ok(Some(record))
 }
-
 
 pub(super) fn write_settings(
     database: &AuthorityDatabase,

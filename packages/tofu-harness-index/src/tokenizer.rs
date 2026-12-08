@@ -269,7 +269,10 @@ mod tests {
         );
         assert_eq!(tokenize("getV2Api"), vec!["get", "v2", "api", "getv2api"]);
         // Technical alphanumeric identifiers stay intact without spurious splits.
-        assert_eq!(tokenize("BM25 HNSW f32 u64 sha256"), vec!["bm25", "hnsw", "f32", "u64", "sha256"]);
+        assert_eq!(
+            tokenize("BM25 HNSW f32 u64 sha256"),
+            vec!["bm25", "hnsw", "f32", "u64", "sha256"]
+        );
     }
 
     #[test]
@@ -299,7 +302,10 @@ mod tests {
             ]
         );
         // Trailing sentence punctuation is NOT treated as an internal connector.
-        assert_eq!(tokenize("Hello, world. Next!"), vec!["hello", "world", "next"]);
+        assert_eq!(
+            tokenize("Hello, world. Next!"),
+            vec!["hello", "world", "next"]
+        );
         // Leading/trailing underscores cleanly strip to the identifier.
         assert_eq!(tokenize("__init__ _private"), vec!["init", "private"]);
     }

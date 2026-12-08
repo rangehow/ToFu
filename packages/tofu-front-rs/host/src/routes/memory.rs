@@ -38,26 +38,46 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use working_fact_sources::QuotedSources;
 use tofu_contracts::working_facts_records::{self, RecordError, ScopedRecord};
 use tofu_memory::working_facts::commands::{ProposalAuthor, ProposalError, RecordProposal};
+use working_fact_sources::QuotedSources;
 
-mod working_facts_handlers;
-mod merge_and_projection;
 mod flat_crud;
+mod merge_and_projection;
+mod working_facts_handlers;
 
-pub(crate) use working_facts_handlers::{project_review_facts};
-use working_facts_handlers::{handle_read_working_fact_consumers, handle_read_working_facts, handle_update_working_facts};
-#[cfg(test)]
-use working_facts_handlers::{working_facts_key};
-pub(crate) use merge_and_projection::{coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories, parse_frontmatter, py_title_case, secret_findings, secret_refusal_message, utc_iso_micros_now, value_as_py_str, which_binary, write_text_file_atomic};
-pub(super) use merge_and_projection::{memory_fs_mutex};
-use merge_and_projection::{FlatFileOutcome, FlatMemoryLookup, FlatMemoryMergeSource, LocatedMemory, build_write_provenance, edited_provenance, flat_memory_revision_is_current, format_commas, invalidate_memory_listing_snapshot, json_is_truthy, locate_flat_memory, locate_flat_memory_on_disk, memory_revision_conflict, package_guard_message, prepare_new_memory_record, project_flat_memory_file, py_repr_str, read_flat_memory_file, replace_flat_memory_if_current, scan_flat_memories, serialize_memory_markdown, stage_memory_write, target_memory_dir, truncate_utf8};
-#[cfg(test)]
-use merge_and_projection::{memory_source_revision_matches, persist_flat_memory_if_current, read_versioned_flat_memory_file};
-use flat_crud::{handle_clear_memories, handle_create_memory, handle_delete_memory, handle_get_memory, handle_list_memories, handle_merge_memories, handle_preview_clear_memories, handle_toggle_memory, handle_update_memory, make_memory_id};
 #[cfg(test)]
 use flat_crud::{allocate_memory_id, persist_new_memory_file};
+use flat_crud::{
+    handle_clear_memories, handle_create_memory, handle_delete_memory, handle_get_memory,
+    handle_list_memories, handle_merge_memories, handle_preview_clear_memories,
+    handle_toggle_memory, handle_update_memory, make_memory_id,
+};
+pub(super) use merge_and_projection::memory_fs_mutex;
+use merge_and_projection::{
+    build_write_provenance, edited_provenance, flat_memory_revision_is_current, format_commas,
+    invalidate_memory_listing_snapshot, json_is_truthy, locate_flat_memory,
+    locate_flat_memory_on_disk, memory_revision_conflict, package_guard_message,
+    prepare_new_memory_record, project_flat_memory_file, py_repr_str, read_flat_memory_file,
+    replace_flat_memory_if_current, scan_flat_memories, serialize_memory_markdown,
+    stage_memory_write, target_memory_dir, truncate_utf8, FlatFileOutcome, FlatMemoryLookup,
+    FlatMemoryMergeSource, LocatedMemory,
+};
+pub(crate) use merge_and_projection::{
+    coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories,
+    parse_frontmatter, py_title_case, secret_findings, secret_refusal_message, utc_iso_micros_now,
+    value_as_py_str, which_binary, write_text_file_atomic,
+};
+#[cfg(test)]
+use merge_and_projection::{
+    memory_source_revision_matches, persist_flat_memory_if_current, read_versioned_flat_memory_file,
+};
+pub(crate) use working_facts_handlers::project_review_facts;
+#[cfg(test)]
+use working_facts_handlers::working_facts_key;
+use working_facts_handlers::{
+    handle_read_working_fact_consumers, handle_read_working_facts, handle_update_working_facts,
+};
 
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 
@@ -534,8 +554,13 @@ mod tests {
         let make_source = |name: &str| {
             let path = dir.path().join(format!("{name}.md"));
             std::fs::write(&path, "Original fixture.").unwrap();
-            let (FlatFileOutcome::Ok { record: Value::Object(record), .. }, revision) =
-                read_versioned_flat_memory_file(&path, "global").unwrap()
+            let (
+                FlatFileOutcome::Ok {
+                    record: Value::Object(record),
+                    ..
+                },
+                revision,
+            ) = read_versioned_flat_memory_file(&path, "global").unwrap()
             else {
                 panic!("valid fixture must project a memory record");
             };
@@ -621,7 +646,10 @@ mod tests {
         let staged = stage_memory_write(dir.path(), "Stale API edit.", false).unwrap();
         std::fs::write(&path, "External replacement.").unwrap();
         assert!(!persist_flat_memory_if_current(&path, &revision, staged).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "External replacement.");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "External replacement."
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
         let occupied_directory = dir.path().join("directory");

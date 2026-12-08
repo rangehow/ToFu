@@ -120,7 +120,9 @@ fn confirmed_final_answer(message: &Value) -> Option<&str> {
         || final_answer["type"] != "message"
         || final_answer["role"] != "assistant"
         || final_answer["phase"] != "final_answer"
-        || final_answer.get("status").is_some_and(|status| status != "completed")
+        || final_answer
+            .get("status")
+            .is_some_and(|status| status != "completed")
         || (!final_answer["agent"].is_null() && final_answer["agent"]["agent_name"] != "/root")
     {
         return None;
@@ -284,7 +286,10 @@ pub(super) fn verify_first_answer<'a>(
         return Err(Unsupported);
     }
 
-    if let Some(bindings) = workspace.get("capability_bindings").filter(|value| !value.is_null()) {
+    if let Some(bindings) = workspace
+        .get("capability_bindings")
+        .filter(|value| !value.is_null())
+    {
         let bindings = bindings.as_array().ok_or(InvalidJournal)?;
         for binding in bindings {
             let capability = binding["capability"].as_str().ok_or(InvalidJournal)?;

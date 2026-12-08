@@ -1,6 +1,6 @@
 //! Apply one legacy dispatch migration step inside the TofuDB transaction.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::project_dispatch::LEGACY_NAMESPACE;

@@ -1,8 +1,9 @@
 //! Admission for named TCP services offered by paired providers.
 
 use super::{
-    load_config, now_millis, public_page::{offered_providers, LiveBindings}, registered, NativeRoutes,
-    RouteStorageError,
+    load_config, now_millis,
+    public_page::{offered_providers, LiveBindings},
+    registered, NativeRoutes, RouteStorageError,
 };
 use crate::{
     auth::AuthContext,
@@ -158,7 +159,14 @@ impl NativeRoutes {
         };
         let (config, revision) = load_config(self, owner).await?;
         let Some((mut inventory, mut providers)) = self
-            .live_tcp_inventory(owner, consumer.as_ref(), &consumer_id, &config, |candidate| candidate == id, None)
+            .live_tcp_inventory(
+                owner,
+                consumer.as_ref(),
+                &consumer_id,
+                &config,
+                |candidate| candidate == id,
+                None,
+            )
             .await?
         else {
             return Ok(None);
@@ -260,16 +268,42 @@ impl NativeRoutes {
         evidence: Option<&super::public_page::EgressEvidence>,
     ) -> tofu_resource_fabric::error::Result<()> {
         use tofu_resource_fabric::error::{codes, FabricError};
-        let current = self.live_tcp_inventory(owner, consumer, consumer_id, config, |id| ids.contains(id), evidence)
-            .await.map_err(|_| FabricError::new(codes::NETWORK_UNAVAILABLE, "The TCP service inventory is unavailable."))?;
+        let current = self
+            .live_tcp_inventory(
+                owner,
+                consumer,
+                consumer_id,
+                config,
+                |id| ids.contains(id),
+                evidence,
+            )
+            .await
+            .map_err(|_| {
+                FabricError::new(
+                    codes::NETWORK_UNAVAILABLE,
+                    "The TCP service inventory is unavailable.",
+                )
+            })?;
         let now = now_millis() as f64 / 1000.0;
         let topology = current.as_ref().and_then(|(inventory, _)| {
             tofu_resource_fabric::network::NetworkTopology::build(inventory, now).ok()
         });
         for id in ids {
-            if !current.as_ref().zip(topology.as_ref()).is_some_and(|((inventory, _), topology)| {
-                tcp_service::place_tcp_service_with_topology(inventory, topology, consumer_id, id, now, |_| true).is_some()
-            }) {
+            if !current
+                .as_ref()
+                .zip(topology.as_ref())
+                .is_some_and(|((inventory, _), topology)| {
+                    tcp_service::place_tcp_service_with_topology(
+                        inventory,
+                        topology,
+                        consumer_id,
+                        id,
+                        now,
+                        |_| true,
+                    )
+                    .is_some()
+                })
+            {
                 return Err(missing_tcp_route(consumer_id, id));
             }
         }
@@ -303,10 +337,16 @@ impl NativeRoutes {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn missing_tcp_route(consumer: &NodeId, id: &ServiceId) -> tofu_resource_fabric::error::FabricError {
+pub(super) fn missing_tcp_route(
+    consumer: &NodeId,
+    id: &ServiceId,
+) -> tofu_resource_fabric::error::FabricError {
     tofu_resource_fabric::error::FabricError::new(
         tofu_resource_fabric::error::codes::NETWORK_UNAVAILABLE,
-        format!("No currently eligible route from {consumer} to {}.", address(id)),
+        format!(
+            "No currently eligible route from {consumer} to {}.",
+            address(id)
+        ),
     )
 }
 

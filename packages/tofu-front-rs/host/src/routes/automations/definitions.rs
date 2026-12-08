@@ -115,7 +115,20 @@ pub(super) async fn handle_definition_inactive(
         .into_response(method, path, request_id);
     };
 
-    disable_definition(routes, entity_id, retire, method, path, ctx, &scope, Some(expected_rev), req_id, None, request_id).await
+    disable_definition(
+        routes,
+        entity_id,
+        retire,
+        method,
+        path,
+        ctx,
+        &scope,
+        Some(expected_rev),
+        req_id,
+        None,
+        request_id,
+    )
+    .await
 }
 
 pub(in crate::routes) async fn disable_responsibility_definition(
@@ -133,7 +146,20 @@ pub(in crate::routes) async fn disable_responsibility_definition(
         Err(err) => return err.into_response(method, path, request_id),
     };
     let command = format!("responsibility-control-{}", sha256_hex(command.as_bytes()));
-    disable_definition(routes, entity_id, false, method, path, ctx, &scope, None, &command, Some(control), request_id).await
+    disable_definition(
+        routes,
+        entity_id,
+        false,
+        method,
+        path,
+        ctx,
+        &scope,
+        None,
+        &command,
+        Some(control),
+        request_id,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,9 +568,19 @@ pub(super) async fn handle_definition_publish(
         );
     };
     publish_definition(
-        routes, entity_id, method, path, ctx, scope, expected_rev, req_id, def_val,
-        None, request_id,
-    ).await
+        routes,
+        entity_id,
+        method,
+        path,
+        ctx,
+        scope,
+        expected_rev,
+        req_id,
+        def_val,
+        None,
+        request_id,
+    )
+    .await
 }
 
 pub(in crate::routes) async fn publish_responsibility_definition(
@@ -570,8 +606,19 @@ pub(in crate::routes) async fn publish_responsibility_definition(
         );
     };
     publish_definition(
-        routes, id, method, path, ctx, scope, 0, id, definition, Some(publication), request_id,
-    ).await
+        routes,
+        id,
+        method,
+        path,
+        ctx,
+        scope,
+        0,
+        id,
+        definition,
+        Some(publication),
+        request_id,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -837,21 +884,40 @@ async fn publish_definition(
             use tofu_scheduler::calendar::{parse_zone, validate_calendar_schedule};
             let zone = match parse_zone(tz) {
                 Ok(zone) => zone,
-                Err(message) => return Some(AutoErr::bad_request("invalid_timezone", message)
-                    .into_response(method, path, request_id)),
+                Err(message) => {
+                    return Some(
+                        AutoErr::bad_request("invalid_timezone", message)
+                            .into_response(method, path, request_id),
+                    )
+                }
             };
             let schedule = match validate_calendar_schedule(sched, tz) {
                 Ok(schedule) => schedule,
-                Err(message) => return Some(AutoErr::bad_request("invalid_schedule", message)
-                    .into_response(method, path, request_id)),
+                Err(message) => {
+                    return Some(
+                        AutoErr::bad_request("invalid_schedule", message)
+                            .into_response(method, path, request_id),
+                    )
+                }
             };
             if enabled {
                 match schedule.next_after_ms(zone, now_ms_val) {
                     Ok(Some(due)) => Some(due),
-                    Ok(None) => return Some(AutoErr::bad_request("schedule_exhausted", "Calendar has no future occurrence")
-                        .into_response(method, path, request_id)),
-                    Err(message) => return Some(AutoErr::bad_request("invalid_schedule", message)
-                        .into_response(method, path, request_id)),
+                    Ok(None) => {
+                        return Some(
+                            AutoErr::bad_request(
+                                "schedule_exhausted",
+                                "Calendar has no future occurrence",
+                            )
+                            .into_response(method, path, request_id),
+                        )
+                    }
+                    Err(message) => {
+                        return Some(
+                            AutoErr::bad_request("invalid_schedule", message)
+                                .into_response(method, path, request_id),
+                        )
+                    }
                 }
             } else {
                 None
@@ -1227,8 +1293,10 @@ async fn publish_definition(
                 let cmd_match = saved.version == expected_rev + 1
                     && saved_cmd.is_some_and(|command| {
                         command.get("id").and_then(Value::as_str) == Some(req_id)
-                            && command.get("expectedVersion").and_then(is_strict_int) == Some(expected_rev)
-                            && command.get("requestedBy").and_then(Value::as_str) == Some(approved_by.as_str())
+                            && command.get("expectedVersion").and_then(is_strict_int)
+                                == Some(expected_rev)
+                            && command.get("requestedBy").and_then(Value::as_str)
+                                == Some(approved_by.as_str())
                     })
                     && saved.value.get("deleted") == Some(&Value::Bool(false))
                     && saved.value.get("definition") == Some(def_val)

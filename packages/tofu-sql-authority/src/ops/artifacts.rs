@@ -404,10 +404,13 @@ pub(crate) fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpRes
 
     session.lock_key("conversation", &format!("{owner}:{conv_id}"));
     session.lock_key("artifact.conv", &conv_id);
-    if session.fetch_one(
-        "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
-        &params![&conv_id, owner],
-    )?.is_none() {
+    if session
+        .fetch_one(
+            "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![&conv_id, owner],
+        )?
+        .is_none()
+    {
         return fail("database_not_found", "Conversation not found");
     }
     let owner_filter = artifact_owner_filter();
@@ -424,19 +427,25 @@ pub(crate) fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpRes
         return Ok(json!({"created": false, "artifact": artifact_document(&existing, false)?}));
     }
     let mut parent_id = optional_text(payload, "parent_id", 256, "artifact")?;
-    if !parent_id.is_empty() && session.fetch_one(
-        &format!("SELECT id FROM chat_artifacts WHERE id=? AND conv_id=? AND deleted_at=0 AND {owner_filter}"),
-        &params![&parent_id, &conv_id, owner, &owner_marker, owner],
-    )?.is_none() {
+    if !parent_id.is_empty()
+        && session
+            .fetch_one(
+                &format!("SELECT id FROM chat_artifacts WHERE id=? AND conv_id=? AND deleted_at=0 AND {owner_filter}"),
+                &params![&parent_id, &conv_id, owner, &owner_marker, owner],
+            )?
+            .is_none()
+    {
         return fail("database_not_found", "Artifact parent not found");
     }
     let mut version = 1i64;
     if let Some(Value::String(path)) = source_ref.get("path") {
         if parent_id.is_empty() && !path.is_empty() {
             let candidate = session.fetch_one(
-                &format!("SELECT id, version FROM chat_artifacts \
+                &format!(
+                    "SELECT id, version FROM chat_artifacts \
                       WHERE conv_id=? AND deleted_at=0 AND json_extract(source_ref, '$.path')=? \
-                      AND {owner_filter} ORDER BY version DESC, created_at DESC LIMIT 1"),
+                      AND {owner_filter} ORDER BY version DESC, created_at DESC LIMIT 1"
+                ),
                 &params![&conv_id, path, owner, &owner_marker, owner],
             )?;
             if let Some(candidate) = candidate {
@@ -526,8 +535,10 @@ fn artifact_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let visibility = if include_deleted { "" } else { " AND deleted_at=0" };
     let owner_filter = artifact_owner_filter();
     let rows = session.fetch_all(
-        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE conv_id=?{visibility} \
-                  AND {owner_filter} ORDER BY created_at DESC"),
+        &format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE conv_id=?{visibility} \
+                  AND {owner_filter} ORDER BY created_at DESC"
+        ),
         &params![conv_id, owner, artifact_owner_marker(owner), owner],
     )?;
     documents(&rows)
@@ -591,8 +602,10 @@ fn artifact_library(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let limit = integer(payload, "limit", Some(50), Some(1), Some(200))?;
     let owner_filter = artifact_owner_filter();
     let rows = session.fetch_all(
-        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE deleted_at=0 AND {owner_filter} \
-                  ORDER BY pinned DESC, created_at DESC LIMIT ?"),
+        &format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE deleted_at=0 AND {owner_filter} \
+                  ORDER BY pinned DESC, created_at DESC LIMIT ?"
+        ),
         &params![owner, artifact_owner_marker(owner), owner, limit],
     )?;
     documents(&rows)

@@ -74,7 +74,10 @@ fn sqlite_owned_bounded_conversation_diagnostic() {
     for scope in [json!({"user_id": 2}), json!({"tenant_id":"fixture-tenant"})] {
         let mut payload =
             json!({"conv_id": CONVERSATION, "user_id":1, "updates":{"title":"forged"}});
-        payload.as_object_mut().unwrap().extend(scope.as_object().unwrap().clone());
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(scope.as_object().unwrap().clone());
         let denied = client
             .command(
                 "conversation.metadata.update",
@@ -275,9 +278,8 @@ fn verify(server: &RunningServer) {
             status,
         )
     };
-    let read_conversation = || {
-        json_response(&get(&format!("/api/v4/conversations/{CONVERSATION}")), 200)
-    };
+    let read_conversation =
+        || json_response(&get(&format!("/api/v4/conversations/{CONVERSATION}")), 200);
     let previous_update = read_conversation()["data"]["updatedAt"].clone();
     assert!(previous_update.is_number());
     patch_settings(CONVERSATION, r#"{"temperature":0.7}"#, 200);

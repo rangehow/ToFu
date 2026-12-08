@@ -142,7 +142,9 @@ async fn run(
 ) -> Completion {
     let (goal, _) = get_goal_row(store, *owner, goal_id).await?;
     let workers = if let Some(link) = goal.get("link").filter(|link| !link.is_null()) {
-        let busy = evidence::busy(store, *owner).await.map_err(GoalError::Storage)?;
+        let busy = evidence::busy(store, *owner)
+            .await
+            .map_err(GoalError::Storage)?;
         let (workers, _) = evidence::linked_workers(store, *owner, link, &busy)
             .await
             .map_err(GoalError::Storage)?;
@@ -157,7 +159,8 @@ async fn run(
     let messages = messages
         .as_array()
         .ok_or(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let selection = authorized_text_target(store, config, *owner, tenant, execution.is_some()).await?;
+    let selection =
+        authorized_text_target(store, config, *owner, tenant, execution.is_some()).await?;
     let content = match selection {
         TextTarget::Regular(target, endpoint, outputs) => {
             auxiliary_chat_text(&target, &endpoint, messages, outputs).await

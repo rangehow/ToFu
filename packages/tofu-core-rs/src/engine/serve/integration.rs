@@ -220,7 +220,12 @@ impl IntegrationWorker<'_> {
                 }
             };
         let command = candidate.gate_command()?;
-        let registered = ProjectCheckers::load(&self.ctx.client, &self.execution.project_path, &self.execution.work_id, "integration")?;
+        let registered = ProjectCheckers::load(
+            &self.ctx.client,
+            &self.execution.project_path,
+            &self.execution.work_id,
+            "integration",
+        )?;
         verify_project_integration_gate(
             candidate,
             &candidate.base,

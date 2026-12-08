@@ -3188,7 +3188,12 @@ pub fn pd_seg_build_migration_batch(
     max_bytes: usize,
 ) -> ProjectResult<Value> {
     tofu_contracts::project_dispatch_cutover::copy_batch(
-        original, state_in, fields, max_changes, max_bytes, dre::seg_key,
+        original,
+        state_in,
+        fields,
+        max_changes,
+        max_bytes,
+        dre::seg_key,
     )
     .map_err(ProjectError::value)
 }

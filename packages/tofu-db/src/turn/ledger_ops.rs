@@ -1466,7 +1466,11 @@ fn push_term(output: &mut Vec<String>, seen: &mut BTreeSet<String>, term: String
         return;
     }
     let term = term.to_lowercase();
-    if term.len() >= 2 && term.len() <= MAX_TERM_BYTES && !is_stopword(&term) && seen.insert(term.clone()) {
+    if term.len() >= 2
+        && term.len() <= MAX_TERM_BYTES
+        && !is_stopword(&term)
+        && seen.insert(term.clone())
+    {
         output.push(term);
     }
 }
@@ -1480,7 +1484,12 @@ fn tokenize(text: &str) -> Vec<String> {
             run.push(character);
         } else if !run.is_empty() {
             if run.chars().count() >= 3 {
-                push_term(&mut ascii_terms, &mut ascii_seen, run.clone(), MAX_TERMS_PER_TEXT);
+                push_term(
+                    &mut ascii_terms,
+                    &mut ascii_seen,
+                    run.clone(),
+                    MAX_TERMS_PER_TEXT,
+                );
             }
             run.clear();
         }
@@ -1589,7 +1598,8 @@ fn collect_passive_candidates(
     for term in tokenize(text) {
         let prefix = term_prefix(&owner.conversation_id, owner.frame_id, &term)?;
         let (start, end) = record_prefix_range(transaction, SPAN_TERM_NAMESPACE, &prefix)?;
-        let rows = database.entity_scan_reverse(transaction, &start, &end, MAX_PASSIVE_CANDIDATES)?;
+        let rows =
+            database.entity_scan_reverse(transaction, &start, &end, MAX_PASSIVE_CANDIDATES)?;
         let mut seen = BTreeSet::new();
         for (key, _) in rows {
             let raw = key.key_bytes();
@@ -3152,8 +3162,10 @@ fn reclaim_cold_horizon_span_blobs(
     let metas = read_span_metas_range(database, transaction, owner, start_seq, end_seq)?;
     let mut reclaimed = 0u64;
     for span_meta in &metas {
-        if matches!(span_meta.role, SpanRole::ToolResult { .. } | SpanRole::Assistant)
-            && span_meta.l1_preview.is_some()
+        if matches!(
+            span_meta.role,
+            SpanRole::ToolResult { .. } | SpanRole::Assistant
+        ) && span_meta.l1_preview.is_some()
         {
             let logical = span_key(&owner.conversation_id, owner.frame_id, span_meta.seq_no)?;
             let key = record_entity(transaction, SPAN_NAMESPACE, &logical)?;
@@ -3211,8 +3223,10 @@ pub(crate) fn slim_conversation_ledger(
         let metas = read_span_metas_range(database, transaction, &owner, start_seq, end_seq)?;
         let mut frame_reclaimed = 0u64;
         for span_meta in &metas {
-            if matches!(span_meta.role, SpanRole::ToolResult { .. } | SpanRole::Assistant)
-                && span_meta.l1_preview.is_some()
+            if matches!(
+                span_meta.role,
+                SpanRole::ToolResult { .. } | SpanRole::Assistant
+            ) && span_meta.l1_preview.is_some()
             {
                 let span_logical =
                     span_key(&owner.conversation_id, owner.frame_id, span_meta.seq_no)?;
@@ -3240,10 +3254,7 @@ pub(crate) fn slim_conversation_ledger(
     Ok(report)
 }
 
-fn subframe_receipt_logical_key(
-    owner: &LedgerOwner,
-    child_frame: FrameId,
-) -> io::Result<String> {
+fn subframe_receipt_logical_key(owner: &LedgerOwner, child_frame: FrameId) -> io::Result<String> {
     Ok(format!(
         "{}{:016x}",
         frame_prefix(&owner.conversation_id, owner.frame_id)?,

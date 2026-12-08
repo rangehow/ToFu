@@ -2,7 +2,11 @@
 
 use super::*;
 
-pub(crate) type HumanGateCommit = Box<dyn Fn(&str, Option<&LiveGuidanceCommand>) -> Result<Value, super::super::ports::StoreError> + Send + Sync>;
+pub(crate) type HumanGateCommit = Box<
+    dyn Fn(&str, Option<&LiveGuidanceCommand>) -> Result<Value, super::super::ports::StoreError>
+        + Send
+        + Sync,
+>;
 
 pub(super) struct HumanGateSlot {
     target: Option<LiveGuidanceTarget>,
@@ -81,7 +85,9 @@ impl PendingHumanGateRegistry {
         guidance_id: &str,
         response: &str,
     ) -> Option<Value> {
-        self.answer_owned(owner_user_id, guidance_id, response).ok().flatten()
+        self.answer_owned(owner_user_id, guidance_id, response)
+            .ok()
+            .flatten()
     }
 
     /// Commit a scoped answer before waking the tool. A refused write leaves
@@ -114,23 +120,44 @@ impl PendingHumanGateRegistry {
         command: Option<&LiveGuidanceCommand>,
     ) -> Result<Option<Value>, super::super::ports::StoreError> {
         let key = (owner_user_id, guidance_id.to_owned());
-        let slot = self.gates.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let slot = self
+            .gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         let Some(slot) = slot else { return Ok(None) };
-        if command.is_some_and(|command| !command.is_valid() || slot.target.as_ref() != Some(&command.target)) {
+        if command.is_some_and(|command| {
+            !command.is_valid() || slot.target.as_ref() != Some(&command.target)
+        }) {
             return Ok(None);
         }
         let mut answer = slot.answer.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.gates.lock().unwrap_or_else(|e| e.into_inner())
-            .get(&key).is_some_and(|active| Arc::ptr_eq(active, &slot));
+        let current = self
+            .gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|active| Arc::ptr_eq(active, &slot));
         if !current {
             return Ok(None);
         }
         if slot.cancel.is_cancelled() {
-            self.gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            self.gates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
             return Ok(None);
         }
-        let receipt = slot.commit.as_ref().map(|commit| commit(response, command)).transpose()?;
-        self.gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let receipt = slot
+            .commit
+            .as_ref()
+            .map(|commit| commit(response, command))
+            .transpose()?;
+        self.gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         *answer = Some(response.to_owned());
         slot.answered.notify_all();
         Ok(Some(if command.is_some() {

@@ -533,8 +533,11 @@ fn archive_address_matches(key: &str, value: Option<&Value>) -> bool {
 
 /// `_swarm_teardown.py::put_archive`.
 pub(crate) fn put_archive(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if payload.get("value").and_then(|value| value["swarmRunId"].as_str())
-        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some()
+    if payload
+        .get("value")
+        .and_then(|value| value["swarmRunId"].as_str())
+        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+        .is_some()
     {
         return fail("database_conflict", "Native Swarm archive requires its fenced worker outcome");
     }
@@ -542,7 +545,12 @@ pub(crate) fn put_archive(session: &Session<'_>, payload: &Payload) -> OpResult<
 }
 
 pub(super) fn put_native_worker_archive(
-    session: &Session<'_>, identity: &Value, agent_id: &str, status: &str, result: &Value, now_ms: i64,
+    session: &Session<'_>,
+    identity: &Value,
+    agent_id: &str,
+    status: &str,
+    result: &Value,
+    now_ms: i64,
 ) -> OpResult<()> {
     let owner = identity["owner_id"].as_i64().unwrap_or(0);
     let run = identity["run_id"].as_str().unwrap_or("");
@@ -554,7 +562,8 @@ pub(super) fn put_native_worker_archive(
     let Some(agent) = stored.filter(|agent| agent.text("status") == status) else {
         return fail("database_conflict", "Native Swarm archive requires its exact terminal agent");
     };
-    let result = result.as_object().ok_or_else(|| crate::error::StorageError::protocol("Invalid Swarm archive result"))?;
+    let result =
+        result.as_object().ok_or_else(|| crate::error::StorageError::protocol("Invalid Swarm archive result"))?;
     let value = json!({
         "format":SWARM_RUN_RESULT_FORMAT,"ownerId":owner,"tenantId":identity["tenant_id"],
         "swarmRunId":run,"swarmKey":swarm,"conversationId":identity["conversation_id"],
@@ -566,9 +575,10 @@ pub(super) fn put_native_worker_archive(
         "user_id":owner,"value":value,"expected_version":0,"now_ms":now_ms,
     });
     put_archive_owned(session, request.as_object().expect("Swarm archive request object"))?;
-    if let Some(scope) = identity["conversation_id"].as_str().and_then(|conversation| {
-        tofu_contracts::swarm_result_watch::Scope::new(owner as u64, conversation, run)
-    }) {
+    if let Some(scope) = identity["conversation_id"]
+        .as_str()
+        .and_then(|conversation| tofu_contracts::swarm_result_watch::Scope::new(owner as u64, conversation, run))
+    {
         session.hint_swarm_result(scope);
     }
     Ok(())
@@ -582,10 +592,14 @@ pub(super) fn native_dependency_archive(session: &Session<'_>, identity: &Value,
     let params = json!({"namespace":SWARM_RUN_RESULT_NAMESPACE,"key":key,"user_id":owner});
     let row = record_get_owned(session, params.as_object().expect("Swarm record read payload"))?;
     let value = &row["value"];
-    if value["format"] != SWARM_RUN_RESULT_FORMAT || value["ownerId"] != owner
-        || value["tenantId"] != identity["tenant_id"] || value["swarmRunId"] != run
-        || value["conversationId"] != identity["conversation_id"] || value["swarmKey"] != identity["swarm_key"]
-        || value["agentId"] != agent || !value["result"].is_object()
+    if value["format"] != SWARM_RUN_RESULT_FORMAT
+        || value["ownerId"] != owner
+        || value["tenantId"] != identity["tenant_id"]
+        || value["swarmRunId"] != run
+        || value["conversationId"] != identity["conversation_id"]
+        || value["swarmKey"] != identity["swarm_key"]
+        || value["agentId"] != agent
+        || !value["result"].is_object()
         || !matches!(value["status"].as_str(), Some("completed" | "failed" | "cancelled"))
     {
         return fail("database_conflict", "Exact Swarm dependency archive is missing or stale");
@@ -603,18 +617,22 @@ pub(super) fn native_live_roster(session: &Session<'_>, identity: &Value) -> OpR
     let Some(specs) = stored.as_array() else {
         return fail("database_integrity", "Native Swarm roster is malformed");
     };
-    specs.iter().map(|spec| {
-        let Some(agent_id) = spec["id"].as_str() else {
-            return fail("database_integrity", "Native Swarm roster agent is malformed");
-        };
-        let Some(state) = session.fetch_one(
-            "SELECT status FROM swarm_agents WHERE swarm_key=? AND agent_id=?",
-            &params![&identity.swarm_key,agent_id],
-        )? else {
-            return fail("database_conflict", "Native Swarm roster agent is missing");
-        };
-        Ok(json!({"agent_id":agent_id,"role":spec["role"],"status":state.text("status")}))
-    }).collect()
+    specs
+        .iter()
+        .map(|spec| {
+            let Some(agent_id) = spec["id"].as_str() else {
+                return fail("database_integrity", "Native Swarm roster agent is malformed");
+            };
+            let Some(state) = session.fetch_one(
+                "SELECT status FROM swarm_agents WHERE swarm_key=? AND agent_id=?",
+                &params![&identity.swarm_key, agent_id],
+            )?
+            else {
+                return fail("database_conflict", "Native Swarm roster agent is missing");
+            };
+            Ok(json!({"agent_id":agent_id,"role":spec["role"],"status":state.text("status")}))
+        })
+        .collect()
 }
 
 /// Advance only after the caller has settled one exact live Worker in this transaction.
@@ -630,8 +648,11 @@ pub(super) fn finish_native_member(session: &Session<'_>, identity: &Value) -> O
     let Some(expected) = receipt.get("roster").and_then(Value::as_array).map(|roster| roster.len() as u64) else {
         return fail("database_integrity", "Native Swarm roster is malformed");
     };
-    let Some(completed) = receipt.get("native_terminal_workers").map_or(Some(0), Value::as_u64)
-        .and_then(|count| count.checked_add(1)).filter(|count| *count <= expected)
+    let Some(completed) = receipt
+        .get("native_terminal_workers")
+        .map_or(Some(0), Value::as_u64)
+        .and_then(|count| count.checked_add(1))
+        .filter(|count| *count <= expected)
     else {
         return fail("database_conflict", "Native Swarm terminal Worker count is inconsistent");
     };

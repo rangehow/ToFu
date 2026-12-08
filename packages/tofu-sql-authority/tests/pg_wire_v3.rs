@@ -1560,20 +1560,26 @@ fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
         let token = document["token"].as_str().unwrap();
         assert!(token.len() >= 32);
         assert!(!line.contains(token));
-        let health = rpc_call(port, token, json!({"request_id": "health", "kind": "health", "operation": "system.health"}));
+        let health =
+            rpc_call(port, token, json!({"request_id": "health", "kind": "health", "operation": "system.health"}));
         assert_eq!(health["ok"], true);
         assert_eq!(health["result"]["backend"], "postgres");
         assert_eq!(health["result"]["ready"], true);
         assert!(mock_pg.executed.lock().unwrap().iter().any(|sql| sql == "SELECT 1 AS ready"));
-        let write = rpc_call(port, token, json!({
-            "request_id": "blocked", "kind": "command", "operation": "record.put",
-            "command_id": "preview-write", "payload": {"namespace": "test", "key": "k", "value": "off"},
-        }));
+        let write = rpc_call(
+            port,
+            token,
+            json!({
+                "request_id": "blocked", "kind": "command", "operation": "record.put",
+                "command_id": "preview-write", "payload": {"namespace": "test", "key": "k", "value": "off"},
+            }),
+        );
         assert_eq!(write["ok"], false);
         assert_eq!(write["error"]["code"], "database_unavailable");
         assert_eq!(write["error"]["message"], "Distributed preview storage is read-only");
         healthy.store(false, Ordering::SeqCst);
-        let health = rpc_call(port, token, json!({"request_id": "offline", "kind": "health", "operation": "system.health"}));
+        let health =
+            rpc_call(port, token, json!({"request_id": "offline", "kind": "health", "operation": "system.health"}));
         assert_eq!(health["ok"], true);
         assert_eq!(health["result"]["ready"], false);
         assert!(handoff.is_file());

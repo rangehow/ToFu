@@ -3,8 +3,8 @@ use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_re
 use super::knowledge_batch_upload::json_response;
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
-use tofu_core_utils::turn_contracts::proposed_plan_document;
 use tofu_core_rs::engine::storage_v2::read_turn_record;
+use tofu_core_utils::turn_contracts::proposed_plan_document;
 
 #[test]
 fn sqlite_retained_plan_executes_exact_handoff() {

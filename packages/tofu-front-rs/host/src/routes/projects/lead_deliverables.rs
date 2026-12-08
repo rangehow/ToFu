@@ -183,7 +183,10 @@ async fn store_cached_turn_facts(
     };
     let payload = Map::from_iter([
         ("namespace".into(), json!(TURN_FACTS_CACHE_NAMESPACE)),
-        ("key".into(), json!(cache_key(owner, &cached.conversation_id))),
+        (
+            "key".into(),
+            json!(cache_key(owner, &cached.conversation_id)),
+        ),
         ("user_id".into(), json!(owner)),
         ("value".into(), value),
         ("expected_version".into(), json!(expected_version)),
@@ -597,9 +600,7 @@ mod tests {
                     let turns = self.turns.lock().unwrap();
                     let eligible: Vec<Value> = turns
                         .iter()
-                        .filter(|t| {
-                            before.is_none_or(|b| t["ordinal"].as_i64().unwrap_or(0) < b)
-                        })
+                        .filter(|t| before.is_none_or(|b| t["ordinal"].as_i64().unwrap_or(0) < b))
                         .cloned()
                         .collect();
                     let start = eligible.len().saturating_sub(self.page_size);
@@ -636,7 +637,9 @@ mod tests {
                     let key = payload["key"].as_str().unwrap_or_default().to_owned();
                     let val = payload["value"].clone();
                     let mut guard = self.records.lock().unwrap();
-                    let next_ver = guard.get(&(ns.clone(), key.clone())).map_or(1, |(_, v)| v + 1);
+                    let next_ver = guard
+                        .get(&(ns.clone(), key.clone()))
+                        .map_or(1, |(_, v)| v + 1);
                     guard.insert((ns, key), (val, next_ver));
                     Ok(json!({"version": next_ver}))
                 }
@@ -689,7 +692,10 @@ mod tests {
         {
             let recs = store.records.lock().unwrap();
             let (cached, _) = recs
-                .get(&(TURN_FACTS_CACHE_NAMESPACE.to_owned(), "1:coord-1".to_owned()))
+                .get(&(
+                    TURN_FACTS_CACHE_NAMESPACE.to_owned(),
+                    "1:coord-1".to_owned(),
+                ))
                 .expect("watermark cache persisted");
             assert_eq!(cached["watermarkOrdinal"], 3);
             assert_eq!(cached["watermarkTurnId"], "t3");
@@ -720,7 +726,10 @@ mod tests {
         {
             let recs = store.records.lock().unwrap();
             let (cached, _) = recs
-                .get(&(TURN_FACTS_CACHE_NAMESPACE.to_owned(), "1:coord-1".to_owned()))
+                .get(&(
+                    TURN_FACTS_CACHE_NAMESPACE.to_owned(),
+                    "1:coord-1".to_owned(),
+                ))
                 .unwrap();
             assert_eq!(cached["watermarkOrdinal"], 4);
             assert_eq!(cached["watermarkTurnId"], "t4");

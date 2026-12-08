@@ -195,13 +195,25 @@ pub fn page_element_inventory(page: &Value) -> RpcResult<Vec<Value>> {
             let content = element.get("content").and_then(Value::as_object);
             let field = |key| content.and_then(|content| content.get(key));
             let text = py_str_or_empty(field("text"));
-            let text: String = markup.replace_all(&text, "").trim().chars().take(120).collect();
-            let style: Map<String, Value> = ["fontSize", "color", "bold", "italic", "fontFamily", "align"]
-                .into_iter()
-                .filter_map(|key| field(key).filter(|value| !value.is_null())
-                    .map(|value| (key.to_owned(), value.clone())))
+            let text: String = markup
+                .replace_all(&text, "")
+                .trim()
+                .chars()
+                .take(120)
                 .collect();
-            let source: String = py_str_or_empty(element.get("src")).chars().take(200).collect();
+            let style: Map<String, Value> =
+                ["fontSize", "color", "bold", "italic", "fontFamily", "align"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        field(key)
+                            .filter(|value| !value.is_null())
+                            .map(|value| (key.to_owned(), value.clone()))
+                    })
+                    .collect();
+            let source: String = py_str_or_empty(element.get("src"))
+                .chars()
+                .take(200)
+                .collect();
             json!({
                 "elementId": py_str_or_empty(element.get("elementId")),
                 "elementType": py_str_or_empty(element.get("elementType")),

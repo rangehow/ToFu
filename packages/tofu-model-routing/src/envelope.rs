@@ -3,9 +3,9 @@
 
 use serde_json::{Map, Value};
 
+use crate::error::RoutingError;
 use crate::headers::sanitise_extra_headers;
 use crate::json_util::{as_plain_object, py_text_or_empty, py_truthy};
-use crate::error::RoutingError;
 
 pub const ENVELOPE_FORMAT: &str = "tofu.credential-secret/v1";
 

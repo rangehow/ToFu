@@ -15,7 +15,8 @@ use std::time::Duration;
 #[cfg(unix)]
 use tofu_resource_fabric::network::http_service::{ForwardProtocol, PROTOCOL_MEDIA_TYPE};
 use tofu_resource_fabric::network::public_page::{
-    PeerPageRequest, PublicPage, PublicPageReply, MAX_REPLY_BYTES, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
+    PeerPageRequest, PublicPage, PublicPageReply, MAX_REPLY_BYTES, PEER_PAGE_PATH,
+    STREAM_MEDIA_TYPE,
 };
 
 #[derive(Debug)]
@@ -141,7 +142,10 @@ fn build_agent(
 ) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new().redirects(0).no_delay(true);
     if let Some(timeout) = idle_timeout {
-        builder = builder.timeout_connect(timeout).timeout_read(timeout).timeout_write(timeout);
+        builder = builder
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout);
     }
     if let Some(proxy) = proxy {
         builder =
@@ -273,7 +277,11 @@ fn public_page_request(
     let request = agent_with_policy(url, true, stream.then_some(timeout))?
         .request(method, url)
         .set("Accept-Encoding", "identity");
-    Ok(if stream { request } else { request.timeout(timeout) })
+    Ok(if stream {
+        request
+    } else {
+        request.timeout(timeout)
+    })
 }
 
 #[derive(Debug)]
@@ -372,7 +380,11 @@ pub(crate) fn borrow_public_page(
     stream: bool,
 ) -> Result<BorrowedPage, BorrowPageFailure> {
     use BorrowPageFailure::Upstream;
-    let accept = if stream { STREAM_MEDIA_TYPE } else { "application/json" };
+    let accept = if stream {
+        STREAM_MEDIA_TYPE
+    } else {
+        "application/json"
+    };
     let reply = post_peer_web(base, credential, request, accept)?;
     match reply.status() {
         200 => {}
@@ -404,8 +416,12 @@ pub(crate) fn forward_protocol(
         // Older Homes treat the metadata request as an unsupported named web read.
         400 | 404 => Ok(None),
         401 | 403 => Err(BorrowPageFailure::PairingDenied),
-        409 => Err(Upstream("Use distinct IDs for HTTP and TCP services approved for this node.")),
-        _ => Err(Upstream("The paired Home could not resolve the service protocol.")),
+        409 => Err(Upstream(
+            "Use distinct IDs for HTTP and TCP services approved for this node.",
+        )),
+        _ => Err(Upstream(
+            "The paired Home could not resolve the service protocol.",
+        )),
     }
 }
 
@@ -428,8 +444,7 @@ fn post_peer_web(
     let post = if stream { post } else { post.timeout(timeout) };
     let body = serde_json::to_vec(request).expect("public page request serializes");
     response(
-        post
-            .set("Content-Type", "application/json")
+        post.set("Content-Type", "application/json")
             .set("Accept", accept)
             .set("X-Bridge-Secret", credential)
             .send_bytes(&body),
@@ -446,7 +461,9 @@ fn peer_web_body(reply: ureq::Response) -> Result<Vec<u8>, BorrowPageFailure> {
         .read_to_end(&mut body)
         .map_err(|_| Upstream("The shared webpage response ended early."))?;
     if body.len() > MAX_REPLY_BYTES {
-        return Err(Upstream("The shared webpage response exceeds the bridge limit."));
+        return Err(Upstream(
+            "The shared webpage response exceeds the bridge limit.",
+        ));
     }
     Ok(body)
 }
@@ -519,7 +536,10 @@ pub(crate) fn put_workspace_stream(
 
 #[cfg(unix)]
 pub(crate) fn put_paired_stream(
-    url: &str, credential: &str, stream: impl Read, idle_timeout: Option<Duration>,
+    url: &str,
+    credential: &str,
+    stream: impl Read,
+    idle_timeout: Option<Duration>,
 ) -> Result<(), String> {
     let refused = if idle_timeout.is_some() {
         "The paired Home did not accept the webpage stream."

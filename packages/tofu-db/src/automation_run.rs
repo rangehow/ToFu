@@ -456,8 +456,14 @@ pub(crate) fn authorize_control_flow(
         .map_err(|_| integrity("Malformed automation flow parent job"))?;
     let now = db.worker_lease_now_ms()?;
     let proof: Value = serde_json::from_slice(&worker_job::claim_state(
-        db, tx, &job_id, &admission.claim.worker_id, admission.claim.fencing_token, now,
-    )?).map_err(|_| integrity("Malformed automation flow claim proof"))?;
+        db,
+        tx,
+        &job_id,
+        &admission.claim.worker_id,
+        admission.claim.fencing_token,
+        now,
+    )?)
+    .map_err(|_| integrity("Malformed automation flow claim proof"))?;
     if run["jobId"] != job_id
         || parent["taskKind"] != "automation-run"
         || parent["tenantId"] != tenant
@@ -467,7 +473,8 @@ pub(crate) fn authorize_control_flow(
     {
         return Err(conflict("Automation flow claim changed"));
     }
-    admission.authorize(run, user, tenant, now, payload, digest)
+    admission
+        .authorize(run, user, tenant, now, payload, digest)
         .ok_or_else(|| conflict("Automation flow authorization changed"))
 }
 
@@ -478,9 +485,13 @@ pub(crate) fn authorize_agent_queue(
     conversation: &str,
     request: &crate::turn::AttemptDispatchWorkerRequest,
 ) -> io::Result<()> {
-    use tofu_contracts::automation_agent::{AgentBudget, AttemptBinding, ATTEMPT_FIELD, BUDGET_FIELD};
+    use tofu_contracts::automation_agent::{
+        AgentBudget, AttemptBinding, ATTEMPT_FIELD, BUDGET_FIELD,
+    };
 
-    let stored = attempt.get("_config").and_then(|config| config.get(ATTEMPT_FIELD));
+    let stored = attempt
+        .get("_config")
+        .and_then(|config| config.get(ATTEMPT_FIELD));
     let (Some(binding), Some(claim)) = (stored, &request.automation_agent) else {
         return if stored.is_none() && request.automation_agent.is_none() {
             Ok(())
@@ -499,11 +510,18 @@ pub(crate) fn authorize_agent_queue(
     let job_id = text(run, "jobId", 200)?;
     let parent = worker_job::get(db, tx, job_id, request.user_id)?
         .ok_or_else(|| conflict("Automation parent job is missing"))?;
-    let parent: Value = serde_json::from_slice(&parent).map_err(|_| integrity("Malformed parent job"))?;
+    let parent: Value =
+        serde_json::from_slice(&parent).map_err(|_| integrity("Malformed parent job"))?;
     let now = db.worker_lease_now_ms()?;
     let proof: Value = serde_json::from_slice(&worker_job::claim_state(
-        db, tx, job_id, &claim.worker_id, claim.fencing_token, now,
-    )?).map_err(|_| integrity("Malformed automation claim proof"))?;
+        db,
+        tx,
+        job_id,
+        &claim.worker_id,
+        claim.fencing_token,
+        now,
+    )?)
+    .map_err(|_| integrity("Malformed automation claim proof"))?;
     if binding.conversation_id != conversation
         || attempt.get("attemptId").and_then(Value::as_str) != Some(ids.attempt.as_str())
         || attempt.get("turnId").and_then(Value::as_str) != Some(ids.output_turn.as_str())
@@ -752,8 +770,20 @@ pub(crate) fn execute(
         {
             return Err(conflict("automation cancellation requires settlement"));
         }
-        crate::automation_responsibility::reserve(db, tx, &existing["value"], &req.run, &req.tenant_id)?;
-        crate::automation_responsibility::settle(db, tx, &existing["value"], &req.run, &req.tenant_id)?;
+        crate::automation_responsibility::reserve(
+            db,
+            tx,
+            &existing["value"],
+            &req.run,
+            &req.tenant_id,
+        )?;
+        crate::automation_responsibility::settle(
+            db,
+            tx,
+            &existing["value"],
+            &req.run,
+            &req.tenant_id,
+        )?;
         let saved = put(
             db,
             tx,
@@ -794,8 +824,11 @@ pub(crate) fn execute(
         || req.run["definitionRevision"].as_u64() != req.definition_revision
         || req.run["definitionDigest"].as_str() != req.definition_digest.as_deref()
         || d["deleted"] == true
-        || (d["definition"]["enabled"] != true && (req.run["trigger"]["kind"] != "manual"
-            || d["compiled"]["actions"].get("project.responsibility.run").is_some()))
+        || (d["definition"]["enabled"] != true
+            && (req.run["trigger"]["kind"] != "manual"
+                || d["compiled"]["actions"]
+                    .get("project.responsibility.run")
+                    .is_some()))
     {
         return Err(conflict("automation definition changed before admission"));
     }

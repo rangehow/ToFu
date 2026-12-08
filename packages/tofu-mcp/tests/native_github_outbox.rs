@@ -446,18 +446,27 @@ fn exercise_github_outbox(fixture: Fixture) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let item = storage.get(&item_key);
-            assert_ne!(item["value"]["state"], "sent", "Unowned POST receipt was accepted");
+            assert_ne!(
+                item["value"]["state"], "sent",
+                "Unowned POST receipt was accepted"
+            );
             if item["value"]["state"] == "unknown" {
                 break;
             }
-            assert!(Instant::now() < deadline, "Ambiguous POST did not remain recoverable");
+            assert!(
+                Instant::now() < deadline,
+                "Ambiguous POST did not remain recoverable"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(storage.get(&new_key)["value"]["itemId"], ITEM);
         send_wake(4, &mut input, &mut replies);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !config.join("github-history-read").exists() {
-            assert!(Instant::now() < deadline, "Outbox did not query recovery history");
+            assert!(
+                Instant::now() < deadline,
+                "Outbox did not query recovery history"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(storage.get(&item_key)["value"]["state"], "unknown");

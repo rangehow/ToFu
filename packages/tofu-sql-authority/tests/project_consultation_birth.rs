@@ -90,17 +90,27 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
             }
         }]
     });
-    run("record.put", "legacy-project-grant", json!({
-        "namespace":"project.dispatch.v1","key":key,"expected_version":0,"value":legacy,
-    })).unwrap();
-    let cutover = |command| run("project.dispatch.commit", command, json!({
-        "user_id":11,"project_path":project,"legacy_cutover":true,
-    }));
+    run(
+        "record.put",
+        "legacy-project-grant",
+        json!({
+            "namespace":"project.dispatch.v1","key":key,"expected_version":0,"value":legacy,
+        }),
+    )
+    .unwrap();
+    let cutover = |command| {
+        run(
+            "project.dispatch.commit",
+            command,
+            json!({
+                "user_id":11,"project_path":project,"legacy_cutover":true,
+            }),
+        )
+    };
     let read_source = || {
         let operation = &registry()["record.get"];
         let request = json!({"namespace":"project.dispatch.v1","key":key});
-        backend.query(|session| (operation.handler)(session, request.as_object().unwrap()), deadline())
-            .unwrap()
+        backend.query(|session| (operation.handler)(session, request.as_object().unwrap()), deadline()).unwrap()
     };
     assert_eq!(cutover("legacy-freeze").unwrap(), json!({"ready":false}));
     assert_eq!(cutover("legacy-copy").unwrap(), json!({"ready":false}));

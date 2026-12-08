@@ -353,12 +353,15 @@ fn paper_file_state(path: &Path) -> PaperFileState {
         Ok(meta) if meta.len() >= GHOST_PDF_MAX_STUB_BYTES => PaperFileState::Present,
         Ok(_) => {
             let mut bytes = Vec::new();
-            let result = std::fs::File::open(path).and_then(|file| {
-                file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes)
-            });
+            let result = std::fs::File::open(path)
+                .and_then(|file| file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes));
             match result {
-                Ok(_) if bytes.len() == GHOST_PDF_MAX_STUB_BYTES as usize
-                    || tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes) => PaperFileState::Present,
+                Ok(_)
+                    if bytes.len() == GHOST_PDF_MAX_STUB_BYTES as usize
+                        || tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes) =>
+                {
+                    PaperFileState::Present
+                }
                 Ok(_) => PaperFileState::InvalidStub,
                 Err(err) => on_error(err),
             }
@@ -788,7 +791,12 @@ pub(super) async fn handle_library_put(
     put_payload.insert("updated_at".to_owned(), Value::from(now));
 
     let Ok(receipt) = paper_library_receipt("put", owner_id) else {
-        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+        return v4_internal_error(
+            method,
+            "Paper library receipt unavailable",
+            path,
+            request_id,
+        );
     };
     let saved = match routes
         .command("paper.library.put", put_payload, Some(receipt))
@@ -833,7 +841,12 @@ pub(super) async fn handle_library_delete(
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("id".to_owned(), Value::String(paper_id.to_owned()));
     let Ok(receipt) = paper_library_receipt("delete", owner_id) else {
-        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+        return v4_internal_error(
+            method,
+            "Paper library receipt unavailable",
+            path,
+            request_id,
+        );
     };
     let deleted = match routes
         .command("paper.library.delete", payload, Some(receipt))
@@ -868,24 +881,31 @@ pub(super) async fn handle_library_prune_broken(
     };
     let root = paper_dir(routes);
     let observed = tokio::task::spawn_blocking(move || {
-        rows.into_iter().filter_map(|row| {
-            let id = row["id"].as_str()?.to_owned();
-            let pdf_filename = row["pdfFilename"].as_str()?;
-            let basename = Path::new(pdf_filename.trim()).file_name()?;
-            if paper_file_state(&root.join(basename)) != PaperFileState::InvalidStub {
-                return None;
-            }
-            let expected = tofu_contracts::paper_library::PaperReference {
-                pdf_filename: pdf_filename.to_owned(),
-                paper_hash: row["paperHash"].as_str()?.to_owned(),
-                updated_at: row["updatedAt"].as_u64()?,
-            };
-            Some((id, expected))
-        }).collect::<Vec<_>>()
+        rows.into_iter()
+            .filter_map(|row| {
+                let id = row["id"].as_str()?.to_owned();
+                let pdf_filename = row["pdfFilename"].as_str()?;
+                let basename = Path::new(pdf_filename.trim()).file_name()?;
+                if paper_file_state(&root.join(basename)) != PaperFileState::InvalidStub {
+                    return None;
+                }
+                let expected = tofu_contracts::paper_library::PaperReference {
+                    pdf_filename: pdf_filename.to_owned(),
+                    paper_hash: row["paperHash"].as_str()?.to_owned(),
+                    updated_at: row["updatedAt"].as_u64()?,
+                };
+                Some((id, expected))
+            })
+            .collect::<Vec<_>>()
     })
     .await;
     let Ok(observed) = observed else {
-        return Some(v4_internal_error(method, "Paper library check failed", path, request_id));
+        return Some(v4_internal_error(
+            method,
+            "Paper library check failed",
+            path,
+            request_id,
+        ));
     };
     let mut ids = Vec::new();
     for (id, expected) in observed {
@@ -895,12 +915,27 @@ pub(super) async fn handle_library_prune_broken(
             ("expected_reference".to_owned(), json!(expected)),
         ]);
         let Ok(receipt) = paper_library_receipt("prune", owner_id) else {
-            return Some(v4_internal_error(method, "Paper cleanup receipt unavailable", path, request_id));
+            return Some(v4_internal_error(
+                method,
+                "Paper cleanup receipt unavailable",
+                path,
+                request_id,
+            ));
         };
-        match routes.command("paper.library.delete", payload, Some(receipt)).await {
+        match routes
+            .command("paper.library.delete", payload, Some(receipt))
+            .await
+        {
             Ok(result) if result["deleted"] == true => ids.push(id),
             Ok(result) if result["deleted"] == false => {}
-            Ok(_) => return Some(v4_internal_error(method, "Invalid paper cleanup result", path, request_id)),
+            Ok(_) => {
+                return Some(v4_internal_error(
+                    method,
+                    "Invalid paper cleanup result",
+                    path,
+                    request_id,
+                ))
+            }
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
@@ -911,4 +946,3 @@ pub(super) async fn handle_library_prune_broken(
         request_id,
     ))
 }
-

@@ -14,9 +14,9 @@ use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, http_idempotency_command_id,
     percent_decode_segment, percent_encode_component, query_param, random_hex, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_service_unavailable, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
+    v4_not_found, v4_problem_with_code, v4_service_unavailable, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderName, HeaderValue, CONTENT_DISPOSITION};
@@ -419,7 +419,11 @@ pub(crate) async fn delete_knowledge_document_and_files(
         .await?;
     if result["scope_mismatch"] == true {
         return Err(crate::routes::RouteStorageError::new(
-            "database_conflict", "Knowledge document scope changed before deletion", false, None, None,
+            "database_conflict",
+            "Knowledge document scope changed before deletion",
+            false,
+            None,
+            None,
         ));
     }
     if expected_scope == Some("library") && result["library_membership_removed"] == true {
@@ -592,9 +596,18 @@ pub(crate) async fn handle(
             let stored_name = stored_name.to_owned();
             let file = match tokio::task::spawn_blocking(move || {
                 open_document_source(&data_dir, owner_id, &stored_name)
-            }).await {
+            })
+            .await
+            {
                 Ok(Ok(file)) => tokio::fs::File::from_std(file),
-                _ => return Some(v4_not_found(method, "Attachment source not found", path, request_id)),
+                _ => {
+                    return Some(v4_not_found(
+                        method,
+                        "Attachment source not found",
+                        path,
+                        request_id,
+                    ))
+                }
             };
             let meta = parse_media_metadata(&doc);
             let name = doc
@@ -616,20 +629,28 @@ pub(crate) async fn handle(
                 extra.push((CONTENT_DISPOSITION, attachment_content_disposition(name)));
             }
             let options = crate::static_http::StaticOptions {
-                content_type: Some(HeaderValue::from_str(mime)
-                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))),
+                content_type: Some(
+                    HeaderValue::from_str(mime)
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+                ),
                 cache_control: "private, no-store",
                 is_font: false,
                 advertise_accept_ranges: true,
             };
-            Some(match crate::static_http::serve_open_file_result(method, headers, file, options).await {
-                Ok(mut response) => {
-                    response.headers_mut().extend(extra);
-                    response
-                }
-                Err(StatusCode::NOT_FOUND) => v4_not_found(method, "Attachment source not found", path, request_id),
-                Err(_) => v4_internal_error(method, "Internal server error", path, request_id),
-            })
+            Some(
+                match crate::static_http::serve_open_file_result(method, headers, file, options)
+                    .await
+                {
+                    Ok(mut response) => {
+                        response.headers_mut().extend(extra);
+                        response
+                    }
+                    Err(StatusCode::NOT_FOUND) => {
+                        v4_not_found(method, "Attachment source not found", path, request_id)
+                    }
+                    Err(_) => v4_internal_error(method, "Internal server error", path, request_id),
+                },
+            )
         }
         MediaRoute::AttachmentDelete(attachment_id) => {
             let draft_only = query_param(query, "draft")
@@ -673,7 +694,10 @@ pub(crate) async fn handle(
             let removed = if scope == "shared" {
                 let Some(digest) = doc.get("sha256").and_then(Value::as_str) else {
                     return Some(v4_internal_error(
-                        method, "Attachment has no source digest", path, request_id,
+                        method,
+                        "Attachment has no source digest",
+                        path,
+                        request_id,
                     ));
                 };
                 let payload = Map::from_iter([

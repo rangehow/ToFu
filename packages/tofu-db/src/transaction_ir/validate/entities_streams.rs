@@ -1,10 +1,10 @@
 //! Validation rules for low-level entities, versioned documents, artifacts, and event streams.
 
-use std::io;
-use crate::generated_tofudb_ir::{MAX_ENTITY_RANGE_ROWS};
 use super::super::helpers::{invalid_input, referenced_slot, validate_attempt_fence};
 use super::super::types::TransactionIrStep;
 use super::ValidationState;
+use crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS;
+use std::io;
 
 pub(super) fn validate_step(
     ctx: &mut ValidationState<'_>,
@@ -30,8 +30,7 @@ pub(super) fn validate_step(
         | TransactionIrStep::IndexedStreamInspectorSummary { slot, .. }
         | TransactionIrStep::IndexedStreamPrune { slot, .. }
         | TransactionIrStep::IndexedStreamBounds { slot, .. }
-        | TransactionIrStep::IndexedStreamLatest { slot, .. }
-        => {
+        | TransactionIrStep::IndexedStreamLatest { slot, .. } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
             if *initialized {
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
@@ -51,13 +50,12 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(namespace.len())
                 .and_then(|bytes| bytes.checked_add(logical_key.len()))
                 .and_then(|bytes| bytes.checked_add(value_json.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             if *updated_at_ms == 0 {
                 return Err(invalid_input("Transaction IR document timestamp is zero"));
             }
@@ -70,9 +68,10 @@ pub(super) fn validate_step(
         TransactionIrStep::EntityPut {
             value, condition, ..
         } => {
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(value.len()).ok_or_else(|| {
-                invalid_input("Transaction IR literal byte count overflow")
-            })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(value.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             if let Some(slot) = referenced_slot(*condition) {
                 if !ctx.initialized_slots.get(slot).copied().unwrap_or(false) {
                     return Err(invalid_input(
@@ -100,9 +99,9 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR stream append is empty"));
             }
             ctx.literal_bytes = events.iter().try_fold(ctx.literal_bytes, |bytes, event| {
-                bytes.checked_add(event.encoded_len()).ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })
+                bytes
+                    .checked_add(event.encoded_len())
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))
             })?;
         }
         TransactionIrStep::IndexedStreamAppend {
@@ -125,13 +124,13 @@ pub(super) fn validate_step(
             validate_attempt_fence(require_attempts_live)?;
             if let Some(claim) = worker_claim {
                 claim.validate()?;
-                ctx.literal_bytes = ctx.literal_bytes
+                ctx.literal_bytes = ctx
+                    .literal_bytes
                     .checked_add(claim.worker_id.len())
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|bytes| bytes.checked_add(payload_json.len()))
                 .and_then(|bytes| {
@@ -139,9 +138,7 @@ pub(super) fn validate_step(
                         .iter()
                         .try_fold(bytes, |total, id| total.checked_add(id.len()))
                 })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::IndexedStreamAppendBatch { items, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -159,13 +156,15 @@ pub(super) fn validate_step(
                 validate_attempt_fence(&item.require_attempts_live)?;
                 if let Some(claim) = &item.worker_claim {
                     claim.validate()?;
-                    ctx.literal_bytes = ctx.literal_bytes
+                    ctx.literal_bytes = ctx
+                        .literal_bytes
                         .checked_add(claim.worker_id.len())
                         .ok_or_else(|| {
                             invalid_input("Transaction IR literal byte count overflow")
                         })?;
                 }
-                ctx.literal_bytes = ctx.literal_bytes
+                ctx.literal_bytes = ctx
+                    .literal_bytes
                     .checked_add(item.task_id.len())
                     .and_then(|bytes| bytes.checked_add(item.payload_json.len()))
                     .and_then(|bytes| {
@@ -173,9 +172,7 @@ pub(super) fn validate_step(
                             .iter()
                             .try_fold(bytes, |total, id| total.checked_add(id.len()))
                     })
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
         }
         _ => unreachable!("step {step:?} dispatched to wrong validate domain (entities_streams)"),
@@ -263,8 +260,7 @@ pub(super) fn validate_step(
             if artifact_ref.is_empty()
                 || artifact_ref.chars().count() > 96
                 || *now_ms == 0
-                || !(1..=crate::generated_tofudb_ir::MAX_TOOL_RESULT_RANGE_BYTES)
-                    .contains(limit)
+                || !(1..=crate::generated_tofudb_ir::MAX_TOOL_RESULT_RANGE_BYTES).contains(limit)
             {
                 return Err(invalid_input("invalid tool-result read step"));
             }
@@ -293,8 +289,7 @@ pub(super) fn validate_step(
         }
         TransactionIrStep::ToolResultArtifactPrune { now_ms, limit, .. } => {
             if *now_ms == 0
-                || !(1..=crate::generated_tofudb_ir::MAX_TOOL_RESULT_PRUNE_ROWS)
-                    .contains(limit)
+                || !(1..=crate::generated_tofudb_ir::MAX_TOOL_RESULT_PRUNE_ROWS).contains(limit)
             {
                 return Err(invalid_input("invalid tool-result prune step"));
             }
@@ -305,7 +300,11 @@ pub(super) fn validate_step(
             logical_key,
             ..
         }
-        | TransactionIrStep::VersionedDocumentRequireVersion { namespace, logical_key, .. } => namespace.len() + logical_key.len(),
+        | TransactionIrStep::VersionedDocumentRequireVersion {
+            namespace,
+            logical_key,
+            ..
+        } => namespace.len() + logical_key.len(),
         TransactionIrStep::VersionedDocumentDelete {
             namespace,
             logical_key,

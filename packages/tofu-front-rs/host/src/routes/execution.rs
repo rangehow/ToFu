@@ -13,10 +13,10 @@ use crate::auth::AuthContext;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
 pub use tofu_contracts::direct_model_pricing;
-pub use tofu_contracts::timer_management as timer_contract;
+pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
 pub use tofu_contracts::research_protocol_draft as research_draft_contract;
+pub use tofu_contracts::timer_management as timer_contract;
 
 /// A typed refusal from the composed execution owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,8 +134,13 @@ pub type CodexRefreshFuture<'a> = std::pin::Pin<
 
 pub enum CodexDeviceRequest {
     Start,
-    Poll { device_auth_id: String, user_code: String },
-    Exchange { form: Vec<u8> },
+    Poll {
+        device_auth_id: String,
+        user_code: String,
+    },
+    Exchange {
+        form: Vec<u8>,
+    },
 }
 
 pub struct CodexTextRequest {
@@ -145,9 +150,8 @@ pub struct CodexTextRequest {
     pub authorize: AuthorizeCodexHeaders,
 }
 
-pub type CodexTextFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Vec<u8>, StatusCode>> + Send + 'a>,
->;
+pub type CodexTextFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, StatusCode>> + Send + 'a>>;
 
 /// The result of checking a resident owner's durable job capability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -279,7 +283,10 @@ impl PaperBuildControl {
     pub fn wait_for_cancellation(&self) -> bool {
         let mut lease = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !lease.finished && !lease.cancelled() {
-            let remaining = lease.expires_at_ms.saturating_sub(super::now_millis()).max(0);
+            let remaining = lease
+                .expires_at_ms
+                .saturating_sub(super::now_millis())
+                .max(0);
             let wait = std::time::Duration::from_millis(remaining as u64);
             (lease, _) = self
                 .changed
@@ -299,7 +306,10 @@ impl PaperBuildControl {
     }
 
     /// Serialize only final publication with an accepted detach or renewal.
-    pub fn finish<T, E>(&self, publish: impl FnOnce() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+    pub fn finish<T, E>(
+        &self,
+        publish: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
         let mut lease = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if lease.cancelled() || lease.finished {
             return Ok(None);
@@ -344,10 +354,15 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
-    fn check_paid_timer(&self, _request: PaidTimerCheckRequest) -> Result<Value, TaskExecutionFailure> {
+    fn check_paid_timer(
+        &self,
+        _request: PaidTimerCheckRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
-            "Timer readiness unavailable", "The native model executor is unavailable.",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timer_readiness_unavailable",
+            "Timer readiness unavailable",
+            "The native model executor is unavailable.",
         ))
     }
 
@@ -359,7 +374,10 @@ pub trait TaskExecutionPort: Send + Sync {
         None
     }
 
-    fn mcp_settings_snapshot(&self, _principal: &AuthContext) -> Result<Option<McpSettingsSnapshot>, TaskExecutionFailure> {
+    fn mcp_settings_snapshot(
+        &self,
+        _principal: &AuthContext,
+    ) -> Result<Option<McpSettingsSnapshot>, TaskExecutionFailure> {
         Ok(None)
     }
 
@@ -389,17 +407,29 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
-    fn connect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
+    fn connect_configured_mcp(
+        &self,
+        _principal: &AuthContext,
+        _server: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mcp_runtime_unavailable",
+            "MCP runtime unavailable",
             "The resident MCP owner could not confirm a connection.",
         ))
     }
 
-    fn disconnect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
+    fn disconnect_configured_mcp(
+        &self,
+        _principal: &AuthContext,
+        _server: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-            "MCP runtime unavailable", "The resident MCP owner could not confirm disconnection.",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mcp_runtime_unavailable",
+            "MCP runtime unavailable",
+            "The resident MCP owner could not confirm disconnection.",
         ))
     }
 
@@ -410,15 +440,23 @@ pub trait TaskExecutionPort: Send + Sync {
         _disabled_tools: &[String],
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-            "MCP runtime unavailable", "The resident MCP owner could not confirm the tool filter.",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mcp_runtime_unavailable",
+            "MCP runtime unavailable",
+            "The resident MCP owner could not confirm the tool filter.",
         ))
     }
 
-    fn remove_mcp_server(&self, _principal: &AuthContext, _server: &str) -> Result<Value, TaskExecutionFailure> {
+    fn remove_mcp_server(
+        &self,
+        _principal: &AuthContext,
+        _server: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-            "MCP runtime unavailable", "The resident MCP owner could not confirm server removal.",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mcp_runtime_unavailable",
+            "MCP runtime unavailable",
+            "The resident MCP owner could not confirm server removal.",
         ))
     }
 
@@ -426,7 +464,11 @@ pub trait TaskExecutionPort: Send + Sync {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }
 
-    fn codex_device_request(&self, _owner: i64, _request: CodexDeviceRequest) -> CodexRefreshFuture<'_> {
+    fn codex_device_request(
+        &self,
+        _owner: i64,
+        _request: CodexDeviceRequest,
+    ) -> CodexRefreshFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }
 
@@ -442,17 +484,29 @@ pub trait TaskExecutionPort: Send + Sync {
         DurableJobAvailability::Unsupported
     }
 
-    fn run_daily_optimizer(&self, _request: OptimizerRunRequest) -> Result<Value, TaskExecutionFailure> {
+    fn run_daily_optimizer(
+        &self,
+        _request: OptimizerRunRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
-            StatusCode::NOT_IMPLEMENTED, "optimizer_execution_unavailable", "Optimizer unavailable",
+            StatusCode::NOT_IMPLEMENTED,
+            "optimizer_execution_unavailable",
+            "Optimizer unavailable",
             "The native Optimizer model execution owner is unavailable.",
         ))
     }
 
-    fn draft_research_protocol(&self, _owner: i64, _request: ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
-        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
-            "research_draft_worker_unavailable", "Research protocol draft",
-            "The native Research protocol model owner is unavailable"))
+    fn draft_research_protocol(
+        &self,
+        _owner: i64,
+        _request: ResearchDraftRequest,
+    ) -> Result<String, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "research_draft_worker_unavailable",
+            "Research protocol draft",
+            "The native Research protocol model owner is unavailable",
+        ))
     }
 
     fn trading_replay_worker_availability(&self, _owner: i64) -> DurableJobAvailability {
@@ -468,11 +522,17 @@ pub trait TaskExecutionPort: Send + Sync {
     }
 
     fn run_project_checker(
-        &self, _owner: i64, _project: &std::path::Path, _definition: &Value,
+        &self,
+        _owner: i64,
+        _project: &std::path::Path,
+        _definition: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
-        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
-            "project_checker_unavailable", "Project checker unavailable",
-            "The native project checker service is unavailable."))
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "project_checker_unavailable",
+            "Project checker unavailable",
+            "The native project checker service is unavailable.",
+        ))
     }
 
     fn integration_worker_available(&self, _owner: i64) -> bool {
@@ -485,13 +545,20 @@ pub trait TaskExecutionPort: Send + Sync {
         _project: &std::path::Path,
         _action: tofu_project::git_lanes_engine::IntegrationRefAction,
     ) -> Result<Value, TaskExecutionFailure> {
-        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
-            "integration_execution_unavailable", "Integration unavailable",
-            "The native Git verification service is unavailable."))
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "integration_execution_unavailable",
+            "Integration unavailable",
+            "The native Git verification service is unavailable.",
+        ))
     }
 
     fn compact_idle_conversation(
-        &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
+        &self,
+        _owner: i64,
+        _tenant: &str,
+        _conversation: &str,
+        _document: &Value,
         _billing: Option<&CompactionBilling>,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
@@ -502,11 +569,21 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
-    fn hint_scheduled_compaction(&self, _owner: i64, _tenant: &str, _conversation: &str, _request: &str) -> bool {
+    fn hint_scheduled_compaction(
+        &self,
+        _owner: i64,
+        _tenant: &str,
+        _conversation: &str,
+        _request: &str,
+    ) -> bool {
         false
     }
 
-    fn start_headless_client_task(&self, _owner: i64, _request: &Value) -> Result<(), TaskExecutionFailure> {
+    fn start_headless_client_task(
+        &self,
+        _owner: i64,
+        _request: &Value,
+    ) -> Result<(), TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,
             "execution_operation_unsupported",
@@ -526,7 +603,10 @@ pub trait TaskExecutionPort: Send + Sync {
 
     /// Confirm the resident owner's signal against a swarm or an exact live agent.
     fn control_swarm(
-        &self, _principal: &AuthContext, _swarm: &str, _agent: Option<&str>,
+        &self,
+        _principal: &AuthContext,
+        _swarm: &str,
+        _agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -536,9 +616,12 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
-    fn answer_client_tool(&self, _owner: i64, _task: &str, _body: &Value)
-        -> Result<Value, TaskExecutionFailure>
-    {
+    fn answer_client_tool(
+        &self,
+        _owner: i64,
+        _task: &str,
+        _body: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,
             "execution_operation_unsupported",
@@ -548,7 +631,10 @@ pub trait TaskExecutionPort: Send + Sync {
     }
 
     fn answer_command_stdin(
-        &self, _owner: i64, _stdin_id: &str, _line: Option<&str>,
+        &self,
+        _owner: i64,
+        _stdin_id: &str,
+        _line: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -579,13 +665,20 @@ pub trait TaskExecutionPort: Send + Sync {
         _response: &str,
         _command: &LiveGuidanceCommand,
     ) -> Result<Value, TaskExecutionFailure> {
-        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
-            "execution_host_unavailable", "Execution host unavailable",
-            "The execution owner cannot confirm a scoped guidance answer."))
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            "Execution host unavailable",
+            "The execution owner cannot confirm a scoped guidance answer.",
+        ))
     }
 
     /// Stop the current command while keeping the Turn active.
-    fn interrupt_task_command(&self, _owner: i64, _task_id: &str) -> Result<Value, TaskExecutionFailure> {
+    fn interrupt_task_command(
+        &self,
+        _owner: i64,
+        _task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,
             "execution_operation_unsupported",
@@ -595,9 +688,13 @@ pub trait TaskExecutionPort: Send + Sync {
     }
 
     /// Request an exact foreground command handoff and wait for its receipt.
-    fn background_task_command(&self, _owner: i64, _task_id: &str, _round: u32, _call: &str)
-        -> Result<Value, TaskExecutionFailure>
-    {
+    fn background_task_command(
+        &self,
+        _owner: i64,
+        _task_id: &str,
+        _round: u32,
+        _call: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,
             "execution_operation_unsupported",

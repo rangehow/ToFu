@@ -264,12 +264,18 @@ impl SteerLedger {
         if self.pending.is_empty() {
             return BTreeSet::new();
         }
-        let pending: BTreeMap<_, _> = self.pending.iter()
+        let pending: BTreeMap<_, _> = self
+            .pending
+            .iter()
             .map(|item| (item.block_id.as_str(), item.value.as_str()))
             .collect();
-        messages.iter().filter(|message| message.role == Role::User && !message.steer_blocks.is_empty())
+        messages
+            .iter()
+            .filter(|message| message.role == Role::User && !message.steer_blocks.is_empty())
             .filter(|message| {
-                message.steer_blocks.iter()
+                message
+                    .steer_blocks
+                    .iter()
                     .map(|block| pending.get(block.as_str()).copied())
                     .collect::<Option<Vec<_>>>()
                     .is_some_and(|texts| {
@@ -278,7 +284,9 @@ impl SteerLedger {
                             || message
                                 .content
                                 .strip_prefix(expected.as_str())
-                                .is_some_and(|rest| rest.starts_with("\n\n<recalled_archive_evidence"))
+                                .is_some_and(|rest| {
+                                    rest.starts_with("\n\n<recalled_archive_evidence")
+                                })
                     })
             })
             .flat_map(|message| message.steer_blocks.iter().cloned())
@@ -288,7 +296,8 @@ impl SteerLedger {
     /// A verified provider return consumed only the steers carried by its request.
     pub fn confirm_consumed(&mut self, carried: &BTreeSet<String>) -> Vec<SteerItem> {
         let (confirmed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
-            .into_iter().partition(|item| carried.contains(&item.block_id));
+            .into_iter()
+            .partition(|item| carried.contains(&item.block_id));
         self.pending = pending;
         self.delivered
             .extend(confirmed.iter().map(|i| i.block_id.clone()));

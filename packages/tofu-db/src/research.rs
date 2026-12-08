@@ -23,8 +23,8 @@ use crate::generated_tofudb_ir::{
 };
 use crate::versioned_document::{self, PutRequest};
 
-pub(crate) mod discovery_publication;
 pub(crate) mod discovery_birth;
+pub(crate) mod discovery_publication;
 pub(crate) mod survey_map;
 
 const ARTIFACT_LOGICAL_NAMESPACE: &str = "research_artifacts";
@@ -940,7 +940,15 @@ fn action_terminal_key(
         ));
     }
     if let Some(evidence) = &settlement.analysis {
-        validate_analysis_source(database, tx, &key, &actor["binding"], &usage, settlement, evidence)?;
+        validate_analysis_source(
+            database,
+            tx,
+            &key,
+            &actor["binding"],
+            &usage,
+            settlement,
+            evidence,
+        )?;
     }
     Ok(key)
 }
@@ -956,39 +964,83 @@ fn validate_analysis_source(
 ) -> io::Result<()> {
     let invalid = || conflict("Research analysis source or request evidence changed");
     let call = format!("{key}1");
-    let (intent, 1) = research_action_record(database, tx, "research.model_call_intents.v1", &call)?
-        .ok_or_else(invalid)? else { return Err(invalid()); };
-    let (request, 1) = research_action_record(database, tx, "research.request_contexts.v1", &format!("{key}{}", evidence.request_digest))?
-        .ok_or_else(invalid)? else { return Err(invalid()); };
+    let (intent, 1) =
+        research_action_record(database, tx, "research.model_call_intents.v1", &call)?
+            .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    let (request, 1) = research_action_record(
+        database,
+        tx,
+        "research.request_contexts.v1",
+        &format!("{key}{}", evidence.request_digest),
+    )?
+    .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
     let (response, 1) = research_action_record(database, tx, "research.model_responses.v1", &call)?
-        .ok_or_else(invalid)? else { return Err(invalid()); };
+        .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
     let definition = &request["action_definition"];
-    if [usage, &intent, &request, &response].iter().any(|row| row["schema_version"] != 1)
-        || usage["usage_mapping_received"] != true || usage["ordinal"] != 1
+    if [usage, &intent, &request, &response]
+        .iter()
+        .any(|row| row["schema_version"] != 1)
+        || usage["usage_mapping_received"] != true
+        || usage["ordinal"] != 1
         || usage["admission_id"] != intent["admission_id"]
-        || intent["binding"] != *binding || intent["request_digest"] != evidence.request_digest
-        || intent["ordinal"] != 1 || intent["round_index"] != 0
-        || request["binding"] != *binding || request["request_digest"] != evidence.request_digest
-        || definition["action"] != "analyze" || definition["confirm_external_writes"] != false
-        || definition["expected_revision"] != binding["revision"] || definition["lang"] != binding["lang"]
-        || response["binding"] != *binding || response["ordinal"] != 1
-        || response["admission_id"] != intent["admission_id"] || response["response_digest"] != settlement.response_digest
+        || intent["binding"] != *binding
+        || intent["request_digest"] != evidence.request_digest
+        || intent["ordinal"] != 1
+        || intent["round_index"] != 0
+        || request["binding"] != *binding
+        || request["request_digest"] != evidence.request_digest
+        || definition["action"] != "analyze"
+        || definition["confirm_external_writes"] != false
+        || definition["expected_revision"] != binding["revision"]
+        || definition["lang"] != binding["lang"]
+        || response["binding"] != *binding
+        || response["ordinal"] != 1
+        || response["admission_id"] != intent["admission_id"]
+        || response["response_digest"] != settlement.response_digest
     {
         return Err(invalid());
     }
     let owner = tx.owner_user_id();
-    let workspace = workspace_get(database, tx, binding["direction_hash"].as_str().ok_or_else(invalid)?,
-        binding["lang"].as_str().ok_or_else(invalid)?)?.ok_or_else(invalid)?;
+    let workspace = workspace_get(
+        database,
+        tx,
+        binding["direction_hash"].as_str().ok_or_else(invalid)?,
+        binding["lang"].as_str().ok_or_else(invalid)?,
+    )?
+    .ok_or_else(invalid)?;
     let current: Value = serde_json::from_slice(&workspace).map_err(|_| invalid())?;
     let updated = &settlement.terminal["result"]["workspace"];
-    if current["revision"] != binding["revision"] || updated["stage"] != "evidence"
-        || ["runs", "figures", "tables", "hypothesis", "protocol", "source_files", "manuscript",
-            "compilation", "publication", "capability_bindings"].iter()
-            .any(|field| updated[field] != current["workspace"][field])
+    if current["revision"] != binding["revision"]
+        || updated["stage"] != "evidence"
+        || [
+            "runs",
+            "figures",
+            "tables",
+            "hypothesis",
+            "protocol",
+            "source_files",
+            "manuscript",
+            "compilation",
+            "publication",
+            "capability_bindings",
+        ]
+        .iter()
+        .any(|field| updated[field] != current["workspace"][field])
     {
         return Err(invalid());
     }
-    let runs = current["workspace"]["runs"].as_array().ok_or_else(invalid)?;
+    let runs = current["workspace"]["runs"]
+        .as_array()
+        .ok_or_else(invalid)?;
     if evidence.sources.len() > runs.len() {
         return Err(invalid());
     }
@@ -997,16 +1049,27 @@ fn validate_analysis_source(
         let experiment = json!({"task_id":source.experiment_task}).to_string();
         let experiment_key = format!("{owner}:{:x}:", Sha256::digest(experiment.as_bytes()));
         let (prior, 1) = research_action_record(database, tx, ACTION_TERMINAL, &experiment_key)?
-            .ok_or_else(invalid)? else { return Err(invalid()); };
-        let run = runs.iter().find(|run| source.matches_run(run)).ok_or_else(invalid)?;
+            .ok_or_else(invalid)?
+        else {
+            return Err(invalid());
+        };
+        let run = runs
+            .iter()
+            .find(|run| source.matches_run(run))
+            .ok_or_else(invalid)?;
         if !source.attests(&prior, binding, run) {
             return Err(invalid());
         }
         attested.push(run);
     }
-    if evidence.sources.iter().any(|source| source.terminal_digest.is_some())
+    if evidence
+        .sources
+        .iter()
+        .any(|source| source.terminal_digest.is_some())
         && !tofu_contracts::research_analysis_resume::claims_use_attested_runs(
-            &current["workspace"]["claims"], &updated["claims"], &attested,
+            &current["workspace"]["claims"],
+            &updated["claims"],
+            &attested,
         )
     {
         return Err(invalid());

@@ -30,10 +30,9 @@ mod round_receipt;
 use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
 use crate::routes::{
-    parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
-    v4_native_runtime_unavailable, v4_not_found,
-    v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    parse_json_body, percent_decode_segment, query_param, require_owner_id, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_native_runtime_unavailable,
+    v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -45,17 +44,30 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
-mod lifecycle_handlers;
-mod stream_and_replay;
 mod archive_and_trace;
 mod event_folding;
+mod lifecycle_handlers;
+mod stream_and_replay;
 
-pub(super) use lifecycle_handlers::{owned_task_replay_record};
-use lifecycle_handlers::{DurableSnapshot, apply_turn_projection, bound_attempt, event_bounds, handle_by_conv, handle_conv_wire, handle_get_task, handle_task_abort, has_active_worker_for_task, json_i64, json_object, nonneg_i64, parse_task_read_view, read_event_bounds};
-pub(super) use stream_and_replay::{MAX_DURABLE_EVENT_READ, handle_task_stream, project_bounded_replay_payload, read_durable_events, safe_replay_cursor};
-use stream_and_replay::{handle_task_events};
-use archive_and_trace::{compact_trace_document, handle_task_raw_archive, handle_task_request_payload, handle_task_trace, persisted_task_accessible, read_persisted_task_trace};
-use event_folding::{StructuralEventRow, handle_task_requests, inspector_child_belongs_to_parent, round_key_str, shared_prefix_len, snapshot_kind, wire_projection_payload};
+use archive_and_trace::{
+    compact_trace_document, handle_task_raw_archive, handle_task_request_payload,
+    handle_task_trace, persisted_task_accessible, read_persisted_task_trace,
+};
+use event_folding::{
+    handle_task_requests, inspector_child_belongs_to_parent, round_key_str, shared_prefix_len,
+    snapshot_kind, wire_projection_payload, StructuralEventRow,
+};
+pub(super) use lifecycle_handlers::owned_task_replay_record;
+use lifecycle_handlers::{
+    apply_turn_projection, bound_attempt, event_bounds, handle_by_conv, handle_conv_wire,
+    handle_get_task, handle_task_abort, has_active_worker_for_task, json_i64, json_object,
+    nonneg_i64, parse_task_read_view, read_event_bounds, DurableSnapshot,
+};
+use stream_and_replay::handle_task_events;
+pub(super) use stream_and_replay::{
+    handle_task_stream, project_bounded_replay_payload, read_durable_events, safe_replay_cursor,
+    MAX_DURABLE_EVENT_READ,
+};
 
 fn task_stream_notifiers() -> &'static Mutex<HashMap<String, Weak<Notify>>> {
     static MAP: OnceLock<Mutex<HashMap<String, Weak<Notify>>>> = OnceLock::new();
@@ -640,15 +652,18 @@ pub(crate) async fn handle(
                 let Some(owner) = require_owner_id(principal) else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                return Some(super::conversations_ext::abort_attempt(
-                    routes,
-                    owner,
-                    attempt_id,
-                    method,
-                    path,
-                    request_id,
-                    super::conversations_ext::AttemptAbortView::Task(&task_id),
-                ).await);
+                return Some(
+                    super::conversations_ext::abort_attempt(
+                        routes,
+                        owner,
+                        attempt_id,
+                        method,
+                        path,
+                        request_id,
+                        super::conversations_ext::AttemptAbortView::Task(&task_id),
+                    )
+                    .await,
+                );
             }
             if let Some(execution) = routes.task_execution() {
                 let Some(owner_id) = require_owner_id(principal) else {
@@ -685,7 +700,11 @@ pub(crate) async fn handle(
                 return Some(v4_not_found(method, "Task not found", path, request_id));
             };
             let body = match parse_json_body(
-                body, headers, true, false, Some(&["call_id", "content", "is_error"]),
+                body,
+                headers,
+                true,
+                false,
+                Some(&["call_id", "content", "is_error"]),
             ) {
                 Ok(body) => Value::Object(body),
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -693,13 +712,25 @@ pub(crate) async fn handle(
             let execution = Arc::clone(execution);
             let answered = tokio::task::spawn_blocking(move || {
                 execution.answer_client_tool(owner_id, &task_id, &body)
-            }).await;
+            })
+            .await;
             Some(match answered {
                 Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
                 Ok(Err(error)) => v4_problem(
-                    method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    method,
+                    error.status,
+                    &error.code,
+                    &error.title,
+                    &error.detail,
+                    path,
+                    request_id,
                 ),
-                Err(_) => crate::routes::v4_internal_error(method, "Client tool result delivery failed", path, request_id),
+                Err(_) => crate::routes::v4_internal_error(
+                    method,
+                    "Client tool result delivery failed",
+                    path,
+                    request_id,
+                ),
             })
         }
         TasksRoute::TaskTrace(task_id) => {

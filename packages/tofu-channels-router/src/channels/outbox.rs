@@ -2569,7 +2569,12 @@ fn op_transition_with_notes(payload: &Value) -> Result<Value, RpcError> {
     let notes: Vec<String> = rec
         .get("attachmentNotes")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
         .unwrap_or_default();
     if notes.is_empty() {
         return Ok(json!({ "changed": false }));
@@ -2707,7 +2712,8 @@ fn op_plan_prepare_inputs(payload: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let rendition_sources: HashSet<String> = channels_contract()["x-dxAttachments"]["renditionSources"]
+    let rendition_sources: HashSet<String> = channels_contract()["x-dxAttachments"]
+        ["renditionSources"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -2734,8 +2740,8 @@ fn op_plan_prepare_inputs(payload: &Value) -> Result<Value, RpcError> {
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
-        let wants_copies =
-            (channel == "dx" && first && rendition_sources.contains(&ext)) || pending_copies.contains(&idx);
+        let wants_copies = (channel == "dx" && first && rendition_sources.contains(&ext))
+            || pending_copies.contains(&idx);
         let unsent = part_unsent(r);
         if unsent || wants_copies {
             tasks.push(json!({
@@ -2902,7 +2908,8 @@ fn op_announce_draft_plan(payload: &Value) -> Result<Value, RpcError> {
         return Ok(json!({ "enqueue": false }));
     }
     let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-    let text = crate::channels::delivery::draft_notice_text(&Value::Object(rec.clone()), thread_title);
+    let text =
+        crate::channels::delivery::draft_notice_text(&Value::Object(rec.clone()), thread_title);
     let origin = rec.get("origin");
     Ok(json!({
         "enqueue": true,
@@ -2958,7 +2965,9 @@ fn op_announce_failure_plan(payload: &Value) -> Result<Value, RpcError> {
     } else {
         fallback_chat.to_string()
     };
-    if target.is_empty() || (tk.channel == "wechat" && ThreadKey::parse(&target)?.channel != "wechat") {
+    if target.is_empty()
+        || (tk.channel == "wechat" && ThreadKey::parse(&target)?.channel != "wechat")
+    {
         return Ok(json!({ "enqueue": false }));
     }
     let title = payload
@@ -3028,8 +3037,16 @@ fn op_part_send_action(payload: &Value) -> Result<Value, RpcError> {
         if res.get("ok").map(is_py_truthy).unwrap_or(false) {
             if let Some(sp) = saved {
                 let saved_ext = sp.get("externalId").and_then(Value::as_str).unwrap_or("");
-                let expected_ext = if ext.is_empty() { None } else { Some(ext.as_str()) };
-                let saved_ext_opt = if saved_ext.is_empty() { None } else { Some(saved_ext) };
+                let expected_ext = if ext.is_empty() {
+                    None
+                } else {
+                    Some(ext.as_str())
+                };
+                let saved_ext_opt = if saved_ext.is_empty() {
+                    None
+                } else {
+                    Some(saved_ext)
+                };
                 if saved_ext_opt == expected_ext
                     && (sp.get("state").and_then(Value::as_str) == Some("sent")
                         || sp.get("acked").map(is_py_truthy).unwrap_or(false))
@@ -3040,10 +3057,9 @@ fn op_part_send_action(payload: &Value) -> Result<Value, RpcError> {
                     } else {
                         part_marker(id, index)
                     };
-                    let channel = ThreadKey::parse(
-                        rec.get("thread").and_then(Value::as_str).unwrap_or(""),
-                    )?
-                    .channel;
+                    let channel =
+                        ThreadKey::parse(rec.get("thread").and_then(Value::as_str).unwrap_or(""))?
+                            .channel;
                     remember_echo = json!({
                         "channel": channel,
                         "marker": marker,

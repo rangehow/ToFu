@@ -107,7 +107,12 @@ fn run_git_clean(
         cmd.arg("--literal-pathspecs");
     }
     if no_hooks_fsmonitor {
-        cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
     }
     cmd.args(args);
     cmd.stdin(Stdio::null());
@@ -195,7 +200,9 @@ pub fn radar_merge_base_rust(
     }
     if cached_head == Some(head.as_str()) && cached_trunk == Some(trunk_sha.as_str()) {
         if let Some(b) = cached_base {
-            return Ok(json!({ "base": b, "trunk_sha": trunk_sha, "head": head, "cache_update": false }));
+            return Ok(
+                json!({ "base": b, "trunk_sha": trunk_sha, "head": head, "cache_update": false }),
+            );
         }
     }
     let base = if head == trunk_sha {
@@ -318,11 +325,7 @@ pub fn radar_landed_advice_rust(
     Ok(json!({ "advice": advice, "newly_seen": newly_seen }))
 }
 
-pub fn radar_group_written_rust(
-    base_dir: &str,
-    paths: &[String],
-    ceiling_env: &str,
-) -> Vec<Value> {
+pub fn radar_group_written_rust(base_dir: &str, paths: &[String], ceiling_env: &str) -> Vec<Value> {
     let base_p = Path::new(base_dir);
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, (Value, Vec<String>)> = HashMap::new();
@@ -385,12 +388,17 @@ pub fn radar_group_written_rust(
 
 fn mq_rev_rust(cwd: &Path, revision: &str, env: &HashMap<String, String>) -> ProjectResult<String> {
     let spec = format!("{revision}^{{commit}}");
-    Ok(
-        run_git_clean(cwd, &["rev-parse", "--verify", "--quiet", &spec], env, &[], false, true)?
-            .stdout
-            .trim()
-            .to_owned(),
-    )
+    Ok(run_git_clean(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        env,
+        &[],
+        false,
+        true,
+    )?
+    .stdout
+    .trim()
+    .to_owned())
 }
 
 pub fn mq_submit_prepare_rust(
@@ -620,10 +628,7 @@ pub fn mq_process_precheck_rust(
     if anc.code == 0 {
         return Ok(json!({ "action": "clear", "through": "" }));
     }
-    let reason = record
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let reason = record.get("reason").and_then(Value::as_str).unwrap_or("");
     let fingerprint = if reason == "checkout_busy" {
         let raw_paths: Vec<String> = record
             .get("paths")
@@ -708,8 +713,16 @@ pub fn ver_repo_top_rust(top: &str, env: &HashMap<String, String>) -> ProjectRes
 
 pub fn ver_snapshot_rust(root: &str, env: &HashMap<String, String>) -> ProjectResult<Value> {
     let cap = git_lanes_engine::lanes_capture_working_tree(root, env)?;
-    let head = cap.get("head").and_then(Value::as_str).unwrap_or("").to_owned();
-    let tree = cap.get("tree").and_then(Value::as_str).unwrap_or("").to_owned();
+    let head = cap
+        .get("head")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let tree = cap
+        .get("tree")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     let root_p = Path::new(root);
     let head_tree = run_git_clean(
         root_p,
@@ -747,7 +760,14 @@ pub fn ver_snapshot_rust(root: &str, env: &HashMap<String, String>) -> ProjectRe
     ];
     let rev_out = run_git_clean(
         root_p,
-        &["commit-tree", &tree, "-p", &head, "-m", "Verification snapshot"],
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-m",
+            "Verification snapshot",
+        ],
         env,
         &extra,
         false,
@@ -803,7 +823,15 @@ pub fn ver_changed_paths_rust(
     };
     let diff = run_git_clean(
         root_p,
-        &["diff", "--name-only", "--no-renames", "-z", &resolved_base, tree, "--"],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &resolved_base,
+            tree,
+            "--",
+        ],
         env,
         &[],
         false,
@@ -827,7 +855,14 @@ pub fn lv_check_snapshot_rust(
     let root_p = Path::new(root);
     let diff = run_git_with_private_index(
         root_p,
-        &["diff", "--quiet", "--no-ext-diff", "--no-textconv", tree, "--"],
+        &[
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            tree,
+            "--",
+        ],
         env,
         false,
     )?;
@@ -900,17 +935,31 @@ pub fn lv_verify_merge_prep_rust(
         .to_owned();
     let trunk_commits: i64 = if !base.is_empty() {
         let range = format!("{base}..{head}");
-        run_git_clean(top_p, &["rev-list", "--count", &range], env, &[], false, true)?
-            .stdout
-            .trim()
-            .parse()
-            .unwrap_or(0)
+        run_git_clean(
+            top_p,
+            &["rev-list", "--count", &range],
+            env,
+            &[],
+            false,
+            true,
+        )?
+        .stdout
+        .trim()
+        .parse()
+        .unwrap_or(0)
     } else {
         0
     };
     let diff = run_git_clean(
         top_p,
-        &["diff", "--name-only", "--no-renames", "-z", head, &resolved_tree],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            head,
+            &resolved_tree,
+        ],
         env,
         &[],
         false,
@@ -954,10 +1003,17 @@ pub fn lv_check_revision_prep_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let head = run_git_clean(top_p, &["rev-parse", "--verify", "HEAD"], env, &[], false, true)?
-        .stdout
-        .trim()
-        .to_owned();
+    let head = run_git_clean(
+        top_p,
+        &["rev-parse", "--verify", "HEAD"],
+        env,
+        &[],
+        false,
+        true,
+    )?
+    .stdout
+    .trim()
+    .to_owned();
     if head.is_empty() || expected_revision.is_some_and(|exp| head != exp) {
         return Err(ProjectError::value(
             "the candidate revision differs from the CI scope receipt",
@@ -974,9 +1030,18 @@ pub fn lv_check_revision_prep_rust(
     )?;
     let ref_sha = reference.stdout.trim();
     if reference.code != 0 || ref_sha.is_empty() {
-        return Err(ProjectError::value(format!("invalid comparison base: {base}")));
+        return Err(ProjectError::value(format!(
+            "invalid comparison base: {base}"
+        )));
     }
-    let ancestor = run_git_clean(top_p, &["merge-base", ref_sha, &head], env, &[], false, true)?;
+    let ancestor = run_git_clean(
+        top_p,
+        &["merge-base", ref_sha, &head],
+        env,
+        &[],
+        false,
+        true,
+    )?;
     let anc_sha = ancestor.stdout.trim();
     if ancestor.code != 0 || anc_sha.is_empty() {
         return Err(ProjectError::value(format!(
@@ -1049,7 +1114,14 @@ pub fn lv_worktree_manage_rust(
     let top_p = Path::new(top);
     match action {
         "recreate_warm" => {
-            let _ = run_git_clean(top_p, &["worktree", "remove", "--force", target], env, &[], false, true);
+            let _ = run_git_clean(
+                top_p,
+                &["worktree", "remove", "--force", target],
+                env,
+                &[],
+                false,
+                true,
+            );
             let _ = fs::remove_dir_all(target);
             let added = run_git_clean(
                 top_p,
@@ -1087,10 +1159,19 @@ pub fn lv_worktree_manage_rust(
             Ok(())
         }
         "remove" => {
-            let _ = run_git_clean(top_p, &["worktree", "remove", "--force", target], env, &[], false, true);
+            let _ = run_git_clean(
+                top_p,
+                &["worktree", "remove", "--force", target],
+                env,
+                &[],
+                false,
+                true,
+            );
             Ok(())
         }
-        _ => Err(ProjectError::value(format!("unknown worktree action: {action}"))),
+        _ => Err(ProjectError::value(format!(
+            "unknown worktree action: {action}"
+        ))),
     }
 }
 
@@ -1199,11 +1280,7 @@ pub fn ts_prepare_scan_rust(
     })
 }
 
-pub fn ts_recycle_precheck_rust(
-    directory: &str,
-    checkout: &str,
-    markers: &[String],
-) -> bool {
+pub fn ts_recycle_precheck_rust(directory: &str, checkout: &str, markers: &[String]) -> bool {
     let chk_p = Path::new(checkout);
     if !chk_p.is_dir() {
         return false;
@@ -1217,8 +1294,13 @@ pub fn ts_recycle_precheck_rust(
         return false;
     }
     let chk = ts_has_unfinished_op(checkout, markers);
-    chk.get("has_admin").and_then(Value::as_bool).unwrap_or(false)
-        && !chk.get("unfinished").and_then(Value::as_bool).unwrap_or(true)
+    chk.get("has_admin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && !chk
+            .get("unfinished")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
 }
 
 pub fn lane_cli_resolve_use_rust(
@@ -1237,7 +1319,9 @@ pub fn lane_cli_resolve_use_rust(
             let resolved = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             by_path.insert(resolved, (p.to_owned(), b.to_owned()));
             if !b.is_empty() {
-                by_branch.entry(b.to_owned()).or_insert_with(|| p.to_owned());
+                by_branch
+                    .entry(b.to_owned())
+                    .or_insert_with(|| p.to_owned());
             }
         }
     }

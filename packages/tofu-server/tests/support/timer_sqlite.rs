@@ -305,23 +305,58 @@ fn sqlite_scheduler_reads_owned_tasks_and_poll_history() {
         );
     }
     let list = |suffix: &str| {
-        let response = json_response(&get(server.address, &format!("/api/v4/scheduler/tasks{suffix}")), 200);
-        response["data"]["tasks"].as_array().unwrap().iter()
+        let response = json_response(
+            &get(server.address, &format!("/api/v4/scheduler/tasks{suffix}")),
+            200,
+        );
+        response["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
             .map(|row| row["id"].as_str().unwrap().to_owned())
             .collect::<std::collections::BTreeSet<_>>()
     };
     assert_eq!(list(""), ["owned-active".to_owned()].into_iter().collect());
-    assert_eq!(list("?include_disabled=true"), ["owned-active".to_owned(), "owned-paused".to_owned()].into_iter().collect());
-    let owned = json_response(&get(server.address, "/api/v4/scheduler/tasks/owned-active"), 200);
+    assert_eq!(
+        list("?include_disabled=true"),
+        ["owned-active".to_owned(), "owned-paused".to_owned()]
+            .into_iter()
+            .collect()
+    );
+    let owned = json_response(
+        &get(server.address, "/api/v4/scheduler/tasks/owned-active"),
+        200,
+    );
     assert_eq!(owned["data"]["task"]["id"], "owned-active");
-    json_response(&get(server.address, "/api/v4/scheduler/tasks/foreign-active"), 404);
+    json_response(
+        &get(server.address, "/api/v4/scheduler/tasks/foreign-active"),
+        404,
+    );
 
-    let poll = json_response(&get(server.address, "/api/v4/scheduler/tasks/owned-active/poll-log"), 200);
-    assert_eq!(poll["data"]["poll_log"][0]["reason"], "Owned readiness evidence");
-    let foreign_poll = json_response(&get(server.address, "/api/v4/scheduler/tasks/foreign-active/poll-log"), 200);
+    let poll = json_response(
+        &get(
+            server.address,
+            "/api/v4/scheduler/tasks/owned-active/poll-log",
+        ),
+        200,
+    );
+    assert_eq!(
+        poll["data"]["poll_log"][0]["reason"],
+        "Owned readiness evidence"
+    );
+    let foreign_poll = json_response(
+        &get(
+            server.address,
+            "/api/v4/scheduler/tasks/foreign-active/poll-log",
+        ),
+        200,
+    );
     assert_eq!(foreign_poll["data"]["poll_log"], json!([]));
 
-    let summary = json_response(&get(server.address, "/api/v4/scheduler/proactive/status"), 200);
+    let summary = json_response(
+        &get(server.address, "/api/v4/scheduler/proactive/status"),
+        200,
+    );
     assert_eq!(summary["data"]["proactive"]["active"], 1);
     assert_eq!(summary["data"]["proactive"]["total"], 2);
 
@@ -330,7 +365,9 @@ fn sqlite_scheduler_reads_owned_tasks_and_poll_history() {
         json!({"user_id":2, "task_id":"foreign-active"}),
         json!({"user_id":1, "tenant_id":"other-tenant", "task_id":"owned-active"}),
     ] {
-        let error = storage.query("scheduler.task.get", payload.as_object(), None, None).unwrap_err();
+        let error = storage
+            .query("scheduler.task.get", payload.as_object(), None, None)
+            .unwrap_err();
         assert_eq!(error.code, "database_forbidden");
     }
 }
@@ -349,29 +386,52 @@ fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
         |_, _| {},
     );
     let now = "2026-12-04T09:00:00Z";
-    sidecar.seed("conversation.create", json!({
-        "conv_id":"scheduled-target","user_id":1,"title":"Scheduled target",
-        "settings":{"model":"gpt-4.1"},
-    }), "owned-scheduled-target");
+    sidecar.seed(
+        "conversation.create",
+        json!({
+            "conv_id":"scheduled-target","user_id":1,"title":"Scheduled target",
+            "settings":{"model":"gpt-4.1"},
+        }),
+        "owned-scheduled-target",
+    );
     for (id, owner) in [("owned-agent", 1), ("foreign-agent", 2)] {
-        sidecar.seed("scheduler.task.create", json!({
-            "task_id":id,"user_id":owner,"name":id,"task_type":"agent",
-            "command":"Inspect the scheduled fixture","schedule":"0 9 * * *",
-            "target_conv_id":"scheduled-target","created_at":now,"updated_at":now,
-        }), id);
+        sidecar.seed(
+            "scheduler.task.create",
+            json!({
+                "task_id":id,"user_id":owner,"name":id,"task_type":"agent",
+                "command":"Inspect the scheduled fixture","schedule":"0 9 * * *",
+                "target_conv_id":"scheduled-target","created_at":now,"updated_at":now,
+            }),
+            id,
+        );
     }
     let target = |task| format!("/api/v4/scheduler/tasks/{task}/trigger");
     let trigger = |task| request_with_body(server.address, "POST", &target(task), None, "{}");
     json_response(&trigger("foreign-agent"), 404);
-    let conversation = || sidecar.query_fixture("conversation.get", json!({
-        "conv_id":"scheduled-target","user_id":1,"derive_messages":false,
-    }));
-    let task = || sidecar.query_fixture("scheduler.task.get", json!({
-        "task_id":"owned-agent","user_id":1,
-    }));
-    let jobs = || sidecar.query_fixture("worker_job.active.list", json!({
-        "user_id":1, "task_kinds":["conversation-attempt"],
-    }));
+    let conversation = || {
+        sidecar.query_fixture(
+            "conversation.get",
+            json!({
+                "conv_id":"scheduled-target","user_id":1,"derive_messages":false,
+            }),
+        )
+    };
+    let task = || {
+        sidecar.query_fixture(
+            "scheduler.task.get",
+            json!({
+                "task_id":"owned-agent","user_id":1,
+            }),
+        )
+    };
+    let jobs = || {
+        sidecar.query_fixture(
+            "worker_job.active.list",
+            json!({
+                "user_id":1, "task_kinds":["conversation-attempt"],
+            }),
+        )
+    };
     let before_jobs = jobs();
     let before = conversation();
     let scheduled = task();
@@ -381,7 +441,10 @@ fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
          BEGIN SELECT RAISE(ABORT, 'scheduled delivery fixture fault'); END",
     );
     let failure = trigger("owned-agent");
-    assert!(failure.starts_with("HTTP/1.1 4") || failure.starts_with("HTTP/1.1 5"), "{failure}");
+    assert!(
+        failure.starts_with("HTTP/1.1 4") || failure.starts_with("HTTP/1.1 5"),
+        "{failure}"
+    );
     assert_eq!(conversation(), before);
     assert_eq!(jobs(), before_jobs);
     assert_eq!(task(), scheduled);
@@ -398,24 +461,33 @@ fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
     assert_eq!(running["execution_count"], 1);
     assert_eq!(running["poll_count"], 0);
     let history = json_response(
-        &request(server.address, "GET", "/api/v4/scheduler/tasks/owned-agent/history"),
+        &request(
+            server.address,
+            "GET",
+            "/api/v4/scheduler/tasks/owned-agent/history",
+        ),
         200,
     );
-    assert_eq!(history["data"]["history"], json!([{
-        "task_id":"owned-agent","user_id":1,"task_name":"owned-agent",
-        "time":running["last_execution_at"],"status":"running",
-        "execution_task_id":execution,
-    }]));
+    assert_eq!(
+        history["data"]["history"],
+        json!([{
+            "task_id":"owned-agent","user_id":1,"task_name":"owned-agent",
+            "time":running["last_execution_at"],"status":"running",
+            "execution_task_id":execution,
+        }])
+    );
     let duplicate = json_response(&trigger("owned-agent"), 409);
     assert_eq!(duplicate["code"], "scheduled_delivery_busy");
     assert_eq!(task(), running);
 
     let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
-    let generic = storage.command(
-        "scheduler.task.update",
-        json!({"user_id":1,"task_id":"owned-agent","enabled":false}).as_object(),
-        Some("unscoped-scheduler-edit"),
-        None,
-    ).unwrap_err();
+    let generic = storage
+        .command(
+            "scheduler.task.update",
+            json!({"user_id":1,"task_id":"owned-agent","enabled":false}).as_object(),
+            Some("unscoped-scheduler-edit"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(generic.code, "database_unsupported");
 }

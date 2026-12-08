@@ -12,8 +12,7 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_split_execution, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized,
-    NativeRoutes,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -111,8 +110,12 @@ fn mcp_runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Res
 
 fn mcp_connect_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
     crate::routes::v4_problem_with_code(
-        method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-        "The resident MCP owner could not confirm a connection.", path, request_id,
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "mcp_runtime_unavailable",
+        "The resident MCP owner could not confirm a connection.",
+        path,
+        request_id,
     )
 }
 
@@ -139,18 +142,28 @@ pub(crate) async fn handle(
             let target = match parsed.get("server") {
                 Some(Value::String(name)) => Some(name.trim()).filter(|name| !name.is_empty()),
                 None => None,
-                _ => return Some(v4_bad_request(method, "The MCP server name must be a string.", path, request_id)),
+                _ => {
+                    return Some(v4_bad_request(
+                        method,
+                        "The MCP server name must be a string.",
+                        path,
+                        request_id,
+                    ))
+                }
             };
             if target.is_none() {
                 let Some(config) = crate::routes::mcp::load_config(routes, owner) else {
                     return Some(mcp_connect_unavailable(method, path, request_id));
                 };
                 if !crate::routes::mcp::has_any_enabled_server(&config) {
-                    if crate::routes::mcp::has_any_enabled_server(&load_owner_mcp_config(routes, owner)) {
+                    if crate::routes::mcp::has_any_enabled_server(&load_owner_mcp_config(
+                        routes, owner,
+                    )) {
                         return Some(mcp_connect_unavailable(method, path, request_id));
                     }
                     return Some(v4_json_response(
-                        method, StatusCode::OK,
+                        method,
+                        StatusCode::OK,
                         &json!({"servers": {}, "total_tools": 0, "execution": {}}),
                         request_id,
                     ));
@@ -164,11 +177,18 @@ pub(crate) async fn handle(
             let target = target.map(str::to_owned);
             let result = tokio::task::spawn_blocking(move || {
                 port.connect_configured_mcp(&principal, target.as_deref())
-            }).await;
+            })
+            .await;
             Some(match result {
                 Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
                 Ok(Err(error)) => crate::routes::v4_problem(
-                    method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    method,
+                    error.status,
+                    &error.code,
+                    &error.title,
+                    &error.detail,
+                    path,
+                    request_id,
                 ),
                 Err(_) => mcp_connect_unavailable(method, path, request_id),
             })
@@ -181,19 +201,35 @@ pub(crate) async fn handle(
             let target = match parsed.get("server") {
                 Some(Value::String(name)) => Some(name.trim()).filter(|name| !name.is_empty()),
                 None => None,
-                _ => return Some(v4_bad_request(method, "The MCP server name must be a string.", path, request_id)),
+                _ => {
+                    return Some(v4_bad_request(
+                        method,
+                        "The MCP server name must be a string.",
+                        path,
+                        request_id,
+                    ))
+                }
             };
-            let unavailable = || crate::routes::v4_problem_with_code(
-                method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-                "The resident MCP owner could not confirm disconnection.", path, request_id,
-            );
+            let unavailable = || {
+                crate::routes::v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "mcp_runtime_unavailable",
+                    "The resident MCP owner could not confirm disconnection.",
+                    path,
+                    request_id,
+                )
+            };
             let (Some(principal), Some(port)) = (principal, routes.task_execution()) else {
-                if target.is_none() && !is_split_execution()
-                    && crate::routes::mcp::load_config(routes, owner).is_some_and(|config| config.is_empty())
+                if target.is_none()
+                    && !is_split_execution()
+                    && crate::routes::mcp::load_config(routes, owner)
+                        .is_some_and(|config| config.is_empty())
                     && load_owner_mcp_config(routes, owner).is_empty()
                 {
                     return Some(v4_json_response(
-                        method, StatusCode::OK,
+                        method,
+                        StatusCode::OK,
                         &json!({"message":"All MCP servers disconnected","execution":{}}),
                         request_id,
                     ));
@@ -205,11 +241,18 @@ pub(crate) async fn handle(
             let target = target.map(str::to_owned);
             let result = tokio::task::spawn_blocking(move || {
                 port.disconnect_configured_mcp(&principal, target.as_deref())
-            }).await;
+            })
+            .await;
             Some(match result {
                 Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
                 Ok(Err(error)) => crate::routes::v4_problem(
-                    method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    method,
+                    error.status,
+                    &error.code,
+                    &error.title,
+                    &error.detail,
+                    path,
+                    request_id,
                 ),
                 Err(_) => unavailable(),
             })
@@ -272,13 +315,22 @@ pub(crate) async fn handle(
             Some(mcp_runtime_unavailable(method, path, request_id))
         }
         McpMediaExtRoute::KnowledgeUpload => Some(
-            super::knowledge_batch_upload::upload(routes, owner, method, path, headers, body, request_id).await,
+            super::knowledge_batch_upload::upload(
+                routes, owner, method, path, headers, body, request_id,
+            )
+            .await,
         ),
         McpMediaExtRoute::KnowledgeReindex(doc_id) => Some(
-            super::knowledge_reindex::reindex(routes, owner, &doc_id, method, path, headers, request_id).await,
+            super::knowledge_reindex::reindex(
+                routes, owner, &doc_id, method, path, headers, request_id,
+            )
+            .await,
         ),
         McpMediaExtRoute::MediaUpload => Some(
-            super::media_document_upload::upload(routes, owner, method, path, headers, body, request_id).await,
+            super::media_document_upload::upload(
+                routes, owner, method, path, headers, body, request_id,
+            )
+            .await,
         ),
         McpMediaExtRoute::DesktopBuild => {
             let parsed = match parse_json_body(body, headers, true, false, None) {

@@ -481,7 +481,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             let roots: Vec<String> = payload
                 .get("roots")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             match kind {
                 "permission" => Err(RpcError::channel(
@@ -551,7 +556,9 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 let obj = entry.as_object().expect("checked object");
                 let has_path = obj.contains_key("path");
                 let valid = (obj.len() == 1 && has_path)
-                    || (obj.len() == 2 && has_path && (obj.contains_key("project") || obj.contains_key("worker")));
+                    || (obj.len() == 2
+                        && has_path
+                        && (obj.contains_key("project") || obj.contains_key("worker")));
                 if !valid {
                     return Err(RpcError::channel(
                         "invalid_attachments",
@@ -559,8 +566,16 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                     ));
                 }
                 if obj.contains_key("project") {
-                    let p = obj.get("project").and_then(Value::as_str).map(str::trim).unwrap_or("");
-                    let r = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    let p = obj
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let r = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
                     if p.is_empty() || r.is_empty() {
                         return Err(RpcError::channel(
                             "invalid_attachments",
@@ -569,8 +584,16 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                     }
                     parsed.push(json!({ "mode": "project", "project": p, "path": obj["path"] }));
                 } else if obj.contains_key("worker") {
-                    let w = obj.get("worker").and_then(Value::as_str).map(str::trim).unwrap_or("");
-                    let r = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    let w = obj
+                        .get("worker")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let r = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
                     if w.is_empty() || r.is_empty() {
                         return Err(RpcError::channel(
                             "invalid_attachments",
@@ -585,7 +608,10 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "entries": parsed }))
         }
         "channels.attachments.image_filename" => {
-            let art = payload.get("artifact").and_then(Value::as_str).unwrap_or("");
+            let art = payload
+                .get("artifact")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let mime = payload.get("mime").and_then(Value::as_str).unwrap_or("");
             let suffix = match mime {
                 "image/png" => "png",

@@ -62,9 +62,7 @@ fn check_request(row: &Value, dispatch: &Dispatch<'_>) -> Result<(), Error> {
     {
         return Err(Error::InvalidInput);
     }
-    if !dispatch.supports(row)
-        || request.get("delegationInputHash").is_some()
-    {
+    if !dispatch.supports(row) || request.get("delegationInputHash").is_some() {
         return Err(Error::Unsupported);
     }
     Ok(())
@@ -259,9 +257,7 @@ impl Dispatch<'_> {
             for row in &mut rows {
                 row["grant"]["bindingRevision"] = binding["revision"].clone();
                 let id = identity(&row["id"])?;
-                let evidence = self
-                    .candidate(id, row, 1, &binding)
-                    .await?;
+                let evidence = self.candidate(id, row, 1, &binding).await?;
                 plan_assignment_retry(
                     self.principal,
                     &self.project,
@@ -275,13 +271,15 @@ impl Dispatch<'_> {
                 {
                     return Err(Error::Refused(RetryRefusal::InvalidRecord));
                 }
-                if let Some(reference) = rework_reference(&row["request"], id)
-                    .map_err(|_| Error::InvalidInput)?
+                if let Some(reference) =
+                    rework_reference(&row["request"], id).map_err(|_| Error::InvalidInput)?
                 {
                     verify_linked_rework = true;
-                    if !evidence.dependencies.iter().any(|state| {
-                        &state["reference"] == reference && state["status"] == "ready"
-                    }) {
+                    if !evidence
+                        .dependencies
+                        .iter()
+                        .any(|state| &state["reference"] == reference && state["status"] == "ready")
+                    {
                         return Err(Error::Refused(RetryRefusal::InvalidRecord));
                     }
                 }
@@ -336,7 +334,11 @@ impl Dispatch<'_> {
     }
 }
 
-pub(super) fn append_document(head: &mut Value, field: &str, row: Value) -> Result<Vec<Value>, Error> {
+pub(super) fn append_document(
+    head: &mut Value,
+    field: &str,
+    row: Value,
+) -> Result<Vec<Value>, Error> {
     tofu_contracts::project_dispatch_cutover::append_document(head, field, &row, seg_key)
         .ok_or(Error::Refused(RetryRefusal::InvalidRecord))
 }

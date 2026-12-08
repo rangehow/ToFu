@@ -27,8 +27,8 @@ fn deadline_fixture_conversation(database: &mut AuthorityDatabase, id: &str, wit
                 conversation_id: id.to_owned(),
                 actor: "assistant".to_owned(),
                 status: "pending".to_owned(),
-                projection_json:
-                    br#"{"content":"","thinking":"","segments":[],"toolRounds":[]}"#.to_vec(),
+                projection_json: br#"{"content":"","thinking":"","segments":[],"toolRounds":[]}"#
+                    .to_vec(),
                 projection_timestamp: None,
                 settlement_json: b"{}".to_vec(),
                 lane_id: "main".to_owned(),
@@ -132,10 +132,8 @@ fn small_owner_ordered_lists_preserve_filters_limits_and_settings() {
             &CreateRequest {
                 conversation_id: id.to_owned(),
                 title: format!("Fixture {id}"),
-                settings_json: serde_json::to_vec(
-                    &json!({"projectPath":project,"retained":true}),
-                )
-                .unwrap(),
+                settings_json: serde_json::to_vec(&json!({"projectPath":project,"retained":true}))
+                    .unwrap(),
                 created_at_ms: 1,
                 updated_at_ms: updated,
                 committed_at_ms: updated,
@@ -158,10 +156,8 @@ fn small_owner_ordered_lists_preserve_filters_limits_and_settings() {
     };
     let read = |request: &ListRequest| {
         let mut tx = database.begin(7, 11).unwrap();
-        serde_json::from_slice::<Value>(
-            &list(&database, &mut tx, request, &mut || false).unwrap(),
-        )
-        .unwrap()
+        serde_json::from_slice::<Value>(&list(&database, &mut tx, request, &mut || false).unwrap())
+            .unwrap()
     };
     let rows = read(&request);
     assert_eq!(rows[0]["metadata"]["id"], "c");
@@ -294,8 +290,7 @@ fn advance_for_turn_append_matches_the_legacy_three_call_sequence() {
     for (now, increment) in [(200u64, true), (300, true), (400, false)] {
         let expected =
             legacy_append_sequence(&mut legacy, "conversation", &defaults, now, increment);
-        let actual =
-            fused_append_sequence(&mut fused, "conversation", &defaults, now, increment);
+        let actual = fused_append_sequence(&mut fused, "conversation", &defaults, now, increment);
         assert_eq!(expected, actual);
     }
     assert_eq!(
@@ -311,8 +306,7 @@ fn advance_for_turn_append_matches_the_legacy_three_call_sequence() {
         settings_json: br#"{"activeTaskId":"task-9","projectPath":"/perf"}"#.to_vec(),
         created_at_ms: 100,
     };
-    let expected =
-        legacy_append_sequence(&mut legacy, "conversation", &merge_defaults, 500, true);
+    let expected = legacy_append_sequence(&mut legacy, "conversation", &merge_defaults, 500, true);
     let actual = fused_append_sequence(&mut fused, "conversation", &merge_defaults, 500, true);
     assert_eq!(expected, actual);
     let (legacy_header, fused_header) = (
@@ -830,9 +824,7 @@ fn activity_candidate_backfill_enforces_the_source_byte_budget() {
         .backfill_conversation_activity_candidates(7, 11, 3)
         .unwrap();
     assert_eq!(second.processed_rows, 1);
-    assert!(
-        second.source_bytes <= MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION
-    );
+    assert!(second.source_bytes <= MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION);
     assert!(second.complete);
 }
 
@@ -863,8 +855,7 @@ fn prepared_legacy_activity_vfs() -> Arc<DeterministicVfs> {
 fn assert_activity_backfill_recovery_converges(vfs: Arc<DeterministicVfs>, acknowledged: bool) {
     vfs.crash().unwrap();
     vfs.arm_fault(None).unwrap();
-    let mut recovered =
-        AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    let mut recovered = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
     let mut inspect = recovered.begin(7, 11).unwrap();
     let state = activity_candidate_index_state(&recovered, &mut inspect).unwrap();
     let (start, end) =

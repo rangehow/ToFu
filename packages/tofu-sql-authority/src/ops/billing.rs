@@ -444,9 +444,7 @@ pub(crate) fn apply_model_check_hold(
     if reserved["insufficient"] == true {
         return Ok(false);
     }
-    if reserved["applied"] != true
-        || wallet_apply_inner(session, admission_map, true)?["applied"] != true
-    {
+    if reserved["applied"] != true || wallet_apply_inner(session, admission_map, true)?["applied"] != true {
         return fail("database_conflict", "Unexpected timer wallet entry");
     }
     Ok(true)
@@ -524,14 +522,16 @@ pub(crate) fn verify_compaction_settlement(
     let actual = int_min(payload, "actual_micro", 0)?;
     let hold = ledger_find_row(session, wallet, "reserve", "reserve", request)?;
     let invoice = ledger_find_row(session, wallet, REQUEST_INVOICE_KIND, "reserve", request)?;
-    let invoice = invoice.and_then(|entry| {
-        entry.get("note").as_str().and_then(|note| serde_json::from_str::<Value>(note).ok())
-    });
+    let invoice =
+        invoice.and_then(|entry| entry.get("note").as_str().and_then(|note| serde_json::from_str::<Value>(note).ok()));
     let verified = hold.is_some_and(|entry| entry.opt_int("amount_micro") == reserved.checked_neg())
         && invoice.is_some_and(|proof| {
-            proof["owner_user_id"] == owner && proof["wallet_user_id"] == wallet
-                && proof["request_id"] == request && proof["reserved_micro"] == reserved
-                && proof["cost_micro"] == actual && proof["prepared_attempt_count"] == 1
+            proof["owner_user_id"] == owner
+                && proof["wallet_user_id"] == wallet
+                && proof["request_id"] == request
+                && proof["reserved_micro"] == reserved
+                && proof["cost_micro"] == actual
+                && proof["prepared_attempt_count"] == 1
         });
     if !verified {
         return fail("database_conflict", "Compaction wallet settlement differs from its hold or invoice");
@@ -590,8 +590,7 @@ pub(crate) fn settle_model_check(
         Some(row) => ledger_document(&row)?,
         None => wallet_apply_inner(session, invoice_map, true)?["entry"].clone(),
     };
-    let recorded = entry["note"].as_str()
-        .and_then(|note| serde_json::from_str::<Value>(note).ok());
+    let recorded = entry["note"].as_str().and_then(|note| serde_json::from_str::<Value>(note).ok());
     if recorded.as_ref() != Some(proof) {
         return fail("database_conflict", "Timer invoice differs from its ledger evidence");
     }

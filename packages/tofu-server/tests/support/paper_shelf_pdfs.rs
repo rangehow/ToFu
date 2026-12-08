@@ -154,7 +154,14 @@ fn verify(root: PathBuf, connection: Value) {
 
     let client = tofu_front_host::storage_auth::open_storage_client(&connection_file, 1).unwrap();
     let lookup_legacy = || {
-        client.query("paper.library.get", json!({"id":legacy_paper_id(),"user_id":1}).as_object(), None, None).unwrap()
+        client
+            .query(
+                "paper.library.get",
+                json!({"id":legacy_paper_id(),"user_id":1}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
     };
     assert_eq!(lookup_legacy()["pdfFilename"], "envelope-only.pdf");
     let stale = json!({

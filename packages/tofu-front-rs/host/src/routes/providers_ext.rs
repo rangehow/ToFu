@@ -15,9 +15,7 @@
 //! - `POST` `/api/v4/providers/catpaw/local-import/login`
 
 use crate::auth::AuthContext;
-use crate::routes::providers::{
-    stage_model_routing_secret, MAX_MODEL_ROUTING_SECRET_BYTES,
-};
+use crate::routes::providers::{stage_model_routing_secret, MAX_MODEL_ROUTING_SECRET_BYTES};
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, random_hex, require_owner_id,
     tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_forbidden,
@@ -231,10 +229,7 @@ pub(crate) async fn load_authority_document(
 ) -> Result<(i64, Value), Response<BoxBody>> {
     let mut boundary = Map::new();
     boundary.insert("owner_user_id".to_owned(), Value::from(owner));
-    boundary.insert(
-        "tenant_id".to_owned(),
-        Value::String(tenant_id.to_owned()),
-    );
+    boundary.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
     let current = match routes.query("model_routing.get", boundary).await {
         Ok(Value::Object(row)) => row,
         Ok(Value::Null) => Map::new(),
@@ -250,10 +245,7 @@ pub(crate) async fn load_authority_document(
         }
         Err(error) => return Err(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let revision = current
-        .get("revision")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let revision = current.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let document = match current.get("document") {
         Some(Value::Object(document)) => Value::Object(document.clone()),
         _ => Value::Object(Map::new()),
@@ -283,10 +275,9 @@ pub(crate) async fn commit_candidate_document(
         None => Map::new(),
     };
     let pricing_rows = match candidate.as_object() {
-        Some(document) => crate::routes::model_routing::pricing_rows_for(
-            document,
-            &inputs.official_pricing_rows,
-        ),
+        Some(document) => {
+            crate::routes::model_routing::pricing_rows_for(document, &inputs.official_pricing_rows)
+        }
         None => inputs.official_pricing_rows.clone(),
     };
     let pricing_model_ids: BTreeSet<String> = pricing_rows.keys().cloned().collect();
@@ -296,12 +287,9 @@ pub(crate) async fn commit_candidate_document(
         account_mutation,
     )
     .map_err(|error| routing_error_response(method, path, request_id, error))?;
-    let retained = tofu_oauth::subscriptions::retain_private_tiers(
-        &retained,
-        current_document,
-        tier_mutation,
-    )
-    .map_err(|error| oauth_error_response(method, path, request_id, error))?;
+    let retained =
+        tofu_oauth::subscriptions::retain_private_tiers(&retained, current_document, tier_mutation)
+            .map_err(|error| oauth_error_response(method, path, request_id, error))?;
     let mut admitted = tofu_model_routing::registration::prepare_registration_document(
         &retained,
         current_document,
@@ -327,10 +315,7 @@ pub(crate) async fn commit_candidate_document(
     let suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
     let mut commit = Map::new();
     commit.insert("owner_user_id".to_owned(), Value::from(owner));
-    commit.insert(
-        "tenant_id".to_owned(),
-        Value::String(tenant_id.to_owned()),
-    );
+    commit.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
     commit.insert(
         "expected_revision".to_owned(),
         Value::from(expected_revision),
@@ -510,7 +495,10 @@ fn compile_template_bundle(
             );
             offering.insert("capabilities".to_owned(), capabilities);
             offering.insert("context_window".to_owned(), Value::from(context_window));
-            offering.insert("identity_state".to_owned(), Value::String("confirmed".to_owned()));
+            offering.insert(
+                "identity_state".to_owned(),
+                Value::String("confirmed".to_owned()),
+            );
             offering.insert("enabled".to_owned(), Value::Bool(true));
             if let Some(request_ids) = recipe.get("request_ids") {
                 offering.insert("request_ids".to_owned(), request_ids.clone());
@@ -714,7 +702,12 @@ async fn probe_provider_bundle(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| parsed_url.host_str().unwrap_or("Custom provider").to_owned());
+        .unwrap_or_else(|| {
+            parsed_url
+                .host_str()
+                .unwrap_or("Custom provider")
+                .to_owned()
+        });
     let mut creators = Vec::new();
     let mut models = Vec::new();
     let mut seen_creators = std::collections::HashSet::new();
@@ -729,7 +722,9 @@ async fn probe_provider_bundle(
         let (capabilities, context_window) = existing
             .map(|row| {
                 (
-                    row.get("capabilities").cloned().unwrap_or_else(|| json!(["text"])),
+                    row.get("capabilities")
+                        .cloned()
+                        .unwrap_or_else(|| json!(["text"])),
                     row.get("context_window")
                         .and_then(Value::as_i64)
                         .filter(|value| *value > 0)
@@ -829,10 +824,7 @@ pub(crate) async fn delete_secret_refs(
         }
         let mut payload = Map::new();
         payload.insert("owner_user_id".to_owned(), Value::from(owner));
-        payload.insert(
-            "tenant_id".to_owned(),
-            Value::String(tenant_id.to_owned()),
-        );
+        payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
         payload.insert(
             "secret_reference".to_owned(),
             Value::String(reference.clone()),
@@ -992,10 +984,8 @@ async fn apply_provider_bundle(
                 request_id,
             ));
         }
-        match stage_model_routing_secret(
-            routes, owner, tenant_id, secret, method, path, request_id,
-        )
-        .await
+        match stage_model_routing_secret(routes, owner, tenant_id, secret, method, path, request_id)
+            .await
         {
             Ok(staged) => {
                 object.insert(
@@ -1090,12 +1080,7 @@ async fn commit_model_routing_authority(
     {
         Some(value) => value,
         None => {
-            return v4_bad_request(
-                method,
-                "$.model_routing: required object",
-                path,
-                request_id,
-            )
+            return v4_bad_request(method, "$.model_routing: required object", path, request_id)
         }
     };
     let Some(expected_revision) = parsed.get("expected_revision").and_then(is_strict_int) else {
@@ -1114,19 +1099,11 @@ async fn commit_model_routing_authority(
             request_id,
         );
     }
-    let (current_revision, current_document) = match load_authority_document(
-        routes,
-        method,
-        path,
-        request_id,
-        owner,
-        tenant_id,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    let (current_revision, current_document) =
+        match load_authority_document(routes, method, path, request_id, owner, tenant_id).await {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
     if current_revision != expected_revision {
         return v4_conflict(
             method,
@@ -1239,28 +1216,20 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let (_, current_document) = match load_authority_document(
-                routes,
-                method,
-                path,
-                request_id,
-                owner,
-                &tenant_id,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return Some(response),
-            };
+            let (_, current_document) =
+                match load_authority_document(routes, method, path, request_id, owner, &tenant_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
             let selected = parsed
                 .get("selected_model_ids")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice);
             let bundle = match compile_template_bundle(template, &current_document, selected) {
                 Ok(bundle) => bundle,
-                Err(message) => {
-                    return Some(v4_bad_request(method, &message, path, request_id))
-                }
+                Err(message) => return Some(v4_bad_request(method, &message, path, request_id)),
             };
             Some(v4_json_response(
                 method,
@@ -1271,14 +1240,7 @@ pub(crate) async fn handle(
         }
         ProvidersExtRoute::ModelRoutingPut => Some(
             commit_model_routing_authority(
-                routes,
-                method,
-                path,
-                headers,
-                body,
-                request_id,
-                owner,
-                &tenant_id,
+                routes, method, path, headers, body, request_id, owner, &tenant_id,
             )
             .await,
         ),
@@ -1323,19 +1285,13 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let (current_revision, current_document) = match load_authority_document(
-                routes,
-                method,
-                path,
-                request_id,
-                owner,
-                &tenant_id,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return Some(response),
-            };
+            let (current_revision, current_document) =
+                match load_authority_document(routes, method, path, request_id, owner, &tenant_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
             if current_revision != expected {
                 return Some(v4_conflict(
                     method,
@@ -1381,14 +1337,14 @@ pub(crate) async fn handle(
                     return Some(response);
                 }
             };
-            let (public_document, _) =
-                crate::routes::model_routing::project_model_routing_document(
-                    routes,
-                    &committed_document,
-                );
-            let Some(bundle) =
-                crate::routes::model_routing::provider_bundle(&public_document, &applied.provider_id)
-            else {
+            let (public_document, _) = crate::routes::model_routing::project_model_routing_document(
+                routes,
+                &committed_document,
+            );
+            let Some(bundle) = crate::routes::model_routing::provider_bundle(
+                &public_document,
+                &applied.provider_id,
+            ) else {
                 return Some(v4_problem_with_code(
                     method,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1434,19 +1390,13 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let (current_revision, current_document) = match load_authority_document(
-                routes,
-                method,
-                path,
-                request_id,
-                owner,
-                &tenant_id,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return Some(response),
-            };
+            let (current_revision, current_document) =
+                match load_authority_document(routes, method, path, request_id, owner, &tenant_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
             if current_revision != expected {
                 return Some(v4_conflict(
                     method,
@@ -1472,11 +1422,10 @@ pub(crate) async fn handle(
                 ));
             }
             let mut candidate = current_document.clone();
-            let old_secrets =
-                tofu_model_routing::providers::remove_provider_resources_in_place(
-                    &mut candidate,
-                    &provider_id,
-                );
+            let old_secrets = tofu_model_routing::providers::remove_provider_resources_in_place(
+                &mut candidate,
+                &provider_id,
+            );
             let applied = match apply_provider_bundle(
                 routes,
                 method,
@@ -1525,11 +1474,10 @@ pub(crate) async fn handle(
             let committed_value = Value::Object(committed_document.clone());
             let reclaim = unreferenced_secrets(&committed_value, &old_secrets);
             delete_secret_refs(routes, owner, &tenant_id, &reclaim).await;
-            let (public_document, _) =
-                crate::routes::model_routing::project_model_routing_document(
-                    routes,
-                    &committed_document,
-                );
+            let (public_document, _) = crate::routes::model_routing::project_model_routing_document(
+                routes,
+                &committed_document,
+            );
             let Some(bundle) =
                 crate::routes::model_routing::provider_bundle(&public_document, &provider_id)
             else {
@@ -1570,19 +1518,13 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let (current_revision, current_document) = match load_authority_document(
-                routes,
-                method,
-                path,
-                request_id,
-                owner,
-                &tenant_id,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return Some(response),
-            };
+            let (current_revision, current_document) =
+                match load_authority_document(routes, method, path, request_id, owner, &tenant_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
             if current_revision != expected {
                 return Some(v4_conflict(
                     method,
@@ -1608,11 +1550,10 @@ pub(crate) async fn handle(
                 ));
             }
             let mut candidate = current_document.clone();
-            let old_secrets =
-                tofu_model_routing::providers::remove_provider_resources_in_place(
-                    &mut candidate,
-                    &provider_id,
-                );
+            let old_secrets = tofu_model_routing::providers::remove_provider_resources_in_place(
+                &mut candidate,
+                &provider_id,
+            );
             let (revision, committed_document) = match commit_candidate_document(
                 routes,
                 method,
@@ -1677,27 +1618,15 @@ pub(crate) async fn handle(
                     probe.insert("base_url".to_owned(), Value::String(endpoint.to_owned()));
                 }
             }
-            let (_, current_document) = match load_authority_document(
-                routes,
-                method,
-                path,
-                request_id,
-                owner,
-                &tenant_id,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return Some(response),
-            };
-            match probe_provider_bundle(method, path, request_id, &current_document, &probe).await
-            {
-                Ok(data) => Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &data,
-                    request_id,
-                )),
+            let (_, current_document) =
+                match load_authority_document(routes, method, path, request_id, owner, &tenant_id)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(response) => return Some(response),
+                };
+            match probe_provider_bundle(method, path, request_id, &current_document, &probe).await {
+                Ok(data) => Some(v4_json_response(method, StatusCode::OK, &data, request_id)),
                 Err(response) => Some(response),
             }
         }

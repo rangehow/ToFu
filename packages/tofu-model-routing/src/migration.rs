@@ -14,6 +14,7 @@ use crate::domain::{
     empty_document, normalize_document, ModelRef, NativeModelSelection, ProviderOfferingRef,
     CONTRACT_VERSION, ENTITY_COLLECTIONS, MANAGED_TIER_TAGS,
 };
+use crate::error::RoutingError;
 use crate::headers::split_header_secrecy;
 use crate::inference::{profile_from_metadata, resolve_inference_profile};
 use crate::json_util::{
@@ -24,7 +25,6 @@ use crate::model_defaults::{
     index_spelling_identities, unique_spelling_row, ModelDefaultsTable, OFFICIAL_MODEL_FACTS,
 };
 use crate::offering::{inherited_model_fields_val, MODEL_METADATA_FIELDS};
-use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 

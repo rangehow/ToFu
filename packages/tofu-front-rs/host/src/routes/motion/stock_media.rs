@@ -100,8 +100,8 @@ pub(super) fn dispatch(op: &str, payload: &Value) -> Result<Value, String> {
 
 fn trusted_media_url(raw: &str) -> Result<String, String> {
     let url = raw.trim();
-    let parsed = Url::parse(url)
-        .map_err(|_| "stock provider returned an untrusted media URL".to_owned())?;
+    let parsed =
+        Url::parse(url).map_err(|_| "stock provider returned an untrusted media URL".to_owned())?;
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let trusted = parsed.scheme() == "https"
         && !host.is_empty()

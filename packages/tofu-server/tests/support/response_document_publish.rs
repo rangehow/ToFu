@@ -130,7 +130,10 @@ fn verify_publication(root: PathBuf, connection: Value) {
         received
             .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
             .unwrap_or_else(|error| {
-                panic!("waiting for provider {phase}: {error}: {}", std::fs::read_to_string(&log_path).unwrap())
+                panic!(
+                    "waiting for provider {phase}: {error}: {}",
+                    std::fs::read_to_string(&log_path).unwrap()
+                )
             })
     };
     let first = next("tool call");

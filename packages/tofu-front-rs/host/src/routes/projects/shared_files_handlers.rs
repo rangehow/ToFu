@@ -184,7 +184,12 @@ pub(super) async fn handle_coordination_responsibilities_control(
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
     if !project.starts_with('/') || normalize_project_path(&project) != project {
-        return Some(v4_bad_request(method, "Responsibility command project mismatch", path, request_id));
+        return Some(v4_bad_request(
+            method,
+            "Responsibility command project mismatch",
+            path,
+            request_id,
+        ));
     }
     let load = || responsibility_record(routes, owner, &project);
     let raw = match load().await {
@@ -192,19 +197,38 @@ pub(super) async fn handle_coordination_responsibilities_control(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
     let owned_row = |record: Value| {
-        record["value"]["responsibilities"].as_array()?.iter().find(|row| {
-            row["view"]["responsibilityId"] == identity && row["view"]["tenant"] == json!(auth.tenant_id)
-        }).cloned()
+        record["value"]["responsibilities"]
+            .as_array()?
+            .iter()
+            .find(|row| {
+                row["view"]["responsibilityId"] == identity
+                    && row["view"]["tenant"] == json!(auth.tenant_id)
+            })
+            .cloned()
     };
     let Some(row) = owned_row(raw.clone()) else {
-        return Some(v4_problem_with_code(method, StatusCode::NOT_FOUND, "not_found", "Responsibility not found in owned project", path, request_id));
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Responsibility not found in owned project",
+            path,
+            request_id,
+        ));
     };
     let view = &row["view"];
     if view["revision"].as_i64() != Some(expected) {
         if target != "reconcile" && view["state"] == target {
             return Some(v4_json_response(method, StatusCode::OK, view, request_id));
         }
-        return Some(v4_problem_with_code(method, StatusCode::CONFLICT, "responsibility_revision_changed", "Responsibility revision changed", path, request_id));
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "responsibility_revision_changed",
+            "Responsibility revision changed",
+            path,
+            request_id,
+        ));
     }
     let Some(state) = view["state"].as_str() else {
         return Some(v4_internal_error(
@@ -215,7 +239,12 @@ pub(super) async fn handle_coordination_responsibilities_control(
         ));
     };
     if target == "reconcile" && state == "publishing" {
-        return Some(super::super::project_workspace::resume_responsibility_publication(routes, method, path, auth, &row, request_id).await);
+        return Some(
+            super::super::project_workspace::resume_responsibility_publication(
+                routes, method, path, auth, &row, request_id,
+            )
+            .await,
+        );
     }
     if target == "reconcile" && state == "active" {
         return Some(v4_json_response(method, StatusCode::OK, view, request_id));
@@ -232,7 +261,12 @@ pub(super) async fn handle_coordination_responsibilities_control(
         project_path: project.clone(),
         expected_version,
         expected_revision: expected as u64,
-        target: if target == "reconcile" { "disabled" } else { target }.to_owned(),
+        target: if target == "reconcile" {
+            "disabled"
+        } else {
+            target
+        }
+        .to_owned(),
     };
     let Some(automation) = view["automationId"].as_str() else {
         return Some(v4_internal_error(
@@ -244,7 +278,8 @@ pub(super) async fn handle_coordination_responsibilities_control(
     };
     let response = super::super::automations::disable_responsibility_definition(
         routes, automation, method, path, auth, &command, &control, request_id,
-    ).await;
+    )
+    .await;
     if !response.status().is_success() {
         return Some(response);
     }
@@ -293,7 +328,9 @@ fn validate_shared_reference(val: Option<&Value>) -> Result<(String, i64, String
     Ok((id.to_owned(), rev, digest.to_owned()))
 }
 
-pub(super) fn validate_auth_source(val: Option<&Value>) -> Result<(String, String, i64), &'static str> {
+pub(super) fn validate_auth_source(
+    val: Option<&Value>,
+) -> Result<(String, String, i64), &'static str> {
     let Some(obj) = val.and_then(Value::as_object) else {
         return Err("Invalid shared-files authorizationSource");
     };
@@ -1307,7 +1344,11 @@ pub(super) async fn handle_coordination_shared_files_register(
             ));
         }
         let digest = sha256_hex(&bytes);
-        let source_kind = if delivery.is_some() { "worker" } else { "human" };
+        let source_kind = if delivery.is_some() {
+            "worker"
+        } else {
+            "human"
+        };
         let checkpoint_sha = delivery
             .as_ref()
             .and_then(|value| value.get("checkpointSha"))

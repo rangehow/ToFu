@@ -38,15 +38,24 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-mod helpers;
 mod aggregates;
 mod diagnose;
 mod extractors;
+mod helpers;
 
-use helpers::{coerce_args, grep_hint, project_aggregate_row, py_round_half_to_even, round2, round4, sample_rid, snapshot_interval_sec, split_root, utc_iso_from_f64, utc_iso_from_ms, val_i64, val_str};
-use aggregates::{handle_aggregates, handle_clean, handle_client_relay, handle_compress, handle_digest};
+use aggregates::{
+    handle_aggregates, handle_clean, handle_client_relay, handle_compress, handle_digest,
+};
 use diagnose::{diagnose_logs_native, handle_diagnostics};
-use extractors::{handle_detect_language, handle_extract_file_changes, handle_extract_file_changes_batch, handle_message_cost, handle_message_cost_batch};
+use extractors::{
+    handle_detect_language, handle_extract_file_changes, handle_extract_file_changes_batch,
+    handle_message_cost, handle_message_cost_batch,
+};
+use helpers::{
+    coerce_args, grep_hint, project_aggregate_row, py_round_half_to_even, round2, round4,
+    sample_rid, snapshot_interval_sec, split_root, utc_iso_from_f64, utc_iso_from_ms, val_i64,
+    val_str,
+};
 
 const VALID_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 
@@ -138,16 +147,38 @@ pub(crate) async fn handle(
     };
 
     match route {
-        LogsRoute::Aggregates => handle_aggregates(routes, method, path, query, headers, request_id).await,
-        LogsRoute::Digest => handle_digest(routes, method, path, query, headers, principal, request_id, owner_id).await,
+        LogsRoute::Aggregates => {
+            handle_aggregates(routes, method, path, query, headers, request_id).await
+        }
+        LogsRoute::Digest => {
+            handle_digest(
+                routes, method, path, query, headers, principal, request_id, owner_id,
+            )
+            .await
+        }
         LogsRoute::Clean => handle_clean(method, path, headers, body, request_id),
         LogsRoute::Compress => handle_compress(method, path, headers, body, request_id),
-        LogsRoute::MessageCost => handle_message_cost(routes, method, path, headers, body, principal, request_id).await,
-        LogsRoute::MessageCostBatch => handle_message_cost_batch(routes, method, path, headers, body, principal, request_id).await,
-        LogsRoute::ClientRelay => handle_client_relay(routes, method, path, headers, body, request_id).await,
-        LogsRoute::Diagnostics => handle_diagnostics(routes, method, path, query, headers, principal, request_id).await,
-        LogsRoute::ExtractFileChanges => handle_extract_file_changes(method, path, headers, body, request_id),
-        LogsRoute::ExtractFileChangesBatch => handle_extract_file_changes_batch(method, path, headers, body, request_id),
-        LogsRoute::DetectLanguage => handle_detect_language(method, path, headers, body, request_id),
+        LogsRoute::MessageCost => {
+            handle_message_cost(routes, method, path, headers, body, principal, request_id).await
+        }
+        LogsRoute::MessageCostBatch => {
+            handle_message_cost_batch(routes, method, path, headers, body, principal, request_id)
+                .await
+        }
+        LogsRoute::ClientRelay => {
+            handle_client_relay(routes, method, path, headers, body, request_id).await
+        }
+        LogsRoute::Diagnostics => {
+            handle_diagnostics(routes, method, path, query, headers, principal, request_id).await
+        }
+        LogsRoute::ExtractFileChanges => {
+            handle_extract_file_changes(method, path, headers, body, request_id)
+        }
+        LogsRoute::ExtractFileChangesBatch => {
+            handle_extract_file_changes_batch(method, path, headers, body, request_id)
+        }
+        LogsRoute::DetectLanguage => {
+            handle_detect_language(method, path, headers, body, request_id)
+        }
     }
 }

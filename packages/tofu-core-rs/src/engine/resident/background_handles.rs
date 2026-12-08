@@ -68,11 +68,15 @@ pub(super) fn wait_for_handoff_stop(
     let group = pid as libc::pid_t;
     loop {
         let poll = Duration::from_millis(COMMAND_POLL_MS);
-        let remaining = deadline.map_or(poll, |at| at.saturating_duration_since(Instant::now()).min(poll));
+        let remaining = deadline.map_or(poll, |at| {
+            at.saturating_duration_since(Instant::now()).min(poll)
+        });
         let reply = match requests.recv_timeout(remaining) {
             Ok(reply) => Some(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(|status| (status, false, false)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return child.wait().map(|status| (status, false, false))
+            }
         };
         // Descendants may still own the pipes after the leader exits. Retain
         // the unreaped Child until those streams close or the group is stopped.
@@ -137,13 +141,16 @@ const BACKGROUND_COMMAND_COMPLETION_COMMAND_MAX_CHARS: usize = 2000;
 
 pub(super) fn background_start_instant(started_at_ms: u64) -> Instant {
     let now = Instant::now();
-    now.checked_sub(Duration::from_millis(now_unix_ms().saturating_sub(started_at_ms)))
-        .unwrap_or(now)
+    now.checked_sub(Duration::from_millis(
+        now_unix_ms().saturating_sub(started_at_ms),
+    ))
+    .unwrap_or(now)
 }
 
 #[cfg(target_os = "linux")]
 pub(in crate::engine) struct RecoveredBackgroundObservation(
-    pub(super) Arc<BackgroundCommandHandle>, pub(super) Arc<super::super::tools::command_background_wait::BackgroundPollEvents>,
+    pub(super) Arc<BackgroundCommandHandle>,
+    pub(super) Arc<super::super::tools::command_background_wait::BackgroundPollEvents>,
 );
 
 #[cfg(target_os = "linux")]
@@ -159,7 +166,12 @@ impl Drop for RecoveredBackgroundObservation {
         self.0.running.store(false, Ordering::SeqCst);
         self.0.reaped.store(true, Ordering::SeqCst);
         if let Some(scope) = self.0.source_scope {
-            self.1.command_settled(self.0.owner_user_id, &self.0.conversation_id, scope, &self.0.command_id);
+            self.1.command_settled(
+                self.0.owner_user_id,
+                &self.0.conversation_id,
+                scope,
+                &self.0.command_id,
+            );
         }
     }
 }
@@ -183,8 +195,18 @@ impl BackgroundCommandHandle {
         handoff_scope: Option<BackgroundCommandScope>,
     ) -> Arc<Self> {
         Self::spawn_tracker_with_completion(
-            owner_user_id, task_id, conversation_id, command_id, command, pid, child,
-            stdout_handle, stderr_handle, services, None, handoff_scope,
+            owner_user_id,
+            task_id,
+            conversation_id,
+            command_id,
+            command,
+            pid,
+            child,
+            stdout_handle,
+            stderr_handle,
+            services,
+            None,
+            handoff_scope,
         )
     }
 
@@ -203,10 +225,12 @@ impl BackgroundCommandHandle {
         completion: Option<super::super::tools::command_background::Completion>,
         // `HandoffStop` (which enforces `handoff_scope` matching against Linux
         // `/proc` process identity) is Linux-only.
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-        handoff_scope: Option<BackgroundCommandScope>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] handoff_scope: Option<
+            BackgroundCommandScope,
+        >,
     ) -> Arc<Self> {
-        let started_at_ms = completion.as_ref()
+        let started_at_ms = completion
+            .as_ref()
             .and_then(super::super::tools::command_background::Completion::started_at_ms)
             .unwrap_or_else(now_unix_ms);
         let running = Arc::new(AtomicBool::new(true));
@@ -216,23 +240,35 @@ impl BackgroundCommandHandle {
         let reaped_flag = Arc::clone(&reaped);
         let code_slot = Arc::clone(&exit_code);
         #[cfg(target_os = "linux")]
-        let supervisor_identity = completion.as_ref()
+        let supervisor_identity = completion
+            .as_ref()
             .and_then(super::super::tools::command_background::Completion::supervisor_identity);
         #[cfg(target_os = "linux")]
-        let source_scope = completion.as_ref()
+        let source_scope = completion
+            .as_ref()
             .and_then(super::super::tools::command_background::Completion::storage_scope);
         #[cfg(target_os = "linux")]
         let (handoff_stop, handoff_receiver) = (handoff_scope.is_some()
-            || completion.as_ref().is_some_and(super::super::tools::command_background::Completion::captures_handoff))
-            .then(|| {
-                let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id())?;
-                let (requests, receiver) = mpsc::channel();
-                Some((HandoffStop { scope: handoff_scope, requests }, (identity, receiver)))
-            })
-            .flatten()
-            .unzip();
+            || completion.as_ref().is_some_and(
+                super::super::tools::command_background::Completion::captures_handoff,
+            ))
+        .then(|| {
+            let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id())?;
+            let (requests, receiver) = mpsc::channel();
+            Some((
+                HandoffStop {
+                    scope: handoff_scope,
+                    requests,
+                },
+                (identity, receiver),
+            ))
+        })
+        .flatten()
+        .unzip();
         #[cfg(target_os = "linux")]
-        let notify_poll = completion.as_ref().map(super::super::tools::command_background::Completion::poll_notifier);
+        let notify_poll = completion
+            .as_ref()
+            .map(super::super::tools::command_background::Completion::poll_notifier);
         let reaper = thread::spawn(move || {
             let wait = |child: &mut Child| {
                 let (status, timed_out) = match completion.as_ref() {
@@ -242,11 +278,23 @@ impl BackgroundCommandHandle {
                 (status, timed_out, false)
             };
             #[cfg(target_os = "linux")]
-            let (status, timed_out, interrupted) = if let Some((identity, receiver)) = handoff_receiver {
-                let deadline = completion.as_ref().and_then(super::super::tools::command_background::Completion::deadline);
-                let streams_finished = || stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                    && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished);
-                match wait_for_handoff_stop(&mut child, identity, receiver, streams_finished, deadline) {
+            let (status, timed_out, interrupted) = if let Some((identity, receiver)) =
+                handoff_receiver
+            {
+                let deadline = completion
+                    .as_ref()
+                    .and_then(super::super::tools::command_background::Completion::deadline);
+                let streams_finished = || {
+                    stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                        && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                };
+                match wait_for_handoff_stop(
+                    &mut child,
+                    identity,
+                    receiver,
+                    streams_finished,
+                    deadline,
+                ) {
                     Ok((status, timed_out, interrupted)) => (Some(status), timed_out, interrupted),
                     Err(_) => (None, false, false),
                 }
@@ -256,8 +304,12 @@ impl BackgroundCommandHandle {
             #[cfg(not(target_os = "linux"))]
             let (status, timed_out, interrupted) = wait(&mut child);
             drop(services);
-            let stdout = stdout_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
-            let stderr = stderr_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
+            let stdout = stdout_handle
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
             *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = match completion.as_ref() {
                 Some(completion) => completion.exit_code(status),
                 None => status.and_then(|status| status.code()),
@@ -300,7 +352,9 @@ impl BackgroundCommandHandle {
 
     pub fn to_activity_json(&self) -> Value {
         let code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
-        let command = self.command.chars()
+        let command = self
+            .command
+            .chars()
             .take(BACKGROUND_COMMAND_COMPLETION_COMMAND_MAX_CHARS)
             .collect::<String>();
         json!({

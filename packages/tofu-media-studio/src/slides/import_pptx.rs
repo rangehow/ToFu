@@ -188,10 +188,7 @@ impl PptxPackage {
                                 .find_direct(&ea_tag)
                                 .and_then(|n| n.get_attr("typeface"))
                                 .unwrap_or("");
-                            fonts.insert(
-                                which.to_string(),
-                                json!({"latin": latin, "ea": ea}),
-                            );
+                            fonts.insert(which.to_string(), json!({"latin": latin, "ea": ea}));
                         }
                     }
                 }
@@ -227,8 +224,12 @@ fn read_xfrm_bounds(xfrm: Option<&XmlNode>) -> [f64; 4] {
         .find_direct(&off_tag)
         .map(|n| {
             (
-                n.get_attr("x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
-                n.get_attr("y").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
+                n.get_attr("x")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0),
+                n.get_attr("y")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0),
             )
         })
         .unwrap_or((0.0, 0.0));
@@ -236,8 +237,12 @@ fn read_xfrm_bounds(xfrm: Option<&XmlNode>) -> [f64; 4] {
         .find_direct(&ext_tag)
         .map(|n| {
             (
-                n.get_attr("cx").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
-                n.get_attr("cy").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
+                n.get_attr("cx")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0),
+                n.get_attr("cy")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0),
             )
         })
         .unwrap_or((0.0, 0.0));
@@ -291,7 +296,10 @@ struct ParsedParagraph {
     runs: Vec<ParsedRun>,
 }
 
-fn parse_paragraphs(tx_body: &XmlNode, rels: &HashMap<String, (String, bool)>) -> Vec<ParsedParagraph> {
+fn parse_paragraphs(
+    tx_body: &XmlNode,
+    rels: &HashMap<String, (String, bool)>,
+) -> Vec<ParsedParagraph> {
     let p_tag = clark(NS_A, "p");
     let ppr_tag = clark(NS_A, "pPr");
     let r_tag = clark(NS_A, "r");
@@ -528,7 +536,10 @@ fn shape_element_from_sp(sp: &XmlNode, name: &str, bounds: [f64; 4]) -> Value {
     if let Some(pr) = sp_pr {
         let fill_color = solid_srgb_hex(pr);
         if !fill_color.is_empty() {
-            el.insert("fill".to_string(), json!({"type": "solid", "color": fill_color}));
+            el.insert(
+                "fill".to_string(),
+                json!({"type": "solid", "color": fill_color}),
+            );
         }
         if let Some(ln) = pr.find_direct(&clark(NS_A, "ln")) {
             let line_color = solid_srgb_hex(ln);
@@ -569,14 +580,22 @@ fn table_element_from_tbl(
         .map(|g| {
             g.findall_direct(&col_tag)
                 .into_iter()
-                .map(|c| c.get_attr("w").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0))
+                .map(|c| {
+                    c.get_attr("w")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                })
                 .collect()
         })
         .unwrap_or_default();
     let tr_nodes = tbl.findall_direct(&tr_tag);
     let heights: Vec<f64> = tr_nodes
         .iter()
-        .map(|r| r.get_attr("h").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0))
+        .map(|r| {
+            r.get_attr("h")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        })
         .collect();
     let total_w: f64 = widths.iter().sum();
     let total_h: f64 = heights.iter().sum();
@@ -598,7 +617,10 @@ fn table_element_from_tbl(
             let has_link = all_runs.iter().any(|r| !r.link.is_empty());
             let mut cell = Map::new();
             if has_link || plain.contains('<') {
-                cell.insert("text".to_string(), json!(paragraphs_html(&paragraphs).join("\n")));
+                cell.insert(
+                    "text".to_string(),
+                    json!(paragraphs_html(&paragraphs).join("\n")),
+                );
             } else {
                 cell.insert("text".to_string(), json!(plain));
                 if let Some(first) = all_runs.first() {
@@ -788,14 +810,20 @@ pub fn import_pptx_preview(pptx_path: &str, out_dir: &str, page_number: usize) -
 /// Read a template's complete slide list and theme without extracting its media.
 pub fn pptx_template_metadata(pptx_path: &str) -> RpcResult<Value> {
     let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
-    let (slides, size) = pkg.slide_parts_and_size(true).map_err(RpcError::value_error)?;
+    let (slides, size) = pkg
+        .slide_parts_and_size(true)
+        .map_err(RpcError::value_error)?;
     if slides.is_empty() || size.iter().any(|value| !value.is_finite() || *value < 1.0) {
-        return Err(RpcError::value_error("presentation has no usable slides or dimensions"));
+        return Err(RpcError::value_error(
+            "presentation has no usable slides or dimensions",
+        ));
     }
     let mut visited = HashSet::new();
     let slide_tag = clark(NS_P, "sld");
     for part in &slides {
-        if visited.insert(part) && pkg.read_xml(part).map_err(RpcError::value_error)?.tag != slide_tag {
+        if visited.insert(part)
+            && pkg.read_xml(part).map_err(RpcError::value_error)?.tag != slide_tag
+        {
             return Err(RpcError::value_error("invalid presentation slide root"));
         }
     }
@@ -1002,7 +1030,8 @@ fn import_pptx_into(
                             .and_then(|c| c.get("text"))
                             .and_then(Value::as_str)
                             .is_some_and(|t| {
-                                !t.trim_matches(|ch| matches!(ch, '<' | 'p' | '>' | '/')).is_empty()
+                                !t.trim_matches(|ch| matches!(ch, '<' | 'p' | '>' | '/'))
+                                    .is_empty()
                             });
                         if has_visible {
                             if let Some(el) = text_el {

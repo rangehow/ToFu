@@ -118,9 +118,12 @@ impl ApiStoragePort for Wave6MockStore {
         match operation {
             "timer.get" => {
                 let key = (owner, payload["timer_id"].as_str().unwrap().to_owned());
-                Ok(self.timers.lock().unwrap().get(&key).map_or(Value::Null, |status| {
-                    json!({"status": status})
-                }))
+                Ok(self
+                    .timers
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(Value::Null, |status| json!({"status": status})))
             }
             "record.get" => {
                 let ns = payload
@@ -501,10 +504,13 @@ impl ApiStoragePort for Wave6MockStore {
                 assert_eq!(completed["events"][1]["type"], "execution_journal_ready");
                 assert_eq!(completed["events"][2]["type"], "flow_start");
                 assert_eq!(completed["events"][3]["type"], "flow_complete");
-                self.orch_runs.lock().unwrap().insert((owner, run_id.clone()), json!({
-                    "id": run_id, "status": "done", "final": completed["final"],
-                    "definition": completed["definition"],
-                }));
+                self.orch_runs.lock().unwrap().insert(
+                    (owner, run_id.clone()),
+                    json!({
+                        "id": run_id, "status": "done", "final": completed["final"],
+                        "definition": completed["definition"],
+                    }),
+                );
                 Ok(json!({"created":true,"completed_control_flow":true}))
             }
             "timer.cancel" => {
@@ -912,7 +918,8 @@ async fn orchestration_run_retains_owned_ephemeral_cursor_replay() {
         AuthMode::Private,
         default_tokens(),
         unique_scratch_dir("orchestration-ephemeral"),
-    ).await;
+    )
+    .await;
     let owner = [
         ("Authorization", "Bearer tofu_user_1"),
         ("Content-Type", "application/json"),
@@ -928,7 +935,14 @@ async fn orchestration_run_retains_owned_ephemeral_cursor_replay() {
             "edges":[{"from":"start","to":"stop"}]
         }
     });
-    let response = send_body(host.addr, "POST", path, &owner, input.to_string().as_bytes()).await;
+    let response = send_body(
+        host.addr,
+        "POST",
+        path,
+        &owner,
+        input.to_string().as_bytes(),
+    )
+    .await;
     assert_eq!(response.status, 200, "{:?}", response.json());
     let response = response.json();
     assert_eq!(response["data"]["start"]["kind"], "ephemeral");
@@ -946,21 +960,45 @@ async fn orchestration_run_retains_owned_ephemeral_cursor_replay() {
     assert_eq!(data["events"][1]["type"], "flow_complete");
     assert_eq!(data["events"][2]["type"], "done");
     assert_eq!(data["next_cursor"], 3);
-    let tail = send(host.addr, "GET", &format!("{poll}?cursor=2"), &owner).await.json();
+    let tail = send(host.addr, "GET", &format!("{poll}?cursor=2"), &owner)
+        .await
+        .json();
     assert_eq!(tail["data"]["events"].as_array().unwrap().len(), 1);
     assert_eq!(tail["data"]["events"][0]["seq"], 2);
-    let future = send(host.addr, "GET", &format!("{poll}?cursor=9"), &owner).await.json();
-    assert_eq!(future["data"]["cursor"], json!({"requested":9,"next":3,"reset":true}));
+    let future = send(host.addr, "GET", &format!("{poll}?cursor=9"), &owner)
+        .await
+        .json();
+    assert_eq!(
+        future["data"]["cursor"],
+        json!({"requested":9,"next":3,"reset":true})
+    );
     let abort = format!("{path}/abort/{id}");
-    assert_eq!(send_body(host.addr, "POST", &abort, &owner, b"{}").await.status, 409);
+    assert_eq!(
+        send_body(host.addr, "POST", &abort, &owner, b"{}")
+            .await
+            .status,
+        409
+    );
     let other = [("Authorization", "Bearer tofu_user_2")];
     assert_eq!(send(host.addr, "GET", &poll, &other).await.status, 404);
-    assert_eq!(send_body(host.addr, "POST", &abort, &other, b"{}").await.status, 404);
+    assert_eq!(
+        send_body(host.addr, "POST", &abort, &other, b"{}")
+            .await
+            .status,
+        404
+    );
     assert!(store.orch_runs.lock().unwrap().is_empty());
     let effectful = json!({"definition": tofu_orchestration::specs::build_autopilot_definition(
         "Autopilot", 2, "worker", "standard", "standard",
     )});
-    let response = send_body(host.addr, "POST", path, &owner, effectful.to_string().as_bytes()).await;
+    let response = send_body(
+        host.addr,
+        "POST",
+        path,
+        &owner,
+        effectful.to_string().as_bytes(),
+    )
+    .await;
     assert_eq!(response.status, 501);
 }
 
@@ -996,7 +1034,14 @@ async fn orchestration_task_runs_inline_control_flow_and_refuses_effects() {
         },
         "input":"result"
     });
-    let response = send_body(host.addr, "POST", path, &headers, input.to_string().as_bytes()).await;
+    let response = send_body(
+        host.addr,
+        "POST",
+        path,
+        &headers,
+        input.to_string().as_bytes(),
+    )
+    .await;
     assert_eq!(response.status, 201, "{:?}", response.json());
     let response = response.json();
     assert_eq!(response["data"]["start"]["kind"], "durable");
@@ -1013,7 +1058,14 @@ async fn orchestration_task_runs_inline_control_flow_and_refuses_effects() {
     let effectful = json!({"definition": tofu_orchestration::specs::build_autopilot_definition(
         "Autopilot", 2, "worker", "standard", "standard",
     )});
-    let response = send_body(host.addr, "POST", path, &headers, effectful.to_string().as_bytes()).await;
+    let response = send_body(
+        host.addr,
+        "POST",
+        path,
+        &headers,
+        effectful.to_string().as_bytes(),
+    )
+    .await;
     assert_eq!(response.status, 501);
     assert_eq!(response.json()["code"], "execution_operation_unsupported");
     assert_eq!(store.orch_runs.lock().unwrap().len(), 1);
@@ -1031,7 +1083,10 @@ async fn managed_local_deployments_reopen_the_owner_ledger() {
         let count = socket.read(&mut request).await.unwrap();
         assert!(request[..count].starts_with(b"GET /v1/models HTTP/1.1\r\n"));
         let body = r#"{"data":[{"id":"native-test-model"}]}"#;
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
         socket.write_all(head.as_bytes()).await.unwrap();
         socket.write_all(body.as_bytes()).await.unwrap();
     });
@@ -1048,15 +1103,27 @@ async fn managed_local_deployments_reopen_the_owner_ledger() {
     let logs = dir.join("local_serve/logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("ls_ready.log"), "native test model ready\n").unwrap();
-    let srv = spawn_host(Wave6MockStore::new(), AuthMode::Private, default_tokens(), dir).await;
+    let srv = spawn_host(
+        Wave6MockStore::new(),
+        AuthMode::Private,
+        default_tokens(),
+        dir,
+    )
+    .await;
     let auth = [("Authorization", "Bearer tofu_admin_1")];
     let path = "/api/v4/local-serve/deployments";
     let response = send(srv.addr, "GET", path, &auth).await;
     assert_eq!(response.status, 200, "{}", response.json());
     let body = response.json();
-    let rows = body["data"]["instances"].as_array().expect("native ledger rows");
-    assert_eq!(rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["ls_owned", "ls_legacy", "ls_interrupted", "ls_ready"]);
+    let rows = body["data"]["instances"]
+        .as_array()
+        .expect("native ledger rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["ls_owned", "ls_legacy", "ls_interrupted", "ls_ready"]
+    );
     assert_eq!(rows[0]["status"], "planned");
     assert_eq!(rows[1]["status"], "stopped");
     assert_eq!(rows[1]["pid_alive"], false);
@@ -1194,7 +1261,6 @@ async fn wave6_new_domains_usage_activity_local_serve_model_intel_dispatch() {
         let r = send(srv.addr, "GET", ep, &h_admin).await;
         assert_eq!(r.status, 200, "GET {ep}");
     }
-
 
     // Non-empty AA key save triggers live HTTPS refresh -> dynamic fallthrough!
     let put_aa_live = send_body(
@@ -1346,7 +1412,6 @@ async fn wave6_fernet_credentials_users_skills_and_provider_secrets() {
     )
     .await;
     assert_eq!(sec_put_miss.status, 404);
-
 }
 
 #[tokio::test]
@@ -1386,7 +1451,10 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
         while !response.ends_with(b"\r\n\r\n") {
             response.push(socket.read_u8().await.unwrap());
         }
-        (socket, String::from_utf8(response).unwrap().to_ascii_lowercase())
+        (
+            socket,
+            String::from_utf8(response).unwrap().to_ascii_lowercase(),
+        )
     }
     async fn send_frame(socket: &mut TcpStream, text: &str) {
         let length = u8::try_from(text.len()).unwrap();
@@ -1536,7 +1604,12 @@ async fn active_timer_cancellation_is_native_and_owner_scoped() {
             b"",
         )
         .await;
-        assert_eq!(response.status, expected, "cancel {id}: {:?}", response.json());
+        assert_eq!(
+            response.status,
+            expected,
+            "cancel {id}: {:?}",
+            response.json()
+        );
         if expected == 200 {
             assert_eq!(response.json()["data"], json!({}));
         }
@@ -1854,7 +1927,6 @@ async fn wave6_batch_a_automations_config_browser_devices_adapter_scheduler() {
         .await;
         assert_eq!(r.status, 404, "POST timer {act}");
     }
-
 }
 
 #[tokio::test]
@@ -2028,7 +2100,6 @@ async fn wave6_batch_b_uploads_channels_and_paper_synctex() {
         .await;
         assert!(matches!(r.status, 400 | 404), "POST {ep} -> {}", r.status);
     }
-
 }
 
 #[tokio::test]
@@ -2200,7 +2271,10 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
         br#"{"commandId":"cmd-auto-translate","operation":"regenerate","expectedProjectionRevision":1,"config":{"autoTranslate":true}}"#,
     )
     .await;
-    assert_ne!(attempt.status, 501, "autoTranslate must not refuse an attempt");
+    assert_ne!(
+        attempt.status, 501,
+        "autoTranslate must not refuse an attempt"
+    );
 
     // logs/client empty entries returns 200 natively
     let log_empty = send_body(
@@ -2258,7 +2332,6 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
         sf_reg.status
     );
 
-
     // A non-empty relay burst is written natively; it must never proxy to the
     // retired Python host.
     let log_relay = send_body(
@@ -2272,8 +2345,14 @@ async fn wave6_batch_c_daily_report_mcp_research_oauth_router_site_packs_logs_pr
     assert_eq!(log_relay.status, 200);
     assert_eq!(log_relay.json()["data"], json!({"relayed":1,"dropped":0}));
     let log = std::fs::read_to_string(srv.data_dir.join("logs/frontend.log")).unwrap();
-    assert!(log.contains("[WARNING] frontend [tofu-front-host]"), "{log}");
-    assert!(log.contains("[client:wave6-native] durable browser relay fixture"), "{log}");
+    assert!(
+        log.contains("[WARNING] frontend [tofu-front-host]"),
+        "{log}"
+    );
+    assert!(
+        log.contains("[client:wave6-native] durable browser relay fixture"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
@@ -2814,10 +2893,7 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     )
     .await;
     assert_eq!(cmp_ord.status, 409);
-    assert_eq!(
-        cmp_ord.json()["code"],
-        "compaction_requires_execution_host"
-    );
+    assert_eq!(cmp_ord.json()["code"], "compaction_requires_execution_host");
     assert_eq!(cmp_ord.headers.get("x-proxied-by"), None);
 
     // A regen launch belongs to the native motion runtime; the front host

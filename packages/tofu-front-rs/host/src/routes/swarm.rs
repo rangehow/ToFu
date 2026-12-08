@@ -72,7 +72,8 @@ fn match_route(path: &str) -> Option<SwarmRoute> {
         }
         return None;
     }
-        if let Some(rest) = path.strip_prefix("/api/v4/swarm/abort/")
+    if let Some(rest) = path
+        .strip_prefix("/api/v4/swarm/abort/")
         .or_else(|| path.strip_prefix("/api/v4/agents/swarm/abort/"))
     {
         if !rest.is_empty() && !rest.contains('/') {
@@ -165,7 +166,10 @@ pub(crate) async fn handle(
         }
         SwarmRoute::UiAbort(task) => {
             if *method == Method::POST && routes.task_execution().is_some() {
-                return Some(control::dispatch(routes, method, path, &task, None, principal, request_id).await);
+                return Some(
+                    control::dispatch(routes, method, path, &task, None, principal, request_id)
+                        .await,
+                );
             }
             if *method != Method::POST {
                 return None;
@@ -180,7 +184,18 @@ pub(crate) async fn handle(
         }
         SwarmRoute::AgentStop { swarm, agent } => {
             if *method == Method::POST && routes.task_execution().is_some() {
-                return Some(control::dispatch(routes, method, path, &swarm, Some(&agent), principal, request_id).await);
+                return Some(
+                    control::dispatch(
+                        routes,
+                        method,
+                        path,
+                        &swarm,
+                        Some(&agent),
+                        principal,
+                        request_id,
+                    )
+                    .await,
+                );
             }
             if *method != Method::POST {
                 return None;
@@ -254,7 +269,11 @@ fn is_hex_64(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-async fn load_session(routes: &NativeRoutes, swarm_key: &str, owner: i64) -> Option<Map<String, Value>> {
+async fn load_session(
+    routes: &NativeRoutes,
+    swarm_key: &str,
+    owner: i64,
+) -> Option<Map<String, Value>> {
     if swarm_key.is_empty() {
         return None;
     }
@@ -269,7 +288,9 @@ async fn load_session(routes: &NativeRoutes, swarm_key: &str, owner: i64) -> Opt
         .ok()?;
     let row = row_val.as_object()?.clone();
 
-    let stored_owner = row.get("config").and_then(Value::as_object)
+    let stored_owner = row
+        .get("config")
+        .and_then(Value::as_object)
         .and_then(|config| parse_positive_i64(config.get("user_id")));
     if stored_owner != Some(owner) {
         return None;
@@ -653,22 +674,39 @@ async fn handle_status(
     if let Some(execution) = routes.task_execution().cloned() {
         let principal = principal.clone();
         let task = task_id.to_owned();
-        let status = tokio::task::spawn_blocking(move || execution.swarm_status(&principal, &task))
-            .await;
+        let status =
+            tokio::task::spawn_blocking(move || execution.swarm_status(&principal, &task)).await;
         match status {
-            Ok(Ok(Some(live))) if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id => {
+            Ok(Ok(Some(live)))
+                if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id =>
+            {
                 return Some(v4_conditional_read_response(
-                    method, headers, &project_live_status(task_id, &live), request_id,
+                    method,
+                    headers,
+                    &project_live_status(task_id, &live),
+                    request_id,
                 ));
             }
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Some(crate::routes::v4_problem(
-                method, error.status, &error.code, &error.title, &error.detail, path, request_id,
-            )),
-            Err(_) => return Some(crate::routes::v4_service_unavailable(
-                method, "The resident execution owner did not confirm the swarm status.",
-                path, request_id,
-            )),
+            Ok(Err(error)) => {
+                return Some(crate::routes::v4_problem(
+                    method,
+                    error.status,
+                    &error.code,
+                    &error.title,
+                    &error.detail,
+                    path,
+                    request_id,
+                ))
+            }
+            Err(_) => {
+                return Some(crate::routes::v4_service_unavailable(
+                    method,
+                    "The resident execution owner did not confirm the swarm status.",
+                    path,
+                    request_id,
+                ))
+            }
         }
     }
 

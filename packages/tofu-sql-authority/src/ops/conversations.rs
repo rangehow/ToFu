@@ -1169,8 +1169,11 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
         Value::Object(updates) if !updates.is_empty() => updates,
         _ => return protocol("Invalid conversation metadata updates"),
     };
-    let unknown: Vec<String> =
-        updates.keys().filter(|key| !matches!(key.as_str(), "title" | "updated_at" | "expected_title")).cloned().collect();
+    let unknown: Vec<String> = updates
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "title" | "updated_at" | "expected_title"))
+        .cloned()
+        .collect();
     if !unknown.is_empty() {
         return protocol(&format!("Unsupported conversation metadata updates: {}", sorted_repr(unknown)));
     }

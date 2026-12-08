@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::router::digest_messages::{copy_str, messages_for, normalize_language};
 use crate::error::RpcError;
+use crate::router::digest_messages::{copy_str, messages_for, normalize_language};
 use crate::util::{
     format_iso_ymd_hm, format_template, local_mmdd_hhmm, py_int_or_zero, py_str_or_empty,
 };

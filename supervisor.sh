@@ -104,6 +104,10 @@ if [[ ! "$SUPERVISOR_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SUPERVISOR_PORT > 65535
     echo "TOFU_SUPERVISOR_PORT must be a TCP port number, got: $SUPERVISOR_PORT" >&2
     exit 2
 fi
+# Bake the effective port into the supervisor's own environment. The manager
+# forwards it to the managed worker so the browser restart/shutdown door can
+# reach this exact loopback port (including the default 15001).
+export TOFU_SUPERVISOR_PORT="$SUPERVISOR_PORT"
 if [[ "$SUPERVISOR_PORT" == "$SUPERVISOR_DEFAULT_PORT" ]]; then
     PID_FILE="$BASE_DIR/data/supervisor.pid"
     LAUNCH_LOCK_FILE="$BASE_DIR/data/.supervisor-launch.lock"

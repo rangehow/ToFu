@@ -27,7 +27,9 @@ fn resource_query_reads_the_saved_approval_without_applying_it() {
                 "settlement": {"state": "applied", "revision": 4, "approver": "operator-private"},
             },
         });
-        client.command("record.put", request.as_object(), None, None).unwrap();
+        client
+            .command("record.put", request.as_object(), None, None)
+            .unwrap();
     }
     let port = ProductionToolPort::new(root, OWNER_ID, "review-task", None, None)
         .with_storage(client.clone(), "review-conversation")
@@ -43,7 +45,11 @@ fn resource_query_reads_the_saved_approval_without_applying_it() {
         )
     };
     let result = run(json!({"review_id": approved}));
-    let ToolRun::Finished { output, is_error: false } = result else {
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = result
+    else {
         panic!("{result:?}");
     };
     assert!(!output.contains("operator-private"));
@@ -60,11 +66,17 @@ fn resource_query_reads_the_saved_approval_without_applying_it() {
         json!({"review_id": format!("rch-{}", "c".repeat(32))}),
         json!({"review_id": "report"}),
     ] {
-        assert!(matches!(run(invalid), ToolRun::Finished { is_error: true, .. }));
+        assert!(matches!(
+            run(invalid),
+            ToolRun::Finished { is_error: true, .. }
+        ));
     }
     let config = json!({"namespace": registered::CONFIG_NAMESPACE,
         "key": OWNER_ID.to_string(), "user_id": OWNER_ID});
-    assert!(client.query("record.get", config.as_object(), None, None).unwrap().is_null());
+    assert!(client
+        .query("record.get", config.as_object(), None, None)
+        .unwrap()
+        .is_null());
 }
 
 #[test]
@@ -173,7 +185,10 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
         run("first", true, "http"),
         ToolRun::Finished { is_error: true, .. }
     ));
-    assert!(matches!(run("first", false, "tcp"), ToolRun::Finished { is_error: true, .. }));
+    assert!(matches!(
+        run("first", false, "tcp"),
+        ToolRun::Finished { is_error: true, .. }
+    ));
     let fresh = result(run("second", true, "tcp"));
     assert_eq!(fresh["preview"]["intent"]["operation"], "share_tcp_service");
     assert_eq!(

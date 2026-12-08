@@ -6,8 +6,8 @@ mod entities_streams;
 mod knowledge_paper;
 mod orchestration_workers;
 mod platform_runtime;
-mod turns;
 mod turn_runtime;
+mod turns;
 mod workspace_project;
 
 use std::io;
@@ -72,7 +72,9 @@ pub(super) fn validate(ir: &TransactionIr) -> io::Result<()> {
             StepDomain::Conversations => conversations::validate_step(&mut ctx, step)?,
             StepDomain::EntitiesStreams => entities_streams::validate_step(&mut ctx, step)?,
             StepDomain::KnowledgePaper => knowledge_paper::validate_step(&mut ctx, step)?,
-            StepDomain::OrchestrationWorkers => orchestration_workers::validate_step(&mut ctx, step)?,
+            StepDomain::OrchestrationWorkers => {
+                orchestration_workers::validate_step(&mut ctx, step)?
+            }
             StepDomain::PlatformRuntime => platform_runtime::validate_step(&mut ctx, step)?,
             StepDomain::Turns => turns::validate_step(&mut ctx, step)?,
             StepDomain::TurnRuntime => turn_runtime::validate_step(&mut ctx, step)?,

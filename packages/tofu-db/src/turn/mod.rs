@@ -4,52 +4,41 @@
 //! allocation, ordered reads, search invalidation, and sync replay atomic with
 //! the conversation header and command receipt.
 
-mod keys_and_indexes;
-mod projection;
-mod mutations;
 mod attempts;
 mod events_and_recovery;
+mod keys_and_indexes;
+mod mutations;
+mod projection;
 mod reads;
 
+#[path = "agent_machine_tokens.generated.rs"]
+mod agent_machine_tokens;
 pub(crate) mod context_compiler;
 #[path = "../conversation_diagnostic.rs"]
 pub(crate) mod diagnostic;
 pub(crate) mod dispatchable_index;
+#[path = "../turn_effect_interruption.rs"]
+mod effect_interruption;
 pub(crate) mod event_retirement;
+pub(crate) mod execution_frame;
 pub(crate) mod fallback_seal;
 pub(crate) mod l1_skeleton;
 pub(crate) mod ledger_ops;
 mod metadata_read;
 mod metadata_summary;
 pub(crate) mod model_context;
+pub(crate) mod project_birth;
 pub(crate) mod projection_page;
+pub(crate) mod projection_residency;
 pub(crate) mod projection_slim;
 pub(crate) mod reconcile_watermarks;
 mod recovery_index;
-pub(crate) mod span_ledger;
-pub(crate) mod usage_projection;
 mod snapshot_phase;
-#[path = "../turn_effect_interruption.rs"]
-mod effect_interruption;
-pub(crate) mod execution_frame;
-pub(crate) mod projection_residency;
+pub(crate) mod span_ledger;
 mod sync_attempt_reference;
 mod text_tail;
-#[path = "agent_machine_tokens.generated.rs"]
-mod agent_machine_tokens;
-pub(crate) mod project_birth;
+pub(crate) mod usage_projection;
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::fmt;
-use std::io;
-use serde::Serialize;
-use serde_json::value::RawValue;
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::conversation_header::TurnDefaults;
@@ -75,6 +64,17 @@ use crate::generated_tofudb_ir::TURN_LANE_LIVE_ATTEMPT_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_METADATA_SUMMARY_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_PROJECTION_HEAD_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_TOMBSTONE_NAMESPACE;
+use serde::Serialize;
+use serde_json::json;
+use serde_json::value::RawValue;
+use serde_json::Map;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io;
 
 #[cfg(test)]
 use crate::generated_tofudb_ir::ATTEMPT_EVENT_SYNC_REFERENCE_NAMESPACE;
@@ -99,48 +99,125 @@ use crate::generated_tofudb_ir::TURN_SEARCH_DIRTY_NAMESPACE;
 #[cfg(test)]
 use crate::generated_tofudb_ir::TURN_TOMBSTONE_AGE_INDEX_NAMESPACE;
 
-pub(crate) use keys_and_indexes::{ConversationIdentityRecord, MAX_RELATED_TURNS_PER_ANNOUNCEMENT, MAX_VISIBLE_PHASE_INDEX, MAX_VISIBLE_TURNS_PER_SYNCHRONIZATION, after_key, attempt_event_head_key, attempt_event_key, attempt_event_prefix, attempts_all_live, conversation_executable_ranges, conversation_identity_records, conversation_recoverable_ranges, conversation_turn_count, has_owned_document_attachment, lane_has_live_attempt, model_context_revision, read_lane_state, release_conversation_identity_claims, store_queue_injection_ack_sync_event, swarm_read_attempt_document, swarm_read_turn_document};
 #[cfg(test)]
-pub(crate) use keys_and_indexes::{AttemptEventAppend, LaneState, append_attempt_event, attempt_event_retention_index_key, encode_attempt_locator, main_turn_count, reference_attempt_events_for_test, without_sync_lineage};
-use keys_and_indexes::{ATTEMPT_EVENT_DOCUMENT_IDENTITY, DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, MAX_LIST_ROWS, MAX_SCAN_PAGES, PROJECTION_HEAD_DOCUMENT_IDENTITY, SYNC_DOCUMENT_IDENTITY, attempt_is_live, attempt_key, attempt_sync_reference_key, conflict, conversation_prefix, conversation_sync_event_key, decode_activity_index_value, decode_tombstone_attempt_ids, decode_tombstone_turn_id, decode_u64, dispatchable_index_key, dispatchable_index_value, effective_activity_timestamp, entity_key, invalid_data, invalid_input, lane_compaction_index_key, lane_count_key, lane_count_of, lane_index_key, lane_live_attempt_prefix, lane_prefix, load_attempt_identity_ids, load_attempt_turn_directory, put_legacy_recovery_index, recovery_index_key, turn_key, turn_logical_key};
+pub(crate) use attempts::attempt_start;
 #[cfg(test)]
-use keys_and_indexes::{AttemptLocator, CreatePairResponse, MAX_DELTA_ROWS, MAX_TOMBSTONE_PRUNE_ROWS, QueueResumeResponse, TOMBSTONE_RETENTION_MS, TurnUpsertPayload, TurnUpsertSyncEvent, activity_index_key, append_attempt_turn_directory, append_settled_response_bytes, attempt_sync_reference_prefix, attempt_turn_count_key, conversation_sync_event, decode_attempt_locator, decode_attempt_turn_directory, decode_lane_state, decode_turn_value, decode_updated_index_value, encode_activity_index_value, encode_lane_state, encode_response_raw, encode_tombstone_attempt_ids, encode_updated_index_value, global_identity_claim_key, legacy_attempt_key, next_sync_sequence, put_attempt_timing_indexes, put_lane_compaction_index, recovery_index_value, serialize_document_with_raw_projection, settled_turn_upsert_event_bytes, store_attempt_turn_directory, store_changed_lane_turn, store_sync_event_bytes, sync_age_index_value, terminal_attempt_settled_at, tombstone_age_index_key, tombstone_index_key, updated_index_key};
-pub(crate) use projection::{AdjacentEventProjection, visible_tool_segment};
+use attempts::{
+    append_perception_observation, compact_timing_trace, store_attempt_document, TRACE_MAX_SPANS,
+    TRACE_MAX_STATUS_ENTRIES,
+};
+pub(crate) use attempts::{
+    attempt_bind, attempt_claim, attempt_create, attempt_dispatch_worker,
+    attempt_dispatchable_list, attempt_exists_for_task_in_conversation, attempt_get,
+    attempt_get_with_config, attempt_has_entered, attempt_start_with_automation,
+    current_attempt_bound_to_task, current_main_attempt_config, desktop_wait_attempt_config,
+    perception_observation_is_valid, perception_record, resume_plan_read, timing_trace_get,
+    timing_trace_list,
+};
+use attempts::{
+    attempt_later_turns, attempt_resume_anchor, attempt_resume_projection, attempt_source,
+    load_attempt_for_update,
+};
+pub(crate) use events_and_recovery::{
+    cleanup, event_record, event_record_adjacent, events_list, events_prune, recover, sync_prune,
+};
+use events_and_recovery::{
+    delete_attempt_event_rows, max_receipt_write_bytes, restart_settlement,
+    restart_settlement_before_unproduced_resume,
+};
 #[cfg(test)]
-pub(crate) use projection::HEAD_MATERIALIZATIONS;
-use projection::{LoadedTurnForAttempt, ProjectionHeadDescriptor, encode_response, materialize_projection_head, materialize_turn, projection_checkpoint_key, projection_head_from_document, projection_head_id, projection_head_prefix, projection_patch_key, public_turn, store_projection_checkpoint, store_projection_head_patch};
+use events_and_recovery::{
+    event_projection_evidence_bytes, event_record_mode, load_event_record_state,
+    publish_event_record, store_event_projection, terminal_continuation_candidate,
+    validate_settleable_turn_size, EventPublication,
+};
 #[cfg(test)]
-use projection::{normalize_visible_origin, projection_head_range, projection_head_value, retire_event_projection_head, retire_updated_projection_head, terminalize_restored_projection, visible_shape};
-pub(crate) use mutations::{SettledAppendResponse, answer_guidance, append_settled_with_config, append_settled_with_receipt_proof, branch_create, branch_delete, clone_conversation_turns, compact, create_pair, delete, queue_activate, queue_cancel, related_announce, stable_clone_identity, steer_commit, update_projection, valid_attended_input_edit, valid_resume_input_update, visible_sync};
+use keys_and_indexes::{
+    activity_index_key, append_attempt_turn_directory, append_settled_response_bytes,
+    attempt_sync_reference_prefix, attempt_turn_count_key, conversation_sync_event,
+    decode_attempt_locator, decode_attempt_turn_directory, decode_lane_state, decode_turn_value,
+    decode_updated_index_value, encode_activity_index_value, encode_lane_state,
+    encode_response_raw, encode_tombstone_attempt_ids, encode_updated_index_value,
+    global_identity_claim_key, legacy_attempt_key, next_sync_sequence, put_attempt_timing_indexes,
+    put_lane_compaction_index, recovery_index_value, serialize_document_with_raw_projection,
+    settled_turn_upsert_event_bytes, store_attempt_turn_directory, store_changed_lane_turn,
+    store_sync_event_bytes, sync_age_index_value, terminal_attempt_settled_at,
+    tombstone_age_index_key, tombstone_index_key, updated_index_key, AttemptLocator,
+    CreatePairResponse, QueueResumeResponse, TurnUpsertPayload, TurnUpsertSyncEvent,
+    MAX_DELTA_ROWS, MAX_TOMBSTONE_PRUNE_ROWS, TOMBSTONE_RETENTION_MS,
+};
+pub(crate) use keys_and_indexes::{
+    after_key, attempt_event_head_key, attempt_event_key, attempt_event_prefix, attempts_all_live,
+    conversation_executable_ranges, conversation_identity_records, conversation_recoverable_ranges,
+    conversation_turn_count, has_owned_document_attachment, lane_has_live_attempt,
+    model_context_revision, read_lane_state, release_conversation_identity_claims,
+    store_queue_injection_ack_sync_event, swarm_read_attempt_document, swarm_read_turn_document,
+    ConversationIdentityRecord, MAX_RELATED_TURNS_PER_ANNOUNCEMENT, MAX_VISIBLE_PHASE_INDEX,
+    MAX_VISIBLE_TURNS_PER_SYNCHRONIZATION,
+};
+#[cfg(test)]
+pub(crate) use keys_and_indexes::{
+    append_attempt_event, attempt_event_retention_index_key, encode_attempt_locator,
+    main_turn_count, reference_attempt_events_for_test, without_sync_lineage, AttemptEventAppend,
+    LaneState,
+};
+use keys_and_indexes::{
+    attempt_is_live, attempt_key, attempt_sync_reference_key, conflict, conversation_prefix,
+    conversation_sync_event_key, decode_activity_index_value, decode_tombstone_attempt_ids,
+    decode_tombstone_turn_id, decode_u64, dispatchable_index_key, dispatchable_index_value,
+    effective_activity_timestamp, entity_key, invalid_data, invalid_input,
+    lane_compaction_index_key, lane_count_key, lane_count_of, lane_index_key,
+    lane_live_attempt_prefix, lane_prefix, load_attempt_identity_ids, load_attempt_turn_directory,
+    put_legacy_recovery_index, recovery_index_key, turn_key, turn_logical_key,
+    ATTEMPT_EVENT_DOCUMENT_IDENTITY, DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, MAX_LIST_ROWS,
+    MAX_SCAN_PAGES, PROJECTION_HEAD_DOCUMENT_IDENTITY, SYNC_DOCUMENT_IDENTITY,
+};
 #[cfg(test)]
 pub(crate) use mutations::append_settled;
 use mutations::preserve_guidance_answers;
+pub(crate) use mutations::{
+    answer_guidance, append_settled_with_config, append_settled_with_receipt_proof, branch_create,
+    branch_delete, clone_conversation_turns, compact, create_pair, delete, queue_activate,
+    queue_cancel, related_announce, stable_clone_identity, steer_commit, update_projection,
+    valid_attended_input_edit, valid_resume_input_update, visible_sync, SettledAppendResponse,
+};
 #[cfg(test)]
-use mutations::{prune_expired_tombstones, visible_attempt_identity, visible_settlement, visible_turn_identity};
-pub(crate) use attempts::{attempt_bind, attempt_claim, attempt_create, attempt_dispatch_worker, attempt_dispatchable_list, attempt_exists_for_task_in_conversation, attempt_get, attempt_get_with_config, attempt_has_entered, attempt_start_with_automation, current_attempt_bound_to_task, current_main_attempt_config, desktop_wait_attempt_config, perception_observation_is_valid, perception_record, resume_plan_read, timing_trace_get, timing_trace_list};
-#[cfg(test)]
-pub(crate) use attempts::attempt_start;
-use attempts::{attempt_later_turns, attempt_resume_anchor, attempt_resume_projection, attempt_source, load_attempt_for_update};
-#[cfg(test)]
-use attempts::{
-    TRACE_MAX_SPANS, TRACE_MAX_STATUS_ENTRIES, append_perception_observation, compact_timing_trace,
-    store_attempt_document,
+use mutations::{
+    prune_expired_tombstones, visible_attempt_identity, visible_settlement, visible_turn_identity,
 };
 #[cfg(test)]
 use projection::strip_agent_machine_tokens;
-pub(crate) use events_and_recovery::{cleanup, event_record, event_record_adjacent, events_list, events_prune, recover, sync_prune};
-use events_and_recovery::{delete_attempt_event_rows, max_receipt_write_bytes, restart_settlement, restart_settlement_before_unproduced_resume};
 #[cfg(test)]
-use events_and_recovery::{EventPublication, event_projection_evidence_bytes, event_record_mode, load_event_record_state, publish_event_record, store_event_projection, terminal_continuation_candidate, validate_settleable_turn_size};
-pub(crate) use reads::{SearchSourceTurn, activity_intervals, exists, get, get_with_projection, image_get, legacy_messages, list, list_delta, main_lane_sequence, materialize_lane_range_with_max_ordinal, revision, search_projection_revisions, search_projection_turn, sync_change_page, sync_page, sync_round_directory, sync_snapshot_with_proof};
+pub(crate) use projection::HEAD_MATERIALIZATIONS;
+use projection::{
+    encode_response, materialize_projection_head, materialize_turn, projection_checkpoint_key,
+    projection_head_from_document, projection_head_id, projection_head_prefix,
+    projection_patch_key, public_turn, store_projection_checkpoint, store_projection_head_patch,
+    LoadedTurnForAttempt, ProjectionHeadDescriptor,
+};
+#[cfg(test)]
+use projection::{
+    normalize_visible_origin, projection_head_range, projection_head_value,
+    retire_event_projection_head, retire_updated_projection_head, terminalize_restored_projection,
+    visible_shape,
+};
+pub(crate) use projection::{visible_tool_segment, AdjacentEventProjection};
+use reads::get_public_value;
+pub(crate) use reads::{
+    activity_intervals, exists, get, get_with_projection, image_get, legacy_messages, list,
+    list_delta, main_lane_sequence, materialize_lane_range_with_max_ordinal, revision,
+    search_projection_revisions, search_projection_turn, sync_change_page, sync_page,
+    sync_round_directory, sync_snapshot_with_proof, SearchSourceTurn,
+};
+#[cfg(test)]
+use reads::{
+    legacy_message, legacy_messages_full, legacy_role, python_truthy, sync_head,
+    SyncSnapshotResponse,
+};
 #[cfg(test)]
 pub(crate) use reads::{list_values_until, materialize_lane_range};
 #[cfg(test)]
 pub(crate) use reads::{sync_changes, sync_snapshot};
-use reads::get_public_value;
-#[cfg(test)]
-use reads::{SyncSnapshotResponse, legacy_message, legacy_messages_full, legacy_role, python_truthy, sync_head};
-
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TurnConflictKind {
@@ -454,7 +531,6 @@ pub struct EventRecordRequest {
     pub flow_root_attempt_id: String,
     pub now_ms: u64,
 }
-
 
 #[cfg(test)]
 mod context_ledger_tests;

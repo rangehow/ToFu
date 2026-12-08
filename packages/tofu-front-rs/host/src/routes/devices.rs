@@ -36,8 +36,7 @@ use crate::routes::{
     percent_decode_segment, query_param, random_hex, require_owner_id, serve_conditional_file,
     sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden,
     v4_json_response, v4_json_response_with_headers, v4_not_found, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -49,12 +48,12 @@ use std::path::{Path, PathBuf};
 use tofu_contracts::desktop_pairing::CEILING_TIERS;
 use tofu_resource_fabric::network::public_page::PEER_PAGE_PATH;
 
-mod distribution;
 mod dispatch;
+mod distribution;
 pub(in crate::routes) mod fabric;
+pub(crate) mod pairing_redeem;
 mod poll;
 mod wake;
-pub(crate) mod pairing_redeem;
 #[cfg(unix)]
 pub(in crate::routes) use dispatch::CommandFailure;
 pub(in crate::routes) use dispatch::DesktopCommands;
@@ -126,7 +125,9 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
         PEER_PAGE_PATH => Some(DevicesRoute::FabricPeerPublicPage),
         #[cfg(unix)]
-        tofu_resource_fabric::network::tcp_service::OPEN_PATH => Some(DevicesRoute::FabricTcpForward),
+        tofu_resource_fabric::network::tcp_service::OPEN_PATH => {
+            Some(DevicesRoute::FabricTcpForward)
+        }
         "/api/v4/resources/changes" => Some(DevicesRoute::FabricChangeCreate),
         "/api/v4/desktop/status" => Some(DevicesRoute::DesktopStatus),
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
@@ -144,7 +145,9 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
                     }
                     return None;
                 }
-                let (id, confirm) = rest.strip_suffix("/confirm").map_or((rest, false), |id| (id, true));
+                let (id, confirm) = rest
+                    .strip_suffix("/confirm")
+                    .map_or((rest, false), |id| (id, true));
                 if !id.is_empty() && !id.contains('/') {
                     return Some(if confirm {
                         DevicesRoute::FabricChangeConfirm(id.into())
@@ -291,13 +294,20 @@ pub(crate) async fn handle(
             Some(fabric::get_observations(routes, method, path, query, principal, request_id).await)
         }
         DevicesRoute::FabricObservations => None,
-        DevicesRoute::FabricNetworkRoute if matches!(method, &Method::GET | &Method::HEAD) => {
-            Some(fabric::get_network_route(routes, method, path, query, principal, request_id).await)
-        }
+        DevicesRoute::FabricNetworkRoute if matches!(method, &Method::GET | &Method::HEAD) => Some(
+            fabric::get_network_route(routes, method, path, query, principal, request_id).await,
+        ),
         DevicesRoute::FabricNetworkRoute => None,
-        DevicesRoute::FabricWorkspaceMove if matches!(method, &Method::GET | &Method::HEAD | &Method::POST) => {
+        DevicesRoute::FabricWorkspaceMove
+            if matches!(method, &Method::GET | &Method::HEAD | &Method::POST) =>
+        {
             let input = (method == Method::POST).then_some((headers, body));
-            Some(fabric::workspace_move_preflight(routes, method, path, query, input, principal, request_id).await)
+            Some(
+                fabric::workspace_move_preflight(
+                    routes, method, path, query, input, principal, request_id,
+                )
+                .await,
+            )
         }
         DevicesRoute::FabricWorkspaceMove => None,
         DevicesRoute::FabricConfig => {
@@ -310,7 +320,10 @@ pub(crate) async fn handle(
             if method != Method::POST {
                 return None;
             }
-            Some(fabric::peer_public_page(routes, method, headers, body, principal, request_id).await)
+            Some(
+                fabric::peer_public_page(routes, method, headers, body, principal, request_id)
+                    .await,
+            )
         }
         #[cfg(unix)]
         DevicesRoute::FabricTcpForward => {
@@ -322,13 +335,16 @@ pub(crate) async fn handle(
         DevicesRoute::FabricChangeCreate if method == Method::POST => {
             // A draft can collect the complete resource inventory. Keep its
             // pending state out of the shared device router's stack frame.
-            Some(Box::pin(fabric::changes_api::create(
-                routes, method, path, headers, body, principal, request_id,
-            )).await)
+            Some(
+                Box::pin(fabric::changes_api::create(
+                    routes, method, path, headers, body, principal, request_id,
+                ))
+                .await,
+            )
         }
-        DevicesRoute::FabricChange(id) if matches!(method, &Method::GET | &Method::HEAD) => Some(
-            fabric::changes_api::view(routes, method, path, &id, principal, request_id).await
-        ),
+        DevicesRoute::FabricChange(id) if matches!(method, &Method::GET | &Method::HEAD) => {
+            Some(fabric::changes_api::view(routes, method, path, &id, principal, request_id).await)
+        }
         DevicesRoute::FabricChangeConfirm(id) if method == Method::POST => {
             // Approval reads and settles full change records. Keep that state
             // local to this request instead of growing every device route.
@@ -340,9 +356,12 @@ pub(crate) async fn handle(
             )
         }
         DevicesRoute::FabricChangePrepare(id) if method == Method::POST => Some(
-            fabric::changes_api::prepare(routes, method, path, &id, principal, request_id).await
+            fabric::changes_api::prepare(routes, method, path, &id, principal, request_id).await,
         ),
-        DevicesRoute::FabricChangeCreate | DevicesRoute::FabricChange(_) | DevicesRoute::FabricChangeConfirm(_) | DevicesRoute::FabricChangePrepare(_) => None,
+        DevicesRoute::FabricChangeCreate
+        | DevicesRoute::FabricChange(_)
+        | DevicesRoute::FabricChangeConfirm(_)
+        | DevicesRoute::FabricChangePrepare(_) => None,
         DevicesRoute::FabricSshDiscover(node_id) => {
             if *method != Method::POST {
                 return None;
@@ -1366,7 +1385,12 @@ async fn handle_desktop_nodes(
         Ok(presence) => presence,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    v4_conditional_read_response(method, headers, &json!({"nodes": presence.nodes}), request_id)
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({"nodes": presence.nodes}),
+        request_id,
+    )
 }
 
 async fn handle_desktop_devices(
@@ -1385,7 +1409,8 @@ async fn handle_desktop_devices(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
-    let tokens: Vec<Value> = presence.credentials
+    let tokens: Vec<Value> = presence
+        .credentials
         .into_iter()
         .map(|k| {
             let mut scopes: BTreeSet<String> = BTreeSet::new();
@@ -1721,11 +1746,10 @@ async fn handle_desktop_token_mint(
     let Some(ctx) = principal else {
         return v4_unauthorized(method, path, request_id);
     };
-    let (returned_id, plaintext) =
-        match mint_bridge_credential(routes, ctx, owner, &name).await {
-            Ok(minted) => minted,
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-        };
+    let (returned_id, plaintext) = match mint_bridge_credential(routes, ctx, owner, &name).await {
+        Ok(minted) => minted,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
     v4_json_response(
         method,
         StatusCode::CREATED,
@@ -1745,9 +1769,8 @@ pub(super) async fn mint_bridge_credential(
     owner: i64,
     name: &str,
 ) -> Result<(Value, String), RouteStorageError> {
-    let unavailable = |message| {
-        RouteStorageError::new("database_unavailable", message, true, Some(100), None)
-    };
+    let unavailable =
+        |message| RouteStorageError::new("database_unavailable", message, true, Some(100), None);
     let token_rand = random_hex(16).map_err(unavailable)?;
     let key_rand = random_hex(8).map_err(unavailable)?;
     let plaintext = format!("tofu_live_{token_rand}");
@@ -2350,7 +2373,9 @@ async fn detach_desktop_tokens(
     let mut disconnected = std::collections::BTreeSet::new();
     for credential in &credentials {
         #[cfg(unix)]
-        routes.workspace_bridge.close_tcp_credential(owner, credential);
+        routes
+            .workspace_bridge
+            .close_tcp_credential(owner, credential);
         routes
             .resource_presence
             .forget_credential(owner, credential);
@@ -3036,9 +3061,13 @@ async fn handle_desktop_status(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     let connected = presence.agents.iter().any(|agent| agent["online"] == true);
-    let last_poll = presence.agents.iter().filter_map(|agent| agent["last_seen"].as_f64())
+    let last_poll = presence
+        .agents
+        .iter()
+        .filter_map(|agent| agent["last_seen"].as_f64())
         .reduce(f64::max);
-    let seconds_ago = last_poll.map(|last| ((presence.observed_at - last).max(0.0) * 10.0).round() / 10.0);
+    let seconds_ago =
+        last_poll.map(|last| ((presence.observed_at - last).max(0.0) * 10.0).round() / 10.0);
 
     let host = headers
         .get(http::header::HOST)
@@ -3135,7 +3164,9 @@ pub(crate) async fn resource_node_link(
     if !principal.scopes.contains(BRIDGE_SCOPE) {
         return Ok(None);
     }
-    let Some(link) = registered_resource_node_link(routes, owner, &tenant_id_str(Some(principal)), node).await? else {
+    let Some(link) =
+        registered_resource_node_link(routes, owner, &tenant_id_str(Some(principal)), node).await?
+    else {
         return Ok(None);
     };
     if link.credential != principal.key_id {
@@ -3155,7 +3186,10 @@ pub(crate) async fn registered_resource_node_link(
     let Some((record, _)) = read_node_row(routes, owner, node).await? else {
         return Ok(None);
     };
-    let Some(credential) = record["credentialId"].as_str().filter(|_| record["state"] == "active") else {
+    let Some(credential) = record["credentialId"]
+        .as_str()
+        .filter(|_| record["state"] == "active")
+    else {
         return Ok(None);
     };
     Ok(Some(super::desktop_workspace::Link {
@@ -3273,7 +3307,9 @@ async fn commit_device_policy(
         .unwrap_or(expected_version + 1);
     #[cfg(unix)]
     if !check_only {
-        routes.workspace_bridge.recheck_tcp_ceilings(owner, |node| ceiling_tiers(updated, node)["egress"] == true);
+        routes
+            .workspace_bridge
+            .recheck_tcp_ceilings(owner, |node| ceiling_tiers(updated, node)["egress"] == true);
     }
     routes.notify_devices_changed(owner);
     Ok(rev)
@@ -3469,13 +3505,23 @@ async fn handle_desktop_node_confirm(
         ));
     };
 
-    let predecessor = orig_rec.get("predecessor").and_then(Value::as_str)
+    let predecessor = orig_rec
+        .get("predecessor")
+        .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
     if let Some(predecessor) = predecessor {
-        let unavailable = || Some(v4_not_found(
-            method, "This confirmation requires a current online predecessor.", path, request_id,
-        ));
-        let Some(credential) = orig_rec.get("predecessorCredentialId").and_then(Value::as_str) else {
+        let unavailable = || {
+            Some(v4_not_found(
+                method,
+                "This confirmation requires a current online predecessor.",
+                path,
+                request_id,
+            ))
+        };
+        let Some(credential) = orig_rec
+            .get("predecessorCredentialId")
+            .and_then(Value::as_str)
+        else {
             return unavailable();
         };
         if orig_rec.get("state").and_then(Value::as_str) != Some("pending") {
@@ -3491,11 +3537,19 @@ async fn handle_desktop_node_confirm(
         }) {
             return unavailable();
         }
-        let binding = dispatch::CommandBinding::new(owner, &tenant_id_str(principal), predecessor, credential);
+        let binding = dispatch::CommandBinding::new(
+            owner,
+            &tenant_id_str(principal),
+            predecessor,
+            credential,
+        );
         // A live predecessor stays registered alongside the confirmed node.
-        if routes.desktop_commands.engine.online_connection(
-            &binding.agent_key, &binding.owner_scope, now_seconds(),
-        ).is_null() {
+        if routes
+            .desktop_commands
+            .engine
+            .online_connection(&binding.agent_key, &binding.owner_scope, now_seconds())
+            .is_null()
+        {
             return unavailable();
         }
     }
@@ -3532,7 +3586,8 @@ async fn handle_desktop_node_confirm(
         let suffix = match random_hex(16) {
             Ok(suffix) => suffix,
             Err(message) => {
-                let error = RouteStorageError::new("database_unavailable", message, true, Some(100), None);
+                let error =
+                    RouteStorageError::new("database_unavailable", message, true, Some(100), None);
                 return Some(v4_storage_problem(method, &error, path, request_id, false));
             }
         };
@@ -3545,20 +3600,29 @@ async fn handle_desktop_node_confirm(
             name: name_opt,
         };
         let payload = json!({"namespace": RECORDS, (REPLACE): request});
-        let result = routes.command(
-            "record.put", payload.as_object().unwrap().clone(),
-            Some(format!("desktop-replacement:{suffix}")),
-        ).await;
+        let result = routes
+            .command(
+                "record.put",
+                payload.as_object().unwrap().clone(),
+                Some(format!("desktop-replacement:{suffix}")),
+            )
+            .await;
         return Some(match result {
             Ok(receipt) => {
                 #[cfg(unix)]
-                routes.workspace_bridge.close_tcp_credential(owner, &request.old_credential);
+                routes
+                    .workspace_bridge
+                    .close_tcp_credential(owner, &request.old_credential);
                 routes.notify_devices_changed(owner);
                 v4_json_response(method, StatusCode::OK, &receipt, request_id)
             }
             Err(error) if error.code == "database_conflict" => v4_problem_with_code(
-                method, StatusCode::CONFLICT, "conflict",
-                "Device changed during confirmation. Refresh before retrying.", path, request_id,
+                method,
+                StatusCode::CONFLICT,
+                "conflict",
+                "Device changed during confirmation. Refresh before retrying.",
+                path,
+                request_id,
             ),
             Err(error) => v4_storage_problem(method, &error, path, request_id, false),
         });
@@ -3607,19 +3671,17 @@ async fn handle_desktop_node_confirm(
         true
     };
     match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], check_only).await {
-        Ok(_) => {
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({
-                    "node_id": node_id,
-                    "state": new_state,
-                    "revoked_credentials": [],
-                    "disconnected": [],
-                }),
-                request_id,
-            ))
-        }
+        Ok(_) => Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "node_id": node_id,
+                "state": new_state,
+                "revoked_credentials": [],
+                "disconnected": [],
+            }),
+            request_id,
+        )),
         Err(err) if err.code == "database_conflict" => Some(v4_problem_with_code(
             method,
             StatusCode::CONFLICT,
@@ -3715,10 +3777,23 @@ async fn handle_defaults_put(
             Value::String(node_id) if !node_id.is_empty() && node_id.chars().count() <= 256 => {
                 if kind == "browser" {
                     match super::browser::bridge_status(routes, owner).await {
-                        Ok(status) if status["clients"].as_array().is_some_and(|clients|
-                            clients.iter().any(|client| client["client_id"] == *node_id)) => continue,
-                        Err(_) => return Some(v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
-                            "browser_bridge_unavailable", "Browser device status is unavailable.", path, request_id)),
+                        Ok(status)
+                            if status["clients"].as_array().is_some_and(|clients| {
+                                clients.iter().any(|client| client["client_id"] == *node_id)
+                            }) =>
+                        {
+                            continue
+                        }
+                        Err(_) => {
+                            return Some(v4_problem_with_code(
+                                method,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "browser_bridge_unavailable",
+                                "Browser device status is unavailable.",
+                                path,
+                                request_id,
+                            ))
+                        }
                         _ => {}
                     }
                     return Some(v4_not_found(

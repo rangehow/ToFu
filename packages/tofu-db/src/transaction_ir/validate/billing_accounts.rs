@@ -1,9 +1,12 @@
 //! Validation rules for billing, tenant users, credentials, and daily cost steps.
 
-use std::io;
-use super::super::helpers::{invalid_input, valid_billing_kind, valid_billing_text, valid_credential_boundary, valid_credential_id, valid_credential_secret, valid_credential_timestamp};
+use super::super::helpers::{
+    invalid_input, valid_billing_kind, valid_billing_text, valid_credential_boundary,
+    valid_credential_id, valid_credential_secret, valid_credential_timestamp,
+};
 use super::super::types::TransactionIrStep;
 use super::ValidationState;
+use std::io;
 
 pub(super) fn validate_step(
     ctx: &mut ValidationState<'_>,
@@ -41,9 +44,10 @@ pub(super) fn validate_step(
             if !valid_billing_text(&request.user_id, 200, true)
                 || !(1..=crate::generated_tofudb_ir::MAX_BILLING_LIST_ROWS)
                     .contains(&request.limit)
-                || request.offset.checked_add(request.limit).is_none_or(|v| {
-                    v > crate::generated_tofudb_ir::MAX_BILLING_LIST_SCAN_ROWS
-                })
+                || request
+                    .offset
+                    .checked_add(request.limit)
+                    .is_none_or(|v| v > crate::generated_tofudb_ir::MAX_BILLING_LIST_SCAN_ROWS)
                 || request.kinds.iter().any(|kind| !valid_billing_kind(kind)) =>
         {
             return Err(invalid_input("invalid billing ledger list step"));
@@ -118,10 +122,7 @@ pub(super) fn validate_step(
         }
         TransactionIrStep::BillingRedeemCodesList { request, .. }
             if !valid_billing_text(&request.batch, 80, false)
-                || !matches!(
-                    request.status.as_str(),
-                    "all" | "redeemed" | "unredeemed"
-                )
+                || !matches!(request.status.as_str(), "all" | "redeemed" | "unredeemed")
                 || !(1..=crate::generated_tofudb_ir::MAX_BILLING_LIST_ROWS)
                     .contains(&request.limit)
                 || request.offset > 10_000_000
@@ -208,8 +209,7 @@ pub(super) fn validate_step(
                 return Err(invalid_input("invalid tenant user selector"));
             }
             crate::tenant_user::Selector::Email(value)
-                if value.chars().count() > 320
-                    || value.as_str() != value.trim().to_lowercase() =>
+                if value.chars().count() > 320 || value.as_str() != value.trim().to_lowercase() =>
             {
                 return Err(invalid_input("invalid tenant user selector"));
             }
@@ -249,8 +249,7 @@ pub(super) fn validate_step(
             return Err(invalid_input("invalid tenant user role step"));
         }
         TransactionIrStep::TenantUserAuthentication { email, .. }
-            if email.chars().count() > 320
-                || email.as_str() != email.trim().to_lowercase() =>
+            if email.chars().count() > 320 || email.as_str() != email.trim().to_lowercase() =>
         {
             return Err(invalid_input("invalid tenant user authentication step"));
         }
@@ -268,8 +267,7 @@ pub(super) fn validate_step(
                 || request.prefix.is_empty()
                 || request.prefix.chars().count() > 32
                 || !valid_credential_secret(&request.secret_hash)
-                || request.scopes.len()
-                    > crate::generated_tofudb_ir::MAX_CREDENTIAL_SCOPES
+                || request.scopes.len() > crate::generated_tofudb_ir::MAX_CREDENTIAL_SCOPES
                 || request
                     .scopes
                     .iter()
@@ -303,9 +301,7 @@ pub(super) fn validate_step(
             boundary,
             credential_id,
             ..
-        } if !valid_credential_boundary(boundary)
-            || !valid_credential_id(credential_id) =>
-        {
+        } if !valid_credential_boundary(boundary) || !valid_credential_id(credential_id) => {
             return Err(invalid_input("invalid credential identity step"));
         }
         TransactionIrStep::CredentialList { boundary, .. }
@@ -411,8 +407,7 @@ pub(super) fn validate_step(
         | TransactionIrStep::CredentialIdentify { slot, .. }
         | TransactionIrStep::CredentialTouch { slot, .. }
         | TransactionIrStep::CredentialUpdate { slot, .. }
-        | TransactionIrStep::CredentialRevoke { slot, .. }
-        => {
+        | TransactionIrStep::CredentialRevoke { slot, .. } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
             if *initialized {
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
@@ -441,12 +436,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid daily-cost upsert step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(date.len())
                 .and_then(|bytes| bytes.checked_add(conversations_json.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::DailyCostMonth { year, month, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -477,10 +471,10 @@ pub(super) fn validate_step(
             }
             ctx.literal_bytes = dates
                 .iter()
-                .try_fold(ctx.literal_bytes, |bytes, date| bytes.checked_add(date.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .try_fold(ctx.literal_bytes, |bytes, date| {
+                    bytes.checked_add(date.len())
+                })
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::DailyCostDelete { date, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -494,11 +488,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid daily-cost delete step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(date.as_ref().map_or(0, String::len))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         _ => unreachable!("step {step:?} dispatched to wrong validate domain (billing_accounts)"),
     }

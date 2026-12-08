@@ -29,9 +29,9 @@ use serde_json::{json, Map, Value};
 use crate::canonical::{Result, Unsupported};
 use crate::wire::Protocol;
 
+pub(crate) use anthropic::verified_stream_usage as verified_anthropic_stream_usage;
 pub use errors::{LearnedLimit, Raised};
 pub use usage::Normalized;
-pub(crate) use anthropic::verified_stream_usage as verified_anthropic_stream_usage;
 
 use anthropic::AnthropicTranslator;
 use errors::{handle_sse_error, ErrorContext, Flow, Stop};

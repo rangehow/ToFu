@@ -107,12 +107,18 @@ fn prepare_document(
         ]);
         json!({"media_kind":"document","status":"ready","mime_type":parsed.mime_type})
     };
-    document.insert("media_metadata_json".into(), json!(media_metadata.to_string()));
+    document.insert(
+        "media_metadata_json".into(),
+        json!(media_metadata.to_string()),
+    );
     let source = write_candidate(data_dir, owner, stored_name, bytes)?;
     let now = now_seconds();
     document.insert("created_at".into(), json!(now));
     document.insert("updated_at".into(), json!(now));
-    Ok(PreparedDocument { source, document: Value::Object(document) })
+    Ok(PreparedDocument {
+        source,
+        document: Value::Object(document),
+    })
 }
 
 pub(super) fn valid_document_name(name: &str) -> bool {
@@ -132,7 +138,10 @@ pub(super) async fn store_document(
     }
     if matches!(target, UploadTarget::Draft) && draft_image_mime(target, &bytes).is_none() {
         let lower_name = name.to_ascii_lowercase();
-        if IMAGE_EXTENSIONS.iter().any(|extension| lower_name.ends_with(extension)) {
+        if IMAGE_EXTENSIONS
+            .iter()
+            .any(|extension| lower_name.ends_with(extension))
+        {
             return Err(UploadError::Unsupported);
         }
     }

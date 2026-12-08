@@ -20,18 +20,6 @@
 //! `engine::recovery`, `engine::provider_wire`, `engine::session`, and
 //! `engine::storage_v2`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
-use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
-use crate::wire::Protocol;
 use super::cancel::CancelToken;
 use super::context::{
     estimate_tool_schemas_tokens, ArtifactOffloadPort, ContextBudgetConfig,
@@ -53,8 +41,8 @@ use super::provider_wire::{
 };
 use super::recovery::{
     parse_checkpoint_messages, retire_dead_source_attempt, verify_and_adopt_checkpoint,
-    verify_process_dead, AdoptRecoveryRequest, AdoptedRecoveryView, CheckpointPolicyExpectations, DeadProcessProof,
-    RetireSourceRequest,
+    verify_process_dead, AdoptRecoveryRequest, AdoptedRecoveryView, CheckpointPolicyExpectations,
+    DeadProcessProof, RetireSourceRequest,
 };
 use super::redaction::SettlementRedactor;
 use super::resident::{
@@ -69,30 +57,54 @@ use super::session::{
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_attempt,
-    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt_with_project_grant,
-    verify_worker_claim_state, worker_cancellation_requested, CheckpointArchive, PreparedTurnEvent,
-    SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
-    StorageV2DurableStore, WorkerClaim,
+    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted,
+    start_attempt_with_project_grant, verify_worker_claim_state, worker_cancellation_requested,
+    CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
+    StorageProjection, StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
-    DomainCliPool, McpHostClient, ProductionToolPort, SearchProviderKind,
-    WebToolConfig, ARTIFACT_NAMESPACE,
+    DomainCliPool, McpHostClient, ProductionToolPort, SearchProviderKind, WebToolConfig,
+    ARTIFACT_NAMESPACE,
 };
 use super::types::{Message, MessageImage, MessageVideo, Role, ToolCall};
+use crate::wire::Protocol;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
 
-mod signals_and_leases;
 mod adapters;
 mod bootstrap_turn;
 mod execute_job;
+mod signals_and_leases;
 
-#[cfg(unix)]
-use signals_and_leases::{LeaseFdGuard, ManagerFdWatcher, signals};
-pub use signals_and_leases::{write_control_file_atomic};
-use signals_and_leases::{ControlFileGuard, WatchWake, compute_self_binary_fingerprint, current_hostname, current_worker_process, install_redactor, load_storage_config, manager_process_alive, read_prepublished_state_record};
-pub use adapters::{LiveProjection};
-use adapters::{ConversationWakeSink, HeartbeatGuard, NoopRequeue, ResidentApprovalGate, ResidentDurableStore, ResidentStreamingProvider, StorageArtifactOffloader};
-use bootstrap_turn::{ServeContext, attended_recovery_usage, build_lookup_from_config, build_provider_from_config, build_provider_with_context_window, finish_worker_job, is_attended_checkpoint_recovery, load_adopted_checkpoint, load_initial_messages, pending_interruption_error, recover_crashed_running_attempt, settle_pending_interruption, str_field};
+pub use adapters::LiveProjection;
+use adapters::{
+    ConversationWakeSink, HeartbeatGuard, NoopRequeue, ResidentApprovalGate, ResidentDurableStore,
+    ResidentStreamingProvider, StorageArtifactOffloader,
+};
+use bootstrap_turn::{
+    attended_recovery_usage, build_lookup_from_config, build_provider_from_config,
+    build_provider_with_context_window, finish_worker_job, is_attended_checkpoint_recovery,
+    load_adopted_checkpoint, load_initial_messages, pending_interruption_error,
+    recover_crashed_running_attempt, settle_pending_interruption, str_field, ServeContext,
+};
 use execute_job::{execute_claimed_job, interruptible_sleep, propagate_cancel_hints};
+pub use signals_and_leases::write_control_file_atomic;
+use signals_and_leases::{
+    compute_self_binary_fingerprint, current_hostname, current_worker_process, install_redactor,
+    load_storage_config, manager_process_alive, read_prepublished_state_record, ControlFileGuard,
+    WatchWake,
+};
+#[cfg(unix)]
+use signals_and_leases::{signals, LeaseFdGuard, ManagerFdWatcher};
 
 /// Contract format for `tofu-manager` execution host state files (`--state-file`).
 pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
@@ -108,7 +120,9 @@ pub const ACTION_WAIT_MS: u64 = 1_000;
 
 pub const HORIZON_REANCHOR_MS: u64 = 60_000;
 
-use tofu_contracts::conversation_dispatch::{CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT, PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT};
+use tofu_contracts::conversation_dispatch::{
+    CONVERSATION_JOB_CONTRACT, CONVERSATION_JOB_KIND, PLANNER_JOB_CONTRACT, PLANNER_JOB_KIND,
+};
 
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 
@@ -238,7 +252,11 @@ pub(super) fn read_proc_start_ticks(pid: u32) -> Option<u64> {
 #[cfg(target_os = "linux")]
 pub(super) fn proc_start_ticks(stat: &str) -> Option<u64> {
     let close_paren = stat.rfind(')')?;
-    stat[close_paren + 1..].split_whitespace().nth(19)?.parse().ok()
+    stat[close_paren + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 /// Run the resident `tofu-engine serve` execution host until `SIGTERM`/`SIGINT`,
@@ -312,18 +330,16 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         config.data_root.clone()
     };
     let redactor = install_redactor(&authority.client, &config.data_root);
-    let mcp_client = McpHostClient::discover_binary(
-        config.mcp_host_bin.as_deref(),
-        config.data_root.parent(),
-    )
-    .map(|binary| {
-        McpHostClient::with_native_channels(
-            binary,
-            authority.owner_user_id,
-            config_dir.clone(),
-            config.storage_config.clone(),
-        )
-    });
+    let mcp_client =
+        McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), config.data_root.parent())
+            .map(|binary| {
+                McpHostClient::with_native_channels(
+                    binary,
+                    authority.owner_user_id,
+                    config_dir.clone(),
+                    config.storage_config.clone(),
+                )
+            });
     let web_config = WebToolConfig {
         search_endpoint: config.search_endpoint.clone(),
         proxy_url: config.proxy_url.clone(),
@@ -347,7 +363,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
-    let storage_health = if matches!(authority.backend, StorageBackend::TofuDb | StorageBackend::Sqlite) {
+    let storage_health = if matches!(
+        authority.backend,
+        StorageBackend::TofuDb | StorageBackend::Sqlite
+    ) {
         authority.client.health(None)
     } else {
         Value::Null
@@ -356,7 +375,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
-    let trading_replay = if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+    let trading_replay = if authority.backend == StorageBackend::TofuDb
+        || storage_health["ownerScopedWorkerClaims"] == 1
+    {
         trading_replay::Runner::discover(&config.storage_config)
     } else {
         None
@@ -370,12 +391,17 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     if native_swarm {
         kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
     }
-    let automation_execution = authority.backend == StorageBackend::TofuDb
-        || storage_health[automation::CAPABILITY] == 1;
+    let automation_execution =
+        authority.backend == StorageBackend::TofuDb || storage_health[automation::CAPABILITY] == 1;
     if automation_execution {
-        kinds.extend([automation::CLOCK_KIND, automation::EVENT_KIND, automation::RUN_KIND]);
+        kinds.extend([
+            automation::CLOCK_KIND,
+            automation::EVENT_KIND,
+            automation::RUN_KIND,
+        ]);
     }
-    let research_harvest_available = authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1;
+    let research_harvest_available = authority.backend == StorageBackend::TofuDb
+        || storage_health["ownerScopedWorkerClaims"] == 1;
     if research_harvest_available {
         kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
         kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
@@ -386,10 +412,14 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
         kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
     }
-    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedProjectIntegration"] == 1 {
+    if authority.backend == StorageBackend::TofuDb
+        || storage_health["ownerScopedProjectIntegration"] == 1
+    {
         kinds.push(tofu_contracts::integration_execution::JOB_KIND);
     }
-    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedAssignmentPublication"] == 1 {
+    if authority.backend == StorageBackend::TofuDb
+        || storage_health["ownerScopedAssignmentPublication"] == 1
+    {
         kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
     }
     if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
@@ -398,7 +428,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     if storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1 {
         kinds.push(tofu_contracts::coordinator_deadline::JOB_KIND);
     }
-    if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
+    if can_execute_roles {
+        kinds.push(orchestration_text_role::KIND);
+    }
     if can_execute_chains {
         kinds.push(orchestration_text_role::CHAIN_KIND);
         if storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
@@ -598,8 +630,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         record.insert("workerId".into(), json!(worker_id));
         record.insert("implementation".into(), json!("rust"));
         if cfg!(unix) {
-            record.insert("nativeCapabilities".into(),
-                json!([tofu_oauth::antigravity::RESIDENT_CAPABILITY]));
+            record.insert(
+                "nativeCapabilities".into(),
+                json!([tofu_oauth::antigravity::RESIDENT_CAPABILITY]),
+            );
         }
         record.insert("state".into(), json!("ready"));
         record.insert("error".into(), json!(""));
@@ -658,10 +692,17 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         native_swarm,
         automation_execution,
         trading_replay,
-        coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
-        coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
-        coordinator_deadline_available: storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1,
-        coordinator_report_files_available: storage_health[tofu_contracts::coordinator_report::FILES_CAPABILITY] == 1,
+        coordinator_report_available: storage_health
+            [tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY]
+            == 1,
+        coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY]
+            == 1,
+        coordinator_deadline_available: storage_health
+            [tofu_contracts::coordinator_deadline::CAPABILITY]
+            == 1,
+        coordinator_report_files_available: storage_health
+            [tofu_contracts::coordinator_report::FILES_CAPABILITY]
+            == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
@@ -696,7 +737,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     let background_recovery = super::tools::command_background_records::recover(
-        &ctx.data_root, Arc::clone(&ctx.client), Arc::clone(&shutdown),
+        &ctx.data_root,
+        Arc::clone(&ctx.client),
+        Arc::clone(&shutdown),
         Arc::clone(&registry),
     );
     if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1

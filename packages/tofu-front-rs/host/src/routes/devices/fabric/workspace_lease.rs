@@ -22,7 +22,14 @@ pub(super) fn acquire_remote_write(
     workspace: &WorkspaceId,
     alias: &str,
 ) -> io::Result<OwnedFd> {
-    lock(data, owner, workspace, alias, ".write", FlockOperation::NonBlockingLockExclusive)
+    lock(
+        data,
+        owner,
+        workspace,
+        alias,
+        ".write",
+        FlockOperation::NonBlockingLockExclusive,
+    )
 }
 
 fn lock(

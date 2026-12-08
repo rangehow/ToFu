@@ -275,7 +275,13 @@ fn run_problem(
         }
         run::Failure::Execution(error) => {
             return crate::routes::v4_problem(
-                method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
             );
         }
         run::Failure::Worker => (
@@ -552,21 +558,26 @@ async fn handle_reject_proposal(
     let cmd_id = random_hex(12)
         .ok()
         .map(|s| format!("optimizer.proposal.update:{s}"));
-    match routes.command("optimizer.proposal.update", update_payload, cmd_id).await {
+    match routes
+        .command("optimizer.proposal.update", update_payload, cmd_id)
+        .await
+    {
         Ok(changed) if changed["changed"] == true => {}
         Ok(_) => match routes.query("optimizer.proposal.get", get_payload).await {
             Ok(row) if row.is_null() => {
                 return v4_not_found(method, "Proposal not found", path, request_id);
             }
             Ok(row) if row["status"] == "rejected" => {}
-            Ok(_) => return v4_problem_with_code(
-                method,
-                StatusCode::CONFLICT,
-                "optimizer_review_closed",
-                "Only a proposal awaiting review can be rejected.",
-                path,
-                request_id,
-            ),
+            Ok(_) => {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "optimizer_review_closed",
+                    "Only a proposal awaiting review can be rejected.",
+                    path,
+                    request_id,
+                )
+            }
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         },
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -654,10 +665,22 @@ async fn handle_approve_proposal(
                 request_id,
             ));
         }
-        if receipt["id"].as_str().is_some_and(|id| id.starts_with(quality::ID_PREFIX)) {
-            return Some(transition_fetch_quality(
-                routes, method, path, request_id, owner_id, proposal_id, quality::APPLY,
-            ).await);
+        if receipt["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(quality::ID_PREFIX))
+        {
+            return Some(
+                transition_fetch_quality(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    owner_id,
+                    proposal_id,
+                    quality::APPLY,
+                )
+                .await,
+            );
         }
         return Some(v4_json_response(
             method,
@@ -668,8 +691,12 @@ async fn handle_approve_proposal(
     }
     if prop.get("status").and_then(Value::as_str) != Some("pending_review") {
         return Some(v4_problem_with_code(
-            method, StatusCode::CONFLICT, "optimizer_review_closed",
-            "Only a proposal awaiting review can be approved.", path, request_id,
+            method,
+            StatusCode::CONFLICT,
+            "optimizer_review_closed",
+            "Only a proposal awaiting review can be approved.",
+            path,
+            request_id,
         ));
     }
     let action_type = prop
@@ -677,9 +704,18 @@ async fn handle_approve_proposal(
         .and_then(Value::as_str)
         .unwrap_or("");
     if action_type == quality::ACTION_TYPE {
-        return Some(transition_fetch_quality(
-            routes, method, path, request_id, owner_id, proposal_id, quality::APPLY,
-        ).await);
+        return Some(
+            transition_fetch_quality(
+                routes,
+                method,
+                path,
+                request_id,
+                owner_id,
+                proposal_id,
+                quality::APPLY,
+            )
+            .await,
+        );
     }
     let mut update_payload = Map::new();
     update_payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -770,9 +806,18 @@ async fn handle_revert_proposal(
         .and_then(Value::as_str)
         .unwrap_or("");
     if action_type == quality::ACTION_TYPE {
-        return Some(transition_fetch_quality(
-            routes, method, path, request_id, owner_id, proposal_id, quality::REVERT,
-        ).await);
+        return Some(
+            transition_fetch_quality(
+                routes,
+                method,
+                path,
+                request_id,
+                owner_id,
+                proposal_id,
+                quality::REVERT,
+            )
+            .await,
+        );
     }
     Some(v4_bad_request(
         method,
@@ -781,7 +826,6 @@ async fn handle_revert_proposal(
         request_id,
     ))
 }
-
 
 async fn transition_fetch_quality(
     routes: &NativeRoutes,
@@ -810,19 +854,23 @@ async fn transition_fetch_quality(
         }
         Some("missing") => return v4_not_found(method, "Proposal not found", path, request_id),
         Some("invalid") => (
-            StatusCode::BAD_REQUEST, "optimizer_fetch_quality_invalid",
+            StatusCode::BAD_REQUEST,
+            "optimizer_fetch_quality_invalid",
             "The proposal must contain a host and a valid fetch-quality rule lifetime.",
         ),
         Some("closed") => (
-            StatusCode::CONFLICT, "optimizer_review_closed",
+            StatusCode::CONFLICT,
+            "optimizer_review_closed",
             "The proposal or its fetch-quality rule has expired or reached a terminal state.",
         ),
         Some("unconfirmed") => (
-            StatusCode::CONFLICT, "optimizer_action_unconfirmed",
+            StatusCode::CONFLICT,
+            "optimizer_action_unconfirmed",
             "Revoking a fetch-quality rule requires its native ownership receipt.",
         ),
         _ => (
-            StatusCode::BAD_GATEWAY, "optimizer_action_unconfirmed",
+            StatusCode::BAD_GATEWAY,
+            "optimizer_action_unconfirmed",
             "The storage authority returned an invalid fetch-quality receipt.",
         ),
     };

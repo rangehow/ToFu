@@ -445,8 +445,10 @@ pub const ENVIRONMENT_PUT: &str = "plugin.tofu.environments.put";
 pub fn environment_operations_manifest() -> &'static serde_json::Value {
     static MANIFEST: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
     MANIFEST.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../contracts/environment_operations_storage_v1.json"))
-            .expect("environment operation storage manifest")
+        serde_json::from_str(include_str!(
+            "../../../contracts/environment_operations_storage_v1.json"
+        ))
+        .expect("environment operation storage manifest")
     })
 }
 
@@ -480,8 +482,14 @@ pub fn trading_market_archive() -> &'static TradingMarketArchive {
     ARCHIVE.get_or_init(|| {
         let archive = &trading_storage_contract()["marketArchive"];
         let table = archive["table"].as_str().expect("market archive table");
-        let owner = archive["ownerUserId"].as_u64().expect("market archive owner");
-        TradingMarketArchive { table, owner, key_prefix: format!("row|{table}|{owner:020}|") }
+        let owner = archive["ownerUserId"]
+            .as_u64()
+            .expect("market archive owner");
+        TradingMarketArchive {
+            table,
+            owner,
+            key_prefix: format!("row|{table}|{owner:020}|"),
+        }
     })
 }
 
@@ -498,7 +506,10 @@ impl TradingMarketArchive {
     pub(crate) fn legacy_id_prefixes(&self) -> [String; 2] {
         // A base64url-encoded JSON integer tuple starts with Wz for a digit
         // after '[' and Wy0 for '-' followed by a digit.
-        [format!("{}Wz", self.key_prefix), format!("{}Wy0", self.key_prefix)]
+        [
+            format!("{}Wz", self.key_prefix),
+            format!("{}Wy0", self.key_prefix),
+        ]
     }
 
     /// The archive key packs a JSON [symbol, date] tuple. Encode only its
@@ -516,12 +527,19 @@ impl TradingMarketArchive {
         // the open date string. Every packed key for this symbol begins here.
         let prefix_len = tuple.len().checked_sub(2)?;
         let complete_bytes = prefix_len - prefix_len % 3;
-        let prefix = format!("{}{}", self.key_prefix, URL_SAFE_NO_PAD.encode(&tuple[..complete_bytes]));
+        let prefix = format!(
+            "{}{}",
+            self.key_prefix,
+            URL_SAFE_NO_PAD.encode(&tuple[..complete_bytes])
+        );
         check.starts_with(&prefix).then_some(prefix)
     }
 
     pub(crate) fn contains_key_prefix(&self, prefix: &str) -> bool {
-        prefix.len() <= 512 && prefix.strip_prefix(&self.key_prefix).is_some_and(is_trading_key_suffix)
+        prefix.len() <= 512
+            && prefix
+                .strip_prefix(&self.key_prefix)
+                .is_some_and(is_trading_key_suffix)
     }
 }
 
@@ -534,14 +552,23 @@ pub fn trading_coverage_key(
 }
 
 pub fn trading_list_limit() -> usize {
-    trading_storage_manifest()["operations"].as_array().and_then(|operations| {
-        operations.iter().find(|operation| operation["name"] == "list_rows")
-    }).and_then(|operation| operation["limit_max"].as_u64())
-        .and_then(|limit| usize::try_from(limit).ok()).expect("trading list limit")
+    trading_storage_manifest()["operations"]
+        .as_array()
+        .and_then(|operations| {
+            operations
+                .iter()
+                .find(|operation| operation["name"] == "list_rows")
+        })
+        .and_then(|operation| operation["limit_max"].as_u64())
+        .and_then(|limit| usize::try_from(limit).ok())
+        .expect("trading list limit")
 }
 
 fn is_trading_key_suffix(encoded: &str) -> bool {
-    !encoded.is_empty() && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    !encoded.is_empty()
+        && encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 /// The original ordered columns and primary key for one owner-scoped table.
@@ -559,10 +586,16 @@ pub fn trading_owned_table(table: &str) -> Option<TradingTable> {
             });
         }
     }
-    if !trading_storage_contract()["ownerScopedTables"].as_array()?.iter().any(|name| name == table) {
+    if !trading_storage_contract()["ownerScopedTables"]
+        .as_array()?
+        .iter()
+        .any(|name| name == table)
+    {
         return None;
     }
-    let operation = trading_storage_manifest()["operations"].as_array()?.iter()
+    let operation = trading_storage_manifest()["operations"]
+        .as_array()?
+        .iter()
         .find(|operation| operation["legacy_table"] == table)?;
     Some(TradingTable {
         columns: operation["legacy_columns"].as_array()?,
@@ -576,10 +609,15 @@ pub fn trading_owner_prefix(owner: u64, table: &str) -> Option<String> {
 }
 
 pub fn trading_key_in_owner_scope(owner: u64, key: &str) -> bool {
-    let Some((table, _)) = key.strip_prefix("row|").and_then(|rest| rest.split_once('|')) else {
+    let Some((table, _)) = key
+        .strip_prefix("row|")
+        .and_then(|rest| rest.split_once('|'))
+    else {
         return false;
     };
-    trading_owner_prefix(owner, table).and_then(|prefix| key.strip_prefix(&prefix)).is_some_and(is_trading_key_suffix)
+    trading_owner_prefix(owner, table)
+        .and_then(|prefix| key.strip_prefix(&prefix))
+        .is_some_and(is_trading_key_suffix)
 }
 
 pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
@@ -602,7 +640,11 @@ pub fn trading_replay_step_prefix(owner: u64, run: &str) -> Option<String> {
 pub fn trading_row_key(owner: u64, table: &str, primary: &[serde_json::Value]) -> Option<String> {
     let prefix = trading_owner_prefix(owner, table)?;
     let fields = trading_owned_table(table)?.primary_key;
-    if primary.len() != fields.len() || primary.iter().any(|value| !value.is_string() && !value.is_i64()) {
+    if primary.len() != fields.len()
+        || primary
+            .iter()
+            .any(|value| !value.is_string() && !value.is_i64())
+    {
         return None;
     }
     pack_trading_row_key(&prefix, &serde_json::to_vec(primary).ok()?)

@@ -29,9 +29,11 @@
 //! fan-out, the WS `/api/push` socket door, manager-owned restart/rollback,
 //! and TLS termination.
 
-pub mod dispatch_effects;
 pub mod composition;
 pub mod config;
+mod direct_chat_billing;
+mod direct_model_price;
+pub mod dispatch_effects;
 pub mod engine;
 pub mod execution;
 pub mod execution_host;
@@ -42,32 +44,30 @@ mod knowledge_enrichment;
 pub mod lifecycle;
 pub mod logging;
 pub mod manager;
-pub mod native_execution;
 mod manual_compaction;
-mod direct_model_price;
-mod direct_chat_billing;
 mod metered_text;
+pub mod native_execution;
 mod optimizer_model_run;
-mod timer_model_check;
 pub mod server;
 pub mod storage;
+mod timer_model_check;
 mod timer_schedule;
 
 #[cfg(unix)]
 mod antigravity_install;
 mod browser_bridge;
 mod motion_subtitles;
+mod oci_runtime;
+mod plan_quota_network;
 mod presentation_preview;
-mod slide_templates;
+mod research_protocol_draft;
+mod resource_network;
 mod slide_page_inventory;
 #[cfg(target_os = "linux")]
 mod slide_page_patch;
-mod resource_network;
-mod plan_quota_network;
+mod slide_templates;
 mod trading_asset_search;
 mod trading_provider_history;
-mod research_protocol_draft;
-mod oci_runtime;
 
 pub use composition::{compose, BootReport, Composition};
 pub use config::{ConfigError, ServerConfig, StorageConfig};

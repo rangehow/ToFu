@@ -64,10 +64,7 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
     file.write_all(b"\n").map_err(io)?;
     file.sync_all().map_err(io)?;
     fs::rename(replacement, path).map_err(io)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     sync_directory(parent)
 }
 

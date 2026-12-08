@@ -23,15 +23,27 @@ enum Revision {
 }
 
 const WRITERS: &[(&str, &str, Revision)] = &[
-    ("turn/mutations.rs", "clone_conversation_turns", Revision::Creates),
+    (
+        "turn/mutations.rs",
+        "clone_conversation_turns",
+        Revision::Creates,
+    ),
     (
         "turn/mutations.rs",
         "append_settled_with_config",
         Revision::Creates,
     ),
     ("turn/mutations.rs", "stage_created_turn", Revision::Creates),
-    ("turn/mutations.rs", "replace_visible_root", Revision::Advances),
-    ("turn/mutations.rs", "stage_projection_update", Revision::Advances),
+    (
+        "turn/mutations.rs",
+        "replace_visible_root",
+        Revision::Advances,
+    ),
+    (
+        "turn/mutations.rs",
+        "stage_projection_update",
+        Revision::Advances,
+    ),
     // Reparents retained Turns (parentTurnId, updatedAt only) and creates the
     // summary Turn at revision 1.
     (

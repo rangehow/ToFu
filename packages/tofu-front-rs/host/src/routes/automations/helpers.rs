@@ -49,7 +49,12 @@ impl AutoErr {
         }
     }
 
-    pub(super) fn into_response(self, method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    pub(super) fn into_response(
+        self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Response<BoxBody> {
         if self.status == StatusCode::INTERNAL_SERVER_ERROR {
             return crate::routes::v4_internal_error(
                 method,
@@ -75,7 +80,12 @@ pub(super) enum AutoFetchErr {
 }
 
 impl AutoFetchErr {
-    pub(super) fn into_response(self, method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    pub(super) fn into_response(
+        self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Response<BoxBody> {
         match self {
             Self::Domain(err) => err.into_response(method, path, request_id),
             Self::Storage(err) => v4_storage_problem(method, &err, path, request_id, false),
@@ -130,7 +140,10 @@ pub(super) fn is_valid_project_id(id: &str) -> bool {
     id.strip_prefix("project_").is_some_and(is_lower_hex_64)
 }
 
-pub(super) fn parse_pagination(query: Option<&str>, cursor_name: &str) -> Result<(usize, String), AutoErr> {
+pub(super) fn parse_pagination(
+    query: Option<&str>,
+    cursor_name: &str,
+) -> Result<(usize, String), AutoErr> {
     let pairs = parse_query_pairs(query);
     let mut seen = HashSet::new();
     let mut limit_raw: Option<String> = None;
@@ -237,7 +250,10 @@ pub(super) async fn repo_get(
         Value::String(format!("{}{entity_id}", scope.prefix)),
     );
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
-    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
+    payload.insert(
+        "automation_tenant".to_owned(),
+        json!(scope.tenant_opt.as_deref().unwrap_or_default()),
+    );
     let row = routes
         .query("record.get", payload)
         .await
@@ -257,7 +273,10 @@ pub(super) async fn repo_page(
     payload.insert("prefix".to_owned(), Value::String(scope.prefix.clone()));
     payload.insert("limit".to_owned(), Value::from(limit as i64));
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
-    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
+    payload.insert(
+        "automation_tenant".to_owned(),
+        json!(scope.tenant_opt.as_deref().unwrap_or_default()),
+    );
     if !after.is_empty() {
         if !is_valid_entity_id(after) {
             return Err(AutoFetchErr::Domain(AutoErr::bad_request(

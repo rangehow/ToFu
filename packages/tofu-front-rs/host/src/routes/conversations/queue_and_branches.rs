@@ -750,7 +750,10 @@ pub(super) async fn handle_cancel_scheduled_compaction(
                     // its worker settles. Give that request its own receipt.
                     let Ok(nonce) = random_hex(16) else {
                         return Some(crate::routes::v4_internal_error(
-                            method, "Cannot assign a compaction cancellation identity", path, request_id,
+                            method,
+                            "Cannot assign a compaction cancellation identity",
+                            path,
+                            request_id,
                         ));
                     };
                     format!("working-view-compaction-clear:{compaction_req_id}:{nonce}")
@@ -788,10 +791,17 @@ pub(super) async fn handle_cancel_scheduled_compaction(
 
 pub(super) fn scheduled_compaction_selector(conv_id: &str, owner_id: i64) -> Map<String, Value> {
     Map::from_iter([
-        ("namespace".to_owned(), Value::from(SCHEDULED_COMPACTION_NAMESPACE)),
-        ("key".to_owned(), Value::from(tofu_turn_lifecycle::diagnostic::scheduled_compaction_key(conv_id, owner_id))),
+        (
+            "namespace".to_owned(),
+            Value::from(SCHEDULED_COMPACTION_NAMESPACE),
+        ),
+        (
+            "key".to_owned(),
+            Value::from(tofu_turn_lifecycle::diagnostic::scheduled_compaction_key(
+                conv_id, owner_id,
+            )),
+        ),
         ("conversation_id".to_owned(), Value::from(conv_id)),
         ("user_id".to_owned(), Value::from(owner_id)),
     ])
 }
-

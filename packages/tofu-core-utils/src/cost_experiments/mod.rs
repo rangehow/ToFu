@@ -12,8 +12,8 @@
 mod aggregate;
 mod config;
 mod outcome;
-mod repository;
 mod report;
+mod repository;
 
 pub use config::{normalize_config, update_config};
 pub use report::CostExperimentReport;

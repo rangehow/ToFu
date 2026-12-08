@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use tofu_business_domains::automations::definitions_and_events::validate_action_contract_doc;
 
 use super::py::{
-    check_json_bounds, clock_ahead, concat, get_or_none, item, item_by, iterate, or_empty, owner_prefix,
-    seconds, sha256_hex, value_error, worker_job_wake_owned, Principal, Py, PyExc,
+    check_json_bounds, clock_ahead, concat, get_or_none, item, item_by, iterate, or_empty, owner_prefix, seconds,
+    sha256_hex, value_error, worker_job_wake_owned, Principal, Py, PyExc,
 };
 use super::pyjson::{self, LoadError};
 use super::runs::{canonical, index, limit, protocol, put, record, with_value, Raise};
@@ -69,8 +69,7 @@ fn prepare_approval(run: &Value, payload: &Payload) -> Py<Value> {
         return Err(PyExc::Conflict("Approval step does not exist".into()));
     };
     let action_document = item_by(item(run, "actions")?, item(&step, "action")?)?;
-    let action = validate_action_contract_doc(action_document)
-        .map_err(|error| PyExc::Value(error.message))?;
+    let action = validate_action_contract_doc(action_document).map_err(|error| PyExc::Value(error.message))?;
     let required_scopes = action["required_scopes"].as_array().ok_or(PyExc::Type)?;
     for scope in required_scopes {
         actor.require_scope(scope)?;

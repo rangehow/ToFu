@@ -712,7 +712,10 @@ impl ApiStoragePort for Wave4MockStore {
                 let Some(entry) = guard.get_mut(&(owner, pid)) else {
                     return Ok(json!({"changed":false}));
                 };
-                if payload.get("expected_status").is_some_and(|status| entry["status"] != *status) {
+                if payload
+                    .get("expected_status")
+                    .is_some_and(|status| entry["status"] != *status)
+                {
                     return Ok(json!({"changed":false}));
                 }
                 entry["status"] = json!(status);
@@ -1497,7 +1500,8 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     assert_eq!(oa_clear.status, 200);
     assert_eq!(oa_clear.json()["data"]["pinned"], "");
 
-    let grant_request = br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"test-profile"}}"#;
+    let grant_request =
+        br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"test-profile"}}"#;
     let foreign = send_req(
         server.addr,
         "PUT",
@@ -1670,7 +1674,6 @@ async fn slides_motion_media_and_videos_serve_conditional_and_range_natively() {
     assert_eq!(m_del.json()["data"]["deleted"], true);
     assert_eq!(m_del.json()["data"]["attachmentId"], "att_1");
     assert!(!media_file.exists());
-
 }
 
 // ── Test 3: Mobile & Config Surface Routes ──────────────────────────
@@ -1760,7 +1763,6 @@ async fn mobile_and_config_surface_routes_handle_natively() {
     )
     .await;
     assert_eq!(missing_app.status, 404);
-
 }
 
 // ── Test 4: Research (11 reads), Logs (5 routes), Skills (8 routes) + Memory Clear ──
@@ -1789,7 +1791,10 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     let r_list = send_req(server.addr, "GET", "/api/v4/research/list", auth1, b"").await;
     assert_eq!(r_list.status, 200);
     assert_eq!(r_list.json()["data"]["total"], 1);
-    assert_eq!(r_list.json()["data"]["items"][0]["direction"], "transformers");
+    assert_eq!(
+        r_list.json()["data"]["items"][0]["direction"],
+        "transformers"
+    );
     let r_recs = send_req(server.addr, "GET", "/api/v4/research/records", auth1, b"").await;
     assert_eq!(r_recs.status, 200);
     let r_unf = send_req(
@@ -1896,7 +1901,6 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     )
     .await;
     assert_eq!(mem_clear.status, 200);
-
 }
 
 // ── Test 5: Billing Writes + Admin Pricing Gate + Knowledge + Devices + Channels + Optimizer + MyDay ──
@@ -2085,7 +2089,6 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     .await;
     assert_eq!(opt_non_admin.status, 403);
 
-
     let enable_vision = send_req(
         server.addr,
         "POST",
@@ -2095,7 +2098,10 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     )
     .await;
     assert_eq!(enable_vision.status, 501);
-    assert_eq!(enable_vision.json()["code"], "visual_enrichment_unavailable");
+    assert_eq!(
+        enable_vision.json()["code"],
+        "visual_enrichment_unavailable"
+    );
 }
 
 // ── Test 6: Orchestrations, Paper, Router & Conversations Wave 4 ─────
@@ -2306,7 +2312,6 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     .await;
     assert_eq!(cancel_q.status, 200);
     assert_eq!(cancel_q.json()["cancelled"], true);
-
 
     // Non-null workerModel is validated against owner catalog and persisted natively (zero Python fallthrough).
     let wm_set = send_req(
@@ -2769,5 +2774,4 @@ async fn projects_automations_and_tasks_wave4_expansions() {
     assert!(store
         .get_record("automation.definitions.v1", &format!("{prefix}auto_1"))
         .is_some());
-
 }

@@ -1374,6 +1374,7 @@ mod tests {
             "TOFU_PROJECT_PATH".into(),
             root.to_string_lossy().into_owned(),
         );
+        manager_values.insert("TOFU_SUPERVISOR_PORT".into(), "18001".into());
         let mut server_env = Env::new();
         server_env.insert("PORT".into(), "17000".into());
 
@@ -1387,6 +1388,13 @@ mod tests {
         assert_eq!(
             result.environment.get("TOFUDB_TRANSPORT").unwrap(),
             "daemon"
+        );
+        assert_eq!(
+            result
+                .environment
+                .get("TOFU_SUPERVISOR_PORT")
+                .map(String::as_str),
+            Some("18001")
         );
         assert_ne!(
             result.environment.get("LD_PRELOAD").map(String::as_str),

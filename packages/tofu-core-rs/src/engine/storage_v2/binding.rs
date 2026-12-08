@@ -354,13 +354,20 @@ pub fn retire_attempt_interrupted(
         use tofu_contracts::pending_guidance::PendingGuidanceWitness;
         let archive_id = format!("ckpt-{}", identity.attempt_id);
         let anchor = read_checkpoint_archive(
-            client, identity.owner_user_id, &identity.conversation_id, &archive_id,
-        ).ok().and_then(|record| {
+            client,
+            identity.owner_user_id,
+            &identity.conversation_id,
+            &archive_id,
+        )
+        .ok()
+        .and_then(|record| {
             let archive = &record["archive"];
             let receipt = &archive["receipt"];
-            if archive["resultStatus"] != "completed" || archive["taskId"] != identity.task_id
+            if archive["resultStatus"] != "completed"
+                || archive["taskId"] != identity.task_id
                 || receipt["implementation"] != super::super::checkpoint::CHECKPOINT_IMPLEMENTATION
-                || receipt["trigger"] != "checkpoint" || receipt["turnId"] != identity.turn_id
+                || receipt["trigger"] != "checkpoint"
+                || receipt["turnId"] != identity.turn_id
                 || receipt["attemptId"] != identity.attempt_id
                 || receipt["resumeWitness"]["version"] != 1
                 || receipt["resumeWitness"]["turnId"] != identity.turn_id
@@ -482,17 +489,28 @@ pub(crate) fn commit_human_guidance_answer(
     let mut answer = json!({"guidanceId": guidance_id, "response": response});
     let (command_id, receipt_id, revision) = if let Some(command) = command {
         let target = &command.target;
-        if !command.is_valid() || client.tenant_id() != target.tenant_id
+        if !command.is_valid()
+            || client.tenant_id() != target.tenant_id
             || (target.tenant_id.is_none() && client.backend() != StorageBackend::Sqlite)
-            || target.conversation_id != conversation_id || target.turn_id != turn_id
+            || target.conversation_id != conversation_id
+            || target.turn_id != turn_id
         {
             return Err(refused("Invalid live guidance Turn scope"));
         }
         answer["expectedAttemptId"] = json!(target.attempt_id);
         answer["expectedProjectionRevision"] = json!(command.expected_projection_revision);
-        let receipt = Sha256::digest(format!("{conversation_id} {turn_id} {} {}",
-            target.attempt_id, command.command_id).as_bytes());
-        (command.command_id.clone(), format!("live-guidance:{receipt:x}"), command.expected_projection_revision)
+        let receipt = Sha256::digest(
+            format!(
+                "{conversation_id} {turn_id} {} {}",
+                target.attempt_id, command.command_id
+            )
+            .as_bytes(),
+        );
+        (
+            command.command_id.clone(),
+            format!("live-guidance:{receipt:x}"),
+            command.expected_projection_revision,
+        )
     } else {
         let receipt = Sha256::digest(format!("{guidance_id} {response}").as_bytes());
         let command_id = format!("guidance-answer:{receipt:x}");
@@ -503,13 +521,24 @@ pub(crate) fn commit_human_guidance_answer(
         "user_id": owner_user_id, "conversation_id": conversation_id, "turn_id": turn_id,
         "expected_projection_revision": revision, "human_guidance_answer": answer,
     });
-    let result = client.command("turn.projection.update", payload.as_object(), Some(&receipt_id), None)
+    let result = client
+        .command(
+            "turn.projection.update",
+            payload.as_object(),
+            Some(&receipt_id),
+            None,
+        )
         .map_err(storage_error)?;
     if let Some(command) = command {
-        let revision = result["conversationRevision"].as_u64()
+        let revision = result["conversationRevision"]
+            .as_u64()
             .filter(|_| result["turn"]["currentAttemptId"] == command.target.attempt_id)
-            .ok_or_else(|| acknowledgement("Storage did not acknowledge the scoped guidance answer"))?;
-        return Ok(json!({"conversationRevision":revision,"idempotentReplay":result["idempotentReplay"] == true}));
+            .ok_or_else(|| {
+                acknowledgement("Storage did not acknowledge the scoped guidance answer")
+            })?;
+        return Ok(
+            json!({"conversationRevision":revision,"idempotentReplay":result["idempotentReplay"] == true}),
+        );
     }
     Ok(Value::Null)
 }
@@ -677,7 +706,15 @@ pub fn start_attempt(
     command_id: &str,
 ) -> Result<Value, StoreError> {
     start_attempt_with_project_grant(
-        client, owner_user_id, attempt_id, task_id, claim, worker_process, false, false, command_id,
+        client,
+        owner_user_id,
+        attempt_id,
+        task_id,
+        claim,
+        worker_process,
+        false,
+        false,
+        command_id,
     )
 }
 
@@ -911,7 +948,10 @@ impl StorageV2DurableStore {
     }
 
     pub(crate) fn stage_model_continuation(&self, candidate: Value) {
-        *self.model_continuation.lock().unwrap_or_else(|p| p.into_inner()) = Some(candidate);
+        *self
+            .model_continuation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(candidate);
     }
 
     fn prepare_record(&self, event: &Value, terminal: Option<&Value>) -> Result<Value, StoreError> {
@@ -919,7 +959,8 @@ impl StorageV2DurableStore {
         let reference = &effect["reconciliation"];
         let inspected = if self.worker_claim.is_some()
             && event["type"] == "tool_effect"
-            && event["toolName"].as_str()
+            && event["toolName"]
+                .as_str()
                 .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
             && effect["scope"] == "attempt"
             && effect["recovery"] == "reconcile"
@@ -931,8 +972,10 @@ impl StorageV2DurableStore {
             let owner = i64::try_from(self.identity.owner_user_id)
                 .map_err(|_| refused("Invalid file effect owner"))?;
             let owner_scope = tofu_conversation_sync::turn_image::turn_image_owner_scope(
-                owner, &self.identity.conversation_id,
-            ).map_err(|error| refused(&error))?;
+                owner,
+                &self.identity.conversation_id,
+            )
+            .map_err(|error| refused(&error))?;
             let mut event = event.clone();
             event["executionEffect"]["inspection"] = json!({
                 "conversationId": self.identity.conversation_id,
@@ -981,9 +1024,9 @@ impl StorageV2DurableStore {
             .base_revision
             .checked_add(1)
             .ok_or_else(|| refused("Projection revision overflow"))?;
-        let operations = prepared
-            .patch_operations
-            .unwrap_or_else(|| vec![json!({"op": "set", "path": [], "value": prepared.projection})]);
+        let operations = prepared.patch_operations.unwrap_or_else(|| {
+            vec![json!({"op": "set", "path": [], "value": prepared.projection})]
+        });
         let mut payload = json!({
             "attempt_id": self.identity.attempt_id, "user_id": self.identity.owner_user_id,
             "task_id": self.identity.task_id, "terminal": terminal.is_some(),
@@ -1007,10 +1050,19 @@ impl StorageV2DurableStore {
             payload["flow_root_attempt_id"] = json!(root);
         }
         if event["type"] == "round_end" {
-            if let Some(round) = event["roundNum"].as_u64().and_then(|round| u32::try_from(round).ok()) {
-                let deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(round) = event["roundNum"]
+                .as_u64()
+                .and_then(|round| u32::try_from(round).ok())
+            {
+                let deliveries = self
+                    .steer_deliveries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 if let Some(blocks) = deliveries.get(&round) {
-                    let delivery = json!(SteerDelivery { round, blocks: blocks.clone() });
+                    let delivery = json!(SteerDelivery {
+                        round,
+                        blocks: blocks.clone()
+                    });
                     if SteerDelivery::from_event(Some(&delivery), event).is_ok() {
                         payload["steer_delivery"] = delivery;
                     }
@@ -1018,7 +1070,12 @@ impl StorageV2DurableStore {
             }
         }
         if terminal.is_some() && prepared.status == "completed" {
-            if let Some(candidate) = self.model_continuation.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            if let Some(candidate) = self
+                .model_continuation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
                 payload["model_continuation"] = candidate.clone();
             }
         }
@@ -1037,19 +1094,28 @@ impl StorageV2DurableStore {
             || row["task_id"] != self.identity.task_id
             || row["user_id"] != self.identity.owner_user_id
             || event["type"] != "tool_effect"
-            || !event["toolName"].as_str()
+            || !event["toolName"]
+                .as_str()
                 .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
-            || effect["state"] != "entered" || reference["kind"] != "project_file_write"
+            || effect["state"] != "entered"
+            || reference["kind"] != "project_file_write"
             || reference["taskId"] != self.identity.task_id
             || effect["operationId"] != reference["changeId"]
         {
             return Ok(false);
         }
-        let Some(sequence) = row["sequence"].as_u64().and_then(|sequence| sequence.checked_sub(1)) else {
+        let Some(sequence) = row["sequence"]
+            .as_u64()
+            .and_then(|sequence| sequence.checked_sub(1))
+        else {
             return Ok(false);
         };
-        let query = json!({"task_id": self.identity.task_id, "after_sequence": sequence, "limit": 1});
-        let rows = self.client.query("event.list", query.as_object(), None, None).map_err(storage_error)?;
+        let query =
+            json!({"task_id": self.identity.task_id, "after_sequence": sequence, "limit": 1});
+        let rows = self
+            .client
+            .query("event.list", query.as_object(), None, None)
+            .map_err(storage_error)?;
         let Some(stored) = rows.as_array().and_then(|rows| rows.first()) else {
             return Ok(false);
         };
@@ -1061,13 +1127,21 @@ impl StorageV2DurableStore {
             return Ok(false);
         }
         let turn = read_turn_record(
-            &self.client, self.identity.owner_user_id, &self.identity.conversation_id, &self.identity.turn_id,
+            &self.client,
+            self.identity.owner_user_id,
+            &self.identity.conversation_id,
+            &self.identity.turn_id,
         )?;
-        Ok(prepared_file_projection_matches(&turn, &self.identity, payload))
+        Ok(prepared_file_projection_matches(
+            &turn,
+            &self.identity,
+            payload,
+        ))
     }
 
     fn record(&self, events: &[Value], terminal: Option<&Value>) -> Result<(), StoreError> {
-        self.record_with_sequences(events, terminal, false).map(|_| ())
+        self.record_with_sequences(events, terminal, false)
+            .map(|_| ())
     }
 
     fn record_structural_events(
@@ -1129,10 +1203,12 @@ impl StorageV2DurableStore {
         }
         let result = match self.command(operation, &pending[&id], &id) {
             Ok(result) => result,
-            Err(error) if self.client.backend() == StorageBackend::TofuDb
-                && operation == "turn.event.record"
-                && (error.code == "turn_projection_stale" || error.message == "turn_projection_stale")
-                && self.read_prepared_file_intent(&pending[&id])? =>
+            Err(error)
+                if self.client.backend() == StorageBackend::TofuDb
+                    && operation == "turn.event.record"
+                    && (error.code == "turn_projection_stale"
+                        || error.message == "turn_projection_stale")
+                    && self.read_prepared_file_intent(&pending[&id])? =>
             {
                 // Nonterminal TofuDB events lack a generic receipt. Adopt only this
                 // exact persisted task event and its matching projection revision.
@@ -1144,35 +1220,51 @@ impl StorageV2DurableStore {
         let exact_ack = |result: &Value, entry: &Value| {
             result.get("applied") == Some(&Value::Bool(true))
                 && result.get("task_event_count").and_then(Value::as_u64) == Some(1)
-                && entry.get("steer_delivery")
+                && entry
+                    .get("steer_delivery")
                     .is_none_or(|delivery| result.get("steer_delivery") == Some(delivery))
         };
-        let entries = pending[&id]["entries"].as_array()
-            .map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
+        let entries = pending[&id]["entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
         let applied = if events.len() == 1 {
             exact_ack(&result, &entries[0])
         } else {
             result.as_array().is_some_and(|results| {
                 results.len() == entries.len()
-                    && results.iter().zip(entries).all(|(result, entry)| exact_ack(result, entry))
+                    && results
+                        .iter()
+                        .zip(entries)
+                        .all(|(result, entry)| exact_ack(result, entry))
             })
         };
         if !applied {
             return Err(acknowledgement("Storage did not apply every engine event"));
         }
         {
-            let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut deliveries = self
+                .steer_deliveries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut any_steer_delivery = false;
             for entry in entries {
-                if let Some(round) = entry["steer_delivery"]["round"].as_u64().and_then(|round| u32::try_from(round).ok()) {
+                if let Some(round) = entry["steer_delivery"]["round"]
+                    .as_u64()
+                    .and_then(|round| u32::try_from(round).ok())
+                {
                     deliveries.remove(&round);
                     any_steer_delivery = true;
                 }
             }
             if !any_steer_delivery {
                 if let (Some(first_base), Some(last_target)) = (
-                    entries.first().and_then(|e| e["projection_patch"]["baseRevision"].as_u64()),
-                    entries.last().and_then(|e| e["projection_patch"]["targetRevision"].as_u64()),
+                    entries
+                        .first()
+                        .and_then(|e| e["projection_patch"]["baseRevision"].as_u64()),
+                    entries
+                        .last()
+                        .and_then(|e| e["projection_patch"]["targetRevision"].as_u64()),
                 ) {
                     let mut known = self
                         .steers_known_empty_at_rev
@@ -1189,24 +1281,36 @@ impl StorageV2DurableStore {
                     .unwrap_or_else(|p| p.into_inner()) = None;
             }
         }
-        let payload = pending.remove(&id).expect("acknowledged prepared event payload");
+        let payload = pending
+            .remove(&id)
+            .expect("acknowledged prepared event payload");
         if !include_sequences {
             return Ok(None);
         }
         let sequence = |entry: &Value| {
-            entry["task_event"]["sequence"].as_u64().expect("prepared task sequence")
+            entry["task_event"]["sequence"]
+                .as_u64()
+                .expect("prepared task sequence")
         };
         let applied_sequences = if events.len() == 1 {
             vec![sequence(&payload)]
         } else {
-            payload["entries"].as_array().expect("prepared event batch")
-                .iter().map(sequence).collect()
+            payload["entries"]
+                .as_array()
+                .expect("prepared event batch")
+                .iter()
+                .map(sequence)
+                .collect()
         };
         Ok(Some(applied_sequences))
     }
 }
 
-fn prepared_file_projection_matches(turn: &Value, identity: &StorageIdentity, payload: &Value) -> bool {
+fn prepared_file_projection_matches(
+    turn: &Value,
+    identity: &StorageIdentity,
+    payload: &Value,
+) -> bool {
     let event = &payload["task_event"]["event"];
     let effect = &event["executionEffect"];
     if turn["turnId"] != identity.turn_id
@@ -1219,10 +1323,14 @@ fn prepared_file_projection_matches(turn: &Value, identity: &StorageIdentity, pa
     let Some(rounds) = turn["projection"]["toolRounds"].as_array() else {
         return false;
     };
-    let mut matches = rounds.iter().filter(|round| round["executionEffect"]["operationId"] == effect["operationId"]);
+    let mut matches = rounds
+        .iter()
+        .filter(|round| round["executionEffect"]["operationId"] == effect["operationId"]);
     matches.next().is_some_and(|round| {
-        round["toolCallId"] == event["toolCallId"] && round["toolName"] == event["toolName"]
-            && round["taskId"] == identity.task_id && round["status"] == "running"
+        round["toolCallId"] == event["toolCallId"]
+            && round["toolName"] == event["toolName"]
+            && round["taskId"] == identity.task_id
+            && round["status"] == "running"
             && round["executionEffect"] == *effect
     }) && matches.next().is_none()
 }
@@ -1231,8 +1339,10 @@ fn prepared_file_projection_matches(turn: &Value, identity: &StorageIdentity, pa
 #[test]
 fn prepared_file_ack_requires_the_exact_committed_projection() {
     let identity = StorageIdentity {
-        owner_user_id: 1, conversation_id: "owned-conversation".into(),
-        turn_id: "owned-turn".into(), attempt_id: "current-attempt".into(),
+        owner_user_id: 1,
+        conversation_id: "owned-conversation".into(),
+        turn_id: "owned-turn".into(),
+        attempt_id: "current-attempt".into(),
         task_id: "current-task".into(),
     };
     let effect = json!({
@@ -1250,14 +1360,21 @@ fn prepared_file_ack_requires_the_exact_committed_projection() {
             "taskId":identity.task_id,"status":"running","executionEffect":effect}]}
     });
     assert!(prepared_file_projection_matches(&turn, &identity, &payload));
-    turn["projection"]["toolRounds"][0]["executionEffect"]["reconciliation"]["postDigest"] = json!("different-digest");
-    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projection"]["toolRounds"][0]["executionEffect"]["reconciliation"]["postDigest"] =
+        json!("different-digest");
+    assert!(!prepared_file_projection_matches(
+        &turn, &identity, &payload
+    ));
     turn["projection"]["toolRounds"][0]["executionEffect"] = effect;
     turn["projectionRevision"] = json!(10);
-    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    assert!(!prepared_file_projection_matches(
+        &turn, &identity, &payload
+    ));
     turn["projectionRevision"] = json!(9);
     turn["currentAttemptId"] = json!("different-attempt");
-    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    assert!(!prepared_file_projection_matches(
+        &turn, &identity, &payload
+    ));
 }
 
 impl DurableStore for StorageV2DurableStore {
@@ -1491,7 +1608,8 @@ impl DurableStore for StorageV2DurableStore {
                 *self
                     .steers_known_empty_at_rev
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = if records.is_empty() { rev } else { None };
+                    .unwrap_or_else(|p| p.into_inner()) =
+                    if records.is_empty() { rev } else { None };
                 Ok(records.clone())
             }
             _ => Err(acknowledgement("Stored steer lane is not an array")),
@@ -1508,10 +1626,17 @@ impl DurableStore for StorageV2DurableStore {
             return Ok(None);
         }
         let conversation = &self.identity.conversation_id;
-        let turn = read_turn_record(&self.client, self.identity.owner_user_id, conversation, command)?;
-        Ok(witness.resolve(&turn, command, conversation, preview, |text| {
-            format!("{:x}", Sha256::digest(text.as_bytes()))
-        }).map(str::to_owned))
+        let turn = read_turn_record(
+            &self.client,
+            self.identity.owner_user_id,
+            conversation,
+            command,
+        )?;
+        Ok(witness
+            .resolve(&turn, command, conversation, preview, |text| {
+                format!("{:x}", Sha256::digest(text.as_bytes()))
+            })
+            .map(str::to_owned))
     }
 
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
@@ -1527,23 +1652,31 @@ impl DurableStore for StorageV2DurableStore {
             return Ok(());
         }
         let turn = self.read_turn()?;
-        if turn["currentAttemptId"] != self.identity.attempt_id || turn["status"] != "running"
+        if turn["currentAttemptId"] != self.identity.attempt_id
+            || turn["status"] != "running"
             || turn["laneId"] != "main"
         {
             return Ok(());
         }
-        let committed = turn["projection"]["_userSteerInjects"].as_array()
-            .map(Vec::as_slice).unwrap_or_default();
-        let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+        let committed = turn["projection"]["_userSteerInjects"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut deliveries = self
+            .steer_deliveries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         for steer in steers {
-            let round = steer["round"].as_u64().and_then(|round| u32::try_from(round).ok())
+            let round = steer["round"]
+                .as_u64()
+                .and_then(|round| u32::try_from(round).ok())
                 .filter(|round| *round > 0)
                 .ok_or_else(|| refused("Confirmed steer has no provider round"))?;
             let block = committed_record(steer)
                 .ok_or_else(|| refused("Confirmed steer has no block identity"))?;
-            if committed.iter().any(|record| record["deliveryState"] == "pending"
-                && committed_record(record) == Some(block))
-            {
+            if committed.iter().any(|record| {
+                record["deliveryState"] == "pending" && committed_record(record) == Some(block)
+            }) {
                 deliveries.entry(round).or_default().insert(block.into());
             }
         }

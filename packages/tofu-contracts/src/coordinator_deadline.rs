@@ -96,11 +96,15 @@ impl ProposedWake {
             || request["delegation"]["attemptId"] != witness.source_attempt_id
             || !request["delegation"]["policy"]["continuation"].is_object()
             || request["authorizationSource"]["conversationId"] != scope.coordinator_id
-            || !request["authorizationSource"]["turnId"].as_str().is_some_and(|id| !id.is_empty())
+            || !request["authorizationSource"]["turnId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
             || request["coordinatorWake"]["commitments"] != json!(witness.commitments)
             || grant["owner"] != owner
             || grant["bindingRevision"] != scope.binding_revision
-            || grant["revision"].as_u64().is_none_or(|revision| revision == 0)
+            || grant["revision"]
+                .as_u64()
+                .is_none_or(|revision| revision == 0)
             || grant["revoked"] != false
         {
             return None;
@@ -109,7 +113,10 @@ impl ProposedWake {
             witness,
             delegation: request["delegation"].clone(),
             authorization_source: request["authorizationSource"].clone(),
-            subject: grant["subject"].as_str().filter(|subject| !subject.is_empty())?.into(),
+            subject: grant["subject"]
+                .as_str()
+                .filter(|subject| !subject.is_empty())?
+                .into(),
             tenant: grant.get("tenant")?.clone(),
         })
     }
@@ -120,7 +127,8 @@ impl ProposedWake {
         record["id"] == witness.source_assignment_id
             && record["request"]["projectPath"] == scope.project_path
             && record["request"]["coordinatorId"] == scope.coordinator_id
-            && record["request"]["profile"]["mode"].as_str()
+            && record["request"]["profile"]["mode"]
+                .as_str()
                 .is_some_and(|mode| mode != "coordinator")
             && record["request"]["delegation"] == self.delegation
             && record["request"]["authorizationSource"] == self.authorization_source
@@ -157,10 +165,18 @@ impl DueWitness {
         let Some(pending) = pending(head) else {
             return false;
         };
-        let eligible: BTreeSet<_> = pending.into_iter().filter(|(_, due_at)| *due_at <= now_ms)
-            .filter_map(|(index, due_at)| head["commitments"][index]["title"].as_str().map(|title| (title, due_at)))
+        let eligible: BTreeSet<_> = pending
+            .into_iter()
+            .filter(|(_, due_at)| *due_at <= now_ms)
+            .filter_map(|(index, due_at)| {
+                head["commitments"][index]["title"]
+                    .as_str()
+                    .map(|title| (title, due_at))
+            })
             .collect();
-        self.commitments.iter().all(|item| eligible.contains(&(item.title.as_str(), item.due_at)))
+        self.commitments
+            .iter()
+            .all(|item| eligible.contains(&(item.title.as_str(), item.due_at)))
     }
 }
 
@@ -184,7 +200,7 @@ impl Recovery {
             && payload.get("namespace").and_then(Value::as_str)
                 == Some(super::coordinator_board::namespace())
             && payload.get("key").and_then(Value::as_str) == Some(&request.task_id))
-            .then_some(request)
+        .then_some(request)
     }
 }
 
@@ -224,28 +240,38 @@ pub fn retained_schedule(
         return None;
     }
     let identity = super::router_report_notice::json_dumps_ascii_compact(&json!([
-        owner, retained.coordinator_id, local,
+        owner,
+        retained.coordinator_id,
+        local,
     ]));
     if digest(&identity).get(..24) != id.strip_prefix(JOB_PREFIX) {
         return None;
     }
-    Some((ReportScope {
-        owner,
-        project_path: retained.project_path,
-        coordinator_id: retained.coordinator_id,
-        binding_revision: retained.binding_revision,
-    }, at_ms))
+    Some((
+        ReportScope {
+            owner,
+            project_path: retained.project_path,
+            coordinator_id: retained.coordinator_id,
+            binding_revision: retained.binding_revision,
+        },
+        at_ms,
+    ))
 }
 
 fn task_id_is(id: &str, length: usize) -> bool {
     id.strip_prefix(JOB_PREFIX).is_some_and(|digest| {
         digest.len() == length
-            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
 }
 
 pub fn recovery_model<'a>(settings: &'a Value, default_model: &'a str) -> &'a str {
-    settings["model"].as_str().map(str::trim).filter(|model| !model.is_empty())
+    settings["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
         .unwrap_or(default_model)
 }
 

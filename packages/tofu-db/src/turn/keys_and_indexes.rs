@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::io;
 
 use serde::Serialize;
-use serde_json::value::RawValue;
 use serde_json::json;
+use serde_json::value::RawValue;
 use serde_json::Map;
 use serde_json::Value;
 use sha2::Digest;
@@ -53,11 +53,14 @@ use crate::generated_tofudb_ir::TURN_TOMBSTONE_AGE_INDEX_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_TOMBSTONE_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_UPDATED_INDEX_NAMESPACE;
 
-use super::{AppendSettledRequest, ProjectionUpdateRequest, ledger_ops, model_context, sync_attempt_reference};
-use super::projection::{materialize_turn, materialize_turn_at};
-use super::mutations::delete_owned_identity_claim;
 use super::attempts::{load_attempt_for_update, read_attempt_document};
+use super::mutations::delete_owned_identity_claim;
+use super::projection::{materialize_turn, materialize_turn_at};
 use super::reads::tolerant_activity_timestamp;
+use super::{
+    ledger_ops, model_context, sync_attempt_reference, AppendSettledRequest,
+    ProjectionUpdateRequest,
+};
 
 pub(super) const DOCUMENT_IDENTITY: &str = "turns";
 pub(super) const SYNC_DOCUMENT_IDENTITY: &str = "conversation_sync_events";
@@ -466,16 +469,26 @@ pub(crate) fn has_owned_document_attachment(
     digest: &str,
 ) -> io::Result<bool> {
     let (mut start, end) = EntityKey::prefix_range(
-        transaction.tenant_id(), transaction.owner_user_id(), TURN_DOCUMENT_NAMESPACE, b"",
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        TURN_DOCUMENT_NAMESPACE,
+        b"",
     )?;
     loop {
         let page = database.entity_scan(transaction, &start, &end, INDEX_PAGE_ROWS)?;
         for (key, raw) in &page {
             let document = materialize_turn_at(database, transaction, Some(key), raw)?;
             if document.get("actor").and_then(Value::as_str) == Some("human")
-                && document.get("projection").and_then(Value::as_object).is_some_and(|projection| {
-                    tofu_contracts::document_attachments::references_document(projection, document_id, digest)
-                })
+                && document
+                    .get("projection")
+                    .and_then(Value::as_object)
+                    .is_some_and(|projection| {
+                        tofu_contracts::document_attachments::references_document(
+                            projection,
+                            document_id,
+                            digest,
+                        )
+                    })
             {
                 return Ok(true);
             }
@@ -483,7 +496,11 @@ pub(crate) fn has_owned_document_attachment(
         if page.len() < INDEX_PAGE_ROWS {
             return Ok(false);
         }
-        start = after_key(&page.last().expect("full Turn page").0, transaction, TURN_DOCUMENT_NAMESPACE)?;
+        start = after_key(
+            &page.last().expect("full Turn page").0,
+            transaction,
+            TURN_DOCUMENT_NAMESPACE,
+        )?;
     }
 }
 
@@ -1124,7 +1141,10 @@ pub(super) fn attempt_turn_directory_key(
     entity_key(transaction, ATTEMPT_TURN_DIRECTORY_NAMESPACE, &encoded)
 }
 
-pub(super) fn directory_entry_text<'a>(entry: &'a Map<String, Value>, field: &str) -> io::Result<&'a str> {
+pub(super) fn directory_entry_text<'a>(
+    entry: &'a Map<String, Value>,
+    field: &str,
+) -> io::Result<&'a str> {
     entry
         .get(field)
         .and_then(Value::as_str)
@@ -1805,7 +1825,10 @@ pub(super) fn decode_activity_index_value(encoded: &[u8]) -> io::Result<i128> {
     Ok(i128::from_be_bytes(encoded[8..].try_into().unwrap()))
 }
 
-pub(super) fn effective_activity_timestamp(projection_timestamp: Option<&Value>, created_at_ms: u64) -> i128 {
+pub(super) fn effective_activity_timestamp(
+    projection_timestamp: Option<&Value>,
+    created_at_ms: u64,
+) -> i128 {
     let projected = tolerant_activity_timestamp(projection_timestamp);
     if projected == 0 {
         i128::from(created_at_ms)
@@ -1826,7 +1849,10 @@ pub(super) fn lane_count_key(
     )
 }
 
-pub(super) fn lane_live_attempt_prefix(conversation_id: &str, lane_id: &str) -> io::Result<Vec<u8>> {
+pub(super) fn lane_live_attempt_prefix(
+    conversation_id: &str,
+    lane_id: &str,
+) -> io::Result<Vec<u8>> {
     lane_prefix(conversation_id, lane_id)
 }
 
@@ -1957,7 +1983,10 @@ pub(super) fn decode_superseded_index_key(key: &EntityKey) -> io::Result<(u64, S
     Ok((superseded_at_ms, conversation_id, attempt_id))
 }
 
-pub(super) fn encode_updated_index_value(turn_id: &str, projection_revision: u64) -> io::Result<Vec<u8>> {
+pub(super) fn encode_updated_index_value(
+    turn_id: &str,
+    projection_revision: u64,
+) -> io::Result<Vec<u8>> {
     let mut encoded = Vec::with_capacity(18 + turn_id.len());
     encoded.extend_from_slice(UPDATED_INDEX_MAGIC);
     encoded.extend_from_slice(&projection_revision.to_le_bytes());

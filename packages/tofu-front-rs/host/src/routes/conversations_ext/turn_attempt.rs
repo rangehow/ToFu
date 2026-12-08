@@ -14,8 +14,8 @@ use super::turn_submit::{
     valid_reply_quotes, AdmissionError,
 };
 use super::*;
-use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
+use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
 #[allow(clippy::too_many_arguments)]
@@ -144,15 +144,25 @@ pub(super) async fn submit(
             } else {
                 None
             };
-            let references = match owned_references(routes, principal, owner, conversation_id, input.get("convRefs")).await {
+            let references = match owned_references(
+                routes,
+                principal,
+                owner,
+                conversation_id,
+                input.get("convRefs"),
+            )
+            .await
+            {
                 Ok(references) => references,
                 Err(error) => return error.response(method, path, request_id),
             };
-            let empty_input = "Edited input must contain text, an attachment or a conversation reference";
+            let empty_input =
+                "Edited input must contain text, an attachment or a conversation reference";
             let Some(content) = input.get("content").and_then(Value::as_str) else {
                 return bad_request(empty_input);
             };
-            if content.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
+            if content.trim().is_empty()
+                && references.as_ref().is_none_or(Vec::is_empty)
                 && attachments.as_ref().is_none_or(Vec::is_empty)
                 && images.as_ref().is_none_or(Vec::is_empty)
                 && videos.as_ref().is_none_or(Vec::is_empty)
@@ -161,19 +171,37 @@ pub(super) async fn submit(
             }
             let mut projection = Map::from_iter([("content".into(), json!(content))]);
             if let Some(attachments) = attachments {
-                projection.insert("attachments".into(), Value::Array(attachments.into_iter().map(|id| {
-                    json!({"kind":"document", "attachmentId":id})
-                }).collect()));
+                projection.insert(
+                    "attachments".into(),
+                    Value::Array(
+                        attachments
+                            .into_iter()
+                            .map(|id| json!({"kind":"document", "attachmentId":id}))
+                            .collect(),
+                    ),
+                );
             }
             if let Some(images) = images {
-                projection.insert("images".into(), Value::Array(images.into_iter().map(|id| {
-                    json!({"kind":"image", "attachmentId":id})
-                }).collect()));
+                projection.insert(
+                    "images".into(),
+                    Value::Array(
+                        images
+                            .into_iter()
+                            .map(|id| json!({"kind":"image", "attachmentId":id}))
+                            .collect(),
+                    ),
+                );
             }
             if let Some(videos) = videos {
-                projection.insert("videos".into(), Value::Array(videos.into_iter().map(|id| {
-                    json!({"kind":"video", "attachmentId":id})
-                }).collect()));
+                projection.insert(
+                    "videos".into(),
+                    Value::Array(
+                        videos
+                            .into_iter()
+                            .map(|id| json!({"kind":"video", "attachmentId":id}))
+                            .collect(),
+                    ),
+                );
             }
             if let Some(references) = references {
                 projection.insert("convRefs".into(), Value::Array(references));
@@ -223,13 +251,13 @@ pub(super) async fn submit(
                 | "humanResponse"
         )
     }) || [
-            "externalRuntime",
-            "tools",
-            "_explicitToolSchemas",
-            "providerRoute",
-        ]
-        .iter()
-        .any(|key| config.get(*key).is_some_and(meaningful))
+        "externalRuntime",
+        "tools",
+        "_explicitToolSchemas",
+        "providerRoute",
+    ]
+    .iter()
+    .any(|key| config.get(*key).is_some_and(meaningful))
     {
         return unsupported();
     }
@@ -253,7 +281,10 @@ pub(super) async fn submit(
         .get("settings")
         .or_else(|| metadata.get("settings"))
         .and_then(Value::as_object);
-    if settings.and_then(|settings| settings.get("externalRuntime")).is_some_and(meaningful) {
+    if settings
+        .and_then(|settings| settings.get("externalRuntime"))
+        .is_some_and(meaningful)
+    {
         return unsupported();
     }
     let protected_selection = protected(conversation_id, config)
@@ -276,10 +307,17 @@ pub(super) async fn submit(
                     return unsupported();
                 };
                 if !coordinator_workspace_matches(config, canonical, false)
-                    || settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, true))
+                    || settings.is_some_and(|settings| {
+                        !coordinator_workspace_matches(settings, canonical, true)
+                    })
                     || !coordinator_workspace_matches(metadata, canonical, true)
                 {
-                    return v4_forbidden(method, "Coordinator request exceeds its bound project scope", path, request_id);
+                    return v4_forbidden(
+                        method,
+                        "Coordinator request exceeds its bound project scope",
+                        path,
+                        request_id,
+                    );
                 }
                 Some(scope)
             }
@@ -313,7 +351,10 @@ pub(super) async fn submit(
         config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
     }
     if late_guidance {
-        config.insert("_humanGuidanceAnswer".into(), json!({"response": normalized["humanResponse"]}));
+        config.insert(
+            "_humanGuidanceAnswer".into(),
+            json!({"response": normalized["humanResponse"]}),
+        );
     }
     let payload = json!({
         "conversation_id":conversation_id, "turn_id":turn_id, "user_id":owner, "command_id":command,

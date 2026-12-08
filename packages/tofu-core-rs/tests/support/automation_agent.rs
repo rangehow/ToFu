@@ -378,60 +378,120 @@ fn exercise_agent(sqlite: bool) {
         "now_ms":now_unix_ms(),"definition":graph,
     });
     if let Some(sidecar) = &sidecar {
-        sqlite_fixture_command(&sidecar.backend, "orchestration.definition.create",
-            "automation-flow-graph", definition);
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "orchestration.definition.create",
+            "automation-flow-graph",
+            definition,
+        );
     } else {
-        client.command("orchestration.definition.create", definition.as_object(),
-            Some("automation-flow-graph"), None).unwrap();
+        client
+            .command(
+                "orchestration.definition.create",
+                definition.as_object(),
+                Some("automation-flow-graph"),
+                None,
+            )
+            .unwrap();
     }
-    let flow_steps = |definition_id| json!([
-        {"id":"flow","action":"flow.run","after":[],
-         "arguments":{"definitionId":definition_id,"inputs":{"message":"Bound flow input"}}},
-        {"id":"optional","action":"skills.activate","after":["flow"],
-         "when":{"source":{"from":"steps/flow","pointer":"/status"},"operator":"eq","value":"failed"},
-         "arguments":{"snapshotId":"unused-staged-snapshot"}},
-    ]);
-    let (flow_runs, flow_trigger, flow_id) = publish("native-automation-flow", flow_steps(definition_id), 1);
+    let flow_steps = |definition_id| {
+        json!([
+            {"id":"flow","action":"flow.run","after":[],
+             "arguments":{"definitionId":definition_id,"inputs":{"message":"Bound flow input"}}},
+            {"id":"optional","action":"skills.activate","after":["flow"],
+             "when":{"source":{"from":"steps/flow","pointer":"/status"},"operator":"eq","value":"failed"},
+             "arguments":{"snapshotId":"unused-staged-snapshot"}},
+        ])
+    };
+    let (flow_runs, flow_trigger, flow_id) =
+        publish("native-automation-flow", flow_steps(definition_id), 1);
     let flow = wait_for_run(&flow_runs, &flow_id);
-    assert_eq!(flow["status"], "succeeded", "sqlite={sqlite} {flow}\n{}",
-        fs::read_to_string(&engine_log).unwrap_or_default());
+    assert_eq!(
+        flow["status"],
+        "succeeded",
+        "sqlite={sqlite} {flow}\n{}",
+        fs::read_to_string(&engine_log).unwrap_or_default()
+    );
     assert_eq!(flow["steps"]["optional"]["status"], "skipped");
     let output = &flow["steps"]["flow"]["output"];
     let run_id = output["runId"].as_str().unwrap();
     let conversation_id = output["conversationId"].as_str().unwrap();
-    let stored = client.query("orchestration.run.get",
-        json!({"user_id":OWNER_ID,"tenant_id":"","run_id":run_id}).as_object(), None, None).unwrap();
+    let stored = client
+        .query(
+            "orchestration.run.get",
+            json!({"user_id":OWNER_ID,"tenant_id":"","run_id":run_id}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     assert_eq!(stored["status"], "done");
     assert_eq!(stored["input"], r#"{"message":"Bound flow input"}"#);
     assert_eq!(stored["final"], stored["input"]);
-    let version = format!("{:x}", sha2::Sha256::digest(stored["final"].as_str().unwrap()));
-    assert_eq!(output["resultRef"], format!("orchestration:{run_id}:{version}"));
-    assert_eq!(app.request("GET", &format!("/api/v4/conversations/{conversation_id}"), TOKEN, None, 200)["data"]["id"],
-        conversation_id);
+    let version = format!(
+        "{:x}",
+        sha2::Sha256::digest(stored["final"].as_str().unwrap())
+    );
+    assert_eq!(
+        output["resultRef"],
+        format!("orchestration:{run_id}:{version}")
+    );
+    assert_eq!(
+        app.request(
+            "GET",
+            &format!("/api/v4/conversations/{conversation_id}"),
+            TOKEN,
+            None,
+            200
+        )["data"]["id"],
+        conversation_id
+    );
     let sync_path = format!("/api/v4/conversations/{conversation_id}/sync");
     let snapshot = app.request("GET", &sync_path, TOKEN, None, 200);
-    let turns = snapshot["turns"].as_array().expect("visible flow result Turns");
+    let turns = snapshot["turns"]
+        .as_array()
+        .expect("visible flow result Turns");
     assert_eq!(turns.len(), 1, "{snapshot}");
     assert_eq!(turns[0]["turnId"], format!("{run_id}:result"));
     assert_eq!(turns[0]["runId"], run_id);
     assert_eq!(turns[0]["status"], "completed");
     assert_eq!(turns[0]["projection"]["content"], stored["final"]);
-    assert_eq!(app.request("POST", &flow_runs, TOKEN, Some(flow_trigger), 200)["data"]["id"], flow_id);
-    assert_eq!(wait_for_run(&flow_runs, &flow_id)["steps"]["flow"]["output"], *output);
-    assert_eq!(app.request("GET", &sync_path, TOKEN, None, 200)["turns"], snapshot["turns"]);
+    assert_eq!(
+        app.request("POST", &flow_runs, TOKEN, Some(flow_trigger), 200)["data"]["id"],
+        flow_id
+    );
+    assert_eq!(
+        wait_for_run(&flow_runs, &flow_id)["steps"]["flow"]["output"],
+        *output
+    );
+    assert_eq!(
+        app.request("GET", &sync_path, TOKEN, None, 200)["turns"],
+        snapshot["turns"]
+    );
 
     let fabricated = json!({
         "user_id":OWNER_ID,"tenant_id":"","run_id":"automation-flow-fabricated",
         "orch_id":definition_id,"name":"Owned automation control flow","input":"fake",
         "created_by":"automation-flow-fabricated","completed_control_flow":{},
     });
-    let refusal = client.command("orchestration.run.create", fabricated.as_object(),
-        Some("unbound-flow"), None).unwrap_err();
+    let refusal = client
+        .command(
+            "orchestration.run.create",
+            fabricated.as_object(),
+            Some("unbound-flow"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(refusal.code, "database_conflict");
-    let (missing_runs, _, missing_id) = publish("native-automation-flow-missing",
-        flow_steps("missing-graph"), 1);
+    let (missing_runs, _, missing_id) = publish(
+        "native-automation-flow-missing",
+        flow_steps("missing-graph"),
+        1,
+    );
     let missing = wait_for_run(&missing_runs, &missing_id);
-    assert_eq!(missing["steps"]["flow"]["error"]["code"], "flow_definition_unavailable", "{missing}");
+    assert_eq!(
+        missing["steps"]["flow"]["error"]["code"], "flow_definition_unavailable",
+        "{missing}"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 6);
 
     let (wrong_runs, _, wrong_id) = publish(
@@ -451,8 +511,10 @@ fn exercise_agent(sqlite: bool) {
         wrong["steps"]["verify"]["output"]["checks"][0]["passed"],
         false
     );
-    assert!(wrong["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
-        .as_str()
-        .is_some_and(|reference| reference.starts_with("artifact-check:")));
+    assert!(
+        wrong["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
+            .as_str()
+            .is_some_and(|reference| reference.starts_with("artifact-check:"))
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 7);
 }

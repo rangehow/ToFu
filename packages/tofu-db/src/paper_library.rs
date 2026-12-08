@@ -245,7 +245,10 @@ impl Request {
                     )
                 })
             }
-            Self::Delete { paper_id, expected_reference } => {
+            Self::Delete {
+                paper_id,
+                expected_reference,
+            } => {
                 validate_text(paper_id, 256, true)?;
                 let mut encoded_bytes = paper_id.len();
                 if let Some(expected) = expected_reference {
@@ -1152,9 +1155,10 @@ pub fn execute(
     request.validate()?;
     match request {
         Request::Put(_) => paper_put(database, transaction, request).map(Some),
-        Request::Delete { paper_id, expected_reference } => {
-            paper_delete(database, transaction, paper_id, expected_reference.as_ref()).map(Some)
-        }
+        Request::Delete {
+            paper_id,
+            expected_reference,
+        } => paper_delete(database, transaction, paper_id, expected_reference.as_ref()).map(Some),
         Request::Recent {
             exclude_paper_hash,
             limit,
@@ -1243,5 +1247,4 @@ mod tests {
         }));
         assert!(request.validate().unwrap() < 8 * 1024 * 1024);
     }
-
 }

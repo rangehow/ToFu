@@ -38,13 +38,22 @@ fn public_conversation_search_from_sqlite() {
     let config = read_connection_file(&root.join("search-storage-1.json")).unwrap();
     let client = StorageV2Client::new(config).unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    for operation in ["conversation.delete", "conversation.restore", "conversation.clone"] {
-        let mut payload = json!({"conv_id":"owned-transcript","user_id":1,"tenant_id":"test-tenant"});
+    for operation in [
+        "conversation.delete",
+        "conversation.restore",
+        "conversation.clone",
+    ] {
+        let mut payload =
+            json!({"conv_id":"owned-transcript","user_id":1,"tenant_id":"test-tenant"});
         if operation == "conversation.clone" {
             payload["destination_conv_id"] = json!("unexpected-copy");
         }
         let result = client.command(operation, payload.as_object(), Some(operation), None);
-        assert_eq!(result.unwrap_err().code, "database_forbidden", "{operation}");
+        assert_eq!(
+            result.unwrap_err().code,
+            "database_forbidden",
+            "{operation}"
+        );
     }
     let server = start_server_at_connection(root, owner, |_, _| {});
     let other = start_server_at_connection(
@@ -82,7 +91,13 @@ fn public_conversation_search_from_tofu_db() {
         "owned-transcript",
         "saffrontrail appears in this conversation",
     );
-    seed(&root, &connection, 1, "another-owned", "Independent catalog row");
+    seed(
+        &root,
+        &connection,
+        1,
+        "another-owned",
+        "Independent catalog row",
+    );
     let server = start_server_at_connection(root, connection, |_, _| {});
     verify_hit(server.address, None, "owned-transcript", true);
     verify_catalog_cache(server.address);
@@ -100,10 +115,17 @@ fn verify_catalog_cache(address: SocketAddr) {
 
     let full = json_response(&get(address, CATALOG), 200);
     let hidden = full["data"]["items"]
-        .as_array().unwrap().iter()
+        .as_array()
+        .unwrap()
+        .iter()
         .find(|item| item["id"] != before_data["items"][0]["id"])
-        .unwrap()["id"].as_str().unwrap();
-    json_response(&request(address, "DELETE", &format!("{CATALOG}/{hidden}")), 200);
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    json_response(
+        &request(address, "DELETE", &format!("{CATALOG}/{hidden}")),
+        200,
+    );
 
     let read = get(address, &page_path);
     let after = json_response(&read, 200)["data"].clone();
@@ -117,42 +139,75 @@ fn verify_catalog_cache(address: SocketAddr) {
     assert_ne!(current_etag, etag);
     assert!(conditional_get(address, &page_path, current_etag).starts_with("HTTP/1.1 304 "));
 
-    let restored = json_response(&request(address, "POST", &format!("{CATALOG}/{hidden}/restore")), 200);
+    let restored = json_response(
+        &request(address, "POST", &format!("{CATALOG}/{hidden}/restore")),
+        200,
+    );
     assert_eq!(restored["data"]["restored"], true);
     assert_eq!(restored["data"]["turnCount"], 1);
-    json_response(&request(address, "POST", &format!("{CATALOG}/{hidden}/restore")), 409);
-    let clone = request_with_body(address, "POST", &format!("{CATALOG}/{hidden}/clone"),
-        None, r#"{"conversationId":"catalog-copy","title":"Retained copy"}"#);
+    json_response(
+        &request(address, "POST", &format!("{CATALOG}/{hidden}/restore")),
+        409,
+    );
+    let clone = request_with_body(
+        address,
+        "POST",
+        &format!("{CATALOG}/{hidden}/clone"),
+        None,
+        r#"{"conversationId":"catalog-copy","title":"Retained copy"}"#,
+    );
     let clone = json_response(&clone, 200);
     assert_eq!(clone["data"]["conversationId"], "catalog-copy");
     assert_eq!(clone["data"]["turnCount"], 1);
     let reopened = json_response(&get(address, CATALOG), 200);
     assert_eq!(reopened["data"]["page"]["totalCount"], 3);
-    assert!(reopened["data"]["items"].as_array().unwrap().iter().any(|item| {
-        item["id"] == "catalog-copy" && item["title"] == "Retained copy"
-    }));
+    assert!(reopened["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| { item["id"] == "catalog-copy" && item["title"] == "Retained copy" }));
 }
 
 fn assert_owner_lifecycle(address: SocketAddr) {
     let foreign = format!("{CATALOG}/foreign-transcript");
     json_response(&request(address, "DELETE", &foreign), 404);
-    json_response(&request(address, "POST", &format!("{foreign}/restore")), 404);
-    let clone = request_with_body(address, "POST", &format!("{foreign}/clone"), None,
-        r#"{"conversationId":"foreign-copy"}"#);
+    json_response(
+        &request(address, "POST", &format!("{foreign}/restore")),
+        404,
+    );
+    let clone = request_with_body(
+        address,
+        "POST",
+        &format!("{foreign}/clone"),
+        None,
+        r#"{"conversationId":"foreign-copy"}"#,
+    );
     json_response(&clone, 404);
 }
 
 fn response_header<'a>(response: &'a str, name: &str) -> &'a str {
-    response.split("\r\n\r\n").next().unwrap().lines().find_map(|line| {
-        let (field, value) = line.split_once(':')?;
-        field.eq_ignore_ascii_case(name).then(|| value.trim())
-    }).unwrap()
+    response
+        .split("\r\n\r\n")
+        .next()
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let (field, value) = line.split_once(':')?;
+            field.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .unwrap()
 }
 
 fn conditional_get(address: SocketAddr, path: &str, etag: &str) -> String {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-    stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: test\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n").unwrap();
+    stream
+        .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: test\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response

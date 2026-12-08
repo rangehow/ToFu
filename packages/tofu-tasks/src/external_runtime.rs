@@ -235,7 +235,8 @@ mod tests {
 
     #[test]
     fn extracts_prompt_and_handoff_from_prior_turns() {
-        let missing = extract_turn_prompt_and_handoff(&[json!({"role": "assistant", "content": "hi"})]);
+        let missing =
+            extract_turn_prompt_and_handoff(&[json!({"role": "assistant", "content": "hi"})]);
         assert_eq!(missing["error"]["kind"], "external_runtime_empty_prompt");
 
         let extracted = extract_turn_prompt_and_handoff(&[

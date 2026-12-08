@@ -125,7 +125,8 @@ fn inspection_status(body: &Value) -> u64 {
 }
 
 fn conversation_task_request_count(body: &Value, task_id: &str) -> Option<u64> {
-    body["data"]["tasks"].as_array()?
+    body["data"]["tasks"]
+        .as_array()?
         .iter()
         .find(|entry| entry["taskId"] == task_id)?["requestCount"]
         .as_u64()
@@ -274,11 +275,18 @@ fn exercise(
     let live_conversation_tasks = matches!(exit, Exit::Completed).then(|| {
         app.request_with_auth("GET", &conversation_tasks_path, "", None, &[401]);
         let first_page = app.request_one_of(
-            "GET", &conversation_tasks_path, TOKEN, None, &[200, 404, 501, 503],
+            "GET",
+            &conversation_tasks_path,
+            TOKEN,
+            None,
+            &[200, 404, 501, 503],
         );
         let before = now_unix_ms().saturating_add(1);
         let cursor_page = app.request_one_of(
-            "GET", &format!("{conversation_tasks_path}?before={before}"), TOKEN, None,
+            "GET",
+            &format!("{conversation_tasks_path}?before={before}"),
+            TOKEN,
+            None,
             &[200, 404, 501, 503],
         );
         [first_page, cursor_page]
@@ -557,16 +565,15 @@ fn exercise(
         settled_trace["statusHistory"][0]["tStart"],
         settled_inspection["data"]["ts"],
     );
-    let settled_inspection_list = reopened.request_one_of(
-        "GET",
-        &inspector_list_path,
-        TOKEN,
-        None,
-        &[200, 404, 503],
-    );
+    let settled_inspection_list =
+        reopened.request_one_of("GET", &inspector_list_path, TOKEN, None, &[200, 404, 503]);
     let live_inspection_list = live_inspection_list.unwrap();
     let settled_conversation_tasks = reopened.request_one_of(
-        "GET", &conversation_tasks_path, TOKEN, None, &[200, 404, 501, 503],
+        "GET",
+        &conversation_tasks_path,
+        TOKEN,
+        None,
+        &[200, 404, 501, 503],
     );
     let [first_page, cursor_page] = live_conversation_tasks.unwrap();
     assert_eq!(first_page["data"]["hasMore"], false);
@@ -588,7 +595,10 @@ fn exercise(
     );
     for (list, round) in [
         (&live_inspection_list["data"], &live_inspection["data"]),
-        (&settled_inspection_list["data"], &settled_inspection["data"]),
+        (
+            &settled_inspection_list["data"],
+            &settled_inspection["data"],
+        ),
     ] {
         assert_eq!(list["taskId"], task_id);
         assert_eq!(list["requestCount"], 1);
@@ -694,7 +704,10 @@ fn exercise(
     let predecessor_list = reopened.request("GET", &inspector_list_path, TOKEN, None, 200);
     assert!(predecessor_list["data"] == settled_inspection_list["data"]);
     let conversation_tasks = reopened.request("GET", &conversation_tasks_path, TOKEN, None, 200);
-    assert_eq!(conversation_task_request_count(&conversation_tasks, task_id), Some(1));
+    assert_eq!(
+        conversation_task_request_count(&conversation_tasks, task_id),
+        Some(1)
+    );
     let successor_task_id = regenerated["data"]["attempt"]["taskId"].as_str().unwrap();
     let predecessor_trace = reopened.request("GET", &trace_path, TOKEN, None, 200);
     assert!(predecessor_trace["data"] == settled_trace);
@@ -721,7 +734,9 @@ fn exercise(
         200,
     );
     assert_eq!(successor_list["data"]["requestCount"], 0);
-    assert!(successor_list["data"]["requests"].as_array().is_some_and(Vec::is_empty));
+    assert!(successor_list["data"]["requests"]
+        .as_array()
+        .is_some_and(Vec::is_empty));
 
     // A legacy snapshot may still be present for the predecessor. If served,
     // its content must stay bound to the predecessor after regeneration.
@@ -797,12 +812,28 @@ fn exercise_tofudb(exit: Exit) {
         });
         let path = format!("/api/v4/tasks/{task_id}/requests");
         let task_path = format!("/api/v4/tasks/{task_id}");
-        foreign_http.request("GET", &format!("{task_path}/trace"), FOREIGN_TOKEN, None, 404);
-        foreign_http.request("GET", &format!("{task_path}/proof"), FOREIGN_TOKEN, None, 404);
+        foreign_http.request(
+            "GET",
+            &format!("{task_path}/trace"),
+            FOREIGN_TOKEN,
+            None,
+            404,
+        );
+        foreign_http.request(
+            "GET",
+            &format!("{task_path}/proof"),
+            FOREIGN_TOKEN,
+            None,
+            404,
+        );
         foreign_http.request("GET", &path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &format!("{path}/1"), FOREIGN_TOKEN, None, 404);
         foreign_http.request(
-            "GET", &format!("/api/v4/tasks/by-conv/{CONVERSATION}"), FOREIGN_TOKEN, None, 404,
+            "GET",
+            &format!("/api/v4/tasks/by-conv/{CONVERSATION}"),
+            FOREIGN_TOKEN,
+            None,
+            404,
         );
     }
     fs::remove_dir_all(root).unwrap();
@@ -966,12 +997,17 @@ fn exercise_public_canonical_chat_completion(
     assert_eq!(events[1]["content"], DELIVERABLE);
     let done_sequence = events[1]["seq"].as_u64().unwrap();
     let tail = reopened.request(
-        "GET", &format!("{events_path}?cursor={done_sequence}"), TOKEN, None, 200,
+        "GET",
+        &format!("{events_path}?cursor={done_sequence}"),
+        TOKEN,
+        None,
+        200,
     );
     assert_eq!(tail["data"]["events"], json!([events[1]]));
     assert_eq!(tail["data"]["next_cursor"], data["next_cursor"]);
     let frames = completed_stream_events(
-        &reopened, &format!("/api/v4/tasks/{task_id}/stream?cursor={done_sequence}"),
+        &reopened,
+        &format!("/api/v4/tasks/{task_id}/stream?cursor={done_sequence}"),
     );
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0]["type"], "done");
@@ -1046,13 +1082,26 @@ fn public_canonical_chat_completion_sqlite() {
         None,
         404,
     );
-    foreign.request("GET", &format!("/api/v4/tasks/{task_id}/events"), FOREIGN_TOKEN, None, 404);
+    foreign.request(
+        "GET",
+        &format!("/api/v4/tasks/{task_id}/events"),
+        FOREIGN_TOKEN,
+        None,
+        404,
+    );
     let foreign_storage = root.join("foreign-storage.json");
     let foreign_client = sidecar.client(&foreign_storage);
     let event_query = json!({"task_id":task_id, "after_sequence":0, "limit":10});
-    assert_eq!(foreign_client.query("event.list", event_query.as_object(), None, None).unwrap(), json!([]));
+    assert_eq!(
+        foreign_client
+            .query("event.list", event_query.as_object(), None, None)
+            .unwrap(),
+        json!([])
+    );
     let bounds_query = json!({"task_id":task_id});
-    let bounds = foreign_client.query("event.bounds", bounds_query.as_object(), None, None).unwrap();
+    let bounds = foreign_client
+        .query("event.bounds", bounds_query.as_object(), None, None)
+        .unwrap();
     assert_eq!(bounds["retained_count"], 0);
     drop(foreign_client);
     drop(foreign);
@@ -1346,10 +1395,19 @@ fn public_sqlite_chat_stream_settles_and_replays_after_client_disconnect() {
     failed_stream.read_to_string(&mut body).unwrap();
     assert!(body.contains(r#""error":{"message":"#));
     assert!(!body.contains(r#""finish_reason":"stop""#));
-    let failure = reopened.request("GET", &format!("/api/v4/tasks/{failed_task}/events"), TOKEN, None, 200);
+    let failure = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{failed_task}/events"),
+        TOKEN,
+        None,
+        200,
+    );
     let failure_events = failure["data"]["events"].as_array().unwrap();
     assert_eq!(
-        failure_events.iter().map(|event| event["type"].as_str().unwrap()).collect::<Vec<_>>(),
+        failure_events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         ["start", "delta", "error"],
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1551,12 +1609,17 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
     let storage = root.join("storage.json");
     let sidecar = SqlSidecar::start(&root, &storage);
     let client = sidecar.client(&storage);
-    sqlite_fixture_command(&sidecar.backend, "credential.create", "free-agent-text", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"free-agent-text",
-        "name":"Headless agent","prefix":"tofu_live_","scopes":["agents:run","tasks"],
-        "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)), "rate_limit_rpm":0,"rate_limit_tpd":0,
-        "created_at":now_unix_ms() as f64 / 1000.0,
-    }));
+    sqlite_fixture_command(
+        &sidecar.backend,
+        "credential.create",
+        "free-agent-text",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"free-agent-text",
+            "name":"Headless agent","prefix":"tofu_live_","scopes":["agents:run","tasks"],
+            "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)), "rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,
+        }),
+    );
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
     let provider = MockHttpServer::start(move |mut socket| {
@@ -1568,7 +1631,8 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
         let wire = json!({
             "choices":[{"message":{"content":OUTPUT},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11},
-        }).to_string();
+        })
+        .to_string();
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{wire}",wire.len()).unwrap();
     });
     let mut catalog = fixture_model_routing(&provider.base_url(), "");
@@ -1584,25 +1648,44 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
     );
     let change_price = |input, key| {
         let scope = json!({"owner_user_id":OWNER_ID,"tenant_id":""});
-        let current = client.query("model_routing.get", scope.as_object(), None,None).unwrap();
+        let current = client
+            .query("model_routing.get", scope.as_object(), None, None)
+            .unwrap();
         let mut document = current["document"].clone();
         document["revision"] = json!(current["revision"].as_u64().unwrap() + 1);
         document["offerings"][0]["actual_pricing"] = json!({
             "currency":"USD","unit":"per_million_tokens","input":input,"output":0,"cache_read":0,"cache_write":0,
         });
-        sqlite_fixture_command(&sidecar.backend,"model_routing.commit",key,json!({
-            "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":current["revision"],"updated_at":12.0,"document":document,
-        }));
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "model_routing.commit",
+            key,
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":current["revision"],"updated_at":12.0,"document":document,
+            }),
+        );
     };
     let request = json!({
         "model":{"creator_id":"openai","model_id":"gpt-4.1"},"max_tokens":64,
         "messages":[{"role":"user","content":"Make a deliverable."}],
     });
     let app = ComposedHttp::start(&root, &storage);
-    app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 503);
+    app.request(
+        "POST",
+        "/api/v4/agent/run",
+        TOKEN,
+        Some(request.clone()),
+        503,
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     change_price(0, "free-agent-text-pricing");
-    let result = app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 200);
+    let result = app.request(
+        "POST",
+        "/api/v4/agent/run",
+        TOKEN,
+        Some(request.clone()),
+        200,
+    );
     assert_eq!(result["data"]["status"], "done");
     assert_eq!(result["data"]["output"], OUTPUT);
     assert_eq!(result["data"]["provider_id"], "local_mock");
@@ -1616,18 +1699,37 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
     drop(app);
 
     let reopened = ComposedHttp::start(&root, &storage);
-    let events = reopened.request("GET", &format!("/api/v4/tasks/{task_id}/events"), TOKEN, None, 200);
+    let events = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{task_id}/events"),
+        TOKEN,
+        None,
+        200,
+    );
     assert_eq!(events["data"]["events"][1]["type"], "done");
     assert_eq!(events["data"]["events"][1]["content"], OUTPUT);
-    let proof = reopened.request("GET", &format!("/api/v4/tasks/{task_id}/proof"), TOKEN, None, 200);
-    let digest = format!("sha256:{:x}", sha2::Sha256::digest(
-        serde_json::to_vec(&json!({"content":OUTPUT,"thinking":""})).unwrap()
-    ));
+    let proof = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{task_id}/proof"),
+        TOKEN,
+        None,
+        200,
+    );
+    let digest = format!(
+        "sha256:{:x}",
+        sha2::Sha256::digest(serde_json::to_vec(&json!({"content":OUTPUT,"thinking":""})).unwrap())
+    );
     assert_eq!(proof["data"]["proof"]["subject"]["contentDigest"], digest);
     let foreign = foreign_task_reader(&root, &storage, &|id, body| {
-        sqlite_fixture_command(&sidecar.backend,"credential.create",id,body);
+        sqlite_fixture_command(&sidecar.backend, "credential.create", id, body);
     });
-    foreign.request("GET", &format!("/api/v4/tasks/{task_id}/proof"), FOREIGN_TOKEN, None, 404);
+    foreign.request(
+        "GET",
+        &format!("/api/v4/tasks/{task_id}/proof"),
+        FOREIGN_TOKEN,
+        None,
+        404,
+    );
     drop(foreign);
     drop(reopened);
     drop(client);
@@ -1650,7 +1752,12 @@ fn public_tofudb_free_agent_text_uses_structured_model_selection() {
         "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
     });
     client
-        .command("credential.create", credential.as_object(), Some("free-agent-owner"), None)
+        .command(
+            "credential.create",
+            credential.as_object(),
+            Some("free-agent-owner"),
+            None,
+        )
         .unwrap();
 
     let (observed, requests) = mpsc::channel();
@@ -1680,7 +1787,12 @@ fn public_tofudb_free_agent_text_uses_structured_model_selection() {
             "document": catalog, "updated_at": 11.0 + f64::from(expected_revision),
         });
         client
-            .command("model_routing.commit", payload.as_object(), Some(command_id), None)
+            .command(
+                "model_routing.commit",
+                payload.as_object(),
+                Some(command_id),
+                None,
+            )
             .unwrap();
     };
     commit_catalog(0, catalog.clone(), "free-agent-catalog");
@@ -1690,7 +1802,13 @@ fn public_tofudb_free_agent_text_uses_structured_model_selection() {
         "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
         "messages": [{"role": "user", "content": "Make a deliverable."}],
     });
-    let result = app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 200);
+    let result = app.request(
+        "POST",
+        "/api/v4/agent/run",
+        TOKEN,
+        Some(request.clone()),
+        200,
+    );
     let wire = requests.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(wire["model"], "gpt-4.1-wire-routed");
     assert_eq!(wire["messages"], request["messages"]);
@@ -1707,7 +1825,13 @@ fn public_tofudb_free_agent_text_uses_structured_model_selection() {
     drop(app);
 
     let reopened = ComposedHttp::start(&root, &storage);
-    let events = reopened.request("GET", &format!("/api/v4/tasks/{task}/events"), TOKEN, None, 200);
+    let events = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{task}/events"),
+        TOKEN,
+        None,
+        200,
+    );
     assert_eq!(events["data"]["events"][1]["type"], "done");
     assert_eq!(events["data"]["events"][1]["content"], OUTPUT);
     drop(reopened);
@@ -1783,10 +1907,12 @@ fn exercise_blocking_provider_terminal_evidence(
             "updated_at": 11.0, "document": catalog.clone(),
         }),
     );
-    let create_request = |prompt| json!({
-        "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
-        "messages": [{"role": "user", "content": prompt}],
-    });
+    let create_request = |prompt| {
+        json!({
+            "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
+            "messages": [{"role": "user", "content": prompt}],
+        })
+    };
     let app = ComposedHttp::start(root, storage);
     for path in ["/api/v4/chat/completions", "/api/v4/agent/run"] {
         for prompt in ["provider error", "missing completion reason"] {
@@ -1799,9 +1925,21 @@ fn exercise_blocking_provider_terminal_evidence(
         "type": "function",
         "function": {"name": "lookup", "parameters": {"type": "object"}},
     }]);
-    let tool_result = app.request("POST", "/api/v4/chat/completions", TOKEN, Some(tool_request), 200);
-    assert_eq!(tool_result["data"]["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(tool_result["data"]["choices"][0]["message"]["tool_calls"][0]["id"], "call_123");
+    let tool_result = app.request(
+        "POST",
+        "/api/v4/chat/completions",
+        TOKEN,
+        Some(tool_request),
+        200,
+    );
+    assert_eq!(
+        tool_result["data"]["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+    assert_eq!(
+        tool_result["data"]["choices"][0]["message"]["tool_calls"][0]["id"],
+        "call_123"
+    );
     catalog["revision"] = json!(2);
     catalog["connections"][0]["protocol"] = json!("anthropic");
     command(
@@ -1813,25 +1951,46 @@ fn exercise_blocking_provider_terminal_evidence(
         }),
     );
     let completion = app.request(
-        "POST", "/api/v4/chat/completions", TOKEN,
-        Some(create_request("valid Anthropic completion")), 200,
+        "POST",
+        "/api/v4/chat/completions",
+        TOKEN,
+        Some(create_request("valid Anthropic completion")),
+        200,
     );
-    assert_eq!(completion["data"]["choices"][0]["finish_reason"], "end_turn");
-    assert_eq!(completion["data"]["choices"][0]["message"]["content"], "A complete Anthropic response.");
+    assert_eq!(
+        completion["data"]["choices"][0]["finish_reason"],
+        "end_turn"
+    );
+    assert_eq!(
+        completion["data"]["choices"][0]["message"]["content"],
+        "A complete Anthropic response."
+    );
     app.request(
-        "POST", "/api/v4/chat/completions", TOKEN,
-        Some(create_request("missing Anthropic stop reason")), 502,
+        "POST",
+        "/api/v4/chat/completions",
+        TOKEN,
+        Some(create_request("missing Anthropic stop reason")),
+        502,
     );
     drop(app);
 
-    let summaries = inspect("task_results.summary_list", json!({"user_id": OWNER_ID, "limit": 8}));
+    let summaries = inspect(
+        "task_results.summary_list",
+        json!({"user_id": OWNER_ID, "limit": 8}),
+    );
     let tasks = summaries["records"].as_array().unwrap();
     assert_eq!(tasks.len(), 7);
     let reopened = ComposedHttp::start(root, storage);
     let mut failures = 0;
     for task in tasks {
         let id = task["task_id"].as_str().unwrap();
-        let events = reopened.request("GET", &format!("/api/v4/tasks/{id}/events"), TOKEN, None, 200);
+        let events = reopened.request(
+            "GET",
+            &format!("/api/v4/tasks/{id}/events"),
+            TOKEN,
+            None,
+            200,
+        );
         let rows = events["data"]["events"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["type"], "start");
@@ -1842,7 +2001,10 @@ fn exercise_blocking_provider_terminal_evidence(
         } else {
             assert_eq!(task["status"], "done");
             assert_eq!(rows[1]["type"], "done");
-            assert!(matches!(rows[1]["finishReason"].as_str(), Some("tool_calls" | "end_turn")));
+            assert!(matches!(
+                rows[1]["finishReason"].as_str(),
+                Some("tool_calls" | "end_turn")
+            ));
         }
     }
     assert_eq!(failures, 5);
@@ -1861,7 +2023,10 @@ fn public_blocking_provider_terminal_evidence_sqlite() {
             let op = &tofu_sql_authority::ops::registry()[op];
             sidecar
                 .backend
-                .query(|session| (op.handler)(session, payload.as_object().unwrap()), Instant::now() + WATCHDOG)
+                .query(
+                    |session| (op.handler)(session, payload.as_object().unwrap()),
+                    Instant::now() + WATCHDOG,
+                )
                 .unwrap()
         },
     );
@@ -1880,7 +2045,9 @@ fn public_blocking_provider_terminal_evidence_tofudb() {
         &root,
         &storage,
         |op, id, payload| {
-            client.command(op, payload.as_object(), Some(id), None).unwrap();
+            client
+                .command(op, payload.as_object(), Some(id), None)
+                .unwrap();
         },
         |op, payload| client.query(op, payload.as_object(), None, None).unwrap(),
     );
@@ -1905,9 +2072,14 @@ fn public_async_agent_requires_provider_terminal_evidence() {
         "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
         "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
     });
-    client.command(
-        "credential.create", credential.as_object(), Some("async-terminal-owner"), None,
-    ).unwrap();
+    client
+        .command(
+            "credential.create",
+            credential.as_object(),
+            Some("async-terminal-owner"),
+            None,
+        )
+        .unwrap();
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
     let provider = MockHttpServer::start(move |mut socket| {
@@ -1934,11 +2106,21 @@ fn public_async_agent_requires_provider_terminal_evidence() {
 
     let app = ComposedHttp::start(&root, &storage);
     let mut submitted = Vec::new();
-    for (message, expected_terminal) in [("provider error", "error"), ("unfinished", "error"), ("ready", "done")] {
-        let accepted = app.request("POST", "/api/v4/agent/run", TOKEN, Some(json!({
-            "model": "off-1", "async": true,
-            "messages": [{"role": "user", "content": message}],
-        })), 202);
+    for (message, expected_terminal) in [
+        ("provider error", "error"),
+        ("unfinished", "error"),
+        ("ready", "done"),
+    ] {
+        let accepted = app.request(
+            "POST",
+            "/api/v4/agent/run",
+            TOKEN,
+            Some(json!({
+                "model": "off-1", "async": true,
+                "messages": [{"role": "user", "content": message}],
+            })),
+            202,
+        );
         let task_id = accepted["data"]["task_id"].as_str().unwrap();
         let path = format!("/api/v4/tasks/{task_id}/events");
         wait_until("async task terminal event", || {
@@ -1983,9 +2165,14 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
         "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
         "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
     });
-    client.command(
-        "credential.create", credential.as_object(), Some("compat-terminal-owner"), None,
-    ).unwrap();
+    client
+        .command(
+            "credential.create",
+            credential.as_object(),
+            Some("compat-terminal-owner"),
+            None,
+        )
+        .unwrap();
 
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
@@ -2039,16 +2226,27 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
             ("/v1/chat/completions", "upstream_error"),
             ("/v1/messages", "api_error"),
         ] {
-            let body = |prompt| json!({
-                "model": "off-1", "max_tokens": 64, "messages": [{"role": "user", "content": prompt}],
-            });
+            let body = |prompt| {
+                json!({
+                    "model": "off-1", "max_tokens": 64, "messages": [{"role": "user", "content": prompt}],
+                })
+            };
             for prompt in ["provider error", "invalid JSON", partial] {
                 let (status, failure) = app.request_receipt(
-                    "POST", route, &format!("Authorization: Bearer {TOKEN}"),
-                    Some(body(prompt)), &[200, 502],
+                    "POST",
+                    route,
+                    &format!("Authorization: Bearer {TOKEN}"),
+                    Some(body(prompt)),
+                    &[200, 502],
                 );
                 if status != 502 || failure["error"]["type"] != error_type {
-                    invalid_responses.push((same_protocol_route.to_owned(), route, prompt, status, failure));
+                    invalid_responses.push((
+                        same_protocol_route.to_owned(),
+                        route,
+                        prompt,
+                        status,
+                        failure,
+                    ));
                 } else {
                     assert!(!failure.to_string().contains(PRIVATE_PROVIDER_ERROR));
                 }
@@ -2065,14 +2263,24 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
             } else {
                 assert_eq!(response["object"], "chat.completion");
                 assert_eq!(response["choices"][0]["message"]["content"], COMPLETE);
-                assert!(matches!(response["choices"][0]["finish_reason"].as_str(), Some("stop" | "end_turn")));
+                assert!(matches!(
+                    response["choices"][0]["finish_reason"].as_str(),
+                    Some("stop" | "end_turn")
+                ));
             }
         }
     };
-    verify("partial OpenAI", "complete OpenAI", "/v1/chat/completions", "original-openai");
+    verify(
+        "partial OpenAI",
+        "complete OpenAI",
+        "/v1/chat/completions",
+        "original-openai",
+    );
 
     let owner = json!({"owner_user_id": OWNER_ID, "tenant_id": ""});
-    let current = client.query("model_routing.get", owner.as_object(), None, None).unwrap();
+    let current = client
+        .query("model_routing.get", owner.as_object(), None, None)
+        .unwrap();
     let expected = current["revision"].as_u64().unwrap();
     let mut catalog = current["document"].clone();
     catalog["revision"] = json!(expected + 1);
@@ -2081,13 +2289,26 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
         "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": expected,
         "document": catalog, "updated_at": 12.0,
     });
-    client.command(
-        "model_routing.commit", change.as_object(), Some("compat-terminal-anthropic"), None,
-    ).unwrap();
-    verify("partial Anthropic", "complete Anthropic", "/v1/messages", "original-anthropic");
+    client
+        .command(
+            "model_routing.commit",
+            change.as_object(),
+            Some("compat-terminal-anthropic"),
+            None,
+        )
+        .unwrap();
+    verify(
+        "partial Anthropic",
+        "complete Anthropic",
+        "/v1/messages",
+        "original-anthropic",
+    );
 
     assert_eq!(calls.load(Ordering::SeqCst), 16);
-    assert!(invalid_responses.is_empty(), "Incorrect compatibility responses: {invalid_responses:?}");
+    assert!(
+        invalid_responses.is_empty(),
+        "Incorrect compatibility responses: {invalid_responses:?}"
+    );
     drop(app);
     drop(client);
     backend.shutdown();
@@ -2129,9 +2350,14 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
         "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
         "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
     });
-    client.command(
-        "credential.create", credential.as_object(), Some("compat-sse-owner"), None,
-    ).unwrap();
+    client
+        .command(
+            "credential.create",
+            credential.as_object(),
+            Some("compat-sse-owner"),
+            None,
+        )
+        .unwrap();
 
     let disconnects = Arc::new(AtomicU64::new(0));
     let provider_disconnects = Arc::clone(&disconnects);
@@ -2141,7 +2367,11 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
         let request = read_http_post_json(&mut socket);
         assert_eq!(request["stream"], true);
         provider_calls.fetch_add(1, Ordering::SeqCst);
-        let (dialect, mode) = request["messages"][0]["content"].as_str().unwrap().split_once(' ').unwrap();
+        let (dialect, mode) = request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .split_once(' ')
+            .unwrap();
         let (partial, terminal) = if dialect == "anthropic" {
             (ANTHROPIC_PARTIAL, ANTHROPIC_TOOLS)
         } else {
@@ -2188,9 +2418,14 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
             wrong.push(format!("{label}: {body}"));
         }
     };
-    for (dialect, path) in [("openai", "/v1/chat/completions"), ("anthropic", "/v1/messages")] {
+    for (dialect, path) in [
+        ("openai", "/v1/chat/completions"),
+        ("anthropic", "/v1/messages"),
+    ] {
         if dialect == "anthropic" {
-            let current = client.query("model_routing.get", owner.as_object(), None, None).unwrap();
+            let current = client
+                .query("model_routing.get", owner.as_object(), None, None)
+                .unwrap();
             let expected = current["revision"].as_u64().unwrap();
             let mut catalog = current["document"].clone();
             catalog["revision"] = json!(expected + 1);
@@ -2199,9 +2434,14 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
                 "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": expected,
                 "document": catalog, "updated_at": 12.0,
             });
-            client.command(
-                "model_routing.commit", change.as_object(), Some("compat-sse-anthropic"), None,
-            ).unwrap();
+            client
+                .command(
+                    "model_routing.commit",
+                    change.as_object(),
+                    Some("compat-sse-anthropic"),
+                    None,
+                )
+                .unwrap();
         }
         for mode in ["reject", "cut", "broken-transport", "error-event", "tool"] {
             let request = json!({
@@ -2244,7 +2484,10 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
             assert_response(&mut incorrect, ok, format!("{dialect} {mode}"), &body);
         }
     }
-    assert!(incorrect.is_empty(), "Incorrect compatibility SSE frames: {incorrect:?}");
+    assert!(
+        incorrect.is_empty(),
+        "Incorrect compatibility SSE frames: {incorrect:?}"
+    );
 
     let request = json!({
         "model": "off-1", "max_tokens": 64, "stream": true,

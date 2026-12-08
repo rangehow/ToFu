@@ -56,15 +56,18 @@ async fn rust_client_replays_the_recorded_session() {
     });
     let bridge = Bridge::new(Some(1), connector, Arc::new(PolicyHooks));
     bridge
-        .connect_server("hope", json!({
-            "command": shim,
-            "args": [
-                sessions.join("replay_server.mjs").to_string_lossy(),
-                sessions.join("hope_like.json").to_string_lossy(),
-                "",
-                scratch.path().join("state").to_string_lossy()
-            ],
-        }))
+        .connect_server(
+            "hope",
+            json!({
+                "command": shim,
+                "args": [
+                    sessions.join("replay_server.mjs").to_string_lossy(),
+                    sessions.join("hope_like.json").to_string_lossy(),
+                    "",
+                    scratch.path().join("state").to_string_lossy()
+                ],
+            }),
+        )
         .await
         .unwrap();
 

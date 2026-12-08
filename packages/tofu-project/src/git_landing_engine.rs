@@ -50,7 +50,8 @@ const IN_PROGRESS_MARKERS: &[&str] = &[
     "BISECT_LOG",
 ];
 
-const OVERLAP_ADVICE: &str = "Uncommitted edits in the checkout belong to another writer. Rerun after that \
+const OVERLAP_ADVICE: &str =
+    "Uncommitted edits in the checkout belong to another writer. Rerun after that \
 work is committed, or bring the checkout's current version of each file into \
 the worktree branch, resolve, commit there, and rerun. If those bytes are a \
 rejected or cancelled delivery's leftover, or content Git already holds at \
@@ -287,8 +288,15 @@ fn bl_is_ancestor(
 }
 
 fn bl_common_dir(start: &Path, env: &HashMap<String, String>) -> ProjectResult<PathBuf> {
-    let raw = cl_git(start, &["rev-parse", "--git-common-dir"], env, &[], None, true)?
-        .stdout_str();
+    let raw = cl_git(
+        start,
+        &["rev-parse", "--git-common-dir"],
+        env,
+        &[],
+        None,
+        true,
+    )?
+    .stdout_str();
     let joined = start.join(raw.trim());
     Ok(fs::canonicalize(&joined).unwrap_or(joined))
 }
@@ -354,7 +362,10 @@ const GENERATORS: &[(&str, &[&str])] = &[
 const INPUT_ROOTS: &[(&str, &[&str])] = &[
     (
         "i18n",
-        &["frontend/src/i18n/languages.json", "frontend/src/i18n/locales"],
+        &[
+            "frontend/src/i18n/languages.json",
+            "frontend/src/i18n/locales",
+        ],
     ),
     (
         "runtime",
@@ -486,7 +497,8 @@ pub fn gi_output_family(path: &str) -> Option<&'static str> {
 
 pub fn gi_vite_graph_path(path: &str) -> bool {
     path == VITE_GRAPH_ROOT
-        || (path.starts_with(VITE_GRAPH_ROOT) && path.as_bytes().get(VITE_GRAPH_ROOT.len()) == Some(&b'/'))
+        || (path.starts_with(VITE_GRAPH_ROOT)
+            && path.as_bytes().get(VITE_GRAPH_ROOT.len()) == Some(&b'/'))
 }
 
 pub fn gi_conflict_output_family(path: &str) -> Option<&'static str> {
@@ -628,7 +640,10 @@ pub fn gi_catalog() -> Value {
     })
 }
 
-pub fn gi_parse_ls_tree_records(entries_stdout: &str, conflicts: &[String]) -> ProjectResult<String> {
+pub fn gi_parse_ls_tree_records(
+    entries_stdout: &str,
+    conflicts: &[String],
+) -> ProjectResult<String> {
     let unique_count: HashSet<&str> = conflicts.iter().map(String::as_str).collect();
     let mut records = Vec::new();
     for entry in entries_stdout.split('\0') {
@@ -734,7 +749,14 @@ fn resolve_one_insertion_conflict_rust(
             blobs.push(Vec::new());
             continue;
         }
-        let read = cl_git(cwd, &["cat-file", "blob", oid], caller_env, extra, None, false)?;
+        let read = cl_git(
+            cwd,
+            &["cat-file", "blob", oid],
+            caller_env,
+            extra,
+            None,
+            false,
+        )?;
         if read.code != 0 {
             return Ok("a conflicting version is unreadable".to_owned());
         }
@@ -792,7 +814,8 @@ fn resolve_one_insertion_conflict_rust(
         if merged.code == 0 {
             content = Some(merged.stdout);
         } else {
-            let (resolved, cause) = insertion_conflicts::merge_hunks(&merged.stdout, size, &blobs[1]);
+            let (resolved, cause) =
+                insertion_conflicts::merge_hunks(&merged.stdout, size, &blobs[1]);
             let Some(bytes) = resolved else {
                 return Ok(cause);
             };
@@ -1002,7 +1025,11 @@ pub fn cl_prepare_generated_rust(
     let changes = cl_parse_changes(&diff_out);
     let changed_paths: Vec<String> = changes
         .iter()
-        .filter_map(|row| row.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+        .filter_map(|row| {
+            row.as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+        })
         .map(str::to_owned)
         .collect();
     let families = gi_affected_families(&changed_paths);
@@ -1126,7 +1153,8 @@ fn cl_smudged_rust(
     }
 }
 
-const LOCAL_TEXT_OVERLAP: &str = "the branch and uncommitted edits in the checkout change the same lines";
+const LOCAL_TEXT_OVERLAP: &str =
+    "the branch and uncommitted edits in the checkout change the same lines";
 
 #[allow(clippy::too_many_arguments)]
 fn cl_merge_file_rust(
@@ -1174,10 +1202,7 @@ fn cl_merge_file_rust(
     if merged.code == 0 {
         Ok((Some(merged.stdout), String::new()))
     } else if merged.code > 0 && merged.code < 128 {
-        Ok((
-            None,
-            LOCAL_TEXT_OVERLAP.to_owned(),
-        ))
+        Ok((None, LOCAL_TEXT_OVERLAP.to_owned()))
     } else {
         Ok((
             None,
@@ -1446,10 +1471,7 @@ pub fn cl_plan_steps_rust(
             .get("executable")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let oid = hashed
-            .get(&step.path)
-            .map(String::as_str)
-            .unwrap_or("");
+        let oid = hashed.get(&step.path).map(String::as_str).unwrap_or("");
         let cur_entry = cl_entry_of(
             &kind,
             &data_b64,
@@ -1645,8 +1667,15 @@ pub fn cl_revalidate_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let current_branch = cl_git(top_p, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?
-        .stdout_str();
+    let current_branch = cl_git(
+        top_p,
+        &["symbolic-ref", "-q", "HEAD"],
+        env,
+        &[],
+        None,
+        false,
+    )?
+    .stdout_str();
     if current_branch.trim() != branch_ref {
         return Ok(refused_json(
             "the checkout switched branches during landing",
@@ -1692,7 +1721,10 @@ pub fn cl_revalidate_rust(
     }
     for step in steps {
         let path = step.get("path").and_then(Value::as_str).unwrap_or("");
-        let expected_kind = step.get("current_kind").and_then(Value::as_str).unwrap_or("");
+        let expected_kind = step
+            .get("current_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let expected_fp = step.get("current_fingerprint");
         let now = cl_read_current(top, path, false)?;
         if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
@@ -1748,7 +1780,8 @@ pub fn cl_prepare_index_and_apply_rust(
              unchanged"
         )));
     }
-    fs::rename(&prepared.0, index).map_err(|e| landing_err(format!("replacing index failed: {e}")))?;
+    fs::rename(&prepared.0, index)
+        .map_err(|e| landing_err(format!("replacing index failed: {e}")))?;
     Ok(json!({ "status": "ok" }))
 }
 
@@ -1773,13 +1806,23 @@ fn prepare_landing_index(
         .ok_or_else(|| landing_err("index path has no parent directory"))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let prepared_path = parent.join(format!("index.git-land-{pid}-{seq}"));
-    let mut file = fs::File::open(index).map_err(|e| landing_err(format!("open index failed: {e}")))?;
-    let mut target = fs::OpenOptions::new().write(true).create_new(true).open(&prepared_path)
+    let mut file =
+        fs::File::open(index).map_err(|e| landing_err(format!("open index failed: {e}")))?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&prepared_path)
         .map_err(|e| landing_err(format!("create private index failed: {e}")))?;
     let prepared = PreparedLandingIndex(prepared_path);
-    std::io::copy(&mut file, &mut target).map_err(|e| landing_err(format!("copy index failed: {e}")))?;
-    let permissions = file.metadata().map_err(|e| landing_err(e.to_string()))?.permissions();
-    target.set_permissions(permissions).map_err(|e| landing_err(e.to_string()))?;
+    std::io::copy(&mut file, &mut target)
+        .map_err(|e| landing_err(format!("copy index failed: {e}")))?;
+    let permissions = file
+        .metadata()
+        .map_err(|e| landing_err(e.to_string()))?
+        .permissions();
+    target
+        .set_permissions(permissions)
+        .map_err(|e| landing_err(e.to_string()))?;
     drop(target);
     let records = cl_index_records(index_steps, oid_length);
     let prep_s = prepared.0.to_string_lossy().into_owned();
@@ -1879,10 +1922,17 @@ pub fn bl_land_now_preflight_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let branch_ref = cl_git(top_p, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?
-        .stdout_str()
-        .trim()
-        .to_owned();
+    let branch_ref = cl_git(
+        top_p,
+        &["symbolic-ref", "-q", "HEAD"],
+        env,
+        &[],
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
     if !branch_ref.starts_with("refs/heads/") {
         return Ok(refused_json(
             &format!("{top} has no checked-out branch to land on"),
@@ -1990,7 +2040,11 @@ pub fn bl_loop_head_state_rust(
     // Check task-input snapshots in the same round-trip!
     let inputs_out = cl_git(
         top_p,
-        &["for-each-ref", "--format=%(objectname)", "refs/tofu/inputs/"],
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/tofu/inputs/",
+        ],
         env,
         &[],
         None,
@@ -2265,13 +2319,24 @@ pub fn bl_merge_tree_in_memory_rust(
     let top_p = Path::new(top);
     let merged = cl_git(
         top_p,
-        &["merge-tree", "--write-tree", "--no-messages", "-z", head, source],
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            "-z",
+            head,
+            source,
+        ],
         env,
         &[],
         None,
         false,
     )?;
-    let cls = bl_classify_merge_tree(i64::from(merged.code), &merged.stdout_str(), &merged.stderr_str());
+    let cls = bl_classify_merge_tree(
+        i64::from(merged.code),
+        &merged.stdout_str(),
+        &merged.stderr_str(),
+    );
     let st = cls.get("status").and_then(Value::as_str).unwrap_or("");
     if st == "ok" {
         return Ok(json!({
@@ -2290,7 +2355,10 @@ pub fn bl_merge_tree_in_memory_rust(
         return Ok(json!({ "status": "unsupported" }));
     }
     if st != "conflict" {
-        let detail = cls.get("detail").and_then(Value::as_str).unwrap_or("merge-tree failed");
+        let detail = cls
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("merge-tree failed");
         return Err(landing_err(detail));
     }
     let partial_tree = cls
@@ -2361,7 +2429,8 @@ pub fn bl_merge_tree_in_memory_rust(
         return Ok(json!({ "status": "ok", "tree": tree }));
     }
     let unmerged = cl_git(top_p, &["ls-files", "-u", "-z"], env, &extra, None, true)?;
-    let conflict_stages = crate::radar_queue_core::mq_fingerprint("", &encode_b64(&unmerged.stdout), "");
+    let conflict_stages =
+        crate::radar_queue_core::mq_fingerprint("", &encode_b64(&unmerged.stdout), "");
     if gi_classify_conflicts(&remaining).is_some() {
         // Persist private index for Python generated_integration? No — pass partial_tree +
         // stage_records + remaining paths so Python rebuilds generated outputs in its own temp dir!
@@ -2492,10 +2561,7 @@ pub fn bl_merge_in_scratch_rust(
                     .collect()
             })
             .unwrap_or_default(),
-        conflict
-            .get("advice")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+        conflict.get("advice").and_then(Value::as_str).unwrap_or(""),
     ))
 }
 
@@ -2581,7 +2647,14 @@ pub fn bl_cleanup_rust(
     if deleted.code == 0 {
         notes.push(format!("deleted branch {name}"));
         let wip_ref = format!("refs/tofu/lanes/{name}");
-        let _ = cl_git(top_p, &["update-ref", "-d", &wip_ref], env, &[], None, false);
+        let _ = cl_git(
+            top_p,
+            &["update-ref", "-d", &wip_ref],
+            env,
+            &[],
+            None,
+            false,
+        );
     } else {
         notes.push(format!(
             "kept branch {name}: {}",

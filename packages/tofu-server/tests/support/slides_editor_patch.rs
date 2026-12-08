@@ -90,7 +90,8 @@ fn verify_patch(root: PathBuf, owner: Value, other: Value) {
         .expect("install managed Chromium before running slide editor certification");
     let browser_cache = managed_browser_fixture(&root, Some(&browser));
     let server = start_server_at_connection(root.clone(), owner, |_, command| {
-        command.env("TOFU_AUTH_MODE", "multi-user")
+        command
+            .env("TOFU_AUTH_MODE", "multi-user")
             .env("PLAYWRIGHT_BROWSERS_PATH", browser_cache);
     });
     let before = json_response(

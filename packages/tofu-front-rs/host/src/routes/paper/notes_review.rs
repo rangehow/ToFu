@@ -256,4 +256,3 @@ pub(super) fn handle_review_venues(
     });
     v4_conditional_read_response(method, headers, &data, request_id)
 }
-

@@ -11,11 +11,15 @@ use tofu_resource_fabric::changes::{
     change_key, select_paired_node, valid_change_id, ChangeIntent, ChangeRecord, DraftRequest,
     NamedServiceMoveRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
 };
-use tofu_resource_fabric::{
-    inventory::NativeNodeProjection, migration::selection::WorkspaceMoveSelection, placement_advice, registered, workspace::binding_uri,
-    workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest}, NodeId,
-};
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
+use tofu_resource_fabric::{
+    inventory::NativeNodeProjection,
+    migration::selection::WorkspaceMoveSelection,
+    placement_advice, registered,
+    workspace::binding_uri,
+    workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest},
+    NodeId,
+};
 
 const DESCRIPTION: &str =
     "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Omitted runtimes and services use the workspace’s saved requirements. Use placement for read-only Home advice when comparing destinations or diagnosing access. Set placement.workspace_move to check the destination's command access, required runtimes and shared services. Omit its destination_node to find a different node for those requirements. If the only remaining prerequisite is service approval, use the returned network service reviews and recheck placement after approval. Set workspace_exec in the move selector only if the owner asks to approve target execution with the move. When the owner asks to move, open the review with the returned workspace_move.review_request. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
@@ -78,13 +82,19 @@ impl ProductionToolPort {
         {
             use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
-                command_services::CommandServices, network::relay_socket::{self, WorkspaceDispatch},
+                command_services::CommandServices,
+                network::relay_socket::{self, WorkspaceDispatch},
                 placement_advice::WorkspaceCandidates,
                 workspace::{WorkspaceSelector, WORKSPACE_URI_PREFIX},
-                workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest, WorkspaceRequirementInheritance},
+                workspace_execution::{
+                    CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest,
+                    WorkspaceRequirementInheritance,
+                },
             };
 
-            let refuse = |reason: &str| ToolRun::RefusedBeforeEntry { reason: reason.into() };
+            let refuse = |reason: &str| ToolRun::RefusedBeforeEntry {
+                reason: reason.into(),
+            };
             let Some(endpoint) = self.web_config.home_resources.as_ref() else {
                 return refuse("This conversation cannot run commands in registered workspaces.");
             };
@@ -95,20 +105,24 @@ impl ProductionToolPort {
                 return refuse("run_command requires command.");
             };
             let background_requested = args["background"] == true;
-            let home_only = background_requested || args["env"].as_object().is_some_and(|env| !env.is_empty());
+            let home_only =
+                background_requested || args["env"].as_object().is_some_and(|env| !env.is_empty());
             let services = match CommandServices::from_tool(args.get("services")) {
                 Ok(services) => services,
                 Err(error) => return refuse(&error.to_string()),
             };
-            let candidates = args.get("workspace_candidates").map(|raw| {
-                serde_json::from_value::<WorkspaceCandidates>(raw.clone())
-            }).transpose();
+            let candidates = args
+                .get("workspace_candidates")
+                .map(|raw| serde_json::from_value::<WorkspaceCandidates>(raw.clone()))
+                .transpose();
             let candidates = match candidates {
                 Ok(candidates) => candidates,
                 Err(_) => return refuse("Use workspace_candidates with a list of registered workspaces or the value registered."),
             };
             let expose_reviews = self.exposes_resource_reviews()
-                && candidates.as_ref().is_none_or(WorkspaceCandidates::allows_review);
+                && candidates
+                    .as_ref()
+                    .is_none_or(WorkspaceCandidates::allows_review);
             let (uri, selection) = if candidates.is_some() {
                 if args.get("workspace").is_some() || args.get("cwd").is_some() {
                     return refuse("Use workspace_candidates in place of workspace and cwd.");
@@ -116,22 +130,39 @@ impl ProductionToolPort {
                 (String::new(), None)
             } else if let Some(workspace) = args.get("workspace") {
                 let Some(workspace) = workspace.as_str() else {
-                    return refuse("Provide the registered workspace name, ID, or address as a string.");
+                    return refuse(
+                        "Provide the registered workspace name, ID, or address as a string.",
+                    );
                 };
                 let path = match args.get("cwd") {
                     Some(path) => match path.as_str() {
                         Some(path) if !path.starts_with(WORKSPACE_URI_PREFIX) => Some(path.into()),
-                        _ => return refuse("With workspace, cwd must be a relative directory in that workspace."),
+                        _ => return refuse(
+                            "With workspace, cwd must be a relative directory in that workspace.",
+                        ),
                     },
                     None => None,
                 };
-                (String::new(), Some(WorkspaceSelector { workspace: workspace.into(), path }))
-            } else if let Some(uri) = args["cwd"].as_str().filter(|cwd| cwd.starts_with(WORKSPACE_URI_PREFIX)) {
+                (
+                    String::new(),
+                    Some(WorkspaceSelector {
+                        workspace: workspace.into(),
+                        path,
+                    }),
+                )
+            } else if let Some(uri) = args["cwd"]
+                .as_str()
+                .filter(|cwd| cwd.starts_with(WORKSPACE_URI_PREFIX))
+            {
                 (uri.into(), None)
             } else {
                 return refuse("Toolchain requirements apply to registered workspace commands.");
             };
-            let runtimes: std::collections::BTreeSet<String> = match args.get("runtimes").map(|raw| serde_json::from_value(raw.clone())).transpose() {
+            let runtimes: std::collections::BTreeSet<String> = match args
+                .get("runtimes")
+                .map(|raw| serde_json::from_value(raw.clone()))
+                .transpose()
+            {
                 Ok(value) => value.unwrap_or_default(),
                 Err(_) => return refuse("Provide runtimes as a list of toolchain names."),
             };
@@ -139,11 +170,15 @@ impl ProductionToolPort {
                 runtimes: args.get("runtimes").is_none(),
                 services: args.get("services").is_none(),
             };
-            let home_runtime_path = if candidates.is_some() && (inherit.runtimes || !runtimes.is_empty()) {
-                args["env"]["PATH"].as_str().map(str::to_owned).or_else(|| std::env::var("PATH").ok())
-            } else {
-                None
-            };
+            let home_runtime_path =
+                if candidates.is_some() && (inherit.runtimes || !runtimes.is_empty()) {
+                    args["env"]["PATH"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| std::env::var("PATH").ok())
+                } else {
+                    None
+                };
             let request = WorkspaceExecRequest {
                 services,
                 uri,
@@ -154,13 +189,17 @@ impl ProductionToolPort {
                 inherit,
                 command: command.into(),
                 home_only,
-                timeout_seconds: super::command::requested_timeout(args, self.default_command_timeout)
-                    .map(|timeout| timeout.as_secs_f64()),
+                timeout_seconds: super::command::requested_timeout(
+                    args,
+                    self.default_command_timeout,
+                )
+                .map(|timeout| timeout.as_secs_f64()),
             };
             if let Err(error) = request.validate() {
                 return refuse(&error.to_string());
             }
-            let Ok(mut stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout) else {
+            let Ok(mut stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout)
+            else {
                 return refuse("The Home resource connection is unavailable.");
             };
             let Ok(mut cancel_stream) = stream.try_clone() else {
@@ -169,11 +208,18 @@ impl ProductionToolPort {
             if cancel.is_cancelled() {
                 return ToolRun::Cancelled { entered: false };
             }
-            if let Err(error) = relay_socket::send_workspace_exec(&mut stream, endpoint.owner, &request) {
-                return refuse(&format!("The workspace command could not be sent to Home: {error}"));
+            if let Err(error) =
+                relay_socket::send_workspace_exec(&mut stream, endpoint.owner, &request)
+            {
+                return refuse(&format!(
+                    "The workspace command could not be sent to Home: {error}"
+                ));
             }
             let guard = cancel.on_cancel(move || {
-                if cancel_stream.write_all(&[relay_socket::WORKSPACE_EXEC_STOP]).is_err() {
+                if cancel_stream
+                    .write_all(&[relay_socket::WORKSPACE_EXEC_STOP])
+                    .is_err()
+                {
                     let _ = cancel_stream.shutdown(Shutdown::Both);
                 }
             });
@@ -203,15 +249,30 @@ impl ProductionToolPort {
                     };
                     let workspace = directory.workspace_address().map(str::to_owned);
                     let run = super::command::tool_run_command_with_background(
-                        super::command::CommandDirectory::Approved { directory, runtimes: &request.runtimes },
-                        self.owner_user_id, &self.task_id, tool_call_id, self.registry.clone(),
-                        self.default_command_timeout, scratch, Some(endpoint), self.web_config.timeout,
-                        args, cancel, background, expose_reviews,
+                        super::command::CommandDirectory::Approved {
+                            directory,
+                            runtimes: &request.runtimes,
+                        },
+                        self.owner_user_id,
+                        &self.task_id,
+                        tool_call_id,
+                        self.registry.clone(),
+                        self.default_command_timeout,
+                        scratch,
+                        Some(endpoint),
+                        self.web_config.timeout,
+                        args,
+                        cancel,
+                        background,
+                        expose_reviews,
                     );
                     return match (workspace, run) {
-                        (Some(address), ToolRun::Finished { output, is_error }) => ToolRun::Finished {
-                            output: format!("Node: home\nWorkspace: {address}\n{output}"), is_error,
-                        },
+                        (Some(address), ToolRun::Finished { output, is_error }) => {
+                            ToolRun::Finished {
+                                output: format!("Node: home\nWorkspace: {address}\n{output}"),
+                                is_error,
+                            }
+                        }
                         (_, run) => run,
                     };
                 }
@@ -297,14 +358,19 @@ impl ProductionToolPort {
                     reason: "This conversation cannot modify registered workspaces.".into(),
                 };
             };
-            let Ok(stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout) else {
+            let Ok(stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout)
+            else {
                 return ToolRun::RefusedBeforeEntry {
                     reason: "The Home resource connection is unavailable.".into(),
                 };
             };
             let cancel_stream = match stream.try_clone() {
                 Ok(stream) => stream,
-                Err(error) => return ToolRun::RefusedBeforeEntry { reason: error.to_string() },
+                Err(error) => {
+                    return ToolRun::RefusedBeforeEntry {
+                        reason: error.to_string(),
+                    }
+                }
             };
             let _guard = cancel.on_cancel(move || {
                 let _ = cancel_stream.shutdown(Shutdown::Both);
@@ -345,7 +411,10 @@ impl ProductionToolPort {
         cancel: &super::super::cancel::CancelToken,
     ) -> Result<FilePrefix, String> {
         self.read_workspace(
-            WorkspaceReadRequest::File(WorkspaceFileRequest { uri: uri.into(), max_bytes }),
+            WorkspaceReadRequest::File(WorkspaceFileRequest {
+                uri: uri.into(),
+                max_bytes,
+            }),
             cancel,
         )
     }
@@ -360,9 +429,11 @@ impl ProductionToolPort {
             use std::net::Shutdown;
             use tofu_resource_fabric::network::relay_socket;
 
-            let endpoint = self.web_config.home_resources.as_ref().ok_or(
-                "This conversation cannot read registered workspaces.",
-            )?;
+            let endpoint = self
+                .web_config
+                .home_resources
+                .as_ref()
+                .ok_or("This conversation cannot read registered workspaces.")?;
             let stream = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout)
                 .map_err(|_| "The Home resource connection is unavailable.")?;
             let cancel_stream = stream.try_clone().map_err(|error| error.to_string())?;
@@ -459,7 +530,11 @@ struct PairedResourceNodes {
     credentials: std::collections::BTreeMap<String, String>,
 }
 
-fn paired_resource_nodes(ctx: &StorageToolContext<'_>, tool: &str, until_node: Option<&str>) -> Result<PairedResourceNodes, ToolRun> {
+fn paired_resource_nodes(
+    ctx: &StorageToolContext<'_>,
+    tool: &str,
+    until_node: Option<&str>,
+) -> Result<PairedResourceNodes, ToolRun> {
     let mut native_nodes = Vec::new();
     let mut native_credentials = std::collections::BTreeMap::new();
     let prefix = format!("{}:", ctx.owner_user_id);
@@ -513,14 +588,20 @@ fn paired_resource_nodes(ctx: &StorageToolContext<'_>, tool: &str, until_node: O
                 read_write: false,
             });
             if until_node == Some(id) {
-                return Ok(PairedResourceNodes { nodes: native_nodes, credentials: native_credentials });
+                return Ok(PairedResourceNodes {
+                    nodes: native_nodes,
+                    credentials: native_credentials,
+                });
             }
         }
         if page.len() < STORAGE_MAX_RECORD_PAGE {
             break;
         }
     }
-    Ok(PairedResourceNodes { nodes: native_nodes, credentials: native_credentials })
+    Ok(PairedResourceNodes {
+        nodes: native_nodes,
+        credentials: native_credentials,
+    })
 }
 
 fn live_placement(
@@ -534,11 +615,21 @@ fn live_placement(
         use tofu_resource_fabric::network::relay_socket;
         let request = match placement_advice::AdviceRequest::parse(input) {
             Ok(request) => request,
-            Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
+            Err(error) => {
+                return ToolRun::Finished {
+                    output: json!(error).to_string(),
+                    is_error: true,
+                }
+            }
         };
-        read_home_resources(owner, web, cancel, "Live placement is unavailable for this Home.",
+        read_home_resources(
+            owner,
+            web,
+            cancel,
+            "Live placement is unavailable for this Home.",
             "The Home did not return live placement advice.",
-            |stream| relay_socket::request_placement(stream, owner, &request))
+            |stream| relay_socket::request_placement(stream, owner, &request),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -548,7 +639,9 @@ fn live_placement(
 }
 
 fn live_observations(
-    owner: u64, input: &Value, web: &super::web::WebToolConfig,
+    owner: u64,
+    input: &Value,
+    web: &super::web::WebToolConfig,
     cancel: &super::super::cancel::CancelToken,
 ) -> ToolRun {
     #[cfg(target_os = "linux")]
@@ -557,9 +650,14 @@ fn live_observations(
         let Ok(request) = serde_json::from_value::<ObservationRequest>(input.clone()) else {
             return draft_error("Invalid resource observation request. Choose a node or workspace and the dimensions to inspect.");
         };
-        read_home_resources(owner, web, cancel, "Live resource observations are unavailable for this Home.",
+        read_home_resources(
+            owner,
+            web,
+            cancel,
+            "Live resource observations are unavailable for this Home.",
             "The Home did not return resource observations.",
-            |stream| relay_socket::request_resource_observations(stream, owner, &request))
+            |stream| relay_socket::request_resource_observations(stream, owner, &request),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -570,14 +668,23 @@ fn live_observations(
 
 #[cfg(target_os = "linux")]
 fn read_home_resources(
-    owner: u64, web: &super::web::WebToolConfig, cancel: &super::super::cancel::CancelToken,
-    unavailable: &str, no_reply: &str,
-    read: impl FnOnce(std::os::unix::net::UnixStream) -> std::io::Result<tofu_resource_fabric::error::Result<Value>>,
+    owner: u64,
+    web: &super::web::WebToolConfig,
+    cancel: &super::super::cancel::CancelToken,
+    unavailable: &str,
+    no_reply: &str,
+    read: impl FnOnce(
+        std::os::unix::net::UnixStream,
+    ) -> std::io::Result<tofu_resource_fabric::error::Result<Value>>,
 ) -> ToolRun {
     use std::net::Shutdown;
     use tofu_resource_fabric::network::relay_socket;
 
-    let Some(endpoint) = web.home_resources.as_ref().filter(|endpoint| endpoint.owner == owner) else {
+    let Some(endpoint) = web
+        .home_resources
+        .as_ref()
+        .filter(|endpoint| endpoint.owner == owner)
+    else {
         return draft_error(unavailable);
     };
     if cancel.is_cancelled() {
@@ -589,14 +696,22 @@ fn read_home_resources(
     let Ok(stop) = stream.try_clone() else {
         return draft_error("The Home resource connection could not be opened.");
     };
-    let _guard = cancel.on_cancel(move || { let _ = stop.shutdown(Shutdown::Both); });
+    let _guard = cancel.on_cancel(move || {
+        let _ = stop.shutdown(Shutdown::Both);
+    });
     let reply = read(stream);
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }
     match reply {
-        Ok(Ok(evidence)) => ToolRun::Finished { output: evidence.to_string(), is_error: false },
-        Ok(Err(error)) => ToolRun::Finished { output: json!(error).to_string(), is_error: true },
+        Ok(Ok(evidence)) => ToolRun::Finished {
+            output: evidence.to_string(),
+            is_error: false,
+        },
+        Ok(Err(error)) => ToolRun::Finished {
+            output: json!(error).to_string(),
+            is_error: true,
+        },
         Err(_) => draft_error(no_reply),
     }
 }
@@ -620,15 +735,21 @@ pub(super) fn query(
         return read_review(ctx, id);
     }
     if let Some(input) = args.get("observations") {
-        if args.get("placement").is_some() || args["shared_roots_on"].as_str().is_some()
-            || args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true
+        if args.get("placement").is_some()
+            || args["shared_roots_on"].as_str().is_some()
+            || args["service_offers"] == true
+            || args["http_offers"] == true
+            || args["discoveries"] == true
         {
             return draft_error("Choose observations or another resource query mode.");
         }
         return live_observations(ctx.owner_user_id, input, web, cancel);
     }
     if let Some(input) = args.get("placement").filter(|_| {
-        args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true && args["discoveries"] != true
+        args["shared_roots_on"].as_str().is_none()
+            && args["service_offers"] != true
+            && args["http_offers"] != true
+            && args["discoveries"] != true
     }) {
         return live_placement(ctx.owner_user_id, input, web, cancel);
     }
@@ -650,12 +771,16 @@ pub(super) fn query(
         return invalid_registration();
     };
     let shares_on = args["shared_roots_on"].as_str();
-    let (native_nodes, native_credentials) = match paired_resource_nodes(ctx, "resource_query", shares_on) {
-        Ok(nodes) => (nodes.nodes, nodes.credentials),
-        Err(error) => return error,
-    };
+    let (native_nodes, native_credentials) =
+        match paired_resource_nodes(ctx, "resource_query", shares_on) {
+            Ok(nodes) => (nodes.nodes, nodes.credentials),
+            Err(error) => return error,
+        };
     if let Some(node) = shares_on {
-        if !native_nodes.iter().any(|record| record.node_id.as_str() == node) {
+        if !native_nodes
+            .iter()
+            .any(|record| record.node_id.as_str() == node)
+        {
             return draft_error("Choose a registered paired node ID.");
         }
         let credential = native_credentials.get(node).map_or("", String::as_str);
@@ -664,11 +789,13 @@ pub(super) fn query(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |time| time.as_secs_f64());
-    if args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true {
-        let manifests = match native_manifest_evidence(ctx, "resource_query", &native_credentials, now) {
-            Ok(manifests) => manifests,
-            Err(error) => return error,
-        };
+    if args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true
+    {
+        let manifests =
+            match native_manifest_evidence(ctx, "resource_query", &native_credentials, now) {
+                Ok(manifests) => manifests,
+                Err(error) => return error,
+            };
         let query = args["query"].as_str().unwrap_or_default();
         if args["service_offers"] == true || args["http_offers"] == true {
             return named_service_offers(&manifests, query, args["service_offers"] == true);
@@ -679,12 +806,17 @@ pub(super) fn query(
         let mut discovered = tofu_resource_fabric::summary::discovered_resources(&inventory, now);
         discovered.filter(&inventory, query);
         return ToolRun::Finished {
-            output: json!({"evidence":"paired_node_declarations","discovered":discovered}).to_string(),
+            output: json!({"evidence":"paired_node_declarations","discovered":discovered})
+                .to_string(),
             is_error: false,
         };
     }
     let mut ssh_observations = Vec::new();
-    if config.get("ssh_hosts").and_then(Value::as_array).is_some_and(|hosts| !hosts.is_empty()) {
+    if config
+        .get("ssh_hosts")
+        .and_then(Value::as_array)
+        .is_some_and(|hosts| !hosts.is_empty())
+    {
         let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
             return invalid_registration();
         };
@@ -710,7 +842,13 @@ pub(super) fn query(
             }
         }
     }
-    let inventory = match registered::project_with_ssh_observations(config, native_nodes, Vec::new(), ssh_observations, now) {
+    let inventory = match registered::project_with_ssh_observations(
+        config,
+        native_nodes,
+        Vec::new(),
+        ssh_observations,
+        now,
+    ) {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
@@ -750,8 +888,12 @@ pub(super) fn query(
     }
     for workspace in &inventory.workspaces {
         if [workspace.id.as_str(), &workspace.name, "workspace"]
-            .iter().any(|value| value.to_lowercase().contains(&needle))
-            || workspace.bindings.iter().any(|binding| binding.alias.to_lowercase().contains(&needle))
+            .iter()
+            .any(|value| value.to_lowercase().contains(&needle))
+            || workspace
+                .bindings
+                .iter()
+                .any(|binding| binding.alias.to_lowercase().contains(&needle))
         {
             let bindings: Vec<_> = workspace.bindings.iter().map(|binding| {
                 json!({"alias": binding.alias, "uri": binding_uri(&workspace.id, binding)})
@@ -762,16 +904,20 @@ pub(super) fn query(
             }));
         }
     }
-    use tofu_resource_fabric::network::catalog::{network_resources, NetworkResourceAccess, NetworkResourceKind};
+    use tofu_resource_fabric::network::catalog::{
+        network_resources, NetworkResourceAccess, NetworkResourceKind,
+    };
     let Ok(web_grants) = tofu_resource_fabric::changes::delegated_public_web(config) else {
         return invalid_registration();
     };
     for resource in network_resources(&inventory, &web_grants, None, now) {
         use NetworkResourceAccess::*;
         let is_service = resource.kind == NetworkResourceKind::Service;
-        let paired_nodes = resource.access.contains(&PairedWebRead) || resource.access.contains(&PairedTcp);
+        let paired_nodes =
+            resource.access.contains(&PairedWebRead) || resource.access.contains(&PairedTcp);
         let tcp = resource.access.contains(&HomeCommandTcp) || resource.access.contains(&PairedTcp);
-        let http = resource.access.contains(&HomeWebRead) || resource.access.contains(&PairedWebRead);
+        let http =
+            resource.access.contains(&HomeWebRead) || resource.access.contains(&PairedWebRead);
         let kind = match resource.kind {
             NetworkResourceKind::PublicPage => "public_page",
             NetworkResourceKind::PublicSite => "public_site",
@@ -796,7 +942,9 @@ pub(super) fn query(
                 access.push("tcp_forward");
             }
         }
-        if [resource.id.as_str(), &resource.address, kind].into_iter().chain(access.iter().copied())
+        if [resource.id.as_str(), &resource.address, kind]
+            .into_iter()
+            .chain(access.iter().copied())
             .any(|value| value.to_lowercase().contains(&needle))
         {
             rows.push(json!({
@@ -812,23 +960,41 @@ pub(super) fn query(
     }
 }
 
-fn named_service_offers(manifests: &[tofu_resource_fabric::NodeManifest], query: &str, include_tcp: bool) -> ToolRun {
+fn named_service_offers(
+    manifests: &[tofu_resource_fabric::NodeManifest],
+    query: &str,
+    include_tcp: bool,
+) -> ToolRun {
     use tofu_resource_fabric::{changes, network::http_service::address};
 
     let needle = query.trim().to_lowercase();
     let mut offers = Vec::new();
     for manifest in manifests {
-        for (service_id, protocol, endpoint) in changes::named_service_offers(manifest, include_tcp) {
-            if [service_id.as_str(), &endpoint, manifest.node.id.as_str(), &manifest.node.name]
-                .iter().any(|value| value.to_lowercase().contains(&needle))
+        for (service_id, protocol, endpoint) in changes::named_service_offers(manifest, include_tcp)
+        {
+            if [
+                service_id.as_str(),
+                &endpoint,
+                manifest.node.id.as_str(),
+                &manifest.node.name,
+            ]
+            .iter()
+            .any(|value| value.to_lowercase().contains(&needle))
             {
                 offers.push(json!({"service_id":service_id, "endpoint":endpoint, "protocol":protocol,
                     "uri": address(service_id), "node_id":manifest.node.id, "node":manifest.node.name}));
             }
         }
     }
-    let evidence = if include_tcp { "paired_node_service_offers" } else { "paired_node_http_offers" };
-    ToolRun::Finished { output: json!({"evidence":evidence,"offers":offers}).to_string(), is_error: false }
+    let evidence = if include_tcp {
+        "paired_node_service_offers"
+    } else {
+        "paired_node_http_offers"
+    };
+    ToolRun::Finished {
+        output: json!({"evidence":evidence,"offers":offers}).to_string(),
+        is_error: false,
+    }
 }
 
 fn native_manifest_evidence(
@@ -844,13 +1010,19 @@ fn native_manifest_evidence(
     let mut after = String::new();
     let mut manifests = Vec::new();
     loop {
-        let payload = registered::observation_page_query(registered::NATIVE_MANIFEST_NAMESPACE, owner, &after);
-        let page = ctx.client.query("record.list", Some(&payload), None, None)
+        let payload = registered::observation_page_query(
+            registered::NATIVE_MANIFEST_NAMESPACE,
+            owner,
+            &after,
+        );
+        let page = ctx
+            .client
+            .query("record.list", Some(&payload), None, None)
             .map_err(|error| storage_err_run(tool, error))?;
         let rows = page.as_array().ok_or_else(invalid_registration)?;
         for row in rows {
-            let observation: registered::NativeObservation = serde_json::from_value(row["value"].clone())
-                .map_err(|_| invalid_registration())?;
+            let observation: registered::NativeObservation =
+                serde_json::from_value(row["value"].clone()).map_err(|_| invalid_registration())?;
             let node = &observation.manifest.node.id;
             let key = format!("{owner}:{node}");
             if row["key"] != key || key <= after {
@@ -879,7 +1051,9 @@ fn read_native_observation(
         "key": format!("{}:{node}", ctx.owner_user_id),
         "user_id": ctx.owner_user_id,
     });
-    let row = ctx.client.query("record.get", query.as_object(), None, None)
+    let row = ctx
+        .client
+        .query("record.get", query.as_object(), None, None)
         .map_err(|error| storage_err_run(tool, error))?;
     Ok(serde_json::from_value(row["value"].clone()).ok())
 }
@@ -889,16 +1063,22 @@ fn shared_roots(ctx: &StorageToolContext<'_>, node: &str, credential: &str) -> T
         Ok(observation) => observation,
         Err(error) => return error,
     };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-    let roots = observation.as_ref()
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |time| time.as_secs_f64());
+    let roots = observation
+        .as_ref()
         .and_then(|observation| observation.manifest_for(node, credential))
-        .map_or(&[][..], |manifest| registered::declared_workspace_roots(manifest, now));
+        .map_or(&[][..], |manifest| {
+            registered::declared_workspace_roots(manifest, now)
+        });
     ToolRun::Finished {
         output: json!({
             "evidence": "paired_node_shared_roots",
             "node": node,
             "roots": roots,
-        }).to_string(),
+        })
+        .to_string(),
         is_error: false,
     }
 }
@@ -908,14 +1088,32 @@ fn paired_workspace_intent(
     request: &PairedWorkspaceRequest,
 ) -> Result<(ChangeIntent, PairedWorkspaceReview), ToolRun> {
     let paired = paired_resource_nodes(ctx, "resource_change", None)?;
-    let (node, name) = request.select_node(paired.nodes.iter().map(|node| {
-        (node.node_id.as_str(), if node.name.is_empty() { node.node_id.as_str() } else { &node.name })
-    })).map_err(|error| ToolRun::Finished { output: json!(error).to_string(), is_error: true })?;
+    let (node, name) = request
+        .select_node(paired.nodes.iter().map(|node| {
+            (
+                node.node_id.as_str(),
+                if node.name.is_empty() {
+                    node.node_id.as_str()
+                } else {
+                    &node.name
+                },
+            )
+        }))
+        .map_err(|error| ToolRun::Finished {
+            output: json!(error).to_string(),
+            is_error: true,
+        })?;
     let observation = read_native_observation(ctx, node, "resource_change")?;
     let credential = paired.credentials.get(node).map_or("", String::as_str);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-    request.resolve(node, name, credential, observation.as_ref(), now)
-        .map_err(|error| ToolRun::Finished { output: json!(error).to_string(), is_error: true })
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |time| time.as_secs_f64());
+    request
+        .resolve(node, name, credential, observation.as_ref(), now)
+        .map_err(|error| ToolRun::Finished {
+            output: json!(error).to_string(),
+            is_error: true,
+        })
 }
 
 fn named_service_move(
@@ -926,12 +1124,23 @@ fn named_service_move(
     let paired = paired_resource_nodes(ctx, "resource_change", None)?;
     let (id, name) = select_paired_node(
         &request.destination_node,
-        paired.nodes.iter().map(|node| (node.node_id.as_str(), node.name.as_str())),
-    ).map_err(|error| draft_error(&error.to_string()))?;
-    let credential = paired.credentials.get(id).map(String::as_str).unwrap_or_default();
+        paired
+            .nodes
+            .iter()
+            .map(|node| (node.node_id.as_str(), node.name.as_str())),
+    )
+    .map_err(|error| draft_error(&error.to_string()))?;
+    let credential = paired
+        .credentials
+        .get(id)
+        .map(String::as_str)
+        .unwrap_or_default();
     let observation = read_native_observation(ctx, id, "resource_change")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-    request.resolve(config, (id, name, credential), observation.as_ref(), now)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |time| time.as_secs_f64());
+    request
+        .resolve(config, (id, name, credential), observation.as_ref(), now)
         .map(|plan| ChangeIntent::MoveNamedService { plan })
         .map_err(|message| draft_error(&message))
 }
@@ -1045,7 +1254,8 @@ fn change_schema() -> Value {
         "additionalProperties": false
     });
     let properties = &mut schema["properties"];
-    properties["workspace_requirements"] = tofu_resource_fabric::workspace::WorkspaceRequirements::schema();
+    properties["workspace_requirements"] =
+        tofu_resource_fabric::workspace::WorkspaceRequirements::schema();
     properties["follow_delegated_providers"] = json!({
         "type": "boolean",
         "description": "For share_public_page_from_site, copy this field from the placement review request when present. The page inherits the existing site provider policy."
@@ -1079,7 +1289,9 @@ fn read_review(ctx: &StorageToolContext<'_>, id: &str) -> ToolRun {
     let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone()) else {
         return draft_error("Resource review not found.");
     };
-    if record.owner != ctx.owner_user_id || record.id != id || record.base_revision < 0
+    if record.owner != ctx.owner_user_id
+        || record.id != id
+        || record.base_revision < 0
         || !row["version"].as_i64().is_some_and(|version| version > 0)
     {
         return draft_error("Resource review not found.");
@@ -1091,7 +1303,9 @@ fn review_result(record: &ChangeRecord, evidence: Option<&str>) -> ToolRun {
     match record.view(false) {
         Ok(mut view) => {
             if record.intent.uses_model_routing() {
-                view.as_object_mut().expect("resource view object").remove("model_endpoint");
+                view.as_object_mut()
+                    .expect("resource view object")
+                    .remove("model_endpoint");
             }
             view["review_url"] = json!(format!("#/devices/changes/{}", record.id));
             if let Some(evidence) = evidence {
@@ -1110,7 +1324,10 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
     }
-    let mut request = match DraftRequest::parse(args, "Use the resource_change fields for the selected operation.") {
+    let mut request = match DraftRequest::parse(
+        args,
+        "Use the resource_change fields for the selected operation.",
+    ) {
         Ok(request) => request,
         Err(message) => return draft_error(&message),
     };
@@ -1139,19 +1356,46 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         recorded_intent.follow_public_web_delegation();
         let same_request = match &request {
             DraftRequest::ApproveCommandAccess(_) => false,
-            DraftRequest::MoveWorkspace(selection) => record.workspace_move_review.as_ref()
-                .is_some_and(|review| review.selection == *selection)
-                && matches!(recorded_intent, ChangeIntent::MoveWorkspace { .. }),
-            DraftRequest::RegisterPairedWorkspace(selection) => record.paired_workspace_review.as_ref()
-                .is_some_and(|review| review.request == *selection)
-                && matches!(recorded_intent, ChangeIntent::RegisterWorkspace { native: Some(_), .. }),
-            DraftRequest::ShareNamedService(selection) => record.named_service_request.as_ref() == Some(selection)
-                && matches!(recorded_intent, ChangeIntent::ShareHttpService { .. } | ChangeIntent::ShareTcpService { .. }),
-            DraftRequest::MoveNamedService(selection) => matches!(recorded_intent, ChangeIntent::MoveNamedService { plan } if plan.request == *selection),
-            DraftRequest::ExtendNamedServiceAccess(selection) => matches!(recorded_intent, ChangeIntent::ExtendNamedServiceAccess { plan } if plan.request == *selection),
-            DraftRequest::Exact(intent) => record.workspace_move_review.is_none()
-                && record.paired_workspace_review.is_none() && record.named_service_request.is_none()
-                && *intent == recorded_intent,
+            DraftRequest::MoveWorkspace(selection) => {
+                record
+                    .workspace_move_review
+                    .as_ref()
+                    .is_some_and(|review| review.selection == *selection)
+                    && matches!(recorded_intent, ChangeIntent::MoveWorkspace { .. })
+            }
+            DraftRequest::RegisterPairedWorkspace(selection) => {
+                record
+                    .paired_workspace_review
+                    .as_ref()
+                    .is_some_and(|review| review.request == *selection)
+                    && matches!(
+                        recorded_intent,
+                        ChangeIntent::RegisterWorkspace {
+                            native: Some(_),
+                            ..
+                        }
+                    )
+            }
+            DraftRequest::ShareNamedService(selection) => {
+                record.named_service_request.as_ref() == Some(selection)
+                    && matches!(
+                        recorded_intent,
+                        ChangeIntent::ShareHttpService { .. }
+                            | ChangeIntent::ShareTcpService { .. }
+                    )
+            }
+            DraftRequest::MoveNamedService(selection) => {
+                matches!(recorded_intent, ChangeIntent::MoveNamedService { plan } if plan.request == *selection)
+            }
+            DraftRequest::ExtendNamedServiceAccess(selection) => {
+                matches!(recorded_intent, ChangeIntent::ExtendNamedServiceAccess { plan } if plan.request == *selection)
+            }
+            DraftRequest::Exact(intent) => {
+                record.workspace_move_review.is_none()
+                    && record.paired_workspace_review.is_none()
+                    && record.named_service_request.is_none()
+                    && *intent == recorded_intent
+            }
         };
         if record.owner != ctx.owner_user_id || !same_request || record.id != id {
             return draft_error("The recorded draft belongs to a different resource change.");
@@ -1181,106 +1425,141 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         };
         (revision, config)
     };
-    let (intent, workspace_move_review, paired_workspace_review, named_service_request) = match request {
-        DraftRequest::Exact(intent) => (intent, None, None, None),
-        DraftRequest::ApproveCommandAccess(_) => {
-            return draft_error("Open the combined approval on the command or placement result.");
-        }
-        DraftRequest::MoveNamedService(selection) => {
-            let Some(config) = config["value"].as_object() else {
-                return if config.is_null() {
-                    draft_error("Share the named service before moving it.")
-                } else {
-                    invalid_registration()
+    let (intent, workspace_move_review, paired_workspace_review, named_service_request) =
+        match request {
+            DraftRequest::Exact(intent) => (intent, None, None, None),
+            DraftRequest::ApproveCommandAccess(_) => {
+                return draft_error(
+                    "Open the combined approval on the command or placement result.",
+                );
+            }
+            DraftRequest::MoveNamedService(selection) => {
+                let Some(config) = config["value"].as_object() else {
+                    return if config.is_null() {
+                        draft_error("Share the named service before moving it.")
+                    } else {
+                        invalid_registration()
+                    };
                 };
-            };
-            match named_service_move(ctx, config, selection) {
-                Ok(intent) => (intent, None, None, None),
-                Err(error) => return error,
+                match named_service_move(ctx, config, selection) {
+                    Ok(intent) => (intent, None, None, None),
+                    Err(error) => return error,
+                }
             }
-        }
-        DraftRequest::ShareNamedService(selection) => {
-            let credentials = match paired_resource_nodes(ctx, "resource_change", None) {
-                Ok(paired) => paired.credentials,
-                Err(error) => return error,
-            };
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-            let manifests = match native_manifest_evidence(ctx, "resource_change", &credentials, now) {
-                Ok(manifests) => manifests,
-                Err(error) => return error,
-            };
-            match selection.resolve(&manifests, now) {
-                Ok(intent) => (intent, None, None, Some(selection)),
-                Err(message) => return draft_error(&message),
-            }
-        }
-        DraftRequest::ExtendNamedServiceAccess(selection) => {
-            let Some(config) = config["value"].as_object() else {
-                return draft_error("Share the named service before extending its access.");
-            };
-            let paired = match paired_resource_nodes(ctx, "resource_change", Some(selection.consumer.as_str())) {
-                Ok(paired) => paired,
-                Err(error) => return error,
-            };
-            if !paired.credentials.contains_key(selection.consumer.as_str()) {
-                return draft_error("The recipient must still have an active pairing with this Home.");
-            }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-            match selection.resolve(config, now) {
-                Ok(plan) => (ChangeIntent::ExtendNamedServiceAccess { plan }, None, None, None),
-                Err(message) => return draft_error(&message),
-            }
-        }
-        DraftRequest::RegisterPairedWorkspace(selection) => match paired_workspace_intent(ctx, &selection) {
-            Ok((intent, review)) => (intent, None, Some(review), None),
-            Err(error) => return error,
-        },
-        DraftRequest::MoveWorkspace(selection) => {
-            let Some(config) = config["value"].as_object() else {
-                return if config.is_null() {
-                    draft_error("Register the source workspace before moving it.")
-                } else {
-                    invalid_registration()
+            DraftRequest::ShareNamedService(selection) => {
+                let credentials = match paired_resource_nodes(ctx, "resource_change", None) {
+                    Ok(paired) => paired.credentials,
+                    Err(error) => return error,
                 };
-            };
-            let paired = match paired_resource_nodes(ctx, "resource_change", None) {
-                Ok(paired) => paired,
-                Err(error) => return error,
-            };
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-            let Ok(mut inventory) = registered::project(config, paired.nodes, Vec::new(), now) else {
-                return invalid_registration();
-            };
-            let mut resolved = selection.resolve(&inventory, now);
-            if resolved.as_ref().is_err_and(|error| error.code == tofu_resource_fabric::error::codes::NO_CANDIDATE) {
-                if let Ok(node) = selection.destination_node(&inventory) {
-                    let id = node.id.as_str();
-                    if let Some(credential) = paired.credentials.get(id) {
-                        let observation = match read_native_observation(ctx, id, "resource_change") {
-                            Ok(observation) => observation,
-                            Err(error) => return error,
-                        };
-                        if let Some(manifest) = observation.as_ref()
-                            .and_then(|observation| observation.manifest_for(id, credential))
-                        {
-                            inventory.manifests.push(manifest.clone());
-                            resolved = selection.resolve(&inventory, now);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |time| time.as_secs_f64());
+                let manifests =
+                    match native_manifest_evidence(ctx, "resource_change", &credentials, now) {
+                        Ok(manifests) => manifests,
+                        Err(error) => return error,
+                    };
+                match selection.resolve(&manifests, now) {
+                    Ok(intent) => (intent, None, None, Some(selection)),
+                    Err(message) => return draft_error(&message),
+                }
+            }
+            DraftRequest::ExtendNamedServiceAccess(selection) => {
+                let Some(config) = config["value"].as_object() else {
+                    return draft_error("Share the named service before extending its access.");
+                };
+                let paired = match paired_resource_nodes(
+                    ctx,
+                    "resource_change",
+                    Some(selection.consumer.as_str()),
+                ) {
+                    Ok(paired) => paired,
+                    Err(error) => return error,
+                };
+                if !paired.credentials.contains_key(selection.consumer.as_str()) {
+                    return draft_error(
+                        "The recipient must still have an active pairing with this Home.",
+                    );
+                }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |time| time.as_secs_f64());
+                match selection.resolve(config, now) {
+                    Ok(plan) => (
+                        ChangeIntent::ExtendNamedServiceAccess { plan },
+                        None,
+                        None,
+                        None,
+                    ),
+                    Err(message) => return draft_error(&message),
+                }
+            }
+            DraftRequest::RegisterPairedWorkspace(selection) => {
+                match paired_workspace_intent(ctx, &selection) {
+                    Ok((intent, review)) => (intent, None, Some(review), None),
+                    Err(error) => return error,
+                }
+            }
+            DraftRequest::MoveWorkspace(selection) => {
+                let Some(config) = config["value"].as_object() else {
+                    return if config.is_null() {
+                        draft_error("Register the source workspace before moving it.")
+                    } else {
+                        invalid_registration()
+                    };
+                };
+                let paired = match paired_resource_nodes(ctx, "resource_change", None) {
+                    Ok(paired) => paired,
+                    Err(error) => return error,
+                };
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0.0, |time| time.as_secs_f64());
+                let Ok(mut inventory) = registered::project(config, paired.nodes, Vec::new(), now)
+                else {
+                    return invalid_registration();
+                };
+                let mut resolved = selection.resolve(&inventory, now);
+                if resolved.as_ref().is_err_and(|error| {
+                    error.code == tofu_resource_fabric::error::codes::NO_CANDIDATE
+                }) {
+                    if let Ok(node) = selection.destination_node(&inventory) {
+                        let id = node.id.as_str();
+                        if let Some(credential) = paired.credentials.get(id) {
+                            let observation =
+                                match read_native_observation(ctx, id, "resource_change") {
+                                    Ok(observation) => observation,
+                                    Err(error) => return error,
+                                };
+                            if let Some(manifest) = observation
+                                .as_ref()
+                                .and_then(|observation| observation.manifest_for(id, credential))
+                            {
+                                inventory.manifests.push(manifest.clone());
+                                resolved = selection.resolve(&inventory, now);
+                            }
+                        }
+                    }
+                }
+                match resolved {
+                    Ok((intent, review)) => (intent, Some(review), None, None),
+                    Err(error) => {
+                        return ToolRun::Finished {
+                            output: json!(error).to_string(),
+                            is_error: true,
                         }
                     }
                 }
             }
-            match resolved {
-                Ok((intent, review)) => (intent, Some(review), None, None),
-                Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
-            }
-        }
-    };
+        };
     let empty_config = serde_json::Map::new();
     let config = config["value"].as_object().unwrap_or(&empty_config);
     if let Err(message) = intent.validate_workspace_requirements_change(config) {
         return draft_error(&message);
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |time| time.as_secs_f64());
     let execution_review = match &workspace_move_review {
         Some(review) => review.destination_execution_review(config, now),
         None => intent.review_workspace_execution(config, now),

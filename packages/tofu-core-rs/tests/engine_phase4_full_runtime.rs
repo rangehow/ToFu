@@ -76,10 +76,10 @@ use tofu_core_rs::engine::storage_v2::{
     start_attempt, CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageIdentity,
     StorageProjection, StorageV2DurableStore, WorkerClaim,
 };
+use tofu_core_rs::engine::tools::web::WebToolConfig;
 use tofu_core_rs::engine::tools::{
     builtin_tool_schemas, DomainCliPool, ProductionToolPort, ARTIFACT_NAMESPACE,
 };
-use tofu_core_rs::engine::tools::web::WebToolConfig;
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_core_rs::wire::Protocol;
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
@@ -502,7 +502,7 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
             tool_calls,
             finish_reason,
             usage,
-        
+
             reasoning_blocks: _,
         } => {
             assert_eq!(text, "Checking now.");
@@ -750,9 +750,14 @@ fn kimi_oauth_keeps_the_saved_device_on_refresh_and_inference() {
     let client = db.client();
     let cfg_dir = dir.join("config");
     let key = write_fernet_key(&cfg_dir);
-    let inference = json!({"choices":[{"delta":{"content":"fixture reply"},"finish_reason":"stop"}]});
+    let inference =
+        json!({"choices":[{"delta":{"content":"fixture reply"},"finish_reason":"stop"}]});
     let (base_url, captured, listener) = spawn_scripted_http_server(vec![
-        status_json_response(200, "OK", &json!({"access_token":"fixture-fresh","expires_in":7200})),
+        status_json_response(
+            200,
+            "OK",
+            &json!({"access_token":"fixture-fresh","expires_in":7200}),
+        ),
         sse_response(&[&inference.to_string(), "[DONE]"]),
     ]);
     let token = json!({
@@ -765,51 +770,73 @@ fn kimi_oauth_keeps_the_saved_device_on_refresh_and_inference() {
     let reference = "oauth_kimi_fixture";
     put_routing_secret(&client, reference, &key, &token.to_string());
     let model = json!({"creator_id":"moonshot","model_id":"fixture-kimi"});
-    put_routing_doc(&client, &json!({
-        "contract_version": MODEL_ROUTING_CONTRACT_VERSION, "revision": 1,
-        "creators":[{"creator_id":"moonshot","name":"Moonshot"}],
-        "models":[{"creator_id":"moonshot","model_id":"fixture-kimi","display_name":"Fixture Kimi",
-            "capabilities":["text"],"context_window":32000,"quality_rank":1.0}],
-        "providers":[{"provider_id":"kimi","name":"Kimi","scope":"public"}],
-        "provider_accesses":[{"provider_access_id":"acc","provider_id":"kimi","enabled":true,"quota_policy":{}}],
-        "connections":[{"connection_id":"conn","provider_access_id":"acc","base_url":format!("{base_url}/v1"),
-            "protocol":"openai","priority":1,"enabled":true}],
-        "credentials":[{"credential_id":"cred","provider_access_id":"acc","kind":"oauth","enabled":true,
-            "secret_reference":reference,"authorization":{"connection_ids":["conn"],"models":[model]},"quota_policy":{}}],
-        "offerings":[{"offering_id":"offer","provider_access_id":"acc","identity_state":"confirmed",
-            "model":model,"capabilities":["text"],"context_window":32000,"enabled":true,"stale":false,"priority":1}],
-        "deployments":[{"deployment_id":"dep","offering_id":"offer","connection_id":"conn","wire_model_id":"fixture-kimi",
-            "priority":1,"max_output_tokens":1024,"identity_confidence":"high","probe_status":"passed"}],
-        "revocation_history":[],
-    }));
+    put_routing_doc(
+        &client,
+        &json!({
+            "contract_version": MODEL_ROUTING_CONTRACT_VERSION, "revision": 1,
+            "creators":[{"creator_id":"moonshot","name":"Moonshot"}],
+            "models":[{"creator_id":"moonshot","model_id":"fixture-kimi","display_name":"Fixture Kimi",
+                "capabilities":["text"],"context_window":32000,"quality_rank":1.0}],
+            "providers":[{"provider_id":"kimi","name":"Kimi","scope":"public"}],
+            "provider_accesses":[{"provider_access_id":"acc","provider_id":"kimi","enabled":true,"quota_policy":{}}],
+            "connections":[{"connection_id":"conn","provider_access_id":"acc","base_url":format!("{base_url}/v1"),
+                "protocol":"openai","priority":1,"enabled":true}],
+            "credentials":[{"credential_id":"cred","provider_access_id":"acc","kind":"oauth","enabled":true,
+                "secret_reference":reference,"authorization":{"connection_ids":["conn"],"models":[model]},"quota_policy":{}}],
+            "offerings":[{"offering_id":"offer","provider_access_id":"acc","identity_state":"confirmed",
+                "model":model,"capabilities":["text"],"context_window":32000,"enabled":true,"stale":false,"priority":1}],
+            "deployments":[{"deployment_id":"dep","offering_id":"offer","connection_id":"conn","wire_model_id":"fixture-kimi",
+                "priority":1,"max_output_tokens":1024,"identity_confidence":"high","probe_status":"passed"}],
+            "revocation_history":[],
+        }),
+    );
     let manager = OAuthTokenManager::with_clock(
         Arc::new(Arc::clone(&client)),
-        Arc::new(RustlsOAuthRefreshTransport {web_config: WebToolConfig {
-            allow_private_ips: true, ..WebToolConfig::default()
-        }}),
+        Arc::new(RustlsOAuthRefreshTransport {
+            web_config: WebToolConfig {
+                allow_private_ips: true,
+                ..WebToolConfig::default()
+            },
+        }),
         SecretKeySource::Explicit(key),
         Arc::new(|| 1_700_000_000.0),
     );
     let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), cfg_dir)
         .with_oauth_manager(manager);
-    let route = resolver.resolve(&RouteLookup::for_model(OWNER_ID, "fixture-kimi")).unwrap();
+    let route = resolver
+        .resolve(&RouteLookup::for_model(OWNER_ID, "fixture-kimi"))
+        .unwrap();
     assert_eq!(route.api_key, "fixture-fresh");
     let target = WireEndpointTarget::from_resolved(route, 1024);
     let provider = make_resilient("fixture-kimi", vec![target], None, None);
-    let reply = provider.stream(&ProviderRequest {
-        allow_tools: false, model: "fixture-kimi".into(),
-        messages: vec![Message::text(Role::User, "fixture")], round: 1,
-    }, &mut |_| {}, &CancelToken::new());
+    let reply = provider.stream(
+        &ProviderRequest {
+            allow_tools: false,
+            model: "fixture-kimi".into(),
+            messages: vec![Message::text(Role::User, "fixture")],
+            round: 1,
+        },
+        &mut |_| {},
+        &CancelToken::new(),
+    );
     assert!(matches!(reply, ProviderOutcome::Completed {text, ..
     } if text == "fixture reply"));
     listener.join().unwrap();
     let requests = captured.lock().unwrap();
-    let [refresh, infer] = requests.as_slice() else { panic!("expected refresh and inference") };
+    let [refresh, infer] = requests.as_slice() else {
+        panic!("expected refresh and inference")
+    };
     assert_eq!(refresh.path, "/oauth/token");
     assert_eq!(infer.path, "/v1/chat/completions");
     for request in [refresh, infer] {
-        assert_eq!(request.headers.get("x-msh-device-id").map(String::as_str), Some("fixture-kimi-device"));
-        assert_eq!(request.headers.get("x-msh-platform").map(String::as_str), Some("tofu"));
+        assert_eq!(
+            request.headers.get("x-msh-device-id").map(String::as_str),
+            Some("fixture-kimi-device")
+        );
+        assert_eq!(
+            request.headers.get("x-msh-platform").map(String::as_str),
+            Some("tofu")
+        );
         assert_eq!(request.user_agent_count, 1);
         assert!(request.headers["user-agent"].starts_with("Tofu/"));
     }
@@ -1097,7 +1124,7 @@ impl ProviderPort for ScriptedProvider {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
-            
+
                 reasoning_blocks: Vec::new(),
             }
         } else {
@@ -1319,7 +1346,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
                 }],
                 finish_reason: "tool_calls".into(),
                 usage: json!({"prompt_tokens": 500, "completion_tokens": 50}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
@@ -1327,7 +1354,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 200, "completion_tokens": 30}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
@@ -1335,7 +1362,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 180, "completion_tokens": 20}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
         ]),
@@ -1412,7 +1439,12 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
         provider.seen_requests.lock().unwrap().len(),
     );
     let seen = provider.seen_requests.lock().unwrap();
-    assert_eq!(seen.iter().map(|request| request.allow_tools).collect::<Vec<_>>(), [true, false, true]);
+    assert_eq!(
+        seen.iter()
+            .map(|request| request.allow_tools)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
     assert!(seen[2].messages.iter().any(|message| {
         message.content.contains("<retained_user_messages>") && message.content.contains(opening)
     }));
@@ -1501,7 +1533,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
                 ],
                 finish_reason: "tool_calls".into(),
                 usage: json!({"prompt_tokens": 40, "completion_tokens": 20}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
@@ -1509,7 +1541,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 60, "completion_tokens": 10}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
         ]),
@@ -1613,7 +1645,7 @@ impl ProviderPort for ConcurrentStreamProvider {
                 tool_calls: vec![ro_call, mut_call],
                 finish_reason: "tool_calls".into(),
                 usage: json!({}),
-            
+
                 reasoning_blocks: Vec::new(),
             }
         } else {
@@ -1622,7 +1654,7 @@ impl ProviderPort for ConcurrentStreamProvider {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
-            
+
                 reasoning_blocks: Vec::new(),
             }
         }
@@ -1836,7 +1868,7 @@ fn human_approval_gate_and_ask_human_pause_resume_and_cancel() {
                 ],
                 finish_reason: "tool_calls".into(),
                 usage: json!({}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
             ProviderOutcome::Completed {
@@ -1844,7 +1876,7 @@ fn human_approval_gate_and_ask_human_pause_resume_and_cancel() {
                 tool_calls: Vec::new(),
                 finish_reason: "stop".into(),
                 usage: json!({}),
-            
+
                 reasoning_blocks: Vec::new(),
             },
         ]),

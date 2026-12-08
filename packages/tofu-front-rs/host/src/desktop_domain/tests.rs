@@ -47,7 +47,9 @@ fn pending_count_is_scoped_to_the_current_agent_bindings() {
 #[test]
 fn pending_pickup_tracks_live_poll_and_withdraws_only_unclaimed_commands() {
     use crate::desktop_domain::config::connected_window_s;
-    use crate::desktop_domain::state::{AgentRegistration, DesktopEngine, NewCommand, PendingPickup};
+    use crate::desktop_domain::state::{
+        AgentRegistration, DesktopEngine, NewCommand, PendingPickup,
+    };
 
     let engine = DesktopEngine::default();
     let now = 10_000.0;

@@ -113,10 +113,7 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
     }
     let proof = payload.get("worker_claim").unwrap_or(&Value::Null);
     let job = claimed_job(session, &id, owner as i64, proof)?;
-    if job["taskKind"] != HARVEST_JOB
-        || job["payload"]["researchTaskId"] != task
-        || job["cancelRequestedAtMs"] != 0
-    {
+    if job["taskKind"] != HARVEST_JOB || job["payload"]["researchTaskId"] != task || job["cancelRequestedAtMs"] != 0 {
         return rejected("Worker claim cannot publish this Research harvest");
     }
     let Some((mut run, version)) = existing else { return rejected("The Research run disappeared") };

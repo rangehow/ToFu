@@ -220,12 +220,17 @@ pub(super) async fn handle_chat_flow_trace(
     };
     let checkpoint = match crate::routes::tasks::owned_task_replay_record(
         routes, task_id, owner_id, false, true,
-    ).await {
+    )
+    .await
+    {
         Ok(Some((checkpoint, _))) => checkpoint,
         Ok(None) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let Some(meta) = checkpoint.get("metadata").filter(|value| json_val_truthy(Some(value))) else {
+    let Some(meta) = checkpoint
+        .get("metadata")
+        .filter(|value| json_val_truthy(Some(value)))
+    else {
         return Some(v4_not_found(method, "Task not found", path, request_id));
     };
     let flow_label = meta
@@ -312,15 +317,36 @@ pub(super) async fn handle_chat_stdin_response(
         return Some(v4_bad_request(method, "No stdinId", path, request_id));
     }
     if let Some(execution) = routes.task_execution().cloned() {
-        let line = (!eof).then(|| parsed.get("input").and_then(Value::as_str).unwrap_or("").to_owned());
+        let line = (!eof).then(|| {
+            parsed
+                .get("input")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        });
         let result = tokio::task::spawn_blocking(move || {
             execution.answer_command_stdin(owner_id, &stdin_id, line.as_deref())
-        }).await;
+        })
+        .await;
         return Some(match result {
             Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
-            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
-            Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
-                "execution_host_unavailable", "The execution owner did not confirm stdin input.", path, request_id),
+            Ok(Err(error)) => v4_problem(
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
+            ),
+            Err(_) => v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "The execution owner did not confirm stdin input.",
+                path,
+                request_id,
+            ),
         });
     }
     Some(v4_not_found(
@@ -393,13 +419,26 @@ pub(super) async fn handle_chat_human_response(
     if let Some(execution) = routes.task_execution().cloned() {
         let result = tokio::task::spawn_blocking(move || {
             execution.answer_human_guidance(owner_id, &guidance_id, &response_text)
-        }).await;
+        })
+        .await;
         return Some(match result {
             Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
-            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+            Ok(Err(error)) => v4_problem(
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
+            ),
             Err(_) => v4_problem_with_code(
-                method, StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
-                "The execution owner did not confirm the guidance response.", path, request_id,
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "The execution owner did not confirm the guidance response.",
+                path,
+                request_id,
             ),
         });
     }
@@ -481,12 +520,29 @@ pub(super) async fn handle_chat_interrupt_command(
     };
     if let Some(execution) = routes.task_execution().cloned() {
         let task_id = task_id.to_owned();
-        let result = tokio::task::spawn_blocking(move || execution.interrupt_task_command(owner_id, &task_id)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            execution.interrupt_task_command(owner_id, &task_id)
+        })
+        .await;
         return Some(match result {
             Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
-            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
-            Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
-                "execution_host_unavailable", "The execution owner did not confirm the interrupt.", path, request_id),
+            Ok(Err(error)) => v4_problem(
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
+            ),
+            Err(_) => v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "The execution owner did not confirm the interrupt.",
+                path,
+                request_id,
+            ),
         });
     }
     Some(v4_not_found(method, "Not found", path, request_id))
@@ -553,7 +609,12 @@ pub(super) async fn handle_chat_background_command(
         }
     };
     let Ok(round_num) = u32::try_from(round_num) else {
-        return Some(v4_bad_request(method, "'roundNum' exceeds supported range", path, request_id));
+        return Some(v4_bad_request(
+            method,
+            "'roundNum' exceeds supported range",
+            path,
+            request_id,
+        ));
     };
     if let Some(execution) = routes.task_execution().cloned() {
         let task_id = task_id.to_owned();
@@ -564,9 +625,23 @@ pub(super) async fn handle_chat_background_command(
         .await;
         return Some(match result {
             Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
-            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
-            Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
-                "execution_host_unavailable", "The execution owner did not confirm the command handoff.", path, request_id),
+            Ok(Err(error)) => v4_problem(
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
+            ),
+            Err(_) => v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "The execution owner did not confirm the command handoff.",
+                path,
+                request_id,
+            ),
         });
     }
     Some(v4_not_found(method, "Not found", path, request_id))
@@ -763,15 +838,26 @@ pub(super) async fn handle_compact_conversation(
 
     let Some(execution) = routes.task_execution().cloned() else {
         return Some(v4_problem_with_code(
-            method, StatusCode::CONFLICT, "compaction_requires_execution_host",
-            "Compaction unavailable", path, request_id,
+            method,
+            StatusCode::CONFLICT,
+            "compaction_requires_execution_host",
+            "Compaction unavailable",
+            path,
+            request_id,
         ));
     };
     let document = match get_document(routes, conv_id, owner_id, 0, None).await {
         Ok(Some(document)) => Value::Object(document),
-        Ok(None) => return Some(v4_problem_with_code(
-            method, StatusCode::NOT_FOUND, "not_found", "not_found", path, request_id,
-        )),
+        Ok(None) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "not_found",
+                path,
+                request_id,
+            ))
+        }
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
     let conversation = conv_id.to_owned();
@@ -784,23 +870,49 @@ pub(super) async fn handle_compact_conversation(
             margin: crate::routes::billing::read_default_margin(&routes.data_dir()),
         });
     let result = tokio::task::spawn_blocking(move || {
-        execution.compact_idle_conversation(owner_id, &execution_tenant, &conversation, &document, billing.as_ref())
-    }).await;
+        execution.compact_idle_conversation(
+            owner_id,
+            &execution_tenant,
+            &conversation,
+            &document,
+            billing.as_ref(),
+        )
+    })
+    .await;
     Some(match result {
         Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
         Ok(Err(error))
-            if error.status == StatusCode::CONFLICT && error.code == "compaction_conversation_busy" =>
+            if error.status == StatusCode::CONFLICT
+                && error.code == "compaction_conversation_busy" =>
         {
             return schedule_compaction_or_get_pending(
-                routes, conv_id, owner_id, &tenant, Some("compaction_conversation_busy"), method, path, request_id,
-            ).await;
+                routes,
+                conv_id,
+                owner_id,
+                &tenant,
+                Some("compaction_conversation_busy"),
+                method,
+                path,
+                request_id,
+            )
+            .await;
         }
         Ok(Err(error)) => v4_problem(
-            method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+            method,
+            error.status,
+            &error.code,
+            &error.title,
+            &error.detail,
+            path,
+            request_id,
         ),
         Err(_) => v4_problem_with_code(
-            method, StatusCode::SERVICE_UNAVAILABLE, "compaction_execution_failed",
-            "Compaction execution failed", path, request_id,
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "compaction_execution_failed",
+            "Compaction execution failed",
+            path,
+            request_id,
         ),
     })
 }
@@ -821,22 +933,34 @@ async fn schedule_compaction_or_get_pending(
             Some("project_context_compaction_unsupported") => Some("project"),
             _ => None,
         };
-        let attached = if let Some(execution) = routes.task_execution().cloned().filter(|_| protection.is_none()) {
-            let (conversation, tenant, request) = (conv_id.to_owned(), tenant.to_owned(), id.clone());
+        let attached = if let Some(execution) = routes
+            .task_execution()
+            .cloned()
+            .filter(|_| protection.is_none())
+        {
+            let (conversation, tenant, request) =
+                (conv_id.to_owned(), tenant.to_owned(), id.clone());
             tokio::task::spawn_blocking(move || {
                 execution.hint_scheduled_compaction(owner_id, &tenant, &conversation, &request)
-            }).await.unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
         } else {
             false
         };
-        v4_json_response(method, StatusCode::OK, &json!({
-            "scheduled": true,
-            "alreadyScheduled": already_scheduled,
-            "requestId": id,
-            "requestedAt": requested_at,
-            "protection": protection,
-            "appliesAt": if attached { "next_model_call" } else { "next_reply" },
-        }), request_id)
+        v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "scheduled": true,
+                "alreadyScheduled": already_scheduled,
+                "requestId": id,
+                "requestedAt": requested_at,
+                "protection": protection,
+                "appliesAt": if attached { "next_model_call" } else { "next_reply" },
+            }),
+            request_id,
+        )
     };
     let existing_marker = |row: &Value| -> Option<(String, i64, Option<String>)> {
         let marker = row.get("value")?;
@@ -848,16 +972,22 @@ async fn schedule_compaction_or_get_pending(
         }
         let id = marker["requestId"].as_str()?;
         let requested_at = marker["requestedAt"].as_i64()?;
-        Some((id.to_owned(), requested_at, marker["reason"].as_str().map(str::to_owned)))
+        Some((
+            id.to_owned(),
+            requested_at,
+            marker["reason"].as_str().map(str::to_owned),
+        ))
     };
-    let conflict = || v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "compaction_schedule_conflict",
-        "The scheduled compaction changed; reload before retrying",
-        path,
-        request_id,
-    );
+    let conflict = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "compaction_schedule_conflict",
+            "The scheduled compaction changed; reload before retrying",
+            path,
+            request_id,
+        )
+    };
     let respond_existing = |row: Value| async move {
         match existing_marker(&row) {
             Some((id, requested_at, reason)) => response(id, requested_at, reason, true).await,
@@ -874,34 +1004,52 @@ async fn schedule_compaction_or_get_pending(
     let reason = reason?;
     let Ok(id) = random_hex(16) else {
         return Some(crate::routes::v4_internal_error(
-            method, "Cannot assign a compaction request identity", path, request_id,
+            method,
+            "Cannot assign a compaction request identity",
+            path,
+            request_id,
         ));
     };
     let requested_at = now_millis();
     let mut payload = selector.clone();
-    payload.insert("value".to_owned(), json!({
-        "owner": owner_id,
-        "conversationId": conv_id,
-        "requestId": id,
-        "requestedAt": requested_at,
-        "reason": reason,
-    }));
+    payload.insert(
+        "value".to_owned(),
+        json!({
+            "owner": owner_id,
+            "conversationId": conv_id,
+            "requestId": id,
+            "requestedAt": requested_at,
+            "reason": reason,
+        }),
+    );
     payload.insert("expected_version".to_owned(), Value::from(0));
-    Some(match routes.command("record.put", payload, Some(format!("working-view-compaction:{id}"))).await {
-        Ok(acknowledged) if acknowledged["version"].as_u64() == Some(1) => {
-            response(id, requested_at, Some(reason.to_owned()), false).await
-        }
-        Ok(_) => crate::routes::v4_internal_error(
-            method, "Storage did not acknowledge the compaction schedule", path, request_id,
-        ),
-        Err(error) if error.code == "database_conflict" => {
-            match routes.query("record.get", selector).await {
-                Ok(row) => respond_existing(row).await,
-                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    Some(
+        match routes
+            .command(
+                "record.put",
+                payload,
+                Some(format!("working-view-compaction:{id}")),
+            )
+            .await
+        {
+            Ok(acknowledged) if acknowledged["version"].as_u64() == Some(1) => {
+                response(id, requested_at, Some(reason.to_owned()), false).await
             }
-        }
-        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
-    })
+            Ok(_) => crate::routes::v4_internal_error(
+                method,
+                "Storage did not acknowledge the compaction schedule",
+                path,
+                request_id,
+            ),
+            Err(error) if error.code == "database_conflict" => {
+                match routes.query("record.get", selector).await {
+                    Ok(row) => respond_existing(row).await,
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                }
+            }
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        },
+    )
 }
 
 async fn load_usage_recovery_source_and_attempt(
@@ -982,7 +1130,8 @@ pub(super) async fn handle_usage_recovery_get_v3(
                 return Some(resp);
             }
         };
-    let (reason, budget) = usage_recovery_preview::blocked_reason(conv_id, turn_id, &source, &attempt);
+    let (reason, budget) =
+        usage_recovery_preview::blocked_reason(conv_id, turn_id, &source, &attempt);
     let proj_rev = source
         .get("projectionRevision")
         .and_then(Value::as_i64)
@@ -1137,4 +1286,3 @@ pub(super) async fn handle_usage_recovery_post_v3(
         &source,
     ))
 }
-

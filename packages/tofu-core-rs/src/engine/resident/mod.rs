@@ -21,53 +21,60 @@
 //!   before returning. For a browser paper build the request's write half
 //!   also carries the viewer lifetime.
 
+use super::cancel::CancelToken;
+use super::client_tool_handoff::{self, ClientToolOutcome, ClientToolReply, PendingClientTool};
+use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
+use super::storage_v2::{dispatch_attempt_worker, read_attempt, StorageIdentity, WorkerClaim};
+use crate::pyjson::py_prefix;
+use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageBackend, StorageObserver, StorageV2Client};
-use super::cancel::CancelToken;
-use super::client_tool_handoff::{self, ClientToolOutcome, ClientToolReply, PendingClientTool};
-use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
-use super::storage_v2::{dispatch_attempt_worker, read_attempt, StorageIdentity, WorkerClaim};
-use crate::pyjson::py_prefix;
-use std::process::Child;
 
-mod endpoint_auth;
-mod background_handles;
 mod active_turns;
-mod swarm_registry;
-mod human_gates;
-mod control_server;
+mod background_handles;
 mod control_client;
+mod control_server;
+mod endpoint_auth;
+mod human_gates;
+mod swarm_registry;
 
-pub use endpoint_auth::{ControlEndpoint, ResidentHealth, constant_time_eq};
-pub(super) use endpoint_auth::{now_unix_ms};
-use endpoint_auth::{generate_bearer_token};
+pub use active_turns::{
+    ActiveTurnGuard, ActiveTurnRegistration, ActiveTurnRegistry, CommandRoundGuard,
+};
+#[cfg(all(test, target_os = "linux"))]
+use background_handles::wait_for_handoff_stop;
+pub(super) use background_handles::BackgroundCommandScope;
+use background_handles::{background_start_instant, ForegroundCommandSlot};
 pub use background_handles::{BackgroundCommandHandle, BackgroundHandoffFn};
-pub(super) use background_handles::{BackgroundCommandScope};
 #[cfg(target_os = "linux")]
 pub(super) use background_handles::{BackgroundStopTarget, RecoveredBackgroundObservation};
-use background_handles::{ForegroundCommandSlot, background_start_instant};
-#[cfg(all(test, target_os = "linux"))]
-use background_handles::{wait_for_handoff_stop};
-pub use active_turns::{ActiveTurnGuard, ActiveTurnRegistration, ActiveTurnRegistry, CommandRoundGuard};
-pub use swarm_registry::{SwarmAgentState, SwarmSessionRegistry, SwarmSessionState};
-pub use human_gates::{HumanGateWaiter, PendingHumanGateRegistry};
-pub use control_server::{ChannelWakeCallback, CommandControlServer, ControlHandler, ControlRequest, GitHubAccountProbe, ManualDetectCallback, McpReconcileCallback, ResidentControlHandler, RetainedSourceFingerprint, STORAGE_RPC_BUCKETS, ShutdownCallback, StorageRpcMetricsObserver, WakeCallback, validate_request};
-use control_server::{encode_frame, read_frame};
-pub use control_client::{CommandControlClient, ControlClientError};
-use control_client::{reply_work_budget};
 #[cfg(test)]
-use control_client::{reply_read_timeout};
+use control_client::reply_read_timeout;
+use control_client::reply_work_budget;
+pub use control_client::{CommandControlClient, ControlClientError};
+use control_server::{encode_frame, read_frame};
+pub use control_server::{
+    validate_request, ChannelWakeCallback, CommandControlServer, ControlHandler, ControlRequest,
+    GitHubAccountProbe, ManualDetectCallback, McpReconcileCallback, ResidentControlHandler,
+    RetainedSourceFingerprint, ShutdownCallback, StorageRpcMetricsObserver, WakeCallback,
+    STORAGE_RPC_BUCKETS,
+};
+use endpoint_auth::generate_bearer_token;
+pub(super) use endpoint_auth::now_unix_ms;
+pub use endpoint_auth::{constant_time_eq, ControlEndpoint, ResidentHealth};
+pub use human_gates::{HumanGateWaiter, PendingHumanGateRegistry};
+pub use swarm_registry::{SwarmAgentState, SwarmSessionRegistry, SwarmSessionState};
 
 /// Contract format string (`contracts/command_control_v1.json`).
 pub const FORMAT: &str = "tofu.execution-command-control/v1";
@@ -145,7 +152,11 @@ pub const OWNER_METHODS: [&str; 17] = [
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
 pub const RESIDENT_OWNER_METHODS: [&str; 5] = [
-    "health", "active_turns", "wake", "scheduled_compaction_hint", "shutdown",
+    "health",
+    "active_turns",
+    "wake",
+    "scheduled_compaction_hint",
+    "shutdown",
 ];
 
 /// Resident `tofu-engine serve` task-scoped control methods (non-empty `taskId`).

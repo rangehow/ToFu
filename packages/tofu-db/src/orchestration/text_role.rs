@@ -20,9 +20,13 @@ pub(crate) fn is_task_id(task_id: &str) -> bool {
 }
 
 pub(crate) fn run_id(task_id: &str) -> Option<&str> {
-    chain::task_identity(task_id).map(|(run_id, _)| run_id).or_else(|| task_id
-        .strip_prefix(TASK_PREFIX)
-        .filter(|id| !id.is_empty()))
+    chain::task_identity(task_id)
+        .map(|(run_id, _)| run_id)
+        .or_else(|| {
+            task_id
+                .strip_prefix(TASK_PREFIX)
+                .filter(|id| !id.is_empty())
+        })
 }
 
 pub(crate) fn matches_job(task_id: &str, job_kind: &str, payload: &Value) -> bool {
@@ -30,9 +34,11 @@ pub(crate) fn matches_job(task_id: &str, job_kind: &str, payload: &Value) -> boo
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => chain::is_role_chain_job_kind(job_kind)
-            && payload["contract"] == chain::JOB_CONTRACT
-            && payload["stepIndex"] == index,
+        Some((_, index)) => {
+            chain::is_role_chain_job_kind(job_kind)
+                && payload["contract"] == chain::JOB_CONTRACT
+                && payload["stepIndex"] == index
+        }
         None => job_kind == TASK_KIND && payload["contract"] == CONTRACT,
     }
 }
@@ -55,8 +61,14 @@ pub(super) fn has_resident_role(
         return Ok(false);
     };
     let job: Value = serde_json::from_slice(&job)?;
-    if !matches_job(&task_id, job["taskKind"].as_str().unwrap_or_default(), &job["payload"])
-        || state.role_chain.as_ref().is_some_and(|cursor| job["taskKind"] != cursor.job_kind())
+    if !matches_job(
+        &task_id,
+        job["taskKind"].as_str().unwrap_or_default(),
+        &job["payload"],
+    ) || state
+        .role_chain
+        .as_ref()
+        .is_some_and(|cursor| job["taskKind"] != cursor.job_kind())
         || (require_open_job && !matches!(job["status"].as_str(), Some("queued" | "running")))
     {
         return Ok(false);
@@ -111,18 +123,38 @@ pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
         .and_then(Value::as_array)
         .ok_or_else(|| invalid_input("orchestration text role nodes are missing"))?;
     let cursor = match fields["version"].as_u64() {
-        Some(2) => Some(Cursor::new(definition).ok_or_else(|| invalid_input("invalid linear role chain"))?),
-        Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| invalid_input("invalid first-edge role chain"))?),
-        Some(4) => Some(Cursor::with_checklist(definition).ok_or_else(|| invalid_input("invalid checklist role chain"))?),
-        Some(5) => Some(Cursor::first_edge_with_checklist(definition).ok_or_else(|| invalid_input("invalid first-edge checklist role chain"))?),
+        Some(2) => Some(
+            Cursor::new(definition).ok_or_else(|| invalid_input("invalid linear role chain"))?,
+        ),
+        Some(3) => Some(
+            Cursor::first_edge(definition)
+                .ok_or_else(|| invalid_input("invalid first-edge role chain"))?,
+        ),
+        Some(4) => Some(
+            Cursor::with_checklist(definition)
+                .ok_or_else(|| invalid_input("invalid checklist role chain"))?,
+        ),
+        Some(5) => Some(
+            Cursor::first_edge_with_checklist(definition)
+                .ok_or_else(|| invalid_input("invalid first-edge checklist role chain"))?,
+        ),
         _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");
     let expected = cursor.as_ref().and_then(Cursor::node_id).or_else(|| {
         let role = roles.next()?;
-        roles.next().is_none().then(|| role["id"].as_str()).flatten()
+        roles
+            .next()
+            .is_none()
+            .then(|| role["id"].as_str())
+            .flatten()
     });
-    let invocation = require_invocation(fields, nodes, expected, cursor.as_ref().is_some_and(Cursor::uses_checklist))?;
+    let invocation = require_invocation(
+        fields,
+        nodes,
+        expected,
+        cursor.as_ref().is_some_and(Cursor::uses_checklist),
+    )?;
     Ok(Plan {
         definition,
         events,
@@ -139,19 +171,40 @@ fn require_invocation<'a>(
 ) -> io::Result<Invocation<'a>> {
     let node_id = text(fields, "node_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     let model = text(fields, "model", 256)?;
-    let messages = fields.get("messages").and_then(Value::as_array).filter(|messages| {
-        messages.iter().map(|message| message["role"].as_str()).eq([Some("system"), Some("user")])
-            && messages.iter().all(|message| {
-                message.as_object().is_some_and(|message| message.len() == 2)
-                    && message["content"].as_str().is_some_and(|content| !content.trim().is_empty())
-            })
-    }).ok_or_else(|| invalid_input("orchestration text role requires a plain-text child invocation"))?;
+    let messages = fields
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|messages| {
+            messages
+                .iter()
+                .map(|message| message["role"].as_str())
+                .eq([Some("system"), Some("user")])
+                && messages.iter().all(|message| {
+                    message
+                        .as_object()
+                        .is_some_and(|message| message.len() == 2)
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|content| !content.trim().is_empty())
+                })
+        })
+        .ok_or_else(|| {
+            invalid_input("orchestration text role requires a plain-text child invocation")
+        })?;
     if expected_node != Some(node_id)
-        || !nodes.iter().any(|node| node["id"] == node_id && chain::authorized_role_model(node, checklist) == Some(model))
+        || !nodes.iter().any(|node| {
+            node["id"] == node_id && chain::authorized_role_model(node, checklist) == Some(model)
+        })
     {
-        return Err(invalid_input("orchestration text role differs from the saved definition"));
+        return Err(invalid_input(
+            "orchestration text role differs from the saved definition",
+        ));
     }
-    Ok(Invocation { model, node_id, messages })
+    Ok(Invocation {
+        model,
+        node_id,
+        messages,
+    })
 }
 
 pub(super) fn stage(
@@ -161,7 +214,14 @@ pub(super) fn stage(
     now: u64,
     plan: &Plan<'_>,
 ) -> io::Result<Value> {
-    stage_invocation(database, tx, run_id, now, &plan.invocation, plan.cursor.as_ref())
+    stage_invocation(
+        database,
+        tx,
+        run_id,
+        now,
+        &plan.invocation,
+        plan.cursor.as_ref(),
+    )
 }
 
 fn stage_invocation(
@@ -175,7 +235,13 @@ fn stage_invocation(
     let owner = tx.owner_user_id();
     let (task_id, kind, contract) = cursor.map_or_else(
         || (format!("{TASK_PREFIX}{run_id}"), TASK_KIND, CONTRACT),
-        |cursor| (chain::task_id(run_id, cursor.index), cursor.job_kind(), chain::JOB_CONTRACT),
+        |cursor| {
+            (
+                chain::task_id(run_id, cursor.index),
+                cursor.job_kind(),
+                chain::JOB_CONTRACT,
+            )
+        },
     );
     let checkpoint = json!({
         "task_id":task_id,"user_id":owner,"conv_id":"",
@@ -285,8 +351,15 @@ pub(super) fn enter(
         claim.as_ref(),
         worker_job::RolePublication::Progress,
     )?;
-    let is_later_step = state.role_chain.as_ref().is_some_and(|cursor| cursor.index > 0);
-    let expected: &[&str] = if is_later_step { &["step_start"] } else { &["flow_start", "step_start"] };
+    let is_later_step = state
+        .role_chain
+        .as_ref()
+        .is_some_and(|cursor| cursor.index > 0);
+    let expected: &[&str] = if is_later_step {
+        &["step_start"]
+    } else {
+        &["flow_start", "step_start"]
+    };
     let events = entry
         .get("events")
         .and_then(Value::as_array)
@@ -302,25 +375,32 @@ pub(super) fn enter(
     }
 
     let expected_status = if is_later_step { "running" } else { "pending" };
-    if state.status != expected_status || state.role_chain.as_ref().is_some_and(|cursor| cursor.entered) {
+    if state.status != expected_status
+        || state
+            .role_chain
+            .as_ref()
+            .is_some_and(|cursor| cursor.entered)
+    {
         return bounded_response(&json!({
             "entered":false,"runId":run.id,"taskId":task_id,"status":state.status,
         }));
     }
-    let prefix = state.role_chain.as_ref().filter(|cursor| cursor.index == 0)
-        .into_iter().flat_map(|cursor| cursor.branch_events(0)).collect::<Vec<_>>();
+    let prefix = state
+        .role_chain
+        .as_ref()
+        .filter(|cursor| cursor.index == 0)
+        .into_iter()
+        .flat_map(|cursor| cursor.branch_events(0))
+        .collect::<Vec<_>>();
     let (step_event, opening) = events.split_last().expect("entry requires a step");
-    for event in opening.iter().cloned().chain(prefix).chain([step_event.clone()]) {
+    for event in opening
+        .iter()
+        .cloned()
+        .chain(prefix)
+        .chain([step_event.clone()])
+    {
         let sequence = state.next_event_sequence;
-        append_event(
-            database,
-            tx,
-            run,
-            &mut state,
-            sequence,
-            event,
-            now_ms,
-        )?;
+        append_event(database, tx, run, &mut state, sequence, event, now_ms)?;
     }
     state.status = "running".into();
     state.updated_at = now_ms;
@@ -347,7 +427,9 @@ pub(super) fn stop_chain(
     state: &super::RunState,
     now: u64,
 ) -> io::Result<Option<Vec<u8>>> {
-    let cursor = state.role_chain.as_ref()
+    let cursor = state
+        .role_chain
+        .as_ref()
         .filter(|_| run.tenant_label.is_empty())
         .ok_or_else(|| invalid_input("orchestration role chain was not admitted"))?;
     if super::is_terminal(&state.status) {
@@ -356,7 +438,12 @@ pub(super) fn stop_chain(
         }));
     }
     worker_job::request_cancel(
-        database, tx, &chain::task_id(&run.id, cursor.index), run.owner, now, "orchestration_stopped",
+        database,
+        tx,
+        &chain::task_id(&run.id, cursor.index),
+        run.owner,
+        now,
+        "orchestration_stopped",
     )
 }
 
@@ -380,7 +467,10 @@ pub(super) fn progress(
     if !matches_active_task(run, &state, task_id)
         || !run.tenant_label.is_empty()
         || state.status != "running"
-        || state.role_chain.as_ref().is_some_and(|cursor| !cursor.entered)
+        || state
+            .role_chain
+            .as_ref()
+            .is_some_and(|cursor| !cursor.entered)
     {
         return Err(invalid_input(
             "orchestration role progress belongs to another running role",
@@ -435,7 +525,16 @@ pub(super) fn progress(
         if event["taskId"] != task_id
             || event["seq"] != sequence
             || sequence < 2
-            || !valid_projection(event, kind, node_id, projections, state.role_chain.as_ref().is_some_and(Cursor::uses_checklist))
+            || !valid_projection(
+                event,
+                kind,
+                node_id,
+                projections,
+                state
+                    .role_chain
+                    .as_ref()
+                    .is_some_and(Cursor::uses_checklist),
+            )
         {
             return Err(invalid_input(
                 "orchestration role progress differs from its task event",
@@ -464,7 +563,10 @@ pub(super) fn progress(
                 .ok_or_else(|| invalid_input("orchestration role progress cursor overflow"))?;
 
             let remaining_steps = state.role_chain.as_ref().map_or(0, Cursor::remaining_steps);
-            let remaining_picks = state.role_chain.as_ref().map_or(0, Cursor::remaining_branch_count);
+            let remaining_picks = state
+                .role_chain
+                .as_ref()
+                .map_or(0, Cursor::remaining_branch_count);
             let reserved = TERMINAL_EVENTS.len() + 2 * remaining_steps + remaining_picks;
             let final_sequence = state
                 .next_event_sequence
@@ -497,7 +599,13 @@ pub(super) fn progress(
     bounded_response(&json!({"results":results}))
 }
 
-fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value], checklist: bool) -> bool {
+fn valid_projection(
+    event: &Value,
+    kind: &str,
+    node_id: &Value,
+    projected: &[Value],
+    checklist: bool,
+) -> bool {
     if projected
         .iter()
         .any(|projection| projection["node_id"] != *node_id)
@@ -540,9 +648,12 @@ pub(super) fn finish(
 ) -> io::Result<Option<Vec<u8>>> {
     use super::{append_event, bounded_response, is_terminal, write_run_state};
 
-    let finish = finish.as_object().filter(|finish| {
-        finish.len() == 4 || (state.role_chain.is_some() && finish.len() == 5 && finish.contains_key("next"))
-    })
+    let finish = finish
+        .as_object()
+        .filter(|finish| {
+            finish.len() == 4
+                || (state.role_chain.is_some() && finish.len() == 5 && finish.contains_key("next"))
+        })
         .ok_or_else(|| invalid_input("invalid orchestration role settlement"))?;
     let task_id = text(finish, "task_id", 256)?;
     if !matches_active_task(run, &state, task_id)
@@ -573,12 +684,22 @@ pub(super) fn finish(
     }
     if state.role_chain.is_some() {
         return finish_chain(
-            database, tx, run, state, request, status, finish, task_id,
-            claim.as_ref().expect("validated role claim"), &checkpoint,
+            database,
+            tx,
+            run,
+            state,
+            request,
+            status,
+            finish,
+            task_id,
+            claim.as_ref().expect("validated role claim"),
+            &checkpoint,
         );
     }
     if checkpoint["status"] != status {
-        return Err(invalid_input("orchestration role terminal checkpoint changed"));
+        return Err(invalid_input(
+            "orchestration role terminal checkpoint changed",
+        ));
     }
     let events = finish
         .get("events")
@@ -671,31 +792,59 @@ fn finish_chain(
         || (status == "done" && !cursor.entered)
         || checkpoint["metadata"]["orchestrationTextRole"]["nodeId"].as_str() != cursor.node_id()
     {
-        return Err(invalid_input("orchestration role chain terminal checkpoint changed"));
+        return Err(invalid_input(
+            "orchestration role chain terminal checkpoint changed",
+        ));
     }
     let next = if status == "done" && cursor.remaining_steps() > 0 {
-        let fields = finish.get("next").and_then(Value::as_object)
+        let fields = finish
+            .get("next")
+            .and_then(Value::as_object)
             .filter(|fields| fields.len() == 3)
             .ok_or_else(|| invalid_input("orchestration successor invocation is missing"))?;
-        let nodes = run.definition["nodes"].as_array()
+        let nodes = run.definition["nodes"]
+            .as_array()
             .ok_or_else(|| invalid_input("orchestration successor definition is missing"))?;
-        Some(require_invocation(fields, nodes, cursor.next_node_id(), cursor.uses_checklist())?)
+        Some(require_invocation(
+            fields,
+            nodes,
+            cursor.next_node_id(),
+            cursor.uses_checklist(),
+        )?)
     } else {
         if finish.contains_key("next") {
-            return Err(invalid_input("terminal orchestration cannot stage a successor"));
+            return Err(invalid_input(
+                "terminal orchestration cannot stage a successor",
+            ));
         }
         None
     };
-    let expected: &[&str] = if next.is_some() { &["step_complete"] } else { &TERMINAL_EVENTS };
-    let events = finish.get("events").and_then(Value::as_array).filter(|events| {
-        events.iter().map(|event| event["type"].as_str()).eq(expected.iter().copied().map(Some))
-    }).ok_or_else(|| invalid_input("orchestration role chain settlement requires ordered events"))?;
+    let expected: &[&str] = if next.is_some() {
+        &["step_complete"]
+    } else {
+        &TERMINAL_EVENTS
+    };
+    let events = finish
+        .get("events")
+        .and_then(Value::as_array)
+        .filter(|events| {
+            events
+                .iter()
+                .map(|event| event["type"].as_str())
+                .eq(expected.iter().copied().map(Some))
+        })
+        .ok_or_else(|| {
+            invalid_input("orchestration role chain settlement requires ordered events")
+        })?;
     if events[0]["node_id"].as_str() != cursor.node_id()
         || events[0]["output"] != checkpoint["content"]
         || chain::step_completion_status(&checkpoint["status"]) != events[0]["status"].as_str()
-        || (next.is_none() && (events[1]["lifecycle_status"] != status || events[1]["ok"] != (status == "done")))
+        || (next.is_none()
+            && (events[1]["lifecycle_status"] != status || events[1]["ok"] != (status == "done")))
     {
-        return Err(invalid_input("orchestration role chain graph settlement differs from its checkpoint"));
+        return Err(invalid_input(
+            "orchestration role chain graph settlement differs from its checkpoint",
+        ));
     }
     let branch_events = if status == "done" {
         cursor.branch_events(cursor.index + 1).collect()
@@ -703,10 +852,22 @@ fn finish_chain(
         Vec::new()
     };
     let next_receipt = if let Some(next) = next {
-        cursor.advance().ok_or_else(|| invalid_input("orchestration successor cursor is missing"))?;
-        Some(stage_invocation(database, tx, &run.id, now, &next, Some(cursor))?)
+        cursor
+            .advance()
+            .ok_or_else(|| invalid_input("orchestration successor cursor is missing"))?;
+        Some(stage_invocation(
+            database,
+            tx,
+            &run.id,
+            now,
+            &next,
+            Some(cursor),
+        )?)
     } else {
-        state.final_text = request.payload.get("final").and_then(Value::as_str)
+        state.final_text = request
+            .payload
+            .get("final")
+            .and_then(Value::as_str)
             .ok_or_else(|| invalid_input("orchestration role chain final projection is missing"))?
             .to_owned();
         state.error = if cancelled && checkpoint["status"] != "aborted" {
@@ -718,7 +879,11 @@ fn finish_chain(
         None
     };
     let (step_event, tail) = events.split_first().expect("settlement requires a step");
-    for event in [step_event.clone()].into_iter().chain(branch_events).chain(tail.iter().cloned()) {
+    for event in [step_event.clone()]
+        .into_iter()
+        .chain(branch_events)
+        .chain(tail.iter().cloned())
+    {
         let sequence = state.next_event_sequence;
         append_event(database, tx, run, &mut state, sequence, event, now)?;
     }
@@ -734,14 +899,27 @@ fn finish_chain(
         _ => "failed",
     };
     let receipt: Value = serde_json::from_slice(&worker_job::complete_job(
-        database, tx, worker_job::CompleteRequest {
-            task_id, worker_id: &claim.worker_id, fence: claim.fencing_token, now_ms: now,
-            terminal_status: job_status, result_ref: task_id, replay_cursor: 0,
-            error: if checkpoint["error"].is_null() { json!({}) } else { json!({"detail":checkpoint["error"]}) },
+        database,
+        tx,
+        worker_job::CompleteRequest {
+            task_id,
+            worker_id: &claim.worker_id,
+            fence: claim.fencing_token,
+            now_ms: now,
+            terminal_status: job_status,
+            result_ref: task_id,
+            replay_cursor: 0,
+            error: if checkpoint["error"].is_null() {
+                json!({})
+            } else {
+                json!({"detail":checkpoint["error"]})
+            },
         },
     )?)?;
     if receipt["ok"] != true {
-        return Err(invalid_input("orchestration role chain worker completion did not commit"));
+        return Err(invalid_input(
+            "orchestration role chain worker completion did not commit",
+        ));
     }
     bounded_response(&json!({
         "settled":true,"changed":true,"runId":run.id,"status":state.status,"nextTask":next_receipt,
@@ -889,15 +1067,18 @@ mod tests {
         ]);
         body[FIELD]["definition"]["nodes"][1]["params"]["tools"] = json!(["todo_write"]);
         let accepted = plan(&body[FIELD], "").unwrap();
-        assert_eq!(accepted.cursor.unwrap().job_kind(), chain::CHECKLIST_JOB_KIND);
+        assert_eq!(
+            accepted.cursor.unwrap().job_kind(),
+            chain::CHECKLIST_JOB_KIND
+        );
         let mut legacy = body[FIELD].clone();
         legacy["version"] = json!(1);
         assert!(plan(&legacy, "").is_err());
         for tools in [
             json!([]),
             json!(["run_command"]),
-            json!(["todo_write","write_file"]),
-            json!(["todo_write","todo_write"]),
+            json!(["todo_write", "write_file"]),
+            json!(["todo_write", "todo_write"]),
         ] {
             let mut candidate = body[FIELD].clone();
             candidate["definition"]["nodes"][1]["params"]["tools"] = tools;
@@ -921,17 +1102,24 @@ mod tests {
         let second = chain::task_id("summary", 1);
         let issue = |db: &mut AuthorityDatabase, operation: &str, body: Value| -> Value {
             let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-            let raw = execute(db, &mut tx, &command(operation, body)).unwrap().unwrap();
+            let raw = execute(db, &mut tx, &command(operation, body))
+                .unwrap()
+                .unwrap();
             if tx.has_business_mutation() {
                 db.commit(tx).unwrap();
             }
             serde_json::from_slice(&raw).unwrap()
         };
-        assert_eq!(issue(&mut db, "orchestration.run.create", body)["taskId"], first);
+        assert_eq!(
+            issue(&mut db, "orchestration.run.create", body)["taskId"],
+            first
+        );
         let claim = |db: &mut AuthorityDatabase, holder: &str| -> Value {
             let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-            let reply = worker_job::claim_next(db, &mut tx, holder, 100, 60_000, &[chain::JOB_KIND.into()])
-                .unwrap().unwrap();
+            let reply =
+                worker_job::claim_next(db, &mut tx, holder, 100, 60_000, &[chain::JOB_KIND.into()])
+                    .unwrap()
+                    .unwrap();
             db.commit(tx).unwrap();
             serde_json::from_slice(&reply).unwrap()
         };
@@ -943,26 +1131,52 @@ mod tests {
             "native_text_role_entry":{"task_id":first,"worker_claim":proof,
                 "events":[{"type":"flow_start"},{"type":"step_start","node_id":"read"}]}
         });
-        assert_eq!(issue(&mut db, "orchestration.run.update_status", step_entry.clone())["entered"], true);
-        assert_eq!(issue(&mut db, "orchestration.run.update_status", step_entry)["entered"], false);
-        let terminal = |db: &mut AuthorityDatabase, task: &str, proof: &Value, status: &str, content: &str| {
-            let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-            let mut saved: Value = serde_json::from_slice(
-                &task_result::record_get(db, &mut tx, task, 11).unwrap().unwrap(),
-            ).unwrap();
-            saved["value"]["status"] = json!(status);
-            saved["value"]["content"] = json!(content);
-            saved["value"]["completed_at"] = json!(100);
-            let guard = task_result::CheckpointGuard {
-                tool_effect_intent: None, require_parent: false, cache_prefix_hwm: None,
-                last_turn_cache_read: None, cache_baseline: None,
+        assert_eq!(
+            issue(
+                &mut db,
+                "orchestration.run.update_status",
+                step_entry.clone()
+            )["entered"],
+            true
+        );
+        assert_eq!(
+            issue(&mut db, "orchestration.run.update_status", step_entry)["entered"],
+            false
+        );
+        let terminal =
+            |db: &mut AuthorityDatabase, task: &str, proof: &Value, status: &str, content: &str| {
+                let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+                let mut saved: Value = serde_json::from_slice(
+                    &task_result::record_get(db, &mut tx, task, 11)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                saved["value"]["status"] = json!(status);
+                saved["value"]["content"] = json!(content);
+                saved["value"]["completed_at"] = json!(100);
+                let guard = task_result::CheckpointGuard {
+                    tool_effect_intent: None,
+                    require_parent: false,
+                    cache_prefix_hwm: None,
+                    last_turn_cache_read: None,
+                    cache_baseline: None,
+                };
+                let claim = worker_job::PublicationClaim::parse(Some(proof)).unwrap();
+                let raw = task_result::checkpoint(
+                    db,
+                    &mut tx,
+                    task,
+                    serde_json::to_vec(&saved["value"]).unwrap(),
+                    1,
+                    100,
+                    Some(&guard),
+                    claim.as_ref(),
+                )
+                .unwrap();
+                db.commit(tx).unwrap();
+                serde_json::from_slice::<Value>(&raw).unwrap()["version"].clone()
             };
-            let claim = worker_job::PublicationClaim::parse(Some(proof)).unwrap();
-            let raw = task_result::checkpoint(db, &mut tx, task, serde_json::to_vec(&saved["value"]).unwrap(),
-                1, 100, Some(&guard), claim.as_ref()).unwrap();
-            db.commit(tx).unwrap();
-            serde_json::from_slice::<Value>(&raw).unwrap()["version"].clone()
-        };
         let version = terminal(&mut db, &first, &proof, "done", "Settled draft");
         let advance = json!({
             "user_id":11,"run_id":"summary","status":"done",
@@ -975,27 +1189,51 @@ mod tests {
         let mut wrong = advance.clone();
         wrong["native_text_role_finish"]["next"]["model"] = json!("another-model");
         let mut failed = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-        assert!(execute(&db, &mut failed, &command("orchestration.run.update_status", wrong)).is_err());
+        assert!(execute(
+            &db,
+            &mut failed,
+            &command("orchestration.run.update_status", wrong)
+        )
+        .is_err());
         drop(failed);
         let mut interrupted = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-        execute(&db, &mut interrupted, &command("orchestration.run.update_status", advance.clone()))
-            .unwrap().unwrap();
+        execute(
+            &db,
+            &mut interrupted,
+            &command("orchestration.run.update_status", advance.clone()),
+        )
+        .unwrap()
+        .unwrap();
         drop(interrupted);
         let mut view = db.begin_with_identity_claim_scopes(7, 11).unwrap();
-        assert!(worker_job::get(&db, &mut view, &second, 11).unwrap().is_none());
-        assert!(task_result::record_get(&db, &mut view, &second, 11).unwrap().is_none());
-        assert_eq!(serde_json::from_slice::<Value>(
-            &worker_job::get(&db, &mut view, &first, 11).unwrap().unwrap()
-        ).unwrap()["status"], "running");
+        assert!(worker_job::get(&db, &mut view, &second, 11)
+            .unwrap()
+            .is_none());
+        assert!(task_result::record_get(&db, &mut view, &second, 11)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &worker_job::get(&db, &mut view, &first, 11)
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()["status"],
+            "running"
+        );
         drop(view);
         let receipt = issue(&mut db, "orchestration.run.update_status", advance);
         assert_eq!(receipt["nextTask"]["taskId"], second);
         assert_eq!(receipt["status"], "running");
         drop(db);
         let mut db = AuthorityDatabase::open(directory.path()).unwrap();
-        let stop = issue(&mut db, "orchestration.run.update_status", json!({
-            "user_id":11,"run_id":"summary","status":"running","native_text_role_stop":true,
-        }));
+        let stop = issue(
+            &mut db,
+            "orchestration.run.update_status",
+            json!({
+                "user_id":11,"run_id":"summary","status":"running","native_text_role_stop":true,
+            }),
+        );
         assert_eq!(stop["job"]["taskId"], second);
         assert_eq!(stop["accepted"], true);
         let job = claim(&mut db, "replacement-worker");
@@ -1003,20 +1241,52 @@ mod tests {
         assert!(job["cancelRequestedAtMs"].as_u64().unwrap() > 0);
         let proof = json!({"worker_id":"replacement-worker","fencing_token":job["fencingToken"]});
         let version = terminal(&mut db, &second, &proof, "aborted", "");
-        let receipt = issue(&mut db, "orchestration.run.update_status", json!({
-            "user_id":11,"run_id":"summary","status":"aborted","final":"Settled draft",
-            "native_text_role_finish":{"task_id":second,"worker_claim":proof,"checkpoint_version":version,
-                "events":[{"type":"step_complete","node_id":"polish","output":"","status":"cancelled"},
-                    {"type":"flow_complete","lifecycle_status":"aborted","ok":false}]},
-        }));
+        let receipt = issue(
+            &mut db,
+            "orchestration.run.update_status",
+            json!({
+                "user_id":11,"run_id":"summary","status":"aborted","final":"Settled draft",
+                "native_text_role_finish":{"task_id":second,"worker_claim":proof,"checkpoint_version":version,
+                    "events":[{"type":"step_complete","node_id":"polish","output":"","status":"cancelled"},
+                        {"type":"flow_complete","lifecycle_status":"aborted","ok":false}]},
+            }),
+        );
         assert_eq!(receipt["status"], "aborted");
-        let journal = issue(&mut db, "orchestration.event.page", json!({
-            "user_id":11,"run_id":"summary","cursor":0,
-        }));
+        let journal = issue(
+            &mut db,
+            "orchestration.event.page",
+            json!({
+                "user_id":11,"run_id":"summary","cursor":0,
+            }),
+        );
         let events = journal["events"].as_array().unwrap();
-        assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
-        assert_eq!(events.iter().filter(|event| event["type"] == "step_start").count(), 1);
-        assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
-        assert_eq!(events.iter().filter(|event| event["type"] == "step_complete").count(), 2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "flow_start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "step_start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "flow_complete")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "step_complete")
+                .count(),
+            2
+        );
     }
 }

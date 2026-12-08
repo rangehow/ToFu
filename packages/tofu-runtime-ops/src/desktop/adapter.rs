@@ -420,10 +420,14 @@ fn eval_provider_status(payload: &Value) -> OpsResult<Value> {
                     == Some(agent_id.as_str())
         })
         .collect();
-    let connection_ids: HashSet<&str> = connections.iter()
-        .filter_map(|r| r["connection_id"].as_str()).collect();
-    let access_ids: HashSet<&str> = connections.iter()
-        .filter_map(|r| r["provider_access_id"].as_str()).collect();
+    let connection_ids: HashSet<&str> = connections
+        .iter()
+        .filter_map(|r| r["connection_id"].as_str())
+        .collect();
+    let access_ids: HashSet<&str> = connections
+        .iter()
+        .filter_map(|r| r["provider_access_id"].as_str())
+        .collect();
 
     let credential_ready = doc
         .get("credentials")

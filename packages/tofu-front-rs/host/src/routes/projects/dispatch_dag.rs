@@ -98,31 +98,66 @@ pub(super) async fn handle_dispatch_dag_endpoints(
         };
         match read_coordination_binding(routes, owner, &project).await {
             Ok(binding) if !binding.conversation_id.is_empty() => {}
-            Ok(_) => return Some(v4_not_found(method, "Project coordinator is not bound", path, request_id)),
+            Ok(_) => {
+                return Some(v4_not_found(
+                    method,
+                    "Project coordinator is not bound",
+                    path,
+                    request_id,
+                ))
+            }
             Err(error) => return Some(project_error_response(method, path, request_id, error)),
         }
         let result = if is_read {
             service::project_lifecycle(routes, owner, &project).await
         } else {
             let parsed = match parse_json_body(
-                body, headers, false, false, Some(&["action", "expectedRevision", "reason"]),
+                body,
+                headers,
+                false,
+                false,
+                Some(&["action", "expectedRevision", "reason"]),
             ) {
                 Ok(parsed) => parsed,
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
-            let action = parsed.get("action").cloned().and_then(|value| serde_json::from_value(value).ok());
+            let action = parsed
+                .get("action")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok());
             let expected_revision = parsed.get("expectedRevision").and_then(Value::as_u64);
-            let reason = parsed.get("reason").and_then(Value::as_str).map(str::trim)
+            let reason = parsed
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|reason| !reason.is_empty() && reason.chars().count() <= 4096);
-            let command_id = headers.get("idempotency-key").and_then(|value| value.to_str().ok())
+            let command_id = headers
+                .get("idempotency-key")
+                .and_then(|value| value.to_str().ok())
                 .filter(|value| !value.trim().is_empty() && value.chars().count() <= 256);
             let (Some(action), Some(expected_revision), Some(reason), Some(command_id)) =
-                (action, expected_revision, reason, command_id) else {
-                    return Some(v4_bad_request(method, "A valid action, expectedRevision, reason and Idempotency-Key are required", path, request_id));
-                };
-            service::change_project_lifecycle(routes, owner, &project, service::FollowUpChange {
-                action, expected_revision, reason, command_id, delegated: None,
-            }).await
+                (action, expected_revision, reason, command_id)
+            else {
+                return Some(v4_bad_request(
+                    method,
+                    "A valid action, expectedRevision, reason and Idempotency-Key are required",
+                    path,
+                    request_id,
+                ));
+            };
+            service::change_project_lifecycle(
+                routes,
+                owner,
+                &project,
+                service::FollowUpChange {
+                    action,
+                    expected_revision,
+                    reason,
+                    command_id,
+                    delegated: None,
+                },
+            )
+            .await
         };
         return Some(match result {
             Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
@@ -179,22 +214,48 @@ pub(super) async fn handle_dispatch_dag_endpoints(
             Ok(project) => project,
             Err(error) => return Some(dispatch_error_response(method, &error, path, request_id)),
         };
-        if coordinator_conversation_id(routes, owner, &project).await.is_none() {
-            return Some(v4_not_found(method, "Available project coordinator not found", path, request_id));
+        if coordinator_conversation_id(routes, owner, &project)
+            .await
+            .is_none()
+        {
+            return Some(v4_not_found(
+                method,
+                "Available project coordinator not found",
+                path,
+                request_id,
+            ));
         }
-        let parsed = match parse_json_body(body, headers, false, false,
-            Some(&["expectedDagRevision", "nodes", "resumePaused", "reconcile", "sourceDirectiveId"])) {
+        let parsed = match parse_json_body(
+            body,
+            headers,
+            false,
+            false,
+            Some(&[
+                "expectedDagRevision",
+                "nodes",
+                "resumePaused",
+                "reconcile",
+                "sourceDirectiveId",
+            ]),
+        ) {
             Ok(parsed) => parsed,
             Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
         };
-        let specs = parsed.get("nodes").cloned()
-            .and_then(|nodes| serde_json::from_value::<Vec<tofu_project::dag_pump::NodeInputSpec>>(nodes).ok());
+        let specs = parsed.get("nodes").cloned().and_then(|nodes| {
+            serde_json::from_value::<Vec<tofu_project::dag_pump::NodeInputSpec>>(nodes).ok()
+        });
         let expected = parsed.get("expectedDagRevision").and_then(Value::as_u64);
-        let key = headers.get("idempotency-key").and_then(|value| value.to_str().ok())
+        let key = headers
+            .get("idempotency-key")
+            .and_then(|value| value.to_str().ok())
             .filter(|value| !value.trim().is_empty() && value.chars().count() <= 256);
         let (Some(specs), Some(expected), Some(key)) = (specs, expected, key) else {
-            return Some(v4_bad_request(method,
-                "nodes, expectedDagRevision and Idempotency-Key are required", path, request_id));
+            return Some(v4_bad_request(
+                method,
+                "nodes, expectedDagRevision and Idempotency-Key are required",
+                path,
+                request_id,
+            ));
         };
         let resume = parsed.get("resumePaused") == Some(&Value::Bool(true));
         let reconcile = parsed.get("reconcile") == Some(&Value::Bool(true));

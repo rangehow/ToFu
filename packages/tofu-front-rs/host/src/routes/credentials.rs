@@ -480,15 +480,25 @@ fn operator_key_payload(
                 && actor.has_scope(ADMIN_SCOPE)
                 && !actor.key_id.is_empty()
         })
-        .ok_or_else(|| RouteStorageError::new(
-            "database_forbidden", "Key management requires an active SQLite administrator credential",
-            false, None, None,
-        ))?;
+        .ok_or_else(|| {
+            RouteStorageError::new(
+                "database_forbidden",
+                "Key management requires an active SQLite administrator credential",
+                false,
+                None,
+                None,
+            )
+        })?;
     Ok(Map::from_iter([
         ("user_id".into(), json!(owner)),
-        ("actor".into(), json!(AccountPatchActor::Credential {
-            owner_user_id: owner, credential_id: actor.key_id.clone(), tenant_id: String::new(),
-        })),
+        (
+            "actor".into(),
+            json!(AccountPatchActor::Credential {
+                owner_user_id: owner,
+                credential_id: actor.key_id.clone(),
+                tenant_id: String::new(),
+            }),
+        ),
         (OPERATOR_KEY_FIELD.into(), Value::Object(payload)),
     ]))
 }

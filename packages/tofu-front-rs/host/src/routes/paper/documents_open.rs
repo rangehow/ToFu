@@ -207,9 +207,12 @@ pub(super) async fn handle_document_select(
         let selected =
             select_retained_overleaf_document(routes, owner_id, principal, &conv_id, &parsed).await;
         return Some(match selected {
-            Ok(selected) => {
-                v4_json_response(method, StatusCode::OK, &json!({"selected": selected}), request_id)
-            }
+            Ok(selected) => v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"selected": selected}),
+                request_id,
+            ),
             Err(Ok(error)) => build_failure_response(method, &error, path, request_id),
             Err(Err(error)) => storage_build_failure_response(method, &error, path, request_id),
         });
@@ -304,7 +307,10 @@ pub(super) async fn handle_document_select(
     );
     let mut reg_payload = Map::new();
     reg_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    reg_payload.insert("tenant_id".to_owned(), Value::String(crate::routes::tenant_id_str(principal)));
+    reg_payload.insert(
+        "tenant_id".to_owned(),
+        Value::String(crate::routes::tenant_id_str(principal)),
+    );
     reg_payload.insert("source".to_owned(), selected_doc);
     let registered = match routes
         .command("paper.document.register", reg_payload, Some(cmd_id))
@@ -391,7 +397,9 @@ async fn select_retained_overleaf_document(
     };
     if request.contains_key("path")
         || request.contains_key("project_root")
-        || request.get("source").is_some_and(|source| source != "overleaf")
+        || request
+            .get("source")
+            .is_some_and(|source| source != "overleaf")
     {
         return Err(invalid());
     }
@@ -441,7 +449,10 @@ async fn select_retained_overleaf_document(
     let mut selected = exact_source(&settings).map_err(Ok)?;
     let payload = Map::from_iter([
         ("user_id".to_owned(), Value::from(owner_id)),
-        ("tenant_id".to_owned(), Value::String(crate::routes::tenant_id_str(principal))),
+        (
+            "tenant_id".to_owned(),
+            Value::String(crate::routes::tenant_id_str(principal)),
+        ),
         ("sources".to_owned(), json!([selected])),
     ]);
     let identities = routes
@@ -563,7 +574,10 @@ pub(super) async fn handle_document_open(
     let record_opt: Option<Map<String, Value>> = if let Some(ref doc_id) = req_doc_id {
         let mut q = Map::new();
         q.insert("user_id".to_owned(), Value::from(owner_id));
-        q.insert("tenant_id".to_owned(), Value::String(crate::routes::tenant_id_str(principal)));
+        q.insert(
+            "tenant_id".to_owned(),
+            Value::String(crate::routes::tenant_id_str(principal)),
+        );
         q.insert("document_id".to_owned(), Value::String(doc_id.clone()));
         let rec = match routes.query("paper.document.get", q).await {
             Ok(Value::Object(obj)) => obj,
@@ -603,7 +617,10 @@ pub(super) async fn handle_document_open(
         }
         let mut q = Map::new();
         q.insert("user_id".to_owned(), Value::from(owner_id));
-        q.insert("tenant_id".to_owned(), Value::String(crate::routes::tenant_id_str(principal)));
+        q.insert(
+            "tenant_id".to_owned(),
+            Value::String(crate::routes::tenant_id_str(principal)),
+        );
         q.insert("sources".to_owned(), Value::Array(vec![src.clone()]));
         let identity = match routes.query("paper.document.resolve", q).await {
             Ok(Value::Array(arr)) => arr.first().and_then(Value::as_str).map(str::to_owned),
@@ -637,7 +654,10 @@ pub(super) async fn handle_document_open(
         }
         let mut gq = Map::new();
         gq.insert("user_id".to_owned(), Value::from(owner_id));
-        gq.insert("tenant_id".to_owned(), Value::String(crate::routes::tenant_id_str(principal)));
+        gq.insert(
+            "tenant_id".to_owned(),
+            Value::String(crate::routes::tenant_id_str(principal)),
+        );
         gq.insert("document_id".to_owned(), Value::String(identity));
         match routes.query("paper.document.get", gq).await {
             Ok(Value::Object(obj)) => Some(obj),
@@ -927,7 +947,10 @@ pub(super) async fn handle_document_discover(
                     .find(|source| paper_source_binding_key(source) == saved_key)
                     .cloned()
                     .ok_or_else(|| {
-                        PaperBuildErr::new("selection_stale", "Saved Overleaf project is unavailable")
+                        PaperBuildErr::new(
+                            "selection_stale",
+                            "Saved Overleaf project is unavailable",
+                        )
                     });
             }
             let pr = saved_obj
@@ -948,7 +971,10 @@ pub(super) async fn handle_document_discover(
     if !documents.is_empty() {
         let mut rq = Map::new();
         rq.insert("user_id".to_owned(), Value::from(owner_id));
-        rq.insert("tenant_id".to_owned(), Value::String(crate::routes::tenant_id_str(principal)));
+        rq.insert(
+            "tenant_id".to_owned(),
+            Value::String(crate::routes::tenant_id_str(principal)),
+        );
         rq.insert("sources".to_owned(), Value::Array(documents.clone()));
         match routes.query("paper.document.resolve", rq).await {
             Ok(Value::Array(identities)) if identities.len() == documents.len() => {
@@ -1016,4 +1042,3 @@ pub(super) async fn handle_document_discover(
         request_id,
     ))
 }
-

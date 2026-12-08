@@ -80,7 +80,9 @@ pub(crate) async fn coordinator_conversation_id(
     owner: i64,
     project_path: &str,
 ) -> Option<String> {
-    let binding = read_coordination_binding(routes, owner, project_path).await.ok()?;
+    let binding = read_coordination_binding(routes, owner, project_path)
+        .await
+        .ok()?;
     (binding.availability == "available" && !binding.conversation_id.is_empty())
         .then_some(binding.conversation_id)
 }
@@ -92,13 +94,18 @@ pub(in crate::routes) async fn coordinator_turn_scope(
     conversation_id: &str,
 ) -> Result<Option<Value>, ProjectRouteError> {
     let binding = read_coordination_binding(routes, owner, project_path).await?;
-    Ok((binding.availability == "available" && binding.conversation_id == conversation_id)
-        .then(|| json!({
-            "owner": owner,
-            "projectPath": binding.project_path,
-            "coordinatorId": binding.conversation_id,
-            "bindingRevision": binding.revision,
-        })))
+    Ok(
+        (binding.availability == "available" && binding.conversation_id == conversation_id).then(
+            || {
+                json!({
+                    "owner": owner,
+                    "projectPath": binding.project_path,
+                    "coordinatorId": binding.conversation_id,
+                    "bindingRevision": binding.revision,
+                })
+            },
+        ),
+    )
 }
 
 pub(super) async fn read_coordination_binding(
@@ -496,7 +503,15 @@ fn valid_project_message(msg: &Value) -> bool {
     let _ = id;
     if !matches!(
         m.get("state").and_then(Value::as_str),
-        Some("submitted" | "input_confirmed" | "acquired" | "delivered" | "rejected" | "deferred" | "superseded")
+        Some(
+            "submitted"
+                | "input_confirmed"
+                | "acquired"
+                | "delivered"
+                | "rejected"
+                | "deferred"
+                | "superseded"
+        )
     ) {
         return false;
     }
@@ -557,13 +572,22 @@ async fn mailbox_get(
         Value::String(PROJECT_MESSAGES_NAMESPACE.to_owned()),
     );
     payload.insert("key".to_owned(), Value::String(key.to_owned()));
-    let owner = binding["owner"].as_i64().ok_or_else(|| integrity_err("Invalid mailbox owner"))?;
-    let project = binding["project"].as_str().ok_or_else(|| integrity_err("Invalid mailbox project"))?;
-    let recipient = binding["recipient"].as_str().ok_or_else(|| integrity_err("Invalid mailbox recipient"))?;
+    let owner = binding["owner"]
+        .as_i64()
+        .ok_or_else(|| integrity_err("Invalid mailbox owner"))?;
+    let project = binding["project"]
+        .as_str()
+        .ok_or_else(|| integrity_err("Invalid mailbox project"))?;
+    let recipient = binding["recipient"]
+        .as_str()
+        .ok_or_else(|| integrity_err("Invalid mailbox recipient"))?;
     payload.insert("user_id".into(), json!(owner));
-    payload.insert("project_mailbox_binding".into(), json!(
-        tofu_turn_lifecycle::project_domain::mailbox_binding_json(owner, project, recipient)
-    ));
+    payload.insert(
+        "project_mailbox_binding".into(),
+        json!(tofu_turn_lifecycle::project_domain::mailbox_binding_json(
+            owner, project, recipient
+        )),
+    );
     let raw = routes.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok((None, 0));
@@ -764,7 +788,8 @@ pub(super) async fn read_mailbox_tail(
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
     for ticket in (head.tickets + 1)..=drawn {
-        let (arrival_opt, _) = mailbox_get(routes, &format!("{mkey}:arrival:{ticket}"), binding).await?;
+        let (arrival_opt, _) =
+            mailbox_get(routes, &format!("{mkey}:arrival:{ticket}"), binding).await?;
         let Some(arrival_map) = arrival_opt else {
             continue;
         };
@@ -800,7 +825,12 @@ pub(super) async fn locate_mailbox_message(
     if !is_valid_uuid_canonical(before_id) {
         return Ok(None);
     }
-    let (loc_opt, _) = mailbox_get(routes, &format!("{mkey}:message:{before_id}"), expected_binding).await?;
+    let (loc_opt, _) = mailbox_get(
+        routes,
+        &format!("{mkey}:message:{before_id}"),
+        expected_binding,
+    )
+    .await?;
     let Some(loc) = loc_opt else {
         return Ok(None);
     };

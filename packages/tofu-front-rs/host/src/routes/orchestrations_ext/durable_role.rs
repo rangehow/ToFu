@@ -80,16 +80,29 @@ pub(super) async fn start(
             request_id,
         ));
     };
-    let run_id = format!("{}{random}", if version > 1 { CHAIN_RUN_PREFIX } else { RUN_PREFIX });
+    let run_id = format!(
+        "{}{random}",
+        if version > 1 {
+            CHAIN_RUN_PREFIX
+        } else {
+            RUN_PREFIX
+        }
+    );
     let (definition, inspection, node_id, model, messages) = match &plan {
         RolePlan::Single(role) => (
-            &role.definition, &role.inspection, &role.node["id"], &role.model_route["resolved_model"],
+            &role.definition,
+            &role.inspection,
+            &role.node["id"],
+            &role.model_route["resolved_model"],
             role.messages(),
         ),
         RolePlan::Chain(chain) | RolePlan::Checklist(chain) => {
             let first = chain.next_step(&[])?;
             (
-                &chain.definition, &chain.inspection, &first.node["id"], &first.model_route["resolved_model"],
+                &chain.definition,
+                &chain.inspection,
+                &first.node["id"],
+                &first.model_route["resolved_model"],
                 first.messages(),
             )
         }
@@ -123,12 +136,7 @@ pub(super) async fn start(
         {
             Ok(receipt) if receipt["native_text_role"] == true && receipt["runId"] == run_id => {
                 super::control_start::start_response(
-                    method,
-                    &run_id,
-                    source,
-                    inspection,
-                    true,
-                    request_id,
+                    method, &run_id, source, inspection, true, request_id,
                 )
             }
             Ok(_) => v4_internal_error(method, "RunServiceError", path, request_id),
@@ -146,14 +154,18 @@ pub(crate) async fn request_cancel(
 ) -> Result<Value, crate::routes::RouteStorageError> {
     let now = now_millis();
     if valid_run_id(run_id, CHAIN_RUN_PREFIX) {
-        return routes.command(
-            "orchestration.run.update_status",
-            Map::from_iter([
-                ("user_id".into(), json!(owner)), ("run_id".into(), json!(run_id)),
-                ("status".into(), json!("running")), ("native_text_role_stop".into(), json!(true)),
-            ]),
-            Some(format!("orchestration-role-stop:{run_id}:{now}")),
-        ).await;
+        return routes
+            .command(
+                "orchestration.run.update_status",
+                Map::from_iter([
+                    ("user_id".into(), json!(owner)),
+                    ("run_id".into(), json!(run_id)),
+                    ("status".into(), json!("running")),
+                    ("native_text_role_stop".into(), json!(true)),
+                ]),
+                Some(format!("orchestration-role-stop:{run_id}:{now}")),
+            )
+            .await;
     }
     routes
         .command(

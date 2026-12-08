@@ -133,9 +133,12 @@ fn strip_non_api_fields(
         if content_has_images(source.get("content")) && !verified_media {
             return unsupported("image blocks (vision validation/projection)");
         }
-        if !verified_media && source.get("content").and_then(Value::as_array).is_some_and(|blocks| {
-            blocks.iter().any(|block| block["type"] == "video_inline")
-        }) {
+        if !verified_media
+            && source
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "video_inline"))
+        {
             return unsupported("unverified video blocks");
         }
         if SIDECARS.iter().any(|key| truthy(source.get(*key)))

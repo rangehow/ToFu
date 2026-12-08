@@ -1450,20 +1450,29 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
     let namespace = "project.conversation_messages.v1";
     let message = "789fbb87-fbba-5717-9a43-597549abe108";
     store.seed_record(
-        namespace, &format!("{mailbox}:tickets"), json!({"messageId":message}), 1,
+        namespace,
+        &format!("{mailbox}:tickets"),
+        json!({"messageId":message}),
+        1,
     );
     store.seed_record(
-        namespace, &format!("{mailbox}:message:{message}"), json!({"ticket":1}), 1,
+        namespace,
+        &format!("{mailbox}:message:{message}"),
+        json!({"ticket":1}),
+        1,
     );
     store.seed_record(namespace, &format!("{mailbox}:arrival:1"), json!({
         "id":message,"sender":"conv-coord","kind":"reference","state":"submitted","revision":1,
         "decision":null,"content":"Channel passthrough (nonhuman observation, no action required)"
     }), 1);
     let visible = send_http(
-        host.addr, "GET",
+        host.addr,
+        "GET",
         &format!("/api/v4/project/coordination/messages?path={q_alpha}&conversation_id=conv-coord"),
-        &h1, &[],
-    ).await;
+        &h1,
+        &[],
+    )
+    .await;
     assert_eq!(visible.status, 200);
     assert_eq!(visible.json()["data"]["messages"][0]["id"], message);
     assert_eq!(visible.json()["data"]["messages"][0]["kind"], "reference");
@@ -1489,7 +1498,6 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
     .await;
     assert_eq!(r_bud.status, 200);
     assert_eq!(r_bud.json()["data"]["request"]["id"], "bud-1");
-
 }
 
 // ── 3. Swarm domain (3 endpoints) ────────────────────────────────────
@@ -1626,7 +1634,6 @@ async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
     )
     .await;
     assert_eq!(ag_403.status, 403);
-
 
     // An active conversation Worker does not prove a live Swarm session.
     store.active_workers.lock().unwrap().push(json!({
@@ -1818,7 +1825,6 @@ async fn knowledge_routes_cover_catalog_activity_content_and_native_previews() {
     )
     .await;
     assert_eq!(raw_o2.status, 404);
-
 
     // The native preview URL serves the same original bytes.
     let thumb = send_http(
@@ -2026,7 +2032,6 @@ async fn billing_routes_cover_wallet_ledger_redeem_codes_payments_and_ascii_etag
         .status,
         403
     );
-
 
     // `/billing/pricing` is native in Wave 7 (zero upstream hops); `/usage` and
     // `/usage/summary` were promoted in Wave 6 (proxy only on missing storage/fallback).

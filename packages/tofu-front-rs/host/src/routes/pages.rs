@@ -58,38 +58,104 @@ fn private_index_unauthorized_html(
 ) -> String {
     let local_login = match login_token {
         Some(token) => format!(
-            "<p><a class=\"login\" href=\"/?token={}\">Open Tofu on this device</a></p>",
+            "<a class=\"primary\" href=\"/?token={}\">Open Tofu on this device</a>",
             html_escape_attr(token)
         ),
-        None => String::new(),
+        None => "<a class=\"primary\" href=\"/login?next=%2F\">Go to sign in</a>".to_owned(),
     };
     let explanation = if auth_mode == AuthMode::Open && !loopback {
-        "<p>This Tofu instance is in <strong>open</strong> mode, but open-mode \
-         access is limited to this machine.</p>\
-         <p>Open <code>http://localhost:{port}</code> on the machine running \
-         Tofu, or use an SSH/port forward so the request arrives from loopback.</p>\
-         <p>If other machines must connect without a token, the host operator can \
-         set <code>TOFU_OPEN_MODE_ALLOW_REMOTE=1</code> and restart. Prefer a \
-         private login link on an untrusted network.</p>"
-            .replace("{port}", "15000")
+        "<p>This Tofu instance is in <strong>open</strong> mode, and open-mode \
+         access is limited to this machine. The browser can sign in with the \
+         owner account created on first run, or use a private login link.</p>\
+         <p class=\"hint\">If you are on the machine running Tofu, open \
+         <code>http://localhost:15000</code>. If you use a port forward, the \
+         forwarded request must arrive from loopback.</p>"
+            .to_owned()
     } else {
-        "<p>This Tofu instance requires a credential.</p>\
-         <p>On another device, ask the host operator for the private login link. \
-         Operators can print one with <code>tofu ctl login-url</code>.</p>"
+        "<p>This Tofu instance requires a credential. Sign in with the owner \
+         account, or open the private login link you received.</p>\
+         <p class=\"hint\">The owner account is created from the sign-in page on \
+         first run. A private link contains a one-time <code>?token=…</code> \
+         value; paste the whole link into the sign-in page.</p>"
             .to_owned()
     };
     format!(
-        "<!doctype html><meta charset=\"utf-8\">\
-<title>Sign in required \u{2014} Tofu</title>\
-<style>body{{font:14px/1.5 system-ui,sans-serif;margin:6em auto;\
-max-width:36em;padding:0 1.5em;color:#222}}h2{{margin:0 0 .5em}}\
-code{{background:#f3f3f3;padding:.1em .4em;border-radius:3px}}\
-a.login{{display:inline-block;background:#1a1520;color:#fff;text-decoration:none;\
-padding:.7em 1.2em;border-radius:8px;font-weight:600}}</style>\
-<h2>\u{1f512} Sign in required</h2>\
+        "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>登录 \u{2014} Tofu</title>\
+<style>\
+:root{{--paper:#f6f1e6;--card:#fffdf7;--ink:#1c1820;--muted:#716778;\
+--line:#e3d9c8;--accent:#d9573b}}\
+*{{box-sizing:border-box}}\
+body{{margin:0;min-height:100vh;display:flex;align-items:center;\
+justify-content:center;padding:24px;background:radial-gradient(1000px 650px at 5% -10%,#fff8e8,transparent 58%),\
+linear-gradient(160deg,var(--paper),#efe7d6);color:var(--ink);\
+font:14px/1.55 \"Plus Jakarta Sans\",\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif}}\
+.card{{width:100%;max-width:430px;background:var(--card);border:1px solid #c6b59b99;\
+border-radius:22px;padding:30px;box-shadow:0 24px 70px #2d1f1424}}\
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:18px}}\
+.brand img{{width:44px;height:44px}}\
+.brand b{{font-size:24px;letter-spacing:-.03em}}\
+h1{{margin:0 0 8px;font-size:23px;letter-spacing:-.02em}}\
+p{{margin:0 0 12px;color:var(--muted)}}\
+.hint{{font-size:12px}}\
+code{{font:12px ui-monospace,Menlo,Consolas,monospace;background:#f1eadc;\
+padding:.12em .38em;border-radius:5px}}\
+a.primary{{display:inline-flex;align-items:center;justify-content:center;\
+width:100%;height:46px;margin-top:8px;border-radius:12px;\
+background:linear-gradient(180deg,#e36346,var(--accent));color:#fff;\
+text-decoration:none;font-weight:800;box-shadow:0 9px 20px #d9573b3d}}\
+a.primary:hover{{filter:brightness(1.04)}}\
+</style>\
+<div class=\"card\"><div class=\"brand\">\
+<img src=\"/static/icons/tofu-welcome.svg\" alt=\"\"><b>Tofu</b></div>\
+<h1>需要登录 / Sign in required</h1>\
+<p>请使用管理员账号登录，或使用私有访问链接。</p>\
 {local_login}\
-{explanation}"
+<div style=\"margin-top:18px\">{explanation}</div>\
+</div></html>"
     )
+}
+
+/// Browser navigations without a shell credential are sent to the graphical
+/// sign-in page instead of a dead-end 401 document. API clients keep the 401
+/// response so they never have to follow an HTML redirect.
+pub(crate) fn browser_login_redirect(
+    method: &Method,
+    headers: &HeaderMap,
+) -> Option<Response<BoxBody>> {
+    if !matches!(method, &Method::GET | &Method::HEAD) {
+        return None;
+    }
+    let accepts_html = headers
+        .get(http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().to_ascii_lowercase().starts_with("text/html"))
+        });
+    if !accepts_html {
+        return None;
+    }
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from_static(
+            b"<!doctype html><meta charset=\"utf-8\"><title>Sign in \xe2\x80\x94 Tofu</title>\
+              <a href=\"/login?next=%2F\">Sign in to Tofu</a>",
+        ))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response.headers_mut().insert(
+        http::header::LOCATION,
+        HeaderValue::from_static("/login?next=%2F"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Some(response)
 }
 
 pub(crate) fn private_index_unauthorized_response(
@@ -830,7 +896,7 @@ pub(crate) async fn handle(
                         headers,
                         &file,
                         "text/html; charset=utf-8",
-                        "public, max-age=43200",
+                        "no-store",
                         &[],
                         "Not found",
                         path,
@@ -936,8 +1002,9 @@ mod tests {
     #[test]
     fn remote_private_page_never_embeds_a_token() {
         let html = private_index_unauthorized_html(None, AuthMode::Private, false);
-        assert!(!html.contains("?token="));
-        assert!(html.contains("tofu ctl login-url"));
+        assert!(!html.contains("/?token="));
+        assert!(html.contains("Go to sign in"));
+        assert!(html.contains("owner account"));
     }
 
     #[test]
@@ -945,9 +1012,46 @@ mod tests {
         let html = private_index_unauthorized_html(None, AuthMode::Open, false);
         assert!(html.contains("open"));
         assert!(html.contains("limited to this machine"));
-        assert!(html.contains("TOFU_OPEN_MODE_ALLOW_REMOTE=1"));
+        assert!(html.contains("owner account"));
         assert!(!html.contains("?token="));
-        assert!(!html.contains("tofu ctl login-url"));
+    }
+
+    #[test]
+    fn browser_navigation_redirects_to_the_graphical_login_page() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/html,application/xhtml+xml"),
+        );
+        let response = browser_login_redirect(&Method::GET, &headers).expect("html redirect");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(http::header::LOCATION).unwrap(),
+            "/login?next=%2F"
+        );
+        assert!(browser_login_redirect(&Method::POST, &headers).is_none());
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(browser_login_redirect(&Method::GET, &headers).is_none());
+    }
+
+    #[test]
+    fn login_page_is_the_graphical_owner_auth_entry() {
+        let html = include_str!("../../../../../static/login.html");
+        for marker in [
+            "id=\"setupForm\"",
+            "id=\"loginForm\"",
+            "id=\"tokenInput\"",
+            "/api/v4/users/signup",
+            "/api/v4/users/login",
+            "/api/v4/auth/mode",
+        ] {
+            assert!(html.contains(marker), "missing {marker}");
+        }
+        assert!(!html.contains("Tofu Relay"));
+        assert!(!html.contains("first_run_token"));
     }
 }
 

@@ -80,6 +80,36 @@ case-folding named tenants would widen the fence beyond absence. Verify
 the owning crate's test suite and
 the owning crate's test suite.
 
+### Personal owner browser password
+
+Problem: a personal instance has owner `1` but deliberately no `tenant_users`
+row. The relay email/password login therefore cannot authenticate that owner;
+the only browser path was a bearer token or private link, which forced normal
+users to find a key file or run `tofu ctl login-url`.
+
+Decision: `config/owner_auth.json` stores one PBKDF2 verifier for the personal
+owner with mode `0600`. `GET /api/v4/auth/mode` advertises whether that verifier
+exists and whether first-run setup is still open. `POST /api/v4/users/signup`
+creates it only while the file is absent, the instance is in personal `open`
+mode, and the browser request is same-origin. `POST /api/v4/users/login` verifies
+it and mints an ordinary owner-scoped administrator credential, installed in the
+`tofu_session` cookie; no new credential transport or client-side secret store
+exists. Once the file exists, setup is closed even when its content is invalid,
+so a damaged verifier fails closed instead of allowing account takeover.
+
+The first-run page is a public browser route because no credential exists yet.
+Do not expose an unconfigured instance to an untrusted network: the first
+same-origin visitor can claim it. Complete setup immediately after start, or use
+`private` mode with the one-shot `login-url` credential.
+
+Alternatives rejected: creating a tenant user allocates a different owner and
+loses the personal owner's data; keeping token-only access preserves the CLI/key
+file UX; reopening setup when the file is corrupt permits takeover; storing a
+reversible password or a plaintext session key violates the credential boundary.
+
+Verify owner setup/login route tests, the auth-mode projection, file mode and
+fail-closed parsing tests, and the graphical login page test.
+
 ## Request flow
 
 ```text

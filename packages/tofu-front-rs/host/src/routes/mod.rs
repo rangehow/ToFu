@@ -88,6 +88,7 @@ pub mod oauth_local_tokens;
 pub mod oauth_reachability;
 pub mod orchestrations;
 pub mod orchestrations_ext;
+pub(crate) mod owner_auth;
 pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;

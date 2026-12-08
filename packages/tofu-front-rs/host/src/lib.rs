@@ -469,6 +469,14 @@ impl FrontHost {
                 {
                     GateDecision::Allow(context) => {
                         if is_private_index && context.is_none() {
+                            if login_token.is_none() {
+                                if let Some(response) = routes::pages::browser_login_redirect(
+                                    request.method(),
+                                    request.headers(),
+                                ) {
+                                    return Ok(with_request_id(response, &request_id));
+                                }
+                            }
                             return Ok(with_request_id(
                                 routes::pages::private_index_unauthorized_response(
                                     request.method(),
@@ -497,6 +505,14 @@ impl FrontHost {
                         principal = context
                     }
                     GateDecision::Unauthorized | GateDecision::NotFound if is_private_index => {
+                        if login_token.is_none() {
+                            if let Some(response) = routes::pages::browser_login_redirect(
+                                request.method(),
+                                request.headers(),
+                            ) {
+                                return Ok(with_request_id(response, &request_id));
+                            }
+                        }
                         return Ok(with_request_id(
                             routes::pages::private_index_unauthorized_response(
                                 request.method(),
@@ -679,7 +695,7 @@ impl FrontHost {
                                 content_type: Some(HeaderValue::from_static(
                                     "text/html; charset=utf-8",
                                 )),
-                                cache_control: "public, max-age=43200",
+                                cache_control: "no-store",
                                 is_font: false,
                                 advertise_accept_ranges: false,
                             },

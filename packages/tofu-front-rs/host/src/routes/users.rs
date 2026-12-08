@@ -17,12 +17,15 @@
 //!   session cookie minting/clearing).
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::auth_mode::browser_request_is_cross_site;
 use crate::routes::fernet::{hash_password_pbkdf2, verify_password_pbkdf2};
+use crate::routes::owner_auth::{self, OwnerAuthState, OwnerLoginCheck};
 use crate::routes::{
     now_seconds, optional_list_str, optional_str, parse_json_body, percent_decode_segment,
     query_param, random_hex, require_owner_id, require_str, sha256_hex, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1529,6 +1532,107 @@ async fn handle_admin_create_user(
     )
 }
 
+fn request_is_cross_site(headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    browser_request_is_cross_site(headers, host)
+}
+
+async fn owner_session_response(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    request_id: &str,
+    email: &str,
+    display_name: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users/login";
+    let (key, token) = match owner_auth::mint_session(routes, display_name).await {
+        Ok(pair) => pair,
+        Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
+    };
+    let mut response = v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "user": {
+                "id": "owner",
+                "email": email,
+                "display_name": display_name,
+                "role": "admin",
+            },
+            "token": token,
+            "key": key,
+        }),
+        request_id,
+    );
+    append_session_cookie(&mut response, headers, &token);
+    response
+}
+
+async fn handle_owner_setup(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_id: &str,
+) -> Response<BoxBody> {
+    let instance = "/api/v4/users/signup";
+    if request_is_cross_site(headers) {
+        return v4_forbidden(method, "Cross-site request refused", instance, request_id);
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        false,
+        Some(&["display_name", "email", "password"]),
+    ) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let email = match require_str(&parsed, "email", Some(255)) {
+        Ok(value) => value.trim().to_ascii_lowercase(),
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    if !owner_auth::valid_email(&email) {
+        return v4_bad_request(method, "Invalid email address", instance, request_id);
+    }
+    let password = match require_str(&parsed, "password", Some(255)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    if let Some(problem) = owner_auth::password_problem(&password) {
+        return v4_bad_request(method, problem, instance, request_id);
+    }
+    let display_name = match optional_str(&parsed, "display_name", "Owner", Some(80)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, instance, request_id),
+    };
+    let password_hash = match owner_auth::hash(&password).await {
+        Ok(value) => value,
+        Err(message) => return v4_internal_error(method, &message, instance, request_id),
+    };
+    match owner_auth::save(routes, &email, &password_hash).await {
+        Ok(_) => {}
+        Err(message) if message.contains("already configured") => {
+            return v4_conflict(
+                method,
+                "An owner account is already configured. Sign in instead.",
+                instance,
+                request_id,
+            )
+        }
+        Err(message) => return v4_internal_error(method, &message, instance, request_id),
+    }
+    let mut response =
+        owner_session_response(routes, method, headers, request_id, &email, &display_name).await;
+    *response.status_mut() = StatusCode::CREATED;
+    response
+}
+
 async fn handle_signup(
     routes: &NativeRoutes,
     method: &Method,
@@ -1539,6 +1643,14 @@ async fn handle_signup(
     let instance = "/api/v4/users/signup";
     let settings = read_relay_config(routes);
     if !relay_bool_field(&settings, "signup_enabled", false) {
+        // Personal first-run setup is the graphical path for an instance that
+        // has no tenant account. It closes permanently once `owner_auth.json`
+        // exists. A relay with signup enabled keeps the tenant flow below.
+        if matches!(owner_auth::state(routes), OwnerAuthState::Missing)
+            && owner_auth::setup_available(routes, headers)
+        {
+            return handle_owner_setup(routes, method, headers, body, request_id).await;
+        }
         return v4_forbidden(
             method,
             "Signup is disabled on this relay. Contact the operator for a redemption code or an invitation.",
@@ -1664,6 +1776,43 @@ async fn handle_login(
         Ok(val) => val,
         Err(detail) => return Some(v4_bad_request(method, &detail, instance, request_id)),
     };
+    if request_is_cross_site(headers) {
+        return Some(v4_forbidden(
+            method,
+            "Cross-site request refused",
+            instance,
+            request_id,
+        ));
+    }
+    if owner_auth::state(routes).configured() {
+        match owner_auth::check_login(routes, &email, &password).await {
+            OwnerLoginCheck::Ok => {
+                return Some(
+                    owner_session_response(routes, method, headers, request_id, &email, "Owner")
+                        .await,
+                )
+            }
+            OwnerLoginCheck::Mismatch => {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Invalid email or password",
+                    instance,
+                    request_id,
+                ))
+            }
+            OwnerLoginCheck::Invalid => {
+                return Some(v4_internal_error(
+                    method,
+                    "The owner password record is unreadable. Restore it from a backup or remove it to run first-run setup again.",
+                    instance,
+                    request_id,
+                ))
+            }
+            OwnerLoginCheck::NotConfigured | OwnerLoginCheck::NotOwner => {}
+        }
+    }
     use tofu_contracts::password_session::AUTHENTICATION;
     let sqlite_owner = routes.store.bound_sqlite_owner();
     let mut auth_payload = Map::new();

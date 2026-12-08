@@ -187,9 +187,12 @@ fn resolved_auth_mode_state(routes: &NativeRoutes) -> AuthModeState {
 async fn build_auth_mode_payload(
     routes: &NativeRoutes,
     method: &Method,
+    headers: &HeaderMap,
     state: &AuthModeState,
     request_id: &str,
 ) -> Result<Value, Response<BoxBody>> {
+    let owner_state = crate::routes::owner_auth::state(routes);
+    let owner_setup_available = crate::routes::owner_auth::setup_available(routes, headers);
     let mut query_payload = Map::new();
     query_payload.insert("owner_user_id".to_owned(), Value::from(PERSONAL_USER_ID));
     query_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
@@ -223,6 +226,12 @@ async fn build_auth_mode_payload(
         "has_any_key": has_any_key,
         "mode": state.mode.as_str(),
         "modes": ["multi-user", "open", "private"],
+        "owner_password_configured": owner_state.configured(),
+        "owner_password_invalid": matches!(
+            owner_state,
+            crate::routes::owner_auth::OwnerAuthState::Invalid(_)
+        ),
+        "owner_setup_available": owner_setup_available,
         "set_by": state.set_by,
         "since": since_value,
         "source": state.source,
@@ -236,7 +245,7 @@ async fn handle_auth_mode(
     request_id: &str,
 ) -> Response<BoxBody> {
     let state = resolved_auth_mode_state(routes);
-    match build_auth_mode_payload(routes, method, &state, request_id).await {
+    match build_auth_mode_payload(routes, method, headers, &state, request_id).await {
         Ok(data) => v4_conditional_read_response(method, headers, &data, request_id),
         Err(resp) => resp,
     }
@@ -323,7 +332,7 @@ async fn handle_put_auth_mode(
         set_by,
         source: "file",
     };
-    match build_auth_mode_payload(routes, method, &new_state, request_id).await {
+    match build_auth_mode_payload(routes, method, headers, &new_state, request_id).await {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(resp) => resp,
     }

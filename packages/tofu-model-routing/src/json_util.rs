@@ -1,4 +1,11 @@
-//! Exact JSON value helpers for `serde_json` (`preserve_order` + `arbitrary_precision`).
+//! JSON value helpers for `serde_json` with provider insertion order preserved.
+//!
+//! The unified workspace keeps `arbitrary_precision` disabled: it changes
+//! `deserialize_any` into a private number marker map, which breaks every
+//! internally tagged or untagged enum in the same build. Standard `serde_json`
+//! stores integer literals up to `u64` exactly and larger literals as `f64`;
+//! routing fields are bounded counters, prices and context windows, so that is
+//! the admitted representation.
 
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
@@ -51,8 +58,7 @@ pub fn is_exact_int(v: &Value) -> bool {
     let Some(num) = v.as_number() else {
         return false;
     };
-    let s = num.as_str();
-    !s.is_empty() && !s.contains('.') && !s.contains('e') && !s.contains('E')
+    num.is_i64() || num.is_u64()
 }
 
 /// Extract an exact `i64` integer (rejecting floats like `1.0` and bools).
@@ -60,25 +66,25 @@ pub fn as_exact_i64(v: &Value) -> Option<i64> {
     if !is_exact_int(v) {
         return None;
     }
-    v.as_number()?.as_str().parse::<i64>().ok()
+    v.as_number()?.as_i64()
 }
 
 /// True when `v` is an arbitrary-precision positive JSON integer (even > `i64::MAX`).
 pub fn is_positive_exact_int(v: &Value) -> bool {
-    if !is_exact_int(v) {
-        return false;
-    }
     let Some(num) = v.as_number() else {
         return false;
     };
-    let s = num.as_str();
-    if s.starts_with('-') {
-        return false;
+    if let Some(value) = num.as_u64() {
+        return value > 0;
     }
-    let digits = s.strip_prefix('+').unwrap_or(s);
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits.bytes().any(|b| b != b'0')
+    if let Some(value) = num.as_i64() {
+        return value > 0;
+    }
+    // Integer literals beyond `u64` are represented as `f64` without
+    // `arbitrary_precision`; accept them when the value is a finite positive
+    // integer. Precision loss there cannot change an admitted context budget.
+    num.as_f64()
+        .is_some_and(|value| value.is_finite() && value > 0.0 && value.fract() == 0.0)
 }
 
 /// Extract a finite `f64` from a JSON number (int or float; rejects bools and non-finite).
@@ -107,8 +113,10 @@ pub fn py_truthy(v: Option<&Value>) -> bool {
         Value::Null => false,
         Value::Bool(b) => *b,
         Value::Number(n) => {
-            if let Ok(i) = n.as_str().parse::<i128>() {
+            if let Some(i) = n.as_i64() {
                 i != 0
+            } else if let Some(u) = n.as_u64() {
+                u != 0
             } else {
                 n.as_f64().is_some_and(|f| f != 0.0)
             }
@@ -136,7 +144,7 @@ pub fn py_str(v: &Value) -> String {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
         Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => n.as_str().to_owned(),
+        Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
@@ -176,9 +184,8 @@ pub fn py_int_or(v: Option<&Value>, default: i64) -> i64 {
         Value::Null => default,
         Value::Bool(b) => i64::from(*b),
         Value::Number(n) => n
-            .as_str()
-            .parse::<i64>()
-            .ok()
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|value| i64::try_from(value).ok()))
             .or_else(|| n.as_f64().map(|f| f as i64))
             .unwrap_or(default),
         Value::String(s) => s.trim().parse::<i64>().unwrap_or(default),

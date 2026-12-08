@@ -79,10 +79,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
-      - name: Run full TofuDB and SQL Authority suites
-        run: >-
-          RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast
-          -p tofu-db -p tofu-sql-authority
+      - name: Run the standalone TofuDB suite
+        run: RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast -p tofu-db
+      - name: Run the SQL Authority suite
+        run: RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast -p tofu-sql-authority
 
   frontend:
     runs-on: ubuntu-latest

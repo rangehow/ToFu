@@ -138,17 +138,16 @@ mod tests {
     }
 
     #[test]
-    fn declared_context_window_handles_big_ints_and_rejects_bools() {
+    fn declared_context_window_accepts_large_ints_and_rejects_bools() {
+        // Standard serde_json stores integer literals beyond `u64` as `f64`
+        // (the workspace keeps `arbitrary_precision` disabled so internally
+        // tagged enums keep decoding), so the admitted value is the rounded
+        // finite integer rather than the original literal.
         let big: Value =
             serde_json::from_str(r#"{"context_window": 1208925819614629174706176}"#).unwrap();
-        assert_eq!(
-            declared_context_window_val(&big)
-                .unwrap()
-                .as_number()
-                .unwrap()
-                .as_str(),
-            "1208925819614629174706176"
-        );
+        let declared = declared_context_window_val(&big).unwrap();
+        let declared = declared.as_f64().unwrap();
+        assert!(declared > 1.0e24 && declared.fract() == 0.0);
         assert_eq!(
             declared_context_window_val(&json!({"context_window": true, "context_length": 16384})),
             Some(json!(16384))

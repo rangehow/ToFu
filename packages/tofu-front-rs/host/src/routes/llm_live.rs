@@ -1715,35 +1715,16 @@ fn sniff_image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-async fn handle_images_generate(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_image_for_owner(
     routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    obj: &Map<String, Value>,
     method: &Method,
     path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some(ctx) = principal else {
-        return v4_unauthorized(method, path, request_id);
-    };
-    let Some(owner_id) = require_owner_id(Some(ctx)) else {
-        return v4_unauthorized(method, path, request_id);
-    };
-    let exact_keys = [
-        "aspect_ratio",
-        "history",
-        "model",
-        "prompt",
-        "provider_id",
-        "resolution",
-        "save",
-        "source_images",
-    ];
-    let obj = match parse_json_body(body, headers, true, true, Some(&exact_keys)) {
-        Ok(m) => m,
-        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
-    };
     let prompt = obj
         .get("prompt")
         .and_then(Value::as_str)
@@ -1781,12 +1762,11 @@ async fn handle_images_generate(
     let requested_model = obj.get("model").and_then(Value::as_str);
     let preferred_provider = obj.get("provider_id").and_then(Value::as_str);
     let save = obj.get("save").and_then(Value::as_bool).unwrap_or(true);
-    let tenant = tenant_id_str(Some(ctx));
 
     let target = match resolve_owner_provider_target(
         routes,
         owner_id,
-        &tenant,
+        tenant,
         requested_model,
         preferred_provider,
         "image_gen",
@@ -1817,7 +1797,18 @@ async fn handle_images_generate(
     if let Some(ar) = obj.get("aspect_ratio").and_then(Value::as_str) {
         req_payload.insert("aspect_ratio".to_owned(), Value::String(ar.to_owned()));
     }
-    if let Some(res) = obj.get("resolution").and_then(Value::as_str) {
+    if let Some(res) = obj
+        .get("resolution")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("size")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    {
         req_payload.insert("size".to_owned(), Value::String(res.to_owned()));
     }
 
@@ -1892,11 +1883,8 @@ async fn handle_images_generate(
             Err(e) => return v4_internal_error(method, e, path, request_id),
         }
     } else if let Some(remote_url) = first.and_then(|f| f.get("url")).and_then(Value::as_str) {
-        if let Err(err) = validate_public_fetch_url_async(
-            remote_url,
-            Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"),
-        )
-        .await
+        if let Err(err) =
+            validate_public_fetch_url_async(remote_url, Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS")).await
         {
             return v4_status_problem(method, StatusCode::BAD_GATEWAY, &err, path, request_id);
         }
@@ -1990,4 +1978,37 @@ async fn handle_images_generate(
     }
 
     v4_json_response(method, StatusCode::OK, &Value::Object(out), request_id)
+}
+
+async fn handle_images_generate(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner_id) = require_owner_id(Some(ctx)) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let exact_keys = [
+        "aspect_ratio",
+        "history",
+        "model",
+        "prompt",
+        "provider_id",
+        "resolution",
+        "save",
+        "source_images",
+    ];
+    let obj = match parse_json_body(body, headers, true, true, Some(&exact_keys)) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let tenant = tenant_id_str(Some(ctx));
+    generate_image_for_owner(routes, owner_id, &tenant, &obj, method, path, request_id).await
 }

@@ -490,18 +490,16 @@ impl NativeEnginePortsFactory {
                     .filter(|targets| !targets.is_empty())
             });
             let fallback_targets = resolved_fallback.unwrap_or_else(|| {
-                let (fb_base_url, fb_api_key, fb_protocol, fb_headers) = match routes
-                    .get(&task.model)
-                    .and_then(|targets| targets.first())
-                {
-                    Some(primary) => (
-                        primary.base_url.clone(),
-                        primary.api_key.clone(),
-                        primary.protocol,
-                        primary.extra_headers.clone(),
-                    ),
-                    None => (base_url, api_key, protocol, Vec::new()),
-                };
+                let (fb_base_url, fb_api_key, fb_protocol, fb_headers) =
+                    match routes.get(&task.model).and_then(|targets| targets.first()) {
+                        Some(primary) => (
+                            primary.base_url.clone(),
+                            primary.api_key.clone(),
+                            primary.protocol,
+                            primary.extra_headers.clone(),
+                        ),
+                        None => (base_url, api_key, protocol, Vec::new()),
+                    };
                 vec![WireEndpointTarget {
                     wire_model_id: fallback.clone(),
                     base_url: fb_base_url,

@@ -1610,7 +1610,6 @@ fn execute_conversation_attempt(
             Some("regenerate" | "checkpoint_resume")
         )
         && !conversation_id.is_empty()
-        && attempt["operation"] != "regenerate"
         && consultation.is_none()
         && file_worker.is_none()
         && !planner

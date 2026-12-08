@@ -2050,9 +2050,11 @@ async fn handle_watchdog_ensure(
         }
     };
     if binding.availability != "available" {
-        return Some(crate::routes::v4_native_runtime_unavailable(
+        return Some(v4_problem_with_code(
             method,
-            "Watchdog workspace provisioning is unavailable in the native host.",
+            StatusCode::CONFLICT,
+            "watchdog_unavailable",
+            "The watchdog workspace is not provisioned for this router home",
             path,
             request_id,
         ));
@@ -3099,15 +3101,25 @@ async fn handle_set_session_model(
 
     if let Some(ref target_model) = requested_model {
         if target_model != &previous {
-            return Some(crate::routes::v4_native_route_unavailable(
-                method,
-                "Setting a new router session model override is not implemented in the native host.",
-                path,
-                request_id,
-            ));
+            match owner_catalog_has_model(routes, owner_id, &tenant_id_str(principal), target_model)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Some(v4_bad_request(
+                        method,
+                        &format!("Unknown session model: {target_model}"),
+                        path,
+                        request_id,
+                    ))
+                }
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            }
         }
-    } else if !previous.is_empty() {
-        // Clear `modelOverride` via settings CAS.
+    }
+
+    if requested_model.as_deref().unwrap_or("") != previous {
+        // Persist or clear `modelOverride` via settings CAS.
         let mut applied_ok = false;
         for _ in 0..8 {
             let mut g = Map::new();
@@ -3134,7 +3146,14 @@ async fn handle_set_session_model(
                 .cloned()
                 .unwrap_or_default();
             let mut after = before.clone();
-            after.remove("modelOverride");
+            if let Some(ref target_model) = requested_model {
+                after.insert(
+                    "modelOverride".to_owned(),
+                    Value::String(target_model.clone()),
+                );
+            } else {
+                after.remove("modelOverride");
+            }
             if after == before {
                 applied_ok = true;
                 break;
@@ -3854,6 +3873,21 @@ async fn handle_confirm_default(
     )
 }
 
+fn router_provisioning_unavailable(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "router_provisioning_unavailable",
+        "Router provisioning needs the native project coordinator runtime",
+        path,
+        request_id,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_router_ensure(
     routes: &NativeRoutes,
@@ -3884,12 +3918,7 @@ async fn handle_router_ensure(
         }
     };
     if binding.availability != "available" {
-        return Some(crate::routes::v4_native_runtime_unavailable(
-            method,
-            "Router workspace provisioning is unavailable in the native host.",
-            path,
-            request_id,
-        ));
+        return Some(router_provisioning_unavailable(method, path, request_id));
     }
     let wd_loc = watchdog_location(routes, owner_id);
     let wd_binding = match read_coordination_binding(routes, owner_id, &wd_loc).await {
@@ -3902,12 +3931,7 @@ async fn handle_router_ensure(
         }
     };
     if wd_binding.availability != "available" {
-        return Some(crate::routes::v4_native_runtime_unavailable(
-            method,
-            "Watchdog workspace provisioning is unavailable in the native host.",
-            path,
-            request_id,
-        ));
+        return Some(router_provisioning_unavailable(method, path, request_id));
     }
     Some(handle_router_state(routes, &Method::GET, path, headers, principal, request_id).await)
 }

@@ -18,18 +18,22 @@
 
 use crate::auth::AuthContext;
 use crate::routes::execution::McpSettingsSnapshot;
+use crate::routes::http_client;
 use crate::routes::{
-    now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized, JsonFileError,
-    NativeRoutes,
+    now_seconds, parse_json_body, percent_decode_segment, percent_encode_component, query_param,
+    require_owner_id, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
+    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_unauthorized,
+    JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
+use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MCP_CATALOG_JSON: &str = include_str!("mcp_catalog.json");
 
@@ -47,7 +51,16 @@ fn catalog_doc() -> &'static Value {
     DOC.get_or_init(|| serde_json::from_str(MCP_CATALOG_JSON).unwrap_or_else(|_| json!({})))
 }
 
-fn config_path(routes: &NativeRoutes, owner_user_id: i64) -> PathBuf {
+pub(crate) fn catalog_entry(server_id: &str) -> Option<&'static Map<String, Value>> {
+    catalog_doc()
+        .get("catalog")
+        .and_then(Value::as_array)?
+        .iter()
+        .rfind(|entry| entry.get("id").and_then(Value::as_str) == Some(server_id))
+        .and_then(Value::as_object)
+}
+
+pub(crate) fn config_path(routes: &NativeRoutes, owner_user_id: i64) -> PathBuf {
     routes
         .config_dir()
         .join("mcp_servers")
@@ -113,9 +126,8 @@ fn apply_cached_status(row: &mut Value, settings: &McpSettingsSnapshot, name: &s
         .unwrap_or(Value::Null);
 }
 
-pub(super) fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<Map<String, Value>> {
-    let path = config_path(routes, owner_user_id);
-    match std::fs::read_to_string(&path) {
+fn load_config_at(path: &Path) -> Option<Map<String, Value>> {
+    match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => Some(map),
             _ => None,
@@ -125,7 +137,23 @@ pub(super) fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<M
     }
 }
 
-fn is_overleaf_or_xuecheng(name: &str, cfg: &Map<String, Value>) -> bool {
+pub(crate) fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<Map<String, Value>> {
+    let path = config_path(routes, owner_user_id);
+    load_config_at(&path)
+}
+
+pub(crate) async fn load_config_async(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+) -> Option<Map<String, Value>> {
+    let path = config_path(routes, owner_user_id);
+    tokio::task::spawn_blocking(move || load_config_at(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn is_overleaf_or_xuecheng(name: &str, cfg: &Map<String, Value>) -> bool {
     let lowered = name.to_ascii_lowercase();
     if lowered.contains("overleaf") || lowered.contains("xuecheng") {
         return true;
@@ -146,7 +174,7 @@ fn is_overleaf_or_xuecheng(name: &str, cfg: &Map<String, Value>) -> bool {
         || url.contains("xuecheng")
 }
 
-pub(super) fn has_any_enabled_server(config: &Map<String, Value>) -> bool {
+pub(crate) fn has_any_enabled_server(config: &Map<String, Value>) -> bool {
     config.values().any(|v| {
         v.as_object()
             .map(|o| o.get("enabled").and_then(Value::as_bool).unwrap_or(true))
@@ -154,7 +182,7 @@ pub(super) fn has_any_enabled_server(config: &Map<String, Value>) -> bool {
     })
 }
 
-fn normalize_transport(cfg: &Map<String, Value>) -> String {
+pub(crate) fn normalize_transport(cfg: &Map<String, Value>) -> String {
     let raw = cfg
         .get("transport")
         .and_then(Value::as_str)
@@ -176,8 +204,439 @@ fn is_valid_transport(t: &str) -> bool {
     matches!(t, "stdio" | "sse" | "streamable-http")
 }
 
-fn is_stdio(t: &str) -> bool {
+pub(crate) fn is_stdio(t: &str) -> bool {
     !matches!(t, "sse" | "streamable-http")
+}
+
+// ── Upstream package parsing, version comparison & registry lookup ──────
+
+const MCP_LATEST_CACHE_TTL: Duration = Duration::from_secs(3600);
+const MCP_LATEST_CACHE_MAX_SIZE: usize = 256;
+const MCP_REGISTRY_TIMEOUT_SECS: u64 = 15;
+const MCP_REGISTRY_MAX_BYTES: usize = 2 * 1024 * 1024;
+const MCP_UPDATES_CONCURRENCY: usize = 6;
+
+const NPM_DIST_TAGS: &[&str] = &["latest", "next", "beta", "alpha", "canary", "nightly"];
+const NPX_VALUE_FLAGS: &[&str] = &["-p", "--package", "-c", "--call"];
+const UVX_VALUE_FLAGS: &[&str] = &[
+    "--with",
+    "--python",
+    "--index-url",
+    "--default-index",
+    "--extra-index-url",
+    "--find-links",
+    "--index",
+    "--exclude-newer",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VersionKey {
+    pub(crate) release: Vec<String>,
+    pub(crate) pre: (i64, String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackageRef {
+    pub(crate) source: String,
+    pub(crate) package: String,
+    pub(crate) extras: String,
+    pub(crate) current: String,
+    pub(crate) pinned: bool,
+    pub(crate) arg_index: usize,
+}
+
+fn version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+(?:\.\d+)*)(.*)$").expect("valid version regex"))
+}
+
+fn pre_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[-._]?(dev|alpha|a|beta|b|rc|post)[-._]?(\d*)").expect("valid pre regex")
+    })
+}
+
+fn pypi_from_spec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)",
+            r"(\[[^\]]*\])?",
+            r"\s*(==|>=|<=|~=|!=|>|<)?",
+            r"\s*([^,;\s]+)?$"
+        ))
+        .expect("valid pypi from-spec regex")
+    })
+}
+
+fn mcp_latest_cache() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn int_text(text: &str) -> String {
+    let trimmed = text.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn cmp_int(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn pre_rank(tag: &str) -> i64 {
+    match tag {
+        "dev" => -4,
+        "a" | "alpha" => -3,
+        "b" | "beta" => -2,
+        "rc" => -1,
+        "post" => 1,
+        _ => 0,
+    }
+}
+
+pub(crate) fn lstrip_v(text: &str) -> &str {
+    text.trim_start_matches(['v', 'V'])
+}
+
+pub(crate) fn parse_version(value: &str) -> Option<VersionKey> {
+    let text = lstrip_v(value.trim());
+    if text.is_empty() {
+        return None;
+    }
+    let captures = version_re().captures(text)?;
+    let release = captures[1].split('.').map(int_text).collect();
+    let rest = captures[2].to_ascii_lowercase();
+    let mut pre = (0, "0".to_owned());
+    if !rest.is_empty() {
+        let found = pre_re().captures(&rest)?;
+        let number = &found[2];
+        pre = (
+            pre_rank(&found[1]),
+            if number.is_empty() {
+                "0".to_owned()
+            } else {
+                int_text(number)
+            },
+        );
+    }
+    Some(VersionKey { release, pre })
+}
+
+pub(crate) fn compare_versions(a: &str, b: &str) -> Option<i32> {
+    let key_a = parse_version(a)?;
+    let key_b = parse_version(b)?;
+    let width = key_a.release.len().max(key_b.release.len());
+    let padded = |release: &[String]| {
+        let mut out = release.to_vec();
+        out.resize(width, "0".to_owned());
+        out
+    };
+    let (rel_a, rel_b) = (padded(&key_a.release), padded(&key_b.release));
+    let release = rel_a
+        .iter()
+        .zip(&rel_b)
+        .map(|(x, y)| cmp_int(x, y))
+        .find(|o| *o != Ordering::Equal)
+        .unwrap_or(Ordering::Equal);
+    let ordering = release.then_with(|| {
+        key_a
+            .pre
+            .0
+            .cmp(&key_b.pre.0)
+            .then_with(|| cmp_int(&key_a.pre.1, &key_b.pre.1))
+    });
+    Some(match ordering {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    })
+}
+
+fn parse_npm_token(token: &str) -> Option<(String, String, bool)> {
+    if token.is_empty() {
+        return None;
+    }
+    let at = if token.starts_with('@') {
+        let slash = token.find('/')?;
+        token[slash..].find('@').map(|i| i + slash)
+    } else {
+        token.find('@')
+    };
+    let Some(at) = at else {
+        return Some((token.to_owned(), String::new(), false));
+    };
+    let (package, tag) = (&token[..at], &token[at + 1..]);
+    if package.is_empty() || tag.is_empty() {
+        return None;
+    }
+    let first_digit = tag.chars().next().is_some_and(|c| c.is_ascii_digit());
+    if NPM_DIST_TAGS.contains(&tag) || !first_digit {
+        return Some((package.to_owned(), String::new(), false));
+    }
+    Some((package.to_owned(), tag.to_owned(), true))
+}
+
+fn parse_pypi_spec(spec: &str) -> Option<(String, String, String, bool)> {
+    let text = spec.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if ["/", "./", "../", "~"].iter().any(|p| text.starts_with(p))
+        || text.contains('/')
+        || [".whl", ".tar.gz", ".zip"]
+            .iter()
+            .any(|s| text.ends_with(s))
+    {
+        return None;
+    }
+    let found = pypi_from_spec_re().captures(text)?;
+    let group = |i: usize| found.get(i).map(|m| m.as_str()).unwrap_or_default();
+    let (package, extras, op, version) = (group(1), group(2), group(3), group(4));
+    if op == "==" && !version.is_empty() {
+        return Some((
+            package.to_owned(),
+            extras.to_owned(),
+            version.to_owned(),
+            true,
+        ));
+    }
+    Some((package.to_owned(), extras.to_owned(), String::new(), false))
+}
+
+fn first_positional(args: &[String], value_flags: &[&str]) -> Option<usize> {
+    let mut skip_next = false;
+    for (index, token) in args.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if token == "--" {
+            continue;
+        }
+        if value_flags.contains(&token.as_str()) {
+            skip_next = true;
+            continue;
+        }
+        if token.starts_with('-') {
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
+fn config_args(config: &Map<String, Value>) -> Vec<String> {
+    match config.get("args") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn command_basename(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+pub(crate) fn parse_package_ref(config: &Map<String, Value>) -> Result<PackageRef, &'static str> {
+    if !is_stdio(&normalize_transport(config)) {
+        return Err("remote-transport");
+    }
+    let raw_cmd = config.get("command").and_then(Value::as_str).unwrap_or("");
+    let command = command_basename(raw_cmd);
+    let args = config_args(config);
+    match command {
+        "npx" => {
+            let index = first_positional(&args, NPX_VALUE_FLAGS).ok_or("no-package")?;
+            let (package, current, pinned) = parse_npm_token(&args[index]).ok_or("no-package")?;
+            Ok(PackageRef {
+                source: "npm".to_owned(),
+                package,
+                extras: String::new(),
+                current,
+                pinned,
+                arg_index: index,
+            })
+        }
+        "uvx" => {
+            let (index, parsed) = if let Some(from_at) = args.iter().position(|a| a == "--from") {
+                if from_at + 1 >= args.len() {
+                    return Err("no-package");
+                }
+                (from_at + 1, parse_pypi_spec(&args[from_at + 1]))
+            } else {
+                let index = first_positional(&args, UVX_VALUE_FLAGS).ok_or("no-package")?;
+                let token = args[index].strip_suffix("@latest").unwrap_or(&args[index]);
+                (index, parse_pypi_spec(token))
+            };
+            let (package, extras, current, pinned) = parsed.ok_or("local-path")?;
+            Ok(PackageRef {
+                source: "pypi".to_owned(),
+                package,
+                extras,
+                current,
+                pinned,
+                arg_index: index,
+            })
+        }
+        _ => Err("unsupported-launcher"),
+    }
+}
+
+pub(crate) fn build_updated_args(
+    config: &Map<String, Value>,
+    reference: &PackageRef,
+    latest: &str,
+) -> Vec<String> {
+    let mut args = config_args(config);
+    if reference.arg_index < args.len() {
+        if reference.source == "npm" {
+            args[reference.arg_index] = format!("{}@{latest}", reference.package);
+        } else {
+            args[reference.arg_index] =
+                format!("{}{}=={latest}", reference.package, reference.extras);
+            while let Some(at) = args.iter().position(|a| a == "--exclude-newer") {
+                let end = (at + 2).min(args.len());
+                args.drain(at..end);
+            }
+        }
+    }
+    args
+}
+
+fn quote_npm(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"_.-~@".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) async fn fetch_latest_version(source: &str, package: &str, refresh: bool) -> String {
+    let cache_key = format!("{source}:{package}");
+    {
+        let mut cache = mcp_latest_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if refresh {
+            cache.remove(&cache_key);
+        } else if let Some((ts, ver)) = cache.get(&cache_key).cloned() {
+            if Instant::now().duration_since(ts) < MCP_LATEST_CACHE_TTL {
+                return ver;
+            }
+            cache.remove(&cache_key);
+        }
+    }
+    let url = match source {
+        "pypi" => format!(
+            "https://pypi.org/pypi/{}/json",
+            percent_encode_component(package)
+        ),
+        "npm" => format!("https://registry.npmjs.org/{}/latest", quote_npm(package)),
+        _ => return String::new(),
+    };
+    let req_headers = [
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("User-Agent".to_owned(), "tofu-front-host".to_owned()),
+    ];
+    let Ok(resp) = http_client::request_bytes(
+        "GET",
+        &url,
+        &req_headers,
+        None,
+        MCP_REGISTRY_TIMEOUT_SECS,
+        true,
+        MCP_REGISTRY_MAX_BYTES,
+    )
+    .await
+    else {
+        return String::new();
+    };
+    if resp.status != 200 {
+        return String::new();
+    }
+    let Ok(Value::Object(data)) = serde_json::from_slice::<Value>(&resp.body) else {
+        return String::new();
+    };
+    let version = if source == "pypi" {
+        data.get("info")
+            .and_then(Value::as_object)
+            .and_then(|info| info.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    } else {
+        data.get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    if version.is_empty() || parse_version(&version).is_none() {
+        return String::new();
+    }
+    {
+        let now = Instant::now();
+        let mut cache = mcp_latest_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= MCP_LATEST_CACHE_MAX_SIZE && !cache.contains_key(&cache_key) {
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < MCP_LATEST_CACHE_TTL);
+            if cache.len() >= MCP_LATEST_CACHE_MAX_SIZE {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+        }
+        cache.insert(cache_key, (now, version.clone()));
+    }
+    version
+}
+
+async fn check_server_update(srv_cfg: &Map<String, Value>, live_version: &str) -> Value {
+    let reference = match parse_package_ref(srv_cfg) {
+        Ok(reference) => reference,
+        Err(reason) => return json!({ "updatable": false, "reason": reason }),
+    };
+    let latest = fetch_latest_version(&reference.source, &reference.package, false).await;
+    let mut current = reference.current.clone();
+    if current.is_empty() && !live_version.is_empty() && parse_version(live_version).is_some() {
+        current = lstrip_v(live_version.trim()).to_owned();
+    }
+    let update_available = if !latest.is_empty() && !current.is_empty() {
+        json!(compare_versions(&latest, &current).is_some_and(|n| n > 0))
+    } else {
+        Value::Null
+    };
+    json!({
+        "updatable": true,
+        "source": reference.source,
+        "package": reference.package,
+        "pinned": reference.pinned,
+        "current": current,
+        "latest": latest,
+        "update_available": update_available,
+        "error": if latest.is_empty() { "lookup-failed" } else { "" },
+    })
 }
 
 fn extract_placeholders(raw: &str) -> Vec<String> {
@@ -414,7 +873,7 @@ pub async fn handle(
                 request_id,
             ));
         }
-        let Some(config) = load_config(routes, owner) else {
+        let Some(config) = load_config_async(routes, owner).await else {
             return Some(settings_unavailable(method, path, request_id));
         };
         if !config.contains_key(&server_id) {
@@ -424,6 +883,27 @@ pub async fn handle(
                 path,
                 request_id,
             ));
+        }
+        if let (Some(principal), Some(port)) = (principal, routes.task_execution()) {
+            let principal = principal.clone();
+            let port = port.clone();
+            if let Ok(Ok(Some(snapshot))) =
+                tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal)).await
+            {
+                if let Some(live) = snapshot.servers.get(&server_id) {
+                    return Some(v4_conditional_read_response(
+                        method,
+                        headers,
+                        &json!({
+                            "status": "ready",
+                            "id": server_id,
+                            "tools_count": live.tool_names.len(),
+                            "tool_names": live.tool_names,
+                        }),
+                        request_id,
+                    ));
+                }
+            }
         }
         return Some(v4_conditional_read_response(
             method,
@@ -435,13 +915,80 @@ pub async fn handle(
 
     // GET /api/v4/mcp/updates
     if path == "/api/v4/mcp/updates" && matches!(method, &Method::GET | &Method::HEAD) {
-        let Some(_owner) = require_owner_id(principal) else {
+        let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
+        let Some(config) = load_config_async(routes, owner).await else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
+        if config.is_empty() {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({ "updates": {}, "checked_at": now_seconds() }),
+                request_id,
+            ));
+        }
+        let live_versions: HashMap<String, String> = match (principal, routes.task_execution()) {
+            (Some(principal), Some(port)) => {
+                let principal = principal.clone();
+                let port = port.clone();
+                tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                    .map(|snap| {
+                        snap.servers
+                            .into_iter()
+                            .filter(|(_, srv)| !srv.server_version.is_empty())
+                            .map(|(name, srv)| (name, srv.server_version))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            _ => HashMap::new(),
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        let entries: Vec<(String, Value, String)> = config
+            .into_iter()
+            .map(|(name, val)| {
+                let live_ver = live_versions.get(&name).cloned().unwrap_or_default();
+                (name, val, live_ver)
+            })
+            .collect();
+        let mut items = entries.into_iter();
+        for _ in 0..MCP_UPDATES_CONCURRENCY {
+            if let Some((name, val, live_ver)) = items.next() {
+                join_set.spawn(async move {
+                    let verdict = match val.as_object() {
+                        Some(srv_cfg) => check_server_update(srv_cfg, &live_ver).await,
+                        None => json!({ "updatable": false, "reason": "check-error" }),
+                    };
+                    (name, verdict)
+                });
+            }
+        }
+        let mut updates = Map::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((name, verdict)) = joined {
+                updates.insert(name, verdict);
+            }
+            if let Some((name, val, live_ver)) = items.next() {
+                join_set.spawn(async move {
+                    let verdict = match val.as_object() {
+                        Some(srv_cfg) => check_server_update(srv_cfg, &live_ver).await,
+                        None => json!({ "updatable": false, "reason": "check-error" }),
+                    };
+                    (name, verdict)
+                });
+            }
+        }
         return Some(v4_conditional_read_response(
             method,
             headers,
-            &json!({ "updates": {}, "checked_at": now_seconds() }),
+            &json!({ "updates": Value::Object(updates), "checked_at": now_seconds() }),
             request_id,
         ));
     }
@@ -474,16 +1021,11 @@ pub async fn handle(
                 request_id,
             ));
         }
-        let Some(config) = load_config(routes, owner) else {
+        let Some(config) = load_config_async(routes, owner).await else {
             return Some(settings_unavailable(method, path, request_id));
         };
         if let Some(existing) = config.get(&server_id).and_then(Value::as_object) {
-            if existing
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-                || is_overleaf_or_xuecheng(&server_id, existing)
-            {
+            if is_overleaf_or_xuecheng(&server_id, existing) {
                 return Some(v4_problem_with_code(
                     method,
                     StatusCode::CONFLICT,
@@ -493,27 +1035,94 @@ pub async fn handle(
                     request_id,
                 ));
             }
+            let is_enabled = existing
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if is_enabled {
+                if let (Some(principal), Some(port)) = (principal, routes.task_execution()) {
+                    let principal = principal.clone();
+                    let port = port.clone();
+                    let sid = server_id.clone();
+                    if purge {
+                        let result = tokio::task::spawn_blocking(move || {
+                            port.remove_mcp_server(&principal, &sid)
+                        })
+                        .await;
+                        return Some(match result {
+                            Ok(Ok(mut receipt)) => {
+                                if let Some(obj) = receipt.as_object_mut() {
+                                    obj.entry("purged".to_owned()).or_insert(Value::Bool(true));
+                                }
+                                v4_json_response(method, StatusCode::OK, &receipt, request_id)
+                            }
+                            Ok(Err(error)) => crate::routes::v4_problem(
+                                method,
+                                error.status,
+                                &error.code,
+                                &error.title,
+                                &error.detail,
+                                path,
+                                request_id,
+                            ),
+                            Err(_) => settings_unavailable(method, path, request_id),
+                        });
+                    }
+                    let disconnect = tokio::task::spawn_blocking(move || {
+                        port.disconnect_configured_mcp(&principal, Some(&sid))
+                    })
+                    .await;
+                    match disconnect {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            return Some(crate::routes::v4_problem(
+                                method,
+                                error.status,
+                                &error.code,
+                                &error.title,
+                                &error.detail,
+                                path,
+                                request_id,
+                            ));
+                        }
+                        Err(_) => return Some(settings_unavailable(method, path, request_id)),
+                    }
+                } else {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::CONFLICT,
+                        "mcp_live_state_unavailable",
+                        "Manage this enabled server through its native MCP runtime",
+                        path,
+                        request_id,
+                    ));
+                }
+            }
         }
         let cpath = config_path(routes, owner);
         let sid_clone = server_id.clone();
         if purge {
-            match update_json_file_atomic(
-                &cpath,
-                Value::Object(Map::new()),
-                true,
-                move |current| -> Result<(Option<Value>, ()), String> {
-                    let mut map = match current {
-                        Value::Object(m) => m,
-                        _ => return Err("MCP config is not a JSON object".to_owned()),
-                    };
-                    if map.remove(&sid_clone).is_some() {
-                        Ok((Some(Value::Object(map)), ()))
-                    } else {
-                        Ok((None, ()))
-                    }
-                },
-            ) {
-                Ok(()) => {
+            let res = tokio::task::spawn_blocking(move || {
+                update_json_file_atomic(
+                    &cpath,
+                    Value::Object(Map::new()),
+                    true,
+                    move |current| -> Result<(Option<Value>, ()), String> {
+                        let mut map = match current {
+                            Value::Object(m) => m,
+                            _ => return Err("MCP config is not a JSON object".to_owned()),
+                        };
+                        if map.remove(&sid_clone).is_some() {
+                            Ok((Some(Value::Object(map)), ()))
+                        } else {
+                            Ok((None, ()))
+                        }
+                    },
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
                     return Some(v4_json_response(
                         method,
                         StatusCode::OK,
@@ -524,7 +1133,7 @@ pub async fn handle(
                         request_id,
                     ));
                 }
-                Err(_) => {
+                _ => {
                     return Some(v4_internal_error(
                         method,
                         "Failed to remove MCP server configuration",
@@ -534,23 +1143,27 @@ pub async fn handle(
                 }
             }
         }
-        match update_json_file_atomic(
-            &cpath,
-            Value::Object(Map::new()),
-            true,
-            move |current| -> Result<(Option<Value>, bool), String> {
-                let mut map = match current {
-                    Value::Object(m) => m,
-                    _ => return Err("MCP config is not a JSON object".to_owned()),
-                };
-                let Some(Value::Object(row)) = map.get_mut(&sid_clone) else {
-                    return Ok((None, false));
-                };
-                row.insert("enabled".to_owned(), Value::Bool(false));
-                Ok((Some(Value::Object(map)), true))
-            },
-        ) {
-            Ok(true) => {
+        let res = tokio::task::spawn_blocking(move || {
+            update_json_file_atomic(
+                &cpath,
+                Value::Object(Map::new()),
+                true,
+                move |current| -> Result<(Option<Value>, bool), String> {
+                    let mut map = match current {
+                        Value::Object(m) => m,
+                        _ => return Err("MCP config is not a JSON object".to_owned()),
+                    };
+                    let Some(Value::Object(row)) = map.get_mut(&sid_clone) else {
+                        return Ok((None, false));
+                    };
+                    row.insert("enabled".to_owned(), Value::Bool(false));
+                    Ok((Some(Value::Object(map)), true))
+                },
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => {
                 return Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -561,7 +1174,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            Ok(false) => {
+            Ok(Ok(false)) => {
                 return Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -572,7 +1185,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            Err(_) => {
+            _ => {
                 return Some(v4_internal_error(
                     method,
                     "Failed to update MCP server configuration",
@@ -1195,4 +1808,148 @@ pub async fn handle(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().expect("json object").clone()
+    }
+
+    #[test]
+    fn parse_package_ref_handles_npx_uvx_and_non_updatable() {
+        // Scoped npx unpinned
+        let cfg = obj(json!({
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-github"]
+        }));
+        let r = parse_package_ref(&cfg).expect("npx scoped");
+        assert_eq!(r.source, "npm");
+        assert_eq!(r.package, "@modelcontextprotocol/server-github");
+        assert_eq!(r.current, "");
+        assert!(!r.pinned);
+        assert_eq!(r.arg_index, 1);
+
+        // Scoped npx pinned with absolute command path
+        let cfg = obj(json!({
+            "command": "/usr/local/bin/npx",
+            "args": ["-y", "-p", "other", "@modelcontextprotocol/server-github@1.2.3"]
+        }));
+        let r = parse_package_ref(&cfg).expect("npx pinned");
+        assert_eq!(r.source, "npm");
+        assert_eq!(r.package, "@modelcontextprotocol/server-github");
+        assert_eq!(r.current, "1.2.3");
+        assert!(r.pinned);
+        assert_eq!(r.arg_index, 3);
+
+        // npx dist-tag treated as unpinned
+        let cfg = obj(json!({
+            "command": "npx",
+            "args": ["-y", "mongodb-mcp-server@latest"]
+        }));
+        let r = parse_package_ref(&cfg).expect("npx latest");
+        assert_eq!(r.package, "mongodb-mcp-server");
+        assert_eq!(r.current, "");
+        assert!(!r.pinned);
+
+        // uvx --from with extras and exact pin
+        let cfg = obj(json!({
+            "command": "uvx",
+            "args": ["--from", "mcp-server-fetch[tls]==0.4.1", "--exclude-newer", "2026-01-01", "mcp-server-fetch"]
+        }));
+        let r = parse_package_ref(&cfg).expect("uvx from");
+        assert_eq!(r.source, "pypi");
+        assert_eq!(r.package, "mcp-server-fetch");
+        assert_eq!(r.extras, "[tls]");
+        assert_eq!(r.current, "0.4.1");
+        assert!(r.pinned);
+        assert_eq!(r.arg_index, 1);
+
+        // uvx direct with @latest
+        let cfg = obj(json!({
+            "command": "uvx",
+            "args": ["--python", "3.12", "mcp-server-git@latest"]
+        }));
+        let r = parse_package_ref(&cfg).expect("uvx direct");
+        assert_eq!(r.source, "pypi");
+        assert_eq!(r.package, "mcp-server-git");
+        assert!(!r.pinned);
+        assert_eq!(r.arg_index, 2);
+
+        // uvx local path rejected
+        let cfg = obj(json!({
+            "command": "uvx",
+            "args": ["--from", "./local-pkg", "run-mcp"]
+        }));
+        assert_eq!(parse_package_ref(&cfg), Err("local-path"));
+
+        // Remote transport rejected
+        let cfg = obj(json!({
+            "transport": "streamable-http",
+            "url": "https://example.com/mcp"
+        }));
+        assert_eq!(parse_package_ref(&cfg), Err("remote-transport"));
+
+        // Unsupported launcher rejected
+        let cfg = obj(json!({
+            "command": "tofu-overleaf-mcp",
+            "args": []
+        }));
+        assert_eq!(parse_package_ref(&cfg), Err("unsupported-launcher"));
+
+        // Missing package rejected
+        let cfg = obj(json!({
+            "command": "npx",
+            "args": ["-y"]
+        }));
+        assert_eq!(parse_package_ref(&cfg), Err("no-package"));
+    }
+
+    #[test]
+    fn build_updated_args_pins_npm_and_pypi_and_strips_exclude_newer() {
+        let npm_cfg = obj(json!({
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-github@1.0.0", "--port", "3000"]
+        }));
+        let npm_ref = parse_package_ref(&npm_cfg).expect("npm ref");
+        assert_eq!(
+            build_updated_args(&npm_cfg, &npm_ref, "1.5.2"),
+            vec![
+                "-y",
+                "@modelcontextprotocol/server-github@1.5.2",
+                "--port",
+                "3000"
+            ]
+        );
+
+        let pypi_cfg = obj(json!({
+            "command": "uvx",
+            "args": ["--from", "mcp-server-fetch[tls]==0.4.1", "--exclude-newer", "2026-01-01", "mcp-server-fetch"]
+        }));
+        let pypi_ref = parse_package_ref(&pypi_cfg).expect("pypi ref");
+        assert_eq!(
+            build_updated_args(&pypi_cfg, &pypi_ref, "0.6.0"),
+            vec!["--from", "mcp-server-fetch[tls]==0.6.0", "mcp-server-fetch"]
+        );
+    }
+
+    #[test]
+    fn version_comparison_handles_semvers_prereleases_and_large_numbers() {
+        assert_eq!(compare_versions("1.2", "1.2.0"), Some(0));
+        assert_eq!(compare_versions("v2.0.0", "2.0.0"), Some(0));
+        assert_eq!(compare_versions("1.10.0", "1.2.0"), Some(1));
+        assert_eq!(compare_versions("1.2.0", "1.10.0"), Some(-1));
+        assert_eq!(compare_versions("1.0.0-alpha.1", "1.0.0-beta.1"), Some(-1));
+        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Some(-1));
+        assert_eq!(compare_versions("1.0.0", "1.0.0.post1"), Some(-1));
+        assert_eq!(
+            compare_versions("99999999999999999999999.1", "99999999999999999999998.9"),
+            Some(1)
+        );
+        assert_eq!(compare_versions("not-a-version", "1.0.0"), None);
+        assert_eq!(compare_versions("", "1.0.0"), None);
+    }
 }

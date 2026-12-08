@@ -5322,6 +5322,204 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
 }
 
 #[test]
+fn follow_up_turn_after_edited_regenerate_never_replays_replaced_ledger_spans() {
+    let root = unique_test_dir("ledger-rewind-follow-up");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let conversation = "native-ledger-rewind";
+    // `transient` makes the resident skip the published working-view
+    // continuation, so these ordinary Turns bind the TofuDB ledger.
+    let config = json!({"model": "gpt-4.1", "transient": true});
+
+    let (calls, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let wire = request.to_string();
+        let reply = if wire.contains("Ordinary follow-up after rewind") {
+            "Follow-up ledger reply."
+        } else if wire.contains("Edited ledger prompt") {
+            "Fresh regenerated ledger reply."
+        } else {
+            "Discarded ledger reply."
+        };
+        calls.send(request).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text(reply) + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &root.join("control.json"),
+        &provider.base_url(),
+        "ledger-rewind",
+        root.join("engine.stderr"),
+    );
+
+    // The first ordinary Turn binds the ledger, so the regenerate below has
+    // real pre-rewrite spans to retire.
+    let (turn_id, _attempt, _task) = enqueue_turn(
+        &client,
+        conversation,
+        "Original ledger prompt",
+        config.clone(),
+        "ledger-original",
+    );
+    let original_request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    assert!(original_request.contains("Original ledger prompt"));
+    let settled = wait_until("initial ledger Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let ledger_view = || {
+        client
+            .query(
+                "turn.ledger.compile_view",
+                json!({"user_id":OWNER_ID,"conversation_id":conversation,
+                    "frame_id":0,"system_prompt":"SYS"})
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let after_first = ledger_view();
+    let after_first_text = after_first["messages"].to_string();
+    assert!(after_first_text.contains("Original ledger prompt"));
+    assert!(after_first_text.contains("Discarded ledger reply"));
+    let input_id = settled["parentTurnId"].as_str().unwrap();
+    let input = read_turn_record(&client, OWNER_ID, conversation, input_id).unwrap();
+    let snapshot = client
+        .query(
+            "conversation.get",
+            json!({"user_id":OWNER_ID,"conv_id":conversation,"include_messages":false}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let principal = json!({"kind":"user","subject_id":"account:browser",
+        "owner_user_id":OWNER_ID,"tenant_id":TENANT_ID.to_string(),"scopes":[]});
+    let edited = client
+        .command(
+            "turn.attempt.create",
+            json!({
+                "conversation_id":conversation,"user_id":OWNER_ID,
+                "command_id":"ledger-regenerate","turn_id":turn_id,
+                "operation":"regenerate","dispatch_mode":"conversation_executor",
+                "expected_conversation_revision":snapshot["metadata"]["rev"],
+                "expected_projection_revision":settled["projectionRevision"],
+                "expected_input_projection_revision":input["projectionRevision"],
+                "input_update":{"content":"Edited ledger prompt",
+                    "contextSnapshot":{"snapshot":{"model":"gpt-4.1"}}},
+                "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+                "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
+                    "_dispatchRequestStartedAtMs":now_unix_ms(),
+                    "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+            })
+            .as_object(),
+            Some("ledger-regenerate"),
+            None,
+        )
+        .unwrap();
+    let regenerate_task = edited["attempt"]["taskId"].as_str().unwrap();
+    let regenerate_request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    assert!(regenerate_request.contains("Edited ledger prompt"));
+    assert!(!regenerate_request.contains("Original ledger prompt"));
+    assert!(!regenerate_request.contains("Discarded ledger reply"));
+    wait_until("edited regenerate completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).ok()?;
+        (turn["status"] == "completed").then_some(())
+    });
+    wait_until("edited regenerate worker success", || {
+        (read_worker_job(&client, regenerate_task)["status"] == "succeeded").then_some(())
+    });
+    let after_regenerate = ledger_view();
+    assert_eq!(
+        after_regenerate["messages"].as_array().unwrap().len(),
+        1,
+        "the rewrite boundary must leave the frame logically empty: {after_regenerate}"
+    );
+    let after_regenerate_text = after_regenerate["messages"].to_string();
+    assert!(!after_regenerate_text.contains("Original ledger prompt"));
+    assert!(!after_regenerate_text.contains("Discarded ledger reply"));
+
+    // A later ordinary Turn is append-only and therefore binds the ledger
+    // again. It must compile the rewritten canonical history, never the
+    // retired spans retained before the regenerate. A real composer parents
+    // the new input onto the lane tail, which is what makes the canonical
+    // context loader walk the rewritten Turn chain.
+    let follow_up_command = "pair-ledger-follow-up";
+    let follow_up_now = now_unix_ms();
+    let follow_up = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id":conversation,"user_id":OWNER_ID,
+                "command_id":follow_up_command,
+                "input_projection":{"content":"Ordinary follow-up after rewind"},
+                "parent_turn_id":turn_id,"config":config,"now":follow_up_now,
+                "conversation_defaults":{"allowCreate":true,"title":"ledger follow-up",
+                    "createdAt":follow_up_now,"settings":{}},
+            })
+            .as_object(),
+            Some(follow_up_command),
+            None,
+        )
+        .unwrap();
+    let follow_up_id = follow_up["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let follow_up_attempt = follow_up["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let follow_up_task = format!("conversation-attempt:{follow_up_attempt}");
+    dispatch_attempt_worker(
+        &client,
+        OWNER_ID,
+        &follow_up_attempt,
+        now_unix_ms(),
+        "dispatch-ledger-follow-up",
+    )
+    .unwrap();
+    let follow_up_request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    assert!(
+        follow_up_request.contains("Edited ledger prompt"),
+        "{follow_up_request}"
+    );
+    assert!(
+        follow_up_request.contains("Ordinary follow-up after rewind"),
+        "{follow_up_request}"
+    );
+    assert!(
+        follow_up_request.contains("Fresh regenerated ledger reply."),
+        "{follow_up_request}"
+    );
+    assert!(
+        !follow_up_request.contains("Original ledger prompt"),
+        "{follow_up_request}"
+    );
+    assert!(
+        !follow_up_request.contains("Discarded ledger reply"),
+        "{follow_up_request}"
+    );
+    wait_until("follow-up Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &follow_up_id).ok()?;
+        (turn["status"] == "completed").then_some(())
+    });
+    wait_until("follow-up worker success", || {
+        (read_worker_job(&client, &follow_up_task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn atomic_turn_admission_survives_caller_loss_and_replay() {
     let root = unique_test_dir("atomic-turn-admission");
     let data = root.join("data");

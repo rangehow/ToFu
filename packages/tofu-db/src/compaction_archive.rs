@@ -1235,6 +1235,58 @@ pub(crate) fn update_summary(
     Ok(br#"{"updated":true}"#.to_vec())
 }
 
+/// Delete only the compatibility archives owned by one ledger frame epoch.
+///
+/// The unified ledger mirrors each sealed episode into this immutable archive
+/// collection for the compaction viewer and archive search. A ledger rewind
+/// must retire those mirrors in the same transaction: the frame's episode ids
+/// restart at 1, so a stale mirror would both collide with the next seal and
+/// remain readable through the legacy episode-0 fallback.
+///
+/// IDs are computed by the ledger owner and fixed-length, so a single scan of
+/// the conversation's root-scope index is enough; non-ledger archives and
+/// other frames' ledger mirrors are never touched.
+pub(crate) fn delete_ledger_mirrors(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    archive_ids: &BTreeSet<String>,
+) -> io::Result<u64> {
+    if archive_ids.is_empty() {
+        return Ok(0);
+    }
+    let rows = scan_index(database, transaction, conversation_id, "")?;
+    let mut deleted = 0u64;
+    for (index_key, value) in rows {
+        let archive_id = archive_id_from_index(&value)?;
+        if !archive_ids.contains(&archive_id) {
+            continue;
+        }
+        delete_one(
+            database,
+            transaction,
+            conversation_id,
+            "",
+            index_key,
+            &archive_id,
+        )?;
+        deleted = deleted.saturating_add(1);
+    }
+    if deleted > 0 {
+        let count_key = count_key(transaction, conversation_id, "")?;
+        let remaining =
+            decode_count(database.entity_get(transaction, &count_key)?)?.saturating_sub(deleted);
+        database.entity_put(transaction, count_key, remaining.to_le_bytes().to_vec())?;
+        crate::search_dirty::mark(
+            database,
+            transaction,
+            crate::generated_tofudb_ir::CONVERSATION_SEARCH_DIRTY_NAMESPACE,
+            conversation_id,
+        )?;
+    }
+    Ok(deleted)
+}
+
 pub(crate) fn delete_conversation(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

@@ -17,6 +17,11 @@
 //! * `turn.frame.fold` (command) — enter/fold sub-frames and the crash-restart
 //!   `settle_cold_resume` alignment.
 //!
+//! `reset_frame` is an internal helper, not a storage operation: the host
+//! `turn.attempt.create` transaction calls it when a `regenerate` /
+//! `checkpoint_resume` rewrite invalidates a frame's append-only epoch, so the
+//! rewritten canonical Turn and the frame retirement commit atomically.
+//!
 //! Full span bodies are versioned documents (blob backed above the 8 KiB
 //! inline bound). A compact inline `SpanMeta` row per span lets write-time
 //! reconciliation and view compilation group tokens without materializing a
@@ -3175,6 +3180,103 @@ fn reclaim_cold_horizon_span_blobs(
     }
     meta.reclaimed_blob_seq_upto = end_seq;
     Ok(reclaimed)
+}
+
+/// Rewind one ledger frame to the state of a fresh frame over the same
+/// canonical Turn transcript.
+///
+/// The ledger is append-only while a Turn advances, but `regenerate` and
+/// `checkpoint_resume` rewrite the canonical Turn projection. The host Turn
+/// rewrite transaction calls this helper before it commits, so the replaced
+/// input, the discarded reply and every row derived from them stop being
+/// readable at exactly the same durable boundary as the rewrite. The next
+/// ledger-bound Attempt then takes the existing empty-ledger backfill from
+/// canonical Turns instead of replaying the pre-rewrite spans.
+///
+/// Span bodies, inline span metadata, `span_term` postings, episode and era
+/// documents, and the sub-frame receipt index are retired by frame-prefix
+/// range. The frame head/meta are overwritten with fresh defaults and the rule
+/// board document is removed (absence is the fresh board and keeps a later
+/// cold-resume legacy import eligible); a child frame keeps its `parent_frame`
+/// link so a later fold still targets the same parent. Episode mirrors in the
+/// compatibility archive are
+/// deleted for the same reason. Child frames themselves are independent
+/// transcripts and stay readable on their own frame id; only the parent's
+/// receipt span and receipt index disappear.
+///
+/// Returns the number of compatibility archive mirrors removed.
+pub(crate) fn reset_frame(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    owner: &LedgerOwner,
+    committed_at_ms: u64,
+) -> io::Result<u64> {
+    let at_ms = now_ms(committed_at_ms);
+    let prefix = frame_prefix(&owner.conversation_id, owner.frame_id)?;
+    let frame_doc_key = frame_key(&owner.conversation_id, owner.frame_id)?;
+    let has_frame_state = read_doc(database, transaction, HEAD_NAMESPACE, &frame_doc_key)?
+        .is_some()
+        || read_doc(database, transaction, META_NAMESPACE, &frame_doc_key)?.is_some()
+        || read_doc(database, transaction, RULE_BOARD_NAMESPACE, &frame_doc_key)?.is_some();
+    if !has_frame_state {
+        // A Turn rewrite in a conversation that never bound the ledger must
+        // not seed frame defaults: an empty `rule_board` would suppress the
+        // one-time legacy working-facts import on a later cold resume.
+        let (span_start, span_end) = record_prefix_range(transaction, SPAN_NAMESPACE, &prefix)?;
+        if database
+            .entity_scan(transaction, &span_start, &span_end, 1)?
+            .is_empty()
+        {
+            return Ok(0);
+        }
+    }
+    let meta = load_meta(database, transaction, owner)?;
+    let latest_episode_id = meta.latest_episode_id;
+    let parent_frame = meta.parent_frame;
+    for namespace in [
+        SPAN_NAMESPACE,
+        SPAN_META_NAMESPACE,
+        SPAN_TERM_NAMESPACE,
+        EPISODE_NAMESPACE,
+        ERA_NAMESPACE,
+        EPISODE_TERM_NAMESPACE,
+        SUBFRAME_RECEIPT_NAMESPACE,
+    ] {
+        let (start, end) = record_prefix_range(transaction, namespace, &prefix)?;
+        database.entity_retire_range(transaction, &start, &end)?;
+    }
+    store_head(database, transaction, owner, &FrameHead::default(), at_ms)?;
+    store_meta(
+        database,
+        transaction,
+        owner,
+        &FrameMeta::new(owner.frame_id, parent_frame),
+        at_ms,
+    )?;
+    // Remove the rule board instead of writing an empty document: absence is
+    // the default board, and it keeps a later cold resume eligible for the
+    // one-time legacy working-facts import that `store_rules` would suppress.
+    database.entity_delete(
+        transaction,
+        record_entity(transaction, RULE_BOARD_NAMESPACE, &frame_doc_key)?,
+    )?;
+    let archive_ids: BTreeSet<String> = (1..=latest_episode_id)
+        .map(|episode_id| {
+            format!(
+                "ledger-ep-{}",
+                short_identity(&format!(
+                    "{}:{}:{}",
+                    owner.conversation_id, owner.frame_id.0, episode_id
+                ))
+            )
+        })
+        .collect();
+    crate::compaction_archive::delete_ledger_mirrors(
+        database,
+        transaction,
+        &owner.conversation_id,
+        &archive_ids,
+    )
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

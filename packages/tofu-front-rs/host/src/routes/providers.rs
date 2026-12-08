@@ -10,7 +10,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::fernet::{
-    mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret, secret_hint,
+    mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret,
 };
 use crate::routes::{
     is_strict_int, now_seconds, parse_json_body, percent_decode_segment, random_hex,
@@ -21,11 +21,90 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-const PROBE_SCHEMA_VERSION: i64 = 2;
-pub(super) const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
+pub(crate) const PROBE_SCHEMA_VERSION: i64 = 2;
+pub(crate) const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
 pub(crate) const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
+const LIVE_PROBE_REGISTRY_CAP: usize = 128;
+
+pub(crate) fn probe_cache_key(owner_user_id: i64, provider_id: &str) -> String {
+    format!("u{owner_user_id}_{provider_id}")
+}
+
+pub(crate) fn probe_cache_path(config_dir: &Path, cache_key: &str) -> PathBuf {
+    let safe_hash = &sha1_hex(cache_key.as_bytes())[..16];
+    config_dir
+        .join("probe_cache")
+        .join(format!("{safe_hash}.json"))
+}
+
+pub(crate) fn live_probe_registry() -> &'static Mutex<HashMap<String, Value>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn live_probe_get(cache_key: &str) -> Option<Value> {
+    let guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(cache_key).cloned()
+}
+
+pub(crate) fn live_probe_set(cache_key: String, snapshot: Value) {
+    let mut guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&cache_key) && guard.len() >= LIVE_PROBE_REGISTRY_CAP {
+        if let Some(evict_key) = guard
+            .iter()
+            .min_by(|a, b| {
+                let ta = a.1.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let tb = b.1.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict_key);
+        }
+    }
+    guard.insert(cache_key, snapshot);
+}
+
+pub(crate) fn live_probe_update_if_started_at(
+    cache_key: &str,
+    started_at: f64,
+    snapshot: Value,
+) -> bool {
+    let mut guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .get(cache_key)
+        .and_then(|v| v.get("started_at"))
+        .and_then(Value::as_f64)
+        .is_some_and(|ts| (ts - started_at).abs() < f64::EPSILON);
+    if matches {
+        guard.insert(cache_key.to_owned(), snapshot);
+    }
+    matches
+}
+
+pub(crate) fn live_probe_remove_if_started_at(cache_key: &str, started_at: f64) {
+    let mut guard = live_probe_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .get(cache_key)
+        .and_then(|v| v.get("started_at"))
+        .and_then(Value::as_f64)
+        .is_some_and(|ts| (ts - started_at).abs() < f64::EPSILON);
+    if matches {
+        guard.remove(cache_key);
+    }
+}
 
 fn match_provider_id(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/providers/")?;
@@ -93,7 +172,7 @@ fn http_status_from_detail(detail: Option<&str>) -> Option<i64> {
     None
 }
 
-fn normalize_probe_snapshot(snapshot: &Map<String, Value>) -> Map<String, Value> {
+pub(crate) fn normalize_probe_snapshot(snapshot: &Map<String, Value>) -> Map<String, Value> {
     let version = snapshot
         .get("probe_schema_version")
         .and_then(|v| {
@@ -229,7 +308,7 @@ fn normalize_probe_snapshot(snapshot: &Map<String, Value>) -> Map<String, Value>
     out
 }
 
-fn align_probe_snapshot(
+pub(crate) fn align_probe_snapshot(
     snapshot: &Map<String, Value>,
     credential_ids: &[String],
 ) -> Map<String, Value> {
@@ -385,6 +464,27 @@ pub async fn handle(
         return None;
     }
     let provider_id = match_provider_id(path)?;
+    handle_provider_probe_cells_status(
+        routes,
+        method,
+        path,
+        &provider_id,
+        headers,
+        principal,
+        request_id,
+    )
+    .await
+}
+
+async fn handle_provider_probe_cells_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    provider_id: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
     let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_bad_request(
             method,
@@ -394,17 +494,49 @@ pub async fn handle(
         ));
     };
 
-    let cache_key = format!("u{owner_user_id}_{provider_id}");
-    let safe_hash = &sha1_hex(cache_key.as_bytes())[..16];
-    let cache_path = routes
-        .config_dir()
-        .join("probe_cache")
-        .join(format!("{safe_hash}.json"));
+    let cache_key = probe_cache_key(owner_user_id, provider_id);
+    let tenant = tenant_id_str(principal);
+    let credential_ids =
+        resolve_provider_credential_ids(routes, owner_user_id, &tenant, provider_id).await;
 
-    let raw_cached = match std::fs::read_to_string(&cache_path) {
-        Ok(text) => serde_json::from_str::<Value>(&text).ok(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
+    // Check active in-process probes BEFORE falling back to on-disk snapshots
+    // so live running probes are never falsely reported as interrupted.
+    if let Some(Value::Object(live_obj)) = live_probe_get(&cache_key) {
+        let saved_roster = live_obj.get("credential_ids").and_then(Value::as_array);
+        let owned_roster = credential_ids.as_ref().filter(|ids| !ids.is_empty());
+        let owned_match = saved_roster
+            .zip(owned_roster)
+            .is_some_and(|(saved, owned)| {
+                let owned_set: HashSet<&str> = owned.iter().map(String::as_str).collect();
+                !saved.is_empty()
+                    && saved
+                        .iter()
+                        .all(|id| id.as_str().is_some_and(|cid| owned_set.contains(cid)))
+            });
+        if live_obj.get("provider_id").and_then(Value::as_str) == Some(cache_key.as_str())
+            && owned_match
+        {
+            let normalized = normalize_probe_snapshot(&live_obj);
+            let aligned = match credential_ids {
+                Some(ref ids) => align_probe_snapshot(&normalized, ids),
+                None => normalized,
+            };
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &Value::Object(aligned),
+                request_id,
+            ));
+        }
+    }
+
+    let cache_path = probe_cache_path(&routes.config_dir(), &cache_key);
+    let read_result =
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(&cache_path)).await;
+    let raw_cached = match read_result {
+        Ok(Ok(text)) => serde_json::from_str::<Value>(&text).ok(),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        _ => {
             return Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -423,9 +555,6 @@ pub async fn handle(
         ));
     };
 
-    let tenant = tenant_id_str(principal);
-    let credential_ids =
-        resolve_provider_credential_ids(routes, owner_user_id, &tenant, &provider_id).await;
     if cached_obj.get("status").and_then(Value::as_str) == Some("running") {
         // The legacy filename binds the account but has no tenant. Require
         // the saved provider identity and exact credential roster from the
@@ -684,7 +813,7 @@ pub(crate) async fn stage_model_routing_secret(
         Err(message) => return Err(v4_internal_error(method, &message, path, request_id)),
     };
     let new_ref = format!("mrs_{rand_ref}");
-    let key_hint = secret_hint(secret_val);
+    let key_hint = tofu_model_routing::envelope::credential_secret_display_hint(secret_val);
     let config_dir = routes.config_dir();
     let seal_ref = new_ref.clone();
     let seal_val = secret_val.to_owned();
@@ -944,7 +1073,11 @@ async fn handle_replace_credential_secret(
                 .await;
         }
     }
-    mark_model_routing_secrets_changed(&routes.config_dir(), owner_user_id);
+    let stamp_dir = routes.config_dir();
+    let _ = tokio::task::spawn_blocking(move || {
+        mark_model_routing_secrets_changed(&stamp_dir, owner_user_id);
+    })
+    .await;
     routes.notify_model_routing_changed(owner_user_id);
     Some(v4_json_response(
         method,

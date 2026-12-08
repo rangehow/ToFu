@@ -152,8 +152,8 @@ pub(crate) use envelopes::{
     parse_json_body, raw_json_response, require_owner_id, require_principal, require_str,
     sort_json_value, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_envelope_json, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_json_response_with_headers, v4_native_route_unavailable, v4_native_runtime_unavailable,
-    v4_not_found, v4_payload_too_large, v4_problem, v4_problem_with_code, v4_problem_with_headers,
+    v4_json_response_with_headers, v4_native_runtime_unavailable, v4_not_found,
+    v4_payload_too_large, v4_problem, v4_problem_with_code, v4_problem_with_headers,
     v4_service_unavailable, v4_status_problem, v4_storage_problem, v4_unauthorized,
 };
 pub(crate) use wire_helpers::{

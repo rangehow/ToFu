@@ -17,10 +17,10 @@ Authority by surface:
 
 - **HTTP surface (`contracts/api_v1.yaml`)**: canonical for every registered
   first-party HTTP/WebSocket operation's OpenAPI schema and documentation.
-  OpenAPI paths use `{parameter}`; native `x-tofu-route.rule` captures use
-  `<parameter>`, verified by `tofu-xtask` before emission. Generated
-  `OPERATIONS` is the runtime registration table consumed by authz and the
-  debug dispatch fence.
+  OpenAPI paths use `{parameter}`; route rules use `<parameter>` in
+  `route_registry.rs`. `api_v1.yaml` carries no `x-tofu-route` metadata;
+  generated `OPERATIONS` is the runtime registration table consumed by authz
+  and the debug dispatch fence.
 - **Route registration (`packages/tofu-contracts/src/route_registry.rs`)**:
   hand-authored single source for method, rule, transport, scopes, owner and
   handler. `tofu-xtask contracts` generates `OPERATIONS` and

@@ -291,7 +291,7 @@ fn every_full_route_literal_is_published() {
     }
     assert!(
         failures.is_empty(),
-        "native route literals are missing from contracts/api_v1.yaml paths or x-tofu-unpublished-routes:\n{}",
+        "native route literals are missing from the generated endpoint index/route_registry.rs:\n{}",
         failures.join("\n")
     );
 }

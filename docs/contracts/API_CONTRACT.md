@@ -216,17 +216,17 @@ document carries the schemas, security and operation metadata used by
 clients. A construction failure returns HTTP 500 with a JSON error.
 
 `contracts/api_v1.yaml` (OpenAPI 3.1) is the machine-readable authority for the
-whole first-party HTTP/WebSocket surface: each published operation plus its
-`x-tofu-route` record (framework
-rule, transport, owner module, handler, scope/public/required-scope metadata),
-and `x-tofu-unpublished-routes` for registered routes outside the published
-document (static assets, documentation UI, the spec itself). Its `/v1` is the
-contract-document version. Change the contract and the owning Rust route
-together. `make contracts` derives `contracts/api_endpoint_index_v1.json`
-and the Rust wire and authorization types in
-`packages/tofu-contracts/src/generated_api_v1.rs`. `make contracts-check`
-checks those generated artifacts. The front-host endpoint audit exercises
-native registration against the index.
+published OpenAPI schemas, security and documentation. Route registration
+metadata (method, framework rule, transport, owner module, handler,
+scope/public/required-scope) lives in
+`packages/tofu-contracts/src/route_registry.rs`; `api_v1.yaml` carries no
+`x-tofu-route` metadata. Its `/v1` is the contract-document version. Change the
+route table and the matching OpenAPI operation together. `make contracts`
+derives `contracts/api_endpoint_index_v1.json` and the Rust wire and
+authorization types in `packages/tofu-contracts/src/generated_api_v1.rs` from
+the table plus the OpenAPI schemas. `make contracts-check` checks those
+generated artifacts. The front-host endpoint audit exercises native
+registration against the index.
 
 Frontend callers use the shared API transport. Rust handlers use the native
 route helpers for request validation and v4 envelopes.
@@ -1969,9 +1969,10 @@ classified `code` label (see
 
 **Backend**
 
-1. Define the operation and its `x-tofu-route` authorization metadata in
-   `contracts/api_v1.yaml`. Run `make contracts` to derive the endpoint
-   index and Rust operation types.
+1. Define the route registration (method, rule, transport, scopes, owner,
+   handler) in `packages/tofu-contracts/src/route_registry.rs` and the matching
+   OpenAPI operation/schema in `contracts/api_v1.yaml`. Run `make contracts` to
+   derive the endpoint index and Rust operation types.
 2. Register the method in the owning module under
    `packages/tofu-front-rs/host/src/routes/`. Use the shared JSON parsing and
    validation helpers and pass the authenticated owner to the domain port.

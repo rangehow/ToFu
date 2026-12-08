@@ -980,10 +980,12 @@ pub(super) fn query(
             "limit": 500,
         });
         if let Ok(Value::Array(hub_rows)) =
-            ctx.client.query("record.list", hub_req.as_object(), None, None)
+            ctx.client
+                .query("record.list", hub_req.as_object(), None, None)
         {
             for row in hub_rows {
-                let Ok(item) = serde_json::from_value::<CustomResourceRecord>(row["value"].clone()) else {
+                let Ok(item) = serde_json::from_value::<CustomResourceRecord>(row["value"].clone())
+                else {
                     continue;
                 };
                 if !item.enabled {
@@ -1070,7 +1072,8 @@ pub(super) fn query(
                     "limit": 200,
                 });
                 if let Ok(Value::Array(change_rows)) =
-                    ctx.client.query("record.list", changes_req.as_object(), None, None)
+                    ctx.client
+                        .query("record.list", changes_req.as_object(), None, None)
                 {
                     for row in change_rows {
                         let Ok(record) =

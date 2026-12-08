@@ -207,7 +207,10 @@ pub(super) async fn handle(
     {
         return None;
     }
-    let response = serve(routes, method, path, query, headers, body, principal, request_id).await;
+    let response = serve(
+        routes, method, path, query, headers, body, principal, request_id,
+    )
+    .await;
     Some(response)
 }
 
@@ -282,11 +285,7 @@ async fn write_oauth_config_file(
     Ok(())
 }
 
-async fn list_ready_allocations(
-    routes: &NativeRoutes,
-    owner: i64,
-    grant_id: &str,
-) -> Vec<Value> {
+async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &str) -> Vec<Value> {
     let prefix = format!("{owner}:");
     let request = json!({
         "namespace": CHANGES_NAMESPACE,
@@ -544,20 +543,20 @@ async fn serve(
                 Err(error) => return error.response(method, path, request_id),
             };
             // Prefer GPU when user clicks 1-click allocate without restricting variant.
-            let chosen_spec = if requirements.variant.is_none() && requirements.accelerator.is_none()
-            {
-                let gpu_pref = RuntimeRequirement {
-                    variant: Some("VARIANT_GPU".to_owned()),
-                    accelerator: None,
-                    shape: requirements.shape.clone(),
+            let chosen_spec =
+                if requirements.variant.is_none() && requirements.accelerator.is_none() {
+                    let gpu_pref = RuntimeRequirement {
+                        variant: Some("VARIANT_GPU".to_owned()),
+                        accelerator: None,
+                        shape: requirements.shape.clone(),
+                    };
+                    gpu_pref
+                        .eligible(&specs)
+                        .or_else(|| requirements.eligible(&specs))
+                        .cloned()
+                } else {
+                    requirements.eligible(&specs).cloned()
                 };
-                gpu_pref
-                    .eligible(&specs)
-                    .or_else(|| requirements.eligible(&specs))
-                    .cloned()
-            } else {
-                requirements.eligible(&specs).cloned()
-            };
             let Some(spec) = chosen_spec else {
                 return fail(
                     StatusCode::CONFLICT,

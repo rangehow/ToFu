@@ -190,11 +190,7 @@ fn active_token(
 }
 
 fn allocation(ctx: &StorageToolContext<'_>, id: &str) -> Result<(String, String), &'static str> {
-    let row = get(
-        ctx,
-        CHANGES_NAMESPACE,
-        &change_key(ctx.owner_user_id, id),
-    )?;
+    let row = get(ctx, CHANGES_NAMESPACE, &change_key(ctx.owner_user_id, id))?;
     let record: ChangeRecord = serde_json::from_value(row["value"].clone())
         .map_err(|_| "No approved Colab allocation was found for this owner.")?;
     if record.id != id
@@ -249,7 +245,9 @@ fn auto_resolve_allocation(
         "after_key": "",
         "limit": 200,
     });
-    if let Ok(Value::Array(rows)) = ctx.client.query("record.list", list_req.as_object(), None, None)
+    if let Ok(Value::Array(rows)) =
+        ctx.client
+            .query("record.list", list_req.as_object(), None, None)
     {
         let mut ready_candidates: Vec<(String, Runtime)> = Vec::new();
         for row in rows {

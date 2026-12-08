@@ -16,7 +16,12 @@ use tofu_storage_client::StorageV2Client;
 
 const MAX_CONTEXT_CHARS: usize = 2_800;
 
-fn list_records(client: &StorageV2Client, namespace: &str, prefix: &str, limit: usize) -> Vec<Value> {
+fn list_records(
+    client: &StorageV2Client,
+    namespace: &str,
+    prefix: &str,
+    limit: usize,
+) -> Vec<Value> {
     let request = json!({
         "namespace": namespace,
         "prefix": prefix,
@@ -58,7 +63,8 @@ pub(super) fn build_system_context(
         if let Some(grant) = active_grant {
             let mut ready_labels = Vec::new();
             for row in list_records(client, CHANGES_NAMESPACE, &prefix, 100) {
-                let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone()) else {
+                let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone())
+                else {
                     continue;
                 };
                 if record.owner != owner_user_id {
@@ -98,11 +104,14 @@ pub(super) fn build_system_context(
     }
 
     // 2. Resource Hub custom items (cloud drives, mounted storage, custom compute/network, subscriptions)
-    let mut hub_items: Vec<CustomResourceRecord> = list_records(client, HUB_ITEMS_NAMESPACE, &prefix, 200)
-        .into_iter()
-        .filter_map(|row| serde_json::from_value::<CustomResourceRecord>(row["value"].clone()).ok())
-        .filter(|item| item.enabled)
-        .collect();
+    let mut hub_items: Vec<CustomResourceRecord> =
+        list_records(client, HUB_ITEMS_NAMESPACE, &prefix, 200)
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_value::<CustomResourceRecord>(row["value"].clone()).ok()
+            })
+            .filter(|item| item.enabled)
+            .collect();
     hub_items.sort_by(|a, b| a.name.cmp(&b.name));
     for item in hub_items.iter().take(24) {
         let mut details = Vec::new();

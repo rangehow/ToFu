@@ -482,8 +482,15 @@ async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
     let admin = principal(1, &["capabilities", "admin"]);
 
     // 1. Unconfigured GET returns suggested_redirect_uri for GUI setup form.
-    let (status, initial) =
-        send(&routes, Method::GET, "/api/v4/resources/colab", None, &admin, None).await;
+    let (status, initial) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/colab",
+        None,
+        &admin,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(initial["data"]["configured"], false);
     assert!(initial["data"]["suggested_redirect_uri"]
@@ -511,7 +518,9 @@ async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(saved["data"]["configured"], true);
-    assert!(!serde_json::to_string(&saved).unwrap().contains("GOCSPX-ultra-secret-value"));
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("GOCSPX-ultra-secret-value"));
     assert!(tmp.path().join("config").join("colab-oauth.json").is_file());
 
     // 3. Complete OAuth flow and then trigger 1-click direct GPU allocation without approval modal.
@@ -526,7 +535,12 @@ async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let url = url::Url::parse(auth["data"]["authorization_url"].as_str().unwrap()).unwrap();
-    let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let state = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
     let cb_resp = routes
         .handle(
             &Method::GET,
@@ -552,14 +566,24 @@ async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(alloc["data"]["state"], "ready");
-    assert_eq!(alloc["data"]["runtime"]["runtimeSpec"]["variant"], "VARIANT_GPU");
+    assert_eq!(
+        alloc["data"]["runtime"]["runtimeSpec"]["variant"],
+        "VARIANT_GPU"
+    );
     assert_eq!(alloc["data"]["runtime"]["runtimeSpec"]["accelerator"], "T4");
     let alloc_id = alloc["data"]["allocation_id"].as_str().unwrap().to_owned();
     assert!(alloc_id.starts_with("rch-"));
 
     // 4. Subsequent GET /api/v4/resources/colab includes active_allocations!
-    let (status, after) =
-        send(&routes, Method::GET, "/api/v4/resources/colab", None, &admin, None).await;
+    let (status, after) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/colab",
+        None,
+        &admin,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(after["data"]["connected"], true);
     let active = after["data"]["active_allocations"].as_array().unwrap();

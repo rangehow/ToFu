@@ -122,8 +122,8 @@ pub(crate) async fn resolve_runtime(
     if !status.is_success() {
         return Err(unavailable());
     }
-    let runtimes = colab::parse_runtimes(body)
-        .map_err(|detail| CallError::Unavailable(detail.to_owned()))?;
+    let runtimes =
+        colab::parse_runtimes(body).map_err(|detail| CallError::Unavailable(detail.to_owned()))?;
     if let Some(runtime) = requirements.reusable(&runtimes) {
         return Ok(json!({ "runtime": runtime, "outcome": "reused" }));
     }
@@ -176,7 +176,14 @@ pub(crate) async fn resolve_runtime(
         u16::from_be_bytes([id_bytes[6], id_bytes[7]]),
         u16::from_be_bytes([id_bytes[8], id_bytes[9]]),
         u64::from_be_bytes([
-            0, 0, id_bytes[10], id_bytes[11], id_bytes[12], id_bytes[13], id_bytes[14], id_bytes[15]
+            0,
+            0,
+            id_bytes[10],
+            id_bytes[11],
+            id_bytes[12],
+            id_bytes[13],
+            id_bytes[14],
+            id_bytes[15]
         ]),
     );
 

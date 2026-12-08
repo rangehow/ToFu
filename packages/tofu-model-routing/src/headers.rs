@@ -117,7 +117,7 @@ pub fn sanitise_extra_headers(raw: Option<&Value>) -> Result<Map<String, Value>,
             Value::String(s) => s.clone(),
             Value::Bool(true) => "True".to_owned(),
             Value::Bool(false) => "False".to_owned(),
-            Value::Number(n) => n.as_str().to_owned(),
+            Value::Number(n) => n.to_string(),
             _ => {
                 return Err(format!(
                     "`extra_headers[{}]` must be a scalar (string/number/bool)",

@@ -26,6 +26,18 @@ Entry points: `src/registration.rs`, `candidate.rs`, `selection.rs`,
   revocation has its own durable history.
 - No second route table: browser and request builder consume the same
   projection.
+- JSON numbers use standard `serde_json` representation: integer literals up to
+  `u64` stay exact, larger integer literals become finite `f64`. Cargo unifies
+  dependency features across the unified workspace, and
+  `arbitrary_precision` makes `deserialize_any` expose numbers as a private
+  marker map, which breaks every internally tagged or untagged enum sharing
+  the build (for example a replay checkpoint's numeric fields). Routing fields
+  are bounded counters, prices and context windows, so literal preservation
+  beyond `u64` is not worth that workspace-wide breakage. Alternatives
+  rejected: per-dependency feature opt-out (Cargo cannot express it in one
+  build), converting every tagged enum to avoid `deserialize_any` (touches
+  unrelated ownership), and storing oversized numbers as strings (changes the
+  published schema).
 
 ## Verification
 

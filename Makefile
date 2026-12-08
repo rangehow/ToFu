@@ -63,7 +63,8 @@ test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	if [ -z "$$fixture" ]; then \
 		fixture=$$($(CARGO) run --quiet --locked --offline -p tofu-xtask -- server-test-authority); \
 	fi; \
-	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS=8 $(RUST_TEST) --workspace
+	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS=8 $(RUST_TEST) --workspace --exclude tofu-db; \
+	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS=8 $(RUST_TEST) -p tofu-db
 
 test-native: test-api test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
 

@@ -181,7 +181,9 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
             "proof" => proof::claims_mutation(method, path),
             "research" => research_ext::claims_mutation(method, path),
             "resources" => {
-                colab::claims_mutation(method, path) || devices::claims_mutation(method, path)
+                resources_hub::claims_mutation(method, path)
+                    || colab::claims_mutation(method, path)
+                    || devices::claims_mutation(method, path)
             }
             "router" => router::claims_mutation(method, path),
             "scheduler" | "timer" => scheduler::claims_mutation(method, path),
@@ -477,6 +479,9 @@ fn dispatch_v4<'a>(
             research_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
         "resources" => Some(Box::pin(async move {
+            if let Some(resp) = resources_hub::handle(routes, m, p, q, h, b, auth, rid).await {
+                return Some(resp);
+            }
             if let Some(resp) = colab::handle(routes, m, p, q, auth, rid).await {
                 return Some(resp);
             }

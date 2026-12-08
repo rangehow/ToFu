@@ -22,6 +22,7 @@
   <link rel="stylesheet" href="/frontend/src/styles/application/38-devices.css">
   <link rel="stylesheet" href="/frontend/src/surfaces/command-palette/surface.css">
   <link rel="stylesheet" href="/frontend/src/surfaces/shortcuts-help/surface.css">
+  <link rel="stylesheet" href="/frontend/src/surfaces/resource-hub/surface.css">
   <link rel="stylesheet" href="/frontend/src/conversation/ui/conversation-surface.css">
   <style>
     /* Lab-only isolation helpers: never affect production CSS tokens or cascades. */
@@ -143,6 +144,21 @@
         </div>
       `;
     }
+    const dockPill = document.getElementById('sidebarDevicesPill');
+    if (dockPill) {
+      dockPill.dataset.tone = 'ok';
+      const statusEl = dockPill.querySelector('[data-devices-pill-status]');
+      if (statusEl) statusEl.textContent = lang === 'en' ? '9/11 ready · Colab · 2 drives' : '9/11 项就绪 · Colab · 2 云盘';
+      const pillarsEl = dockPill.querySelector('[data-resource-dock-pillars]');
+      if (pillarsEl) {
+        const items = lang === 'en'
+          ? [['2/2', 'Nodes'], ['2/2', 'Compute'], ['2/3', 'Network'], ['3/4', 'Storage']]
+          : [['2/2', '节点'], ['2/2', '算力'], ['2/3', '网络'], ['3/4', '存储']];
+        pillarsEl.innerHTML = items.map(([v, l]) =>
+          `<span class="resource-dock__pillar"><span class="resource-dock__pillar-val resource-dock__pillar-val--ok">${v}</span><span class="resource-dock__pillar-lbl">${l}</span></span>`
+        ).join('');
+      }
+    }
   }
 
   function populateConversationBar(active) {
@@ -181,6 +197,21 @@
         </button>
         <button type="button" class="turn-nav-step" disabled>›</button>
       `;
+    }
+    const dockPill = document.getElementById('sidebarDevicesPill');
+    if (dockPill) {
+      dockPill.dataset.tone = 'ok';
+      const statusEl = dockPill.querySelector('[data-devices-pill-status]');
+      if (statusEl) statusEl.textContent = lang === 'en' ? '9/11 ready · Colab · 2 drives' : '9/11 项就绪 · Colab · 2 云盘';
+      const pillarsEl = dockPill.querySelector('[data-resource-dock-pillars]');
+      if (pillarsEl) {
+        const items = lang === 'en'
+          ? [['2/2', 'Nodes'], ['2/2', 'Compute'], ['2/3', 'Network'], ['3/4', 'Storage']]
+          : [['2/2', '节点'], ['2/2', '算力'], ['2/3', '网络'], ['3/4', '存储']];
+        pillarsEl.innerHTML = items.map(([v, l]) =>
+          `<span class="resource-dock__pillar"><span class="resource-dock__pillar-val resource-dock__pillar-val--ok">${v}</span><span class="resource-dock__pillar-lbl">${l}</span></span>`
+        ).join('');
+      }
     }
   }
 
@@ -777,6 +808,130 @@
           `;
         }
       }
+    } else if (scene === 'resource-hub') {
+      document.body.dataset.workspace = 'devices';
+      const dockPill = document.getElementById('sidebarDevicesPill');
+      if (dockPill) dockPill.setAttribute('aria-current', 'page');
+      const host = document.getElementById('devicesPageContainer');
+      if (host) {
+        host.setAttribute('data-surface', 'resource-hub');
+        host.setAttribute('data-surface-owner', 'frontend/src/surfaces/resource-hub/index.ts');
+        host.innerHTML = `
+          <div class="rh-shell">
+            <header class="rh-topbar" data-part="header">
+              <div class="rh-topbar__left">
+                <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">← ${tr('topbar.backToChat', '返回对话')}</button>
+                <span class="rh-sync-pill"><span class="rh-sync-pill__dot"></span><span>${lang === 'en' ? 'Synced · 08:42' : '实时同步 · 08:42'}</span></span>
+              </div>
+              <div class="rh-topbar__right">
+                <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.colab.refresh', '刷新')}</button>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.defaultsBtn', '默认路由')}</button>
+                <button type="button" class="ui-btn ui-btn--primary ui-btn--sm">+ ${tr('devicesPage.add', '添加资源')}</button>
+              </div>
+            </header>
+            <div class="rh-hero" data-part="hero">
+              <div class="rh-hero__copy">
+                <h1 class="rh-hero__title">${tr('devicesPage.hub.title', '统一资源中心')}</h1>
+                <p class="rh-hero__subtitle">${tr('devicesPage.hub.subtitle', '在一个视图里统筹节点、GPU 与 Google Colab (Gemini) 算力、网络代理与服务、网络云盘及订阅连接器。')}</p>
+              </div>
+              <div class="rh-hero__highlights">
+                <span class="ui-badge ui-badge--success">${lang === 'en' ? '9/11 ready' : '9/11 项就绪'}</span>
+                <span class="ui-badge ui-badge--info">Google Colab · Gemini</span>
+                <span class="ui-badge ui-badge--info">${lang === 'en' ? '2 drives' : '2 云盘'}</span>
+              </div>
+            </div>
+            <section class="rh-pillars" data-part="pillars">
+              <button type="button" class="rh-pillar rh-pillar--active" aria-pressed="true">
+                <span class="rh-pillar__head"><span class="rh-pillar__icon rh-pillar__icon--compute"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span></span>
+                <span class="rh-pillar__count">2<span class="rh-pillar__count-total">/2</span></span>
+                <span class="rh-pillar__label">${tr('devicesPage.hub.cat.compute', '算力')}</span>
+                <span class="rh-pillar__meta">1 GPU · Colab</span>
+              </button>
+              <button type="button" class="rh-pillar" aria-pressed="false">
+                <span class="rh-pillar__head"><span class="rh-pillar__icon rh-pillar__icon--storage"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span></span>
+                <span class="rh-pillar__count">3<span class="rh-pillar__count-total">/4</span></span>
+                <span class="rh-pillar__label">${tr('devicesPage.hub.cat.storage', '云盘与存储')}</span>
+                <span class="rh-pillar__meta">${lang === 'en' ? '2 cloud drives · 1 workspace' : '2 云盘 · 1 工作区'}</span>
+              </button>
+              <button type="button" class="rh-pillar" aria-pressed="false">
+                <span class="rh-pillar__head"><span class="rh-pillar__icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span></span>
+                <span class="rh-pillar__count">2<span class="rh-pillar__count-total">/2</span></span>
+                <span class="rh-pillar__label">${tr('devicesPage.hub.cat.nodes', '节点')}</span>
+                <span class="rh-pillar__meta">${lang === 'en' ? 'Host · Paired · Browser' : '主机 · 配对设备 · 浏览器'}</span>
+              </button>
+              <button type="button" class="rh-pillar" aria-pressed="false">
+                <span class="rh-pillar__head"><span class="rh-pillar__icon rh-pillar__icon--network"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span><span class="ui-badge ui-badge--warning">!1</span></span>
+                <span class="rh-pillar__count">2<span class="rh-pillar__count-total">/3</span></span>
+                <span class="rh-pillar__label">${tr('devicesPage.hub.cat.network', '网络')}</span>
+                <span class="rh-pillar__meta">${lang === 'en' ? '1 outbound proxy · routes' : '1 个出站代理 · 服务路由'}</span>
+              </button>
+              <button type="button" class="rh-pillar" aria-pressed="false">
+                <span class="rh-pillar__head"><span class="rh-pillar__icon rh-pillar__icon--subscriptions"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span></span>
+                <span class="rh-pillar__count">4<span class="rh-pillar__count-total">/4</span></span>
+                <span class="rh-pillar__label">${tr('devicesPage.hub.cat.subscriptions', '订阅与连接器')}</span>
+                <span class="rh-pillar__meta">${lang === 'en' ? '2 plans · 2 MCP apps' : '2 订阅 · 2 MCP 连接器'}</span>
+              </button>
+            </section>
+            <section class="rh-toolbar" data-part="toolbar">
+              <div class="rh-toolbar__row">
+                <div class="rh-search">
+                  <span class="rh-search__icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></span>
+                  <input type="search" class="rh-search__input" placeholder="${tr('devicesPage.hub.searchPlaceholder', '搜索节点、GPU、Google Colab、云盘…')}">
+                </div>
+                <div class="rh-filter-toggle">
+                  <button type="button" class="rh-tab" aria-pressed="false">${tr('devicesPage.hub.onlyOnline', '仅看可用')}</button>
+                </div>
+              </div>
+              <div class="rh-tabs">
+                <button type="button" class="rh-tab" aria-pressed="true">${tr('devicesPage.hub.cat.all', '全部资源')} <span class="rh-tab__count">11</span></button>
+                <button type="button" class="rh-tab" aria-pressed="false">${tr('devicesPage.hub.cat.nodes', '节点')} <span class="rh-tab__count">2</span></button>
+                <button type="button" class="rh-tab" aria-pressed="false">${tr('devicesPage.hub.cat.compute', '算力')} <span class="rh-tab__count">2</span></button>
+                <button type="button" class="rh-tab" aria-pressed="false">${tr('devicesPage.hub.cat.network', '网络')} <span class="rh-tab__count">3</span></button>
+                <button type="button" class="rh-tab" aria-pressed="false">${tr('devicesPage.hub.cat.storage', '云盘与存储')} <span class="rh-tab__count">4</span></button>
+              </div>
+            </section>
+            <div class="rh-sections" data-part="grid">
+              <section class="rh-section">
+                <div class="rh-section__head"><div class="rh-section__title-wrap"><h2 class="rh-section__title">${tr('devicesPage.hub.cat.compute', '算力')} &amp; ${tr('devicesPage.hub.cat.storage', '云盘与存储')}</h2><span class="rh-section__count">3</span></div></div>
+                <div class="rh-grid">
+                  <article class="rh-card rh-card--featured">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--compute"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Google Colab</h3><span class="rh-card__provider">Google / Gemini · Gemini AI Pro</span></div>
+                      <span class="ui-badge ui-badge--success">${tr('devicesPage.hub.status.online', '在线')}</span>
+                    </div>
+                    <p class="rh-card__summary">${lang === 'en' ? 'Google Colab authorized · Ready for managed A100 / L4 / T4 GPU runtimes.' : 'Google Colab 已授权 · 可按需分配 A100 / L4 / T4 GPU 托管运行时。'}</p>
+                    <div class="rh-card__code-row"><code class="rh-card__code">https://colaboratory.googleapis.com</code></div>
+                    <div class="rh-metrics"><span class="rh-metric rh-metric--success"><span class="rh-metric__label">OAuth</span><span class="rh-metric__value">Connected</span></span><span class="rh-metric"><span class="rh-metric__label">Compute</span><span class="rh-metric__value">GPU / TPU</span></span></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--primary ui-btn--sm">${tr('devicesPage.hub.actionManageColab', '管理 Colab 算力')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.resources.openInChat', '在对话中使用')}</button></div></div>
+                  </article>
+                  <article class="rh-card rh-card--featured">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--storage"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Google Drive · Research</h3><span class="rh-card__provider">Google One · Gemini AI Pro</span></div>
+                      <span class="ui-badge ui-badge--success">${tr('devicesPage.hub.status.online', '在线')}</span>
+                    </div>
+                    <p class="rh-card__summary">Google One · RW · /mnt/gdrive</p>
+                    <div class="rh-card__code-row"><code class="rh-card__code">gdrive://research-papers/datasets</code></div>
+                    <div class="rh-metrics"><span class="rh-metric"><span class="rh-metric__label">Access</span><span class="rh-metric__value">RW</span></span><span class="rh-metric rh-metric--success"><span class="rh-metric__label">Latency</span><span class="rh-metric__value">24 ms</span></span></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.actionProbe', '连通探测')}</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">${tr('devicesPage.hub.actionEdit', '编辑')}</button></div><span class="rh-card__probe-meta">Mounted directory reachable</span></div>
+                  </article>
+                  <article class="rh-card">
+                    <div class="rh-card__head">
+                      <span class="rh-card__icon rh-card__icon--storage"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span>
+                      <div class="rh-card__identity"><h3 class="rh-card__name">Home Storage (TofuDB)</h3><span class="rh-card__provider">Tofu Home</span></div>
+                      <span class="ui-badge ui-badge--success">${tr('devicesPage.hub.status.online', '在线')}</span>
+                    </div>
+                    <p class="rh-card__summary">TofuDB · 420 GiB free</p>
+                    <div class="rh-meter-block"><div class="rh-meter-block__head"><span>Free</span><strong>420 GiB / 1.0 TiB</strong></div><div class="rh-meter"><div class="rh-meter__fill" style="width:58%"></div></div></div>
+                    <div class="rh-card__footer"><div class="rh-card__actions"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">${tr('devicesPage.hub.actionConfigure', '前往配置')}</button></div></div>
+                  </article>
+                </div>
+              </section>
+            </div>
+          </div>
+        `;
+      }
     } else if (scene === 'paper-empty') {
       document.body.dataset.workspace = 'paper';
       const paper = document.getElementById('paperModeContainer');
@@ -975,6 +1130,12 @@
       ['modal-primary-btn', '#memoryModal.open .btn-primary'],
       ['world-empty', '.w-empty'],
       ['world-classic', '.w-classic'],
+      ['resource-dock-label', '.sidebar-devices-pill__label'],
+      ['resource-hub-title', '.rh-hero__title'],
+      ['resource-hub-pillar-active', '.rh-pillar--active .rh-pillar__label'],
+      ['resource-hub-card', '.rh-card'],
+      ['resource-hub-card-name', '.rh-card__name'],
+      ['resource-hub-search', '.rh-search__input'],
     ];
 
     const elements = [];
@@ -1003,12 +1164,12 @@
       elements.push(entry);
       if (
         theme === 'dark' &&
-        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block'].includes(name) &&
+        ['settings-panel', 'onboarding-modal', 'settings-dd-trigger', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block', 'resource-hub-card'].includes(name) &&
         bgLum > 0.35
       ) {
         warnings.push(`DARK_THEME_LIGHT_SURFACE: ${name} has bright bg ${entry.bgHex} (lum=${bgLum}) in dark theme`);
       }
-      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block'].includes(name) && ratio < 4.5) {
+      if (!['composer-box', 'settings-panel', 'onboarding-modal', 'world-empty', 'settings-rnp-card', 'memory-modal', 'approval-card', 'guidance-card', 'cmd-palette-dialog', 'sh-dialog', 'bdiff-block', 'resource-hub-card'].includes(name) && ratio < 4.5) {
         warnings.push(`LOW_CONTRAST: ${name} ratio=${ratio}:1 (fg=${entry.fgHex} on bg=${entry.bgHex})`);
       }
     }

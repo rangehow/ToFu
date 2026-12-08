@@ -191,20 +191,8 @@
   color: var(--text-primary);
   border-color: transparent;
 }
-.sidebar-devices-pill {
-  margin: 0;
-  padding: var(--space-3) var(--space-4);
-  border: 0;
+.sidebar-resource-dock {
   border-top: var(--control-edge-inset) solid var(--border-light);
-  border-radius: 0;
-  background: transparent;
-}
-.sidebar-devices-pill:hover {
-  background: var(--bg-hover);
-}
-.sidebar-devices-pill[aria-current="page"] {
-  background: var(--accent-subtle);
-  border-top-color: var(--border);
 }
 
 /* The transcript keeps its own scroll area and bottom-docked composer.

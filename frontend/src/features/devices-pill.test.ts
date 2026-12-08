@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import type { DevicesSnapshot } from './devices/live';
-import { welcomeInstallVisible } from './devices-pill';
+import { pillStatus, welcomeInstallVisible } from './devices-pill';
 
 const connected = vi.hoisted(() => ({
   fleet: { rows: [], groups: [], livenessWindowS: null, defaults: null },
@@ -51,5 +51,15 @@ describe('mountDevicesPill', () => {
     document.getElementById('chatInner')!.innerHTML =
       '<div class="welcome" id="welcome"><div id="welcomeBrowserInstall"></div></div>';
     await vi.waitFor(() => expect(cta().hidden).toBe(true));
+  });
+
+  it('degrades cleanly when a stubbed server returns an empty {} resource hub payload', () => {
+    const malformed = {
+      ...connected,
+      sources: { ...connected.sources, hub: { state: 'ok', value: {} } },
+    } as unknown as DevicesSnapshot;
+    const status = pillStatus(malformed);
+    expect(status.tone).toBe('idle');
+    expect(typeof status.text).toBe('string');
   });
 });

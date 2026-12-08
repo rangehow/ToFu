@@ -42,6 +42,7 @@ pub mod git_ops_w14e;
 pub mod git_scope;
 pub mod gitignore_suggest;
 pub mod glob_match;
+pub mod green_spine;
 pub mod grep_circuit;
 pub mod grep_engine_plan;
 pub mod grep_redirect;

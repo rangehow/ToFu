@@ -2321,6 +2321,15 @@ fn execute_conversation_attempt(
                                     tail_notes.push(tail_ctx);
                                 }
                             }
+                            if let Some(wd_advisory) =
+                                super::super::tools::router_channel_watchdog::drain_pending_watchdog_messages(
+                                    &ctx.client,
+                                    ctx.owner_user_id,
+                                    conversation_id,
+                                )
+                            {
+                                tail_notes.push(wd_advisory);
+                            }
                             if !tail_notes.is_empty() {
                                 let mut note_msg =
                                     Message::text(Role::User, tail_notes.join("\n\n"));
@@ -2516,6 +2525,23 @@ fn execute_conversation_attempt(
                 json!({})
             };
             ctx.registry.set_status(task_id, terminal_status);
+            if terminal_status == "failed"
+                && session_role != super::super::tools::SessionRole::Watchdog
+            {
+                let fault_code = error_obj["code"].as_str().unwrap_or("turn_failed");
+                let fault_detail = error_obj["detail"]
+                    .as_str()
+                    .or(session_outcome.finish_reason.as_deref())
+                    .unwrap_or("turn settled with error");
+                super::super::tools::router_channel_watchdog::emit_watchdog_fault_signal(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    "turn_failure",
+                    conversation_id,
+                    fault_code,
+                    fault_detail,
+                );
+            }
             if terminal_status == "succeeded"
                 && session_outcome.finish_reason.as_deref() != Some("length")
             {

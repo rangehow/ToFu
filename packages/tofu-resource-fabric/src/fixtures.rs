@@ -58,6 +58,8 @@ fn ssh_access(id: &str) -> AccessPath {
             identity: None,
             host_key_sha256: "SHA256:abcdefghijklmnop".into(),
             connect_timeout_s: 15,
+            proxy_jump: None,
+            control_persist_s: None,
         }),
         service: None,
     }

@@ -502,6 +502,8 @@ impl ChangeIntent {
                     identity: None,
                     host_key_sha256: host_key_sha256.trim().to_owned(),
                     connect_timeout_s: default_connect_timeout_s(),
+                    proxy_jump: None,
+                    control_persist_s: None,
                 };
                 access.validate().map_err(|error| error.message)?;
                 let fingerprint = access

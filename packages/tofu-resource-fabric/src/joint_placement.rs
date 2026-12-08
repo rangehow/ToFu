@@ -43,6 +43,9 @@ pub struct JointPlacementRequest {
     /// Required toolchains from `NodeManifest.runtime` (e.g. `["python", "cuda"]`).
     #[serde(default)]
     pub required_runtimes: BTreeSet<String>,
+    /// Minimum required free GPU accelerator memory in GiB for execution placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_accelerator_free_gib: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<PlacementRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +108,43 @@ pub fn check_runtime_requirements(
     }
 }
 
+pub fn check_accelerator_vram(
+    inventory: &Inventory,
+    node: &NodeId,
+    min_free_gib: Option<f64>,
+    now: f64,
+) -> std::result::Result<(), String> {
+    let Some(required_gib) = min_free_gib.filter(|v| v.is_finite() && *v > 0.0) else {
+        return Ok(());
+    };
+    let manifest = inventory
+        .manifest(node)
+        .filter(|manifest| !manifest.is_expired(now));
+    let observed_free = manifest
+        .and_then(|m| m.dynamic_state.as_ref())
+        .and_then(|ds| ds.accelerator_free_gib)
+        .or_else(|| {
+            manifest
+                .and_then(|m| m.compute.as_ref())
+                .map(|c| {
+                    c.accelerators
+                        .iter()
+                        .filter_map(|a| a.memory_gib_per_device.map(|g| g * a.count as f64))
+                        .sum::<f64>()
+                })
+                .filter(|total| *total > 0.0)
+        });
+    match observed_free {
+        Some(avail) if avail + f64::EPSILON >= required_gib => Ok(()),
+        Some(avail) => Err(format!(
+            "node {node} has {avail:.1} GiB free accelerator VRAM, below required {required_gib:.1} GiB"
+        )),
+        None => Err(format!(
+            "node {node} has no accelerator VRAM telemetry (required {required_gib:.1} GiB)"
+        )),
+    }
+}
+
 /// Resolve all requested dimensions jointly while preserving every hard boundary.
 pub fn place_joint(
     inventory: &Inventory,
@@ -121,7 +161,8 @@ pub fn place_joint(
         .as_ref()
         .map(|req| {
             place_where(inventory, req, now, |node| {
-                check_runtime_requirements(inventory, &node.id, &request.required_runtimes, now)
+                check_runtime_requirements(inventory, &node.id, &request.required_runtimes, now)?;
+                check_accelerator_vram(inventory, &node.id, request.min_accelerator_free_gib, now)
             })
         })
         .transpose()?;

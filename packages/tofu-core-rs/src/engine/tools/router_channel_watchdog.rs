@@ -1371,6 +1371,8 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         100,
     )
     .unwrap_or_default();
+    let dag_heads =
+        record_list(cc.storage.client, owner, "project.dispatch.v1", None, 100).unwrap_or_default();
     let active_jobs = cc
         .storage
         .client
@@ -1421,11 +1423,38 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         })
         .collect();
 
+    let dag_nodes: Vec<Value> = dag_heads
+        .into_iter()
+        .filter_map(|r| r.get("value").cloned())
+        .flat_map(|v| {
+            let proj = v
+                .get("projectPath")
+                .or_else(|| v.get("project_path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            v.get("nodes")
+                .or_else(|| v.get("task_nodes"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |mut node| {
+                    if let Some(obj) = node.as_object_mut() {
+                        obj.entry("project_path".to_owned())
+                            .or_insert_with(|| Value::String(proj.clone()));
+                    }
+                    node
+                })
+        })
+        .collect();
+
     ToolRun::Finished {
         output: json!({
             "captured_at": now_iso(),
             "leads": leads,
             "active_workers": active_workers,
+            "dag_task_nodes": dag_nodes,
             "active_jobs_count": active_jobs.len(),
             "open_signals": open_signals,
         })
@@ -1493,6 +1522,7 @@ pub(super) fn tool_watchdog_schedule_recheck(
     let owner = cc.storage.owner_user_id;
     let delay_min = args
         .get("delay_minutes")
+        .or_else(|| args.get("after_minutes"))
         .and_then(Value::as_u64)
         .unwrap_or(5)
         .clamp(1, 1440);
@@ -1500,15 +1530,40 @@ pub(super) fn tool_watchdog_schedule_recheck(
         .get("reason")
         .and_then(Value::as_str)
         .unwrap_or("watchdog recheck");
+    let due_at_ms = now_unix_ms().saturating_add(delay_min * 60_000);
     let id = short_id("recheck", &format!("{owner}:{}:{reason}", now_unix_ms()));
     let rec = json!({
         "id": id,
         "delay_minutes": delay_min,
         "reason": reason,
         "scheduled_at": now_iso(),
-        "due_at_ms": now_unix_ms().saturating_add(delay_min * 60_000),
+        "due_at_ms": due_at_ms,
         "status": "scheduled",
     });
+    // Wire a real one-shot `tofu-scheduler` wake task so the Watchdog actually
+    // wakes up at `due_at_ms` rather than leaving a passive dead-letter record.
+    let sched_payload = json!({
+        "user_id": owner,
+        "task_id": format!("wd-recheck-{id}"),
+        "name": format!("Watchdog recheck: {reason}"),
+        "task_type": "project_wake",
+        "conversation_id": cc.storage.conversation_id,
+        "prompt": format!("[Watchdog Scheduled Recheck]\nReason: {reason}\nRun watchdog_snapshot and verify recovery."),
+        "schedule": format!("@once:{due_at_ms}"),
+        "next_run_at_ms": due_at_ms,
+        "max_executions": 1,
+        "enabled": true,
+    });
+    let scheduler_armed = cc
+        .storage
+        .client
+        .command(
+            "scheduler.task.upsert",
+            sched_payload.as_object(),
+            Some(&cc.storage.cmd_id(&format!("wd-recheck-sched:{id}"))),
+            None,
+        )
+        .is_ok();
     match record_put(
         cc.storage.client,
         owner,
@@ -1519,7 +1574,12 @@ pub(super) fn tool_watchdog_schedule_recheck(
         &cc.storage.cmd_id(&format!("wd-recheck:{id}")),
     ) {
         Ok(_) => ToolRun::Finished {
-            output: json!({"ok": true, "recheck": rec}).to_string(),
+            output: json!({
+                "ok": true,
+                "scheduler_armed": scheduler_armed,
+                "recheck": rec
+            })
+            .to_string(),
             is_error: false,
         },
         Err(err) => ToolRun::Finished {
@@ -1583,6 +1643,109 @@ pub(super) fn tool_watchdog_message(cc: &CoordinationContext<'_>, args: &Value) 
             output: format!("Error recording watchdog message: {err}"),
             is_error: true,
         },
+    }
+}
+
+// ── Live Watchdog Signal Producer & Turn-Boundary Message Drain ──────────────
+
+/// Emit a structured open fault signal into `watchdog.signals.v1` when a turn,
+/// provider route, billing gate, or outbox delivery fails. Deduplicated by
+/// `(kind, conversation_id, code)` so repeated faults update in place cleanly.
+pub(crate) fn emit_watchdog_fault_signal(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    kind: &str,
+    conversation_id: &str,
+    code: &str,
+    detail: &str,
+) {
+    if owner == 0 || conversation_id.is_empty() {
+        return;
+    }
+    let key = format!(
+        "sig:{kind}:{}",
+        &sha256_hex(format!("{owner}:{conversation_id}:{code}").as_bytes())[..16]
+    );
+    let existing = record_get(client, owner, WATCHDOG_SIGNALS_NAMESPACE, &key).ok();
+    let prev_count = existing
+        .as_ref()
+        .and_then(|r| r["value"]["occurrences"].as_u64())
+        .unwrap_or(0);
+    let expected_ver = existing.as_ref().and_then(|r| r["version"].as_u64());
+    let doc = json!({
+        "id": key,
+        "kind": kind,
+        "conversation_id": conversation_id,
+        "code": code,
+        "detail": detail.chars().take(600).collect::<String>(),
+        "status": "open",
+        "occurrences": prev_count.saturating_add(1),
+        "last_seen_at": now_iso(),
+        "last_seen_ms": now_unix_ms(),
+    });
+    let cmd_id = format!("wd-fault:{key}:{}", now_unix_ms());
+    let _ = record_put(
+        client,
+        owner,
+        WATCHDOG_SIGNALS_NAMESPACE,
+        &key,
+        doc,
+        expected_ver,
+        &cmd_id,
+    );
+}
+
+/// Drain pending `watchdog_message` advisories queued for `conversation_id`,
+/// marking them `delivered` and formatting them for Layer 4 tail injection
+/// (preserving Layer 1–3 KV prefix cache invariance).
+pub(crate) fn drain_pending_watchdog_messages(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+) -> Option<String> {
+    if owner == 0 || conversation_id.is_empty() {
+        return None;
+    }
+    let rows = record_list(client, owner, WATCHDOG_SIGNALS_NAMESPACE, Some("msg:"), 64).ok()?;
+    let mut delivered_lines = Vec::new();
+    for row in rows {
+        let Some(val) = row.get("value").filter(|v| v.is_object()) else {
+            continue;
+        };
+        if val["status"].as_str() != Some("pending") {
+            continue;
+        }
+        if val["conversation_id"].as_str() != Some(conversation_id) {
+            continue;
+        }
+        let msg = val["message"].as_str().unwrap_or("").trim();
+        let kind = val["kind"].as_str().unwrap_or("notice");
+        let id = val["id"].as_str().unwrap_or("");
+        if !msg.is_empty() {
+            delivered_lines.push(format!("- [{kind}] {msg}"));
+        }
+        if !id.is_empty() {
+            let mut updated = val.clone();
+            updated["status"] = json!("delivered");
+            updated["delivered_at"] = json!(now_iso());
+            let _ = record_put(
+                client,
+                owner,
+                WATCHDOG_SIGNALS_NAMESPACE,
+                &format!("msg:{id}"),
+                updated,
+                row.get("version").and_then(Value::as_u64),
+                &format!("wd-msg-deliver:{id}:{}", now_unix_ms()),
+            );
+        }
+    }
+    if delivered_lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<watchdog_advisory>\nNonhuman health advisories from Watchdog (informational, carries no new authority):\n{}\n</watchdog_advisory>",
+            delivered_lines.join("\n")
+        ))
     }
 }
 

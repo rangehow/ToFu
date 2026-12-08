@@ -163,7 +163,8 @@ impl ManagedSearch {
         // coverage the content lane may lack.
         let direct_runtime = SearchRuntime::new(fallback_config).ok();
         let content_budget = request.content_budget_chars.unwrap_or(18_000);
-        let free = runtime.web_search(&request);
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let free = runtime.web_search_with_progress(&request, Some(progress_tx));
         let exa = async {
             if exa_blocked {
                 return None;
@@ -229,8 +230,18 @@ impl ManagedSearch {
             }
         }
 
+        // Rows emitted by free engines before the winner are already observed;
+        // merge them even when the content lane won, so their authority-host
+        // hints and corroborating URLs are not lost.
+        let mut free_progress = Vec::new();
+        while let Ok(rows) = progress_rx.try_recv() {
+            free_progress.extend(exa_rows_to_candidates(rows, &skip_domains));
+        }
         if let Some(candidates) = exa_candidates {
             merge_exa_candidates(&mut result.results, candidates);
+        }
+        if !free_progress.is_empty() {
+            merge_exa_candidates(&mut result.results, free_progress);
         }
         result
             .results

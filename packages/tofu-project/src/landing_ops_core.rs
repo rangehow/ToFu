@@ -645,7 +645,7 @@ pub fn bl_format_sweep_notes(result: &Value) -> Vec<String> {
                 ""
             };
             notes.push(format!(
-                "lane sweep: saved {branch} at {wip}{kept}; restore with `lane.py restore {branch}`"
+                "lane sweep: saved {branch} at {wip}{kept}; restore with `tofu-project-cli lanes-restore {branch}`"
             ));
         }
     }

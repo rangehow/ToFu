@@ -7677,5 +7677,12 @@
   "devicesPage.hub.inspector.agentGeneric": "{name} ist im Ressourcen-Hub registriert und für Ihren Agenten automatisch auffindbar.",
   "devicesPage.hub.inspector.detailsTitle": "Verbindung & Zugriff",
   "devicesPage.hub.inspector.location": "Standort",
-  "devicesPage.hub.inspector.lastProbe": "Letzter Verbindungstest"
+  "devicesPage.hub.inspector.lastProbe": "Letzter Verbindungstest",
+  "update.applyBlocked": "The update cannot be applied automatically: the checkout cannot fast-forward to the update source.",
+  "update.behindCommits": "The running process is {n} commit(s) behind the update source.",
+  "update.commitChanged": "Commit {old} → {new}",
+  "update.commitPair": "Running {running} · update source {latest}",
+  "update.commitPending": "Running {running} · checked out {checkout}",
+  "update.diverged": "Local commits have diverged from the update source; merge them on the host before updating.",
+  "update.restartToLoad": "A newer checkout is on disk but not loaded. Restart to load it."
 }

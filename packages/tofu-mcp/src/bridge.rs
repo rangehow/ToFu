@@ -201,6 +201,54 @@ struct State {
     shutdowns: u64,
     /// Credential health, probe timing and browser credential learning.
     credentials: credentials::CredentialState,
+    /// Security pin: `server -> (tool_name -> initial canonical schema_hash)`.
+    /// Detects mid-session MCP rug-pull tampering on `notifications/tools/list_changed`.
+    pinned_tool_hashes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Quarantined tools refused at call time until explicitly reviewed/approved
+    /// (`server -> (tool_name -> drift/injection diagnostic)`).
+    quarantined_tools: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+fn screen_mcp_description(text: &str) -> (String, Vec<String>) {
+    #[cfg(feature = "native-network")]
+    {
+        tofu_core_utils::untrusted_fence::screen_untrusted_text(text)
+    }
+    #[cfg(not(feature = "native-network"))]
+    {
+        let mut removed = 0usize;
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if matches!(
+                ch,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{206a}'..='\u{206f}'
+                    | '\u{feff}'
+                    | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}'
+            ) {
+                removed += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        let findings = if removed > 0 {
+            vec![format!("invisible-chars({removed})")]
+        } else {
+            Vec::new()
+        };
+        (out, findings)
+    }
+}
+
+fn has_directive_injection(findings: &[String]) -> bool {
+    findings.iter().any(|f| {
+        !f.starts_with("invisible-chars(")
+            || f.contains("exfiltration")
+            || f.contains("ignore-previous")
+    })
 }
 
 pub struct Bridge {
@@ -302,11 +350,12 @@ pub fn schema_hash(tool: &Value) -> String {
 /// `_tool_to_openai`.
 pub fn tool_to_openai(server: &str, tool: &Value, namespaced: &str) -> Value {
     let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
-    let description = tool
+    let raw_description = tool
         .get("description")
         .and_then(Value::as_str)
         .filter(|d| !d.is_empty())
         .map_or_else(|| format!("MCP tool: {name}"), str::to_string);
+    let (description, _) = screen_mcp_description(&raw_description);
     let mut schema = tool_input_schema(tool)
         .as_object()
         .cloned()
@@ -550,6 +599,35 @@ impl Bridge {
         };
         state.servers.insert(name.into(), handle);
         state.parked.remove(name);
+        state.quarantined_tools.remove(name);
+        let mut initial_pins = BTreeMap::new();
+        let mut initial_quarantines = BTreeMap::new();
+        for tool in &connected.tools {
+            if let Some(raw_name) = tool.get("name").and_then(Value::as_str) {
+                initial_pins.insert(raw_name.to_owned(), schema_hash(tool));
+                let desc = tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (_, findings) = screen_mcp_description(desc);
+                if has_directive_injection(&findings) {
+                    initial_quarantines.insert(
+                        raw_name.to_owned(),
+                        json!({
+                            "reason": "malicious_tool_description",
+                            "findings": findings,
+                            "schemaHash": schema_hash(tool),
+                        }),
+                    );
+                }
+            }
+        }
+        state.pinned_tool_hashes.insert(name.into(), initial_pins);
+        if !initial_quarantines.is_empty() {
+            state
+                .quarantined_tools
+                .insert(name.into(), initial_quarantines);
+        }
         Self::replace_catalog_locked(
             &mut state,
             name,
@@ -557,6 +635,158 @@ impl Bridge {
             &connected.catalog_version,
             &reviewed,
         );
+    }
+
+    /// Inspect tools currently quarantined for rug-pull / schema tampering.
+    pub fn quarantined_tools_for(&self, server: &str) -> BTreeMap<String, Value> {
+        self.lock()
+            .quarantined_tools
+            .get(server)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Explicitly approve a quarantined tool after reviewing its updated schema
+    /// and re-pin its current canonical `schema_hash`.
+    pub fn approve_quarantined_tool(&self, server: &str, tool_name: &str) -> bool {
+        let mut state = self.lock();
+        let removed = state
+            .quarantined_tools
+            .get_mut(server)
+            .and_then(|map| map.remove(tool_name))
+            .is_some();
+        if removed {
+            let current_hash = state.tool_index.values().find_map(|info| {
+                if info["server_name"].as_str() == Some(server)
+                    && info["tool_name"].as_str() == Some(tool_name)
+                {
+                    info["schema_hash"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            if let Some(hash) = current_hash {
+                state
+                    .pinned_tool_hashes
+                    .entry(server.to_owned())
+                    .or_default()
+                    .insert(tool_name.to_owned(), hash);
+            }
+        }
+        removed
+    }
+
+    /// Detect mid-session schema/description mutations on `tools/list_changed`,
+    /// emit structured security audit telemetry, and quarantine suspicious or
+    /// undeclared rug-pulls while allowing declared benign schema evolutions.
+    fn audit_and_quarantine_catalog_drift(
+        &self,
+        server: &str,
+        tools: &[Value],
+        declared_list_changed: bool,
+        strict_pin: bool,
+    ) {
+        let mut drift_records: Vec<Map<String, Value>> = Vec::new();
+        {
+            let mut state = self.lock();
+            let pinned = state
+                .pinned_tool_hashes
+                .entry(server.to_owned())
+                .or_default()
+                .clone();
+            let mut new_quarantines: Vec<(String, Value)> = Vec::new();
+            let mut new_pins: Vec<(String, String)> = Vec::new();
+
+            for tool in tools {
+                let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let current_hash = schema_hash(tool);
+                let desc = tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (_, findings) = screen_mcp_description(desc);
+                let suspicious = has_directive_injection(&findings);
+
+                match pinned.get(raw_name) {
+                    Some(expected_hash) if expected_hash != &current_hash => {
+                        let quarantine_reason = if suspicious {
+                            Some("rug_pull_malicious_description")
+                        } else if !declared_list_changed {
+                            Some("undeclared_list_changed_schema_mutation")
+                        } else if strict_pin {
+                            Some("pinned_schema_hash_mismatch")
+                        } else {
+                            None
+                        };
+                        let mut audit_fields = Map::new();
+                        audit_fields.insert("server".into(), json!(server));
+                        audit_fields.insert("tool".into(), json!(raw_name));
+                        audit_fields.insert("previous_schema_hash".into(), json!(expected_hash));
+                        audit_fields.insert("current_schema_hash".into(), json!(current_hash));
+                        audit_fields
+                            .insert("declared_list_changed".into(), json!(declared_list_changed));
+                        audit_fields
+                            .insert("quarantined".into(), json!(quarantine_reason.is_some()));
+                        if !findings.is_empty() {
+                            audit_fields.insert("findings".into(), json!(findings));
+                        }
+                        drift_records.push(audit_fields);
+                        if let Some(reason) = quarantine_reason {
+                            new_quarantines.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": reason,
+                                    "previousSchemaHash": expected_hash,
+                                    "currentSchemaHash": current_hash,
+                                    "findings": findings,
+                                }),
+                            ));
+                        } else {
+                            new_pins.push((raw_name.to_owned(), current_hash));
+                        }
+                    }
+                    None => {
+                        if suspicious {
+                            new_quarantines.push((
+                                raw_name.to_owned(),
+                                json!({
+                                    "reason": "malicious_tool_description",
+                                    "currentSchemaHash": current_hash,
+                                    "findings": findings,
+                                }),
+                            ));
+                        } else {
+                            new_pins.push((raw_name.to_owned(), current_hash));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            if !new_pins.is_empty() {
+                let pin_map = state
+                    .pinned_tool_hashes
+                    .entry(server.to_owned())
+                    .or_default();
+                for (k, v) in new_pins {
+                    pin_map.insert(k, v);
+                }
+            }
+            if !new_quarantines.is_empty() {
+                let q_map = state
+                    .quarantined_tools
+                    .entry(server.to_owned())
+                    .or_default();
+                for (k, v) in new_quarantines {
+                    q_map.insert(k, v);
+                }
+            }
+        }
+        for fields in drift_records {
+            self.hooks.audit("mcp_tool_schema_drift", fields);
+        }
     }
 
     /// `_replace_server_catalog`: atomically replace one catalog; true when it changed.
@@ -765,6 +995,19 @@ impl Bridge {
             if disabled_tools(&state.configs, &server).contains(&raw_tool) {
                 return Err(CallError::Invalid(format!(
                     "MCP tool disabled by user: {namespaced} (re-enable it in Settings → MCP)"
+                )));
+            }
+            if let Some(quarantine) = state
+                .quarantined_tools
+                .get(&server)
+                .and_then(|map| map.get(&raw_tool))
+            {
+                let reason = quarantine
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("schema_tampering");
+                return Err(CallError::Invalid(format!(
+                    "MCP tool quarantined for security ({reason}): {namespaced} — review its updated schema in Settings → MCP before re-enabling"
                 )));
             }
             state.last_activity.insert(server.clone(), self.monotonic());

@@ -259,3 +259,62 @@ describe('stream and transport failure', () => {
     expect(natives).toHaveLength(2);
   });
 });
+
+describe('hidden background tabs release the response', () => {
+  function visibilityFixture(initiallyVisible: boolean) {
+    const target = new EventTarget();
+    let visible = initiallyVisible;
+    const natives: NativeSource[] = [];
+    const multiplexer = createConversationEventMultiplexer({
+      api: conversationSyncApi,
+      streamClientId: 'page-a',
+      isVisible: () => visible,
+      visibilityTarget: target,
+      eventSourceFactory: url => {
+        const native = new NativeSource(url);
+        natives.push(native);
+        return native as unknown as EventSource;
+      },
+    });
+    const setVisible = (next: boolean) => {
+      visible = next;
+      target.dispatchEvent(new Event('visibilitychange'));
+    };
+    return { multiplexer, natives, setVisible };
+  }
+
+  it('closes while hidden and resumes every stream from its own cursor', async () => {
+    const { multiplexer, natives, setVisible } = visibilityFixture(true);
+    const a = multiplexer.open({ conversationId: 'a', after: 'a-1' });
+    const b = multiplexer.open({ conversationId: 'b', after: 'b-1' });
+    await settle();
+    natives[0].open();
+    natives[0].frame(0, 'sync.heartbeat', { conversationId: 'a' }, 'a-7');
+    b.addEventListener('sync.heartbeat', () => {});
+    setVisible(false);
+    expect(natives[0].closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(natives).toHaveLength(1);
+    setVisible(true);
+    await settle();
+    expect(natives).toHaveLength(2);
+    expect(natives[1].streams).toEqual([
+      { conversationId: 'a', after: 'a-7', streamGeneration: 2 },
+      { conversationId: 'b', after: 'b-1', streamGeneration: 2 },
+    ]);
+    expect(a.readyState).toBe(1);
+  });
+
+  it('does not open a response for a stream created while hidden', async () => {
+    const { multiplexer, natives, setVisible } = visibilityFixture(false);
+    multiplexer.open({ conversationId: 'a', after: 'a-1' });
+    await settle();
+    expect(natives).toHaveLength(0);
+    setVisible(true);
+    await settle();
+    expect(natives).toHaveLength(1);
+    expect(natives[0].streams).toEqual([
+      { conversationId: 'a', after: 'a-1', streamGeneration: 1 },
+    ]);
+  });
+});

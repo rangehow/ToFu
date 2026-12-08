@@ -232,6 +232,7 @@ pub fn compose_with_resident(
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
     let routes = routes.with_project_root(crate::config::project_root());
+    tofu_front_host::routes::update::capture_source_identity(&crate::config::project_root());
     #[cfg(unix)]
     let (routes, knowledge_enrichment) = if let Some(client) = storage.client.as_ref() {
         let owner = i64::try_from(client.owner_id())

@@ -7677,5 +7677,12 @@
   "devicesPage.hub.inspector.agentGeneric": "{name} 리소스가 허브에 등록되어 에이전트가 자동으로 탐색하고 활용할 수 있습니다.",
   "devicesPage.hub.inspector.detailsTitle": "연결 및 액세스 세부 정보",
   "devicesPage.hub.inspector.location": "위치",
-  "devicesPage.hub.inspector.lastProbe": "최근 상태 점검"
+  "devicesPage.hub.inspector.lastProbe": "최근 상태 점검",
+  "update.applyBlocked": "The update cannot be applied automatically: the checkout cannot fast-forward to the update source.",
+  "update.behindCommits": "The running process is {n} commit(s) behind the update source.",
+  "update.commitChanged": "Commit {old} → {new}",
+  "update.commitPair": "Running {running} · update source {latest}",
+  "update.commitPending": "Running {running} · checked out {checkout}",
+  "update.diverged": "Local commits have diverged from the update source; merge them on the host before updating.",
+  "update.restartToLoad": "A newer checkout is on disk but not loaded. Restart to load it."
 }

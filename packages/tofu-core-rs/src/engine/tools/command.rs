@@ -17,9 +17,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -28,6 +28,309 @@ use crate::engine::resident::{ActiveTurnRegistry, BackgroundCommandHandle};
 use crate::engine::types::ToolRun;
 
 use super::fs_ops::resolve_confined_path;
+use super::os_sandbox::{PreparedSandbox, SandboxPolicy};
+
+const DEFAULT_GREP_IGNORE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tofu_trash",
+    "dist",
+    "build",
+];
+
+fn global_grep_circuit() -> &'static Mutex<tofu_project::grep_circuit::GrepTimeoutCircuit> {
+    static CIRCUIT: OnceLock<Mutex<tofu_project::grep_circuit::GrepTimeoutCircuit>> =
+        OnceLock::new();
+    CIRCUIT.get_or_init(|| Mutex::new(tofu_project::grep_circuit::GrepTimeoutCircuit::new()))
+}
+
+fn discovered_rg_binary() -> Option<&'static str> {
+    static RG_BIN: OnceLock<Option<String>> = OnceLock::new();
+    RG_BIN
+        .get_or_init(|| {
+            let path_var = std::env::var_os("PATH")?;
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("rg");
+                if candidate.is_file() {
+                    return candidate.to_str().map(str::to_owned);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+fn epoch_seconds_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Evaluate all static shell safety analyzers (`dangerous_cmd`, `delete_guard`,
+/// `git_guard`) before spawning a shell child. Returns `Some(refusal_message)`
+/// when execution must be blocked fail-closed before entry.
+pub(crate) fn evaluate_static_command_guards(
+    command: &str,
+    cwd: &Path,
+    workspace_root: &Path,
+) -> Option<String> {
+    if let Some(rule) = tofu_project::dangerous_cmd::dangerous_command_rule(command) {
+        return Some(format!(
+            "[dangerous-command-guard] REFUSED before execution: blocked by rule `{rule}`."
+        ));
+    }
+
+    let cwd_str = cwd.to_string_lossy();
+    let ws_real = std::fs::canonicalize(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+    if let Some((target, reason, why)) = tofu_project::delete_guard::catastrophic_delete_detail(
+        command,
+        Some(cwd_str.as_ref()),
+        None,
+        &home,
+        2,
+        Some(ws_real),
+    ) {
+        return Some(tofu_project::delete_guard::delete_refusal_message(
+            &target, &reason, &why,
+        ));
+    }
+
+    if tofu_project::git_guard::extract_ack(command).is_none() {
+        let diag = tofu_project::git_guard::command_diagnostics(command, true);
+        if diag.get("classification").and_then(Value::as_str) == Some("tree_destroying") {
+            let refusal = tofu_project::git_guard::format_refusal(command, &[], None, true);
+            let payload = json!({
+                "kind": "git_guard",
+                "classification": "tree_destroying",
+                "message": refusal,
+                "diagnostics": diag,
+            });
+            return Some(payload.to_string());
+        }
+    }
+
+    None
+}
+
+/// Fast-path execution for safe `ls` or `find` shell commands without forking `/bin/sh`.
+fn try_readonly_shell_fast_path(
+    command: &str,
+    cwd: &Path,
+    workspace_root: &Path,
+) -> Option<ToolRun> {
+    if let Some(ls_plan) = tofu_project::run_cmd_core::parse_safe_directory_listing_command(command)
+    {
+        let rel = ls_plan.get("path").and_then(Value::as_str).unwrap_or(".");
+        let show_hidden = ls_plan
+            .get("show_hidden")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target_base = if rel == "." || rel.is_empty() {
+            cwd.to_path_buf()
+        } else {
+            resolve_confined_path(workspace_root, rel).ok()?
+        };
+        if !target_base.is_dir() {
+            return None;
+        }
+        let entries_rd = std::fs::read_dir(&target_base).ok()?;
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries_rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            names.push(name);
+        }
+        names.sort();
+        let mut body = format!("$ {command}\n");
+        if !names.is_empty() {
+            body.push_str(&names.join("\n"));
+            body.push('\n');
+        }
+        body.push_str("[exit code: 0]");
+        return Some(ToolRun::Finished {
+            output: body,
+            is_error: false,
+        });
+    }
+
+    if let Some(find_plan) = tofu_project::run_cmd_core::parse_safe_file_find_command(command) {
+        let root_str = find_plan.get("root").and_then(Value::as_str).unwrap_or(".");
+        if root_str.starts_with('/') {
+            resolve_confined_path(workspace_root, root_str).ok()?;
+        }
+        let patterns: Vec<String> = find_plan
+            .get("patterns")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let case_sensitive = find_plan
+            .get("case_sensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let entry_type = find_plan
+            .get("entry_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let max_depth = find_plan
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        let min_depth = find_plan
+            .get("min_depth")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let tail_ops = find_plan
+            .get("tail_ops")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        // Only run fast path when there are no complex tail ops (or simple head/sort/wc).
+        let mut head_limit: Option<usize> = None;
+        let mut sort_lines = false;
+        let mut count_only = false;
+        for op in &tail_ops {
+            match op.get("op").and_then(Value::as_str) {
+                Some("head") => {
+                    head_limit = op.get("n").and_then(Value::as_u64).map(|n| n as usize);
+                }
+                Some("sort") => sort_lines = true,
+                Some("wc_l") => count_only = true,
+                _ => return None,
+            }
+        }
+        let result = tofu_project::shell_find_core::shell_find(
+            &cwd.to_string_lossy(),
+            root_str,
+            &patterns,
+            case_sensitive,
+            entry_type,
+            max_depth,
+            min_depth,
+            if sort_lines || count_only {
+                None
+            } else {
+                head_limit
+            },
+            200_000,
+            10,
+        )?;
+        if result.get("truncated").and_then(Value::as_bool) == Some(true)
+            && (sort_lines || count_only)
+        {
+            return None;
+        }
+        let mut entries: Vec<String> = result
+            .get("entries")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if sort_lines {
+            entries.sort();
+        }
+        if let Some(limit) = head_limit {
+            entries.truncate(limit);
+        }
+        let mut body = format!("$ {command}\n");
+        if count_only {
+            body.push_str(&format!("{}\n", entries.len()));
+        } else if !entries.is_empty() {
+            body.push_str(&entries.join("\n"));
+            body.push('\n');
+        }
+        body.push_str("[exit code: 0]");
+        return Some(ToolRun::Finished {
+            output: body,
+            is_error: false,
+        });
+    }
+
+    None
+}
+
+/// Apply `grep` -> `rg` redirection (with `GrepTimeoutCircuit` protection) and
+/// reversible `.tofu_trash` soft-delete wrapping for Git workspaces.
+fn prepare_rewritten_shell_command(
+    command: &str,
+    cwd: &Path,
+    workspace_root: &Path,
+    owner_user_id: u64,
+) -> Result<(String, Option<String>), String> {
+    let cwd_str = cwd.to_string_lossy();
+    let ignore_dirs: Vec<String> = DEFAULT_GREP_IGNORE_DIRS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let rg_bin = discovered_rg_binary();
+    let mut grep_circuit_target: Option<String> = None;
+
+    let mut effective = if let Some(plan) = tofu_project::grep_redirect::plan_grep_redirect(
+        command,
+        cwd_str.as_ref(),
+        None,
+        rg_bin.is_some(),
+        rg_bin,
+        "grep",
+        &ignore_dirs,
+    ) {
+        if let Some(reason) = plan.refusal_reason {
+            let seg = plan.refused_segment.unwrap_or_else(|| "grep".to_owned());
+            return Err(format!(
+                "[grep-guard] REFUSED filesystem grep segment `{seg}`: {reason}. Use `search_files` instead."
+            ));
+        }
+        if plan.n_redirected > 0 {
+            let target_key = cwd_str.as_ref().to_owned();
+            let now = epoch_seconds_now();
+            let owner_key = owner_user_id.to_string();
+            if let Some(decision) = global_grep_circuit()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(Some(owner_key.as_str()), &target_key, None, now, 60.0, 256)
+            {
+                return Err(format!(
+                    "[grep-circuit] Directory `{target_key}` recently timed out on filesystem grep ({:.0}s cooldown remaining). Use `search_files` with a narrower `path` or `include` glob.",
+                    decision.remaining_seconds
+                ));
+            }
+            grep_circuit_target = Some(target_key);
+        }
+        plan.rewritten.unwrap_or_else(|| command.to_owned())
+    } else {
+        tofu_project::run_cmd_core::maybe_harden_grep_command(command, &ignore_dirs)
+    };
+
+    // Transparent reversible soft-delete trash inside Git workspaces.
+    let is_git_workspace = workspace_root != Path::new("/") && workspace_root.join(".git").exists();
+    if is_git_workspace {
+        effective = tofu_project::run_cmd_core::maybe_wrap_rm_with_trash(
+            &effective,
+            cwd_str.as_ref(),
+            ".tofu_trash",
+            7,
+            true,
+        );
+    }
+
+    Ok((effective, grep_circuit_target))
+}
 
 /// Bounded capture per stream (stdout/stderr) while continuing to drain pipes
 /// so noisy commands cannot deadlock or OOM the execution host.
@@ -153,8 +456,10 @@ impl CommandOutcome {
             return format!("$ {command}\n[backgrounded: command_id={bg_id} pid={pid}]");
         }
         let mut out = format!("$ {command}\n");
-        out.push_str(&self.stdout);
-        out.push_str(&self.stderr);
+        let clean_stdout = tofu_project::output_clean::clean_command_output(&self.stdout);
+        let clean_stderr = tofu_project::output_clean::clean_command_output(&self.stderr);
+        out.push_str(&clean_stdout);
+        out.push_str(&clean_stderr);
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -354,7 +659,7 @@ pub(super) fn reap_process_group(
 /// process-group reaping, orthogonal outcome reporting, and optional live
 /// `command_control_v1` handoff support.
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
-    execute_shell(spec, cancel, None, None)
+    execute_shell(spec, cancel, None, None, None)
 }
 
 fn execute_shell(
@@ -362,13 +667,37 @@ fn execute_shell(
     cancel: &CancelToken,
     services: Option<super::command_services::CommandServiceLease>,
     background: Option<super::command_background::Prepared>,
+    sandbox: Option<&PreparedSandbox>,
 ) -> CommandOutcome {
-    let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(
-        background
-            .as_ref()
-            .map_or(spec.command.as_str(), |start| start.shell()),
-    );
+    let shell_script = background
+        .as_ref()
+        .map_or(spec.command.as_str(), |start| start.shell());
+    #[cfg(target_os = "macos")]
+    let mut command = if let Some(profile) = sandbox.and_then(PreparedSandbox::seatbelt_profile) {
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-p")
+                .arg(profile)
+                .arg("/bin/sh")
+                .arg("-c")
+                .arg(shell_script);
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(shell_script);
+            cmd
+        }
+    } else {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(shell_script);
+        cmd
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(shell_script);
+        cmd
+    };
     execute_prepared_command_with_background(
         &mut command,
         spec,
@@ -376,6 +705,7 @@ fn execute_shell(
         false,
         services,
         background,
+        sandbox,
     )
 }
 
@@ -702,6 +1032,7 @@ fn execute_prepared_command(
         clean_git_environment,
         services,
         None,
+        None,
     )
 }
 
@@ -712,6 +1043,7 @@ fn execute_prepared_command_with_background(
     clean_git_environment: bool,
     mut services: Option<super::command_services::CommandServiceLease>,
     background: Option<super::command_background::Prepared>,
+    sandbox: Option<&PreparedSandbox>,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -794,9 +1126,14 @@ fn execute_prepared_command_with_background(
             .as_ref()
             .and_then(|lease| lease.workspace.as_ref())
             .map(|workspace| workspace.lease_raw_fd());
-        // SAFETY: `apply_child_work_process_isolation` performs only
-        // async-signal-safe syscalls, as does setting the selected flock fd's
-        // flags. The runner owns the descriptor throughout spawn.
+        #[cfg(target_os = "linux")]
+        let landlock_fd = sandbox.and_then(PreparedSandbox::landlock_fd);
+        #[cfg(not(target_os = "linux"))]
+        let _ = sandbox;
+        // SAFETY: `apply_child_work_process_isolation`, setting the selected
+        // flock fd's flags, and `PreparedSandbox::enforce_in_pre_exec` perform
+        // strictly async-signal-safe syscalls. The parent owns the descriptors
+        // throughout `spawn()`.
         unsafe {
             cmd.pre_exec(move || {
                 apply_child_work_process_isolation()?;
@@ -808,10 +1145,16 @@ fn execute_prepared_command_with_background(
                         return Err(std::io::Error::last_os_error());
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(fd) = landlock_fd {
+                    PreparedSandbox::enforce_in_pre_exec(fd)?;
+                }
                 Ok(())
             });
         }
     }
+    #[cfg(not(unix))]
+    let _ = sandbox;
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1238,6 +1581,7 @@ pub fn tool_run_command(
         cancel,
         None,
         false,
+        &[],
     )
 }
 
@@ -1256,6 +1600,7 @@ pub(super) fn tool_run_command_with_background(
     cancel: &CancelToken,
     background: Option<super::command_background::Delivery>,
     expose_resource_reviews: bool,
+    extra_writable_roots: &[PathBuf],
 ) -> ToolRun {
     if args["background"] == true && background.is_none() {
         return super::command_background::missing_destination();
@@ -1379,6 +1724,11 @@ pub(super) fn tool_run_command_with_background(
     if let Err(reason) = check_toolchains(&directory, &extra_env) {
         return ToolRun::RefusedBeforeEntry { reason };
     }
+    let workspace_root = match &directory {
+        #[cfg(target_os = "linux")]
+        CommandDirectory::Approved { directory, .. } => directory.directory_path(),
+        CommandDirectory::Project(workspace) => workspace.to_path_buf(),
+    };
     #[cfg(target_os = "linux")]
     let services = match directory {
         CommandDirectory::Project(_) => services,
@@ -1388,8 +1738,44 @@ pub(super) fn tool_run_command_with_background(
             Some(lease)
         }
     };
+
+    // 1. Static shell safety analyzers (`dangerous_cmd`, `delete_guard`, `git_guard`).
+    if let Some(reason) = evaluate_static_command_guards(command, &cwd, &workspace_root) {
+        return ToolRun::RefusedBeforeEntry { reason };
+    }
+
+    // 2. Zero-fork fast paths for pure safe `ls` / `find` commands when no
+    //    custom env, services, or background handoff are requested.
+    if background.is_none()
+        && requested_services.is_none()
+        && args.get("env").is_none()
+        && !cancel.is_cancelled()
+    {
+        if let Some(fast_run) = try_readonly_shell_fast_path(command, &cwd, &workspace_root) {
+            return fast_run;
+        }
+    }
+
+    // 3. `grep` -> `rg` redirection (+ FUSE timeout circuit) & `.tofu_trash` rm guard.
+    let (rewritten_command, grep_circuit_target) =
+        match prepare_rewritten_shell_command(command, &cwd, &workspace_root, owner_user_id) {
+            Ok(pair) => pair,
+            Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
+        };
+
+    // 4. Lightweight OS-level kernel sandbox (Linux Landlock / macOS Seatbelt).
+    let mut sandbox_writable: Vec<PathBuf> = extra_writable_roots.to_vec();
+    if let Some(tmpdir) = extra_env.get("TMPDIR").filter(|s| !s.is_empty()) {
+        sandbox_writable.push(PathBuf::from(tmpdir));
+    }
+    if cwd != workspace_root {
+        sandbox_writable.push(cwd.clone());
+    }
+    let sandbox_policy = SandboxPolicy::for_workspace(workspace_root, sandbox_writable);
+    let prepared_sandbox = PreparedSandbox::prepare(&sandbox_policy);
+
     let spec = CommandSpec {
-        command: command.to_owned(),
+        command: rewritten_command,
         cwd,
         timeout,
         extra_env,
@@ -1400,7 +1786,7 @@ pub(super) fn tool_run_command_with_background(
     };
 
     let background = match background
-        .map(|delivery| delivery.prepare(command))
+        .map(|delivery| delivery.prepare(&spec.command))
         .transpose()
     {
         Ok(start) => start,
@@ -1411,7 +1797,19 @@ pub(super) fn tool_run_command_with_background(
         }
     };
     let directly_backgrounded = background.is_some();
-    let outcome = execute_shell(&spec, cancel, services, background);
+    let outcome = execute_shell(&spec, cancel, services, background, Some(&prepared_sandbox));
+    if let Some(target_key) = grep_circuit_target {
+        let now = epoch_seconds_now();
+        let owner_key = owner_user_id.to_string();
+        let mut circuit = global_grep_circuit()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if outcome.timed_out {
+            circuit.record_timeout(Some(owner_key.as_str()), &target_key, None, now, 60.0, 256);
+        } else if outcome.exit_code == Some(0) || outcome.exit_code == Some(1) {
+            circuit.record_success(Some(owner_key.as_str()), &target_key, None);
+        }
+    }
     if outcome.cancelled && cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }
@@ -1481,6 +1879,116 @@ mod tests {
         assert_eq!(handoff.request(deadline), None);
         let state = handoff.state.lock().unwrap();
         assert!(!state.is_pending_at(Instant::now()));
+    }
+
+    #[test]
+    fn static_guards_refuse_dangerous_delete_and_destructive_git() {
+        let dir = std::env::temp_dir().join(format!("tofu-cmd-guard-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. dangerous_cmd
+        let run = tool_run_command(
+            &dir,
+            7,
+            "t1",
+            "c1",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "mkfs.ext4 /dev/sda1"}),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(run, ToolRun::RefusedBeforeEntry { ref reason } if reason.contains("dangerous-command-guard")),
+            "expected dangerous_cmd refusal, got {run:?}"
+        );
+
+        // 2. delete_guard (abstract shell interpreter resolves variable target `/`)
+        let run = tool_run_command(
+            &dir,
+            7,
+            "t1",
+            "c2",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "T=/; rm -rf \"$T\""}),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(run, ToolRun::RefusedBeforeEntry { .. }),
+            "expected delete_guard refusal, got {run:?}"
+        );
+
+        // 3. git_guard blocks unacknowledged destructive reset
+        let run = tool_run_command(
+            &dir,
+            7,
+            "t1",
+            "c3",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "git reset --hard HEAD~1"}),
+            &CancelToken::new(),
+        );
+        let ToolRun::RefusedBeforeEntry { reason } = run else {
+            panic!("expected git_guard refusal, got {run:?}");
+        };
+        let payload: Value = serde_json::from_str(&reason).expect("structured git_guard JSON");
+        assert_eq!(payload["kind"], "git_guard");
+
+        // 4. Safe `ls` fast-path runs without spawning a shell and returns sorted files
+        std::fs::write(dir.join("beta.txt"), "b").unwrap();
+        std::fs::write(dir.join("alpha.txt"), "a").unwrap();
+        let ls_run = tool_run_command(
+            &dir,
+            7,
+            "t1",
+            "c4",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+            &json!({"command": "ls"}),
+            &CancelToken::new(),
+        );
+        let ToolRun::Finished { output, is_error } = ls_run else {
+            panic!("expected ls fast path, got {ls_run:?}");
+        };
+        assert!(!is_error);
+        assert!(output.contains("alpha.txt\nbeta.txt"));
+
+        // 5. Output cleaning strips ANSI escapes and folds repetitive progress/log lines
+        let noisy_stdout = (0..12)
+            .map(|i| {
+                format!("\x1b[32mstep {i:02} completed cleanly in 12ms with 1024 bytes\x1b[0m\n")
+            })
+            .collect::<String>();
+        let ansi = CommandOutcome {
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: None,
+            stdout: noisy_stdout,
+            stderr: String::new(),
+            pid: Some(1),
+        };
+        let rendered = ansi.format_tool_output("echo PASS");
+        assert!(rendered.contains("step 00 completed"));
+        assert!(!rendered.contains("\x1b[32m"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

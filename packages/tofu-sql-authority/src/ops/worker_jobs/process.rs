@@ -90,7 +90,8 @@ fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// `os.pidfd_open` + zero-timeout poll, or `os.kill(pid, 0)` without pidfd.
+/// `os.pidfd_open` + zero-timeout poll on Linux, or `kill(pid, 0)` on other Unix targets.
+#[cfg(target_os = "linux")]
 fn probe_pid(pid: i32) -> Probe {
     // SAFETY: plain syscalls on an integer pid and a descriptor we own.
     unsafe {
@@ -116,6 +117,22 @@ fn probe_pid(pid: i32) -> Probe {
         }
         Probe::Alive
     }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn probe_pid(pid: i32) -> Probe {
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    unsafe {
+        if libc::kill(pid, 0) != 0 {
+            return if errno() == libc::ESRCH { Probe::Dead } else { Probe::Unknown };
+        }
+        Probe::Alive
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_pid(_pid: i32) -> Probe {
+    Probe::Unknown
 }
 
 /// `process_claim_protected(worker_id)`.

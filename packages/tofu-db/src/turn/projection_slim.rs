@@ -382,6 +382,21 @@ pub(crate) fn slim_conversation_turns(
             let Some(ordinal) = turn_obj.get("ordinal").and_then(Value::as_u64) else {
                 continue;
             };
+            let Some(turn_id) = turn_obj
+                .get("turnId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(projection_revision) = turn_obj
+                .get("projectionRevision")
+                .and_then(Value::as_u64)
+                .filter(|revision| *revision > 0)
+            else {
+                continue;
+            };
             let Some(Value::Object(projection)) = turn_obj.get_mut("projection") else {
                 continue;
             };
@@ -434,6 +449,17 @@ pub(crate) fn slim_conversation_turns(
                     updated_at_ms,
                 },
                 MAX_TURN_SNAPSHOT_BYTES,
+            )?;
+            let updated_key = super::keys_and_indexes::updated_index_key(
+                &tx,
+                conversation_id,
+                updated_at_ms,
+                &turn_id,
+            )?;
+            database.entity_put(
+                &mut tx,
+                updated_key,
+                super::keys_and_indexes::encode_updated_index_value(&turn_id, projection_revision)?,
             )?;
             let lane_key =
                 super::keys_and_indexes::lane_index_key(&tx, conversation_id, &lane_id, ordinal)?;

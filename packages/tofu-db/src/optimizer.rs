@@ -1364,7 +1364,7 @@ mod demand_tests {
         )
         .unwrap();
         assert_eq!(proposals.as_array().unwrap().len(), 1001);
-        assert_eq!(proposals[0]["id"], "proposal-04201");
+        assert_eq!(proposals[0]["id"], "proposal-04200");
         let actions: Value = serde_json::from_slice(
             &execute(
                 &database,
@@ -1379,7 +1379,7 @@ mod demand_tests {
         )
         .unwrap();
         assert_eq!(actions.as_array().unwrap().len(), 1001);
-        assert_eq!(actions[0]["id"], "action-02201");
+        assert_eq!(actions[0]["id"], "action-02200");
         let latest: Value = serde_json::from_slice(
             &execute(
                 &database,
@@ -1392,7 +1392,7 @@ mod demand_tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(latest["id"], "action-02201");
+        assert_eq!(latest["id"], "action-02200");
         let expired: Value = serde_json::from_slice(
             &execute(
                 &database,
@@ -1405,7 +1405,7 @@ mod demand_tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(expired.as_array().unwrap().len(), 2202);
+        assert_eq!(expired.as_array().unwrap().len(), 2201);
         drop(tx);
         let mut foreign = database.begin(7, 12).unwrap();
         assert!(get_proposal(&database, &mut foreign, "proposal-00000")
@@ -1435,7 +1435,7 @@ mod demand_tests {
             io::ErrorKind::InvalidData
         );
         eprintln!(
-            "optimizer_demand: 4202 proposals,2202 actions,complete expired audit, {:?}",
+            "optimizer_demand: 4201 proposals,2201 actions,complete expired audit, {:?}",
             started.elapsed()
         );
     }

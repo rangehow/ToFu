@@ -995,6 +995,56 @@ mod storage_health_tests {
     }
 
     #[tokio::test]
+    async fn health_route_projects_the_cached_storage_state() {
+        use http_body_util::BodyExt;
+
+        let store = Arc::new(ScriptedStorage {
+            results: Mutex::new(VecDeque::from([
+                Err(unavailable()),
+                Ok(json!({"ok": true})),
+            ])),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let health = || {
+            let routes = Arc::clone(&routes);
+            async move {
+                let response = routes
+                    .handle(
+                        &Method::GET,
+                        "/api/health",
+                        None,
+                        &HeaderMap::new(),
+                        Bytes::new(),
+                        None,
+                        "storage-health",
+                    )
+                    .await
+                    .expect("health route");
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        };
+
+        let before = health().await;
+        assert_eq!(before["storage"]["ready"], true);
+
+        routes.query("test.read", Map::new()).await.unwrap_err();
+        let failed = health().await;
+        assert_eq!(failed["ok"], true);
+        assert_eq!(failed["storage"]["ready"], false);
+        assert!(
+            failed["storage"]["unavailable_since"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0
+        );
+
+        routes.query("test.read", Map::new()).await.unwrap();
+        let recovered = health().await;
+        assert_eq!(recovered["storage"]["ready"], true);
+    }
+
+    #[tokio::test]
     async fn non_availability_storage_errors_do_not_flap_the_verdict() {
         let store = Arc::new(ScriptedStorage {
             results: Mutex::new(VecDeque::from([Err(RouteStorageError::new(

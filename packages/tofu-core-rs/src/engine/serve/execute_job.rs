@@ -644,12 +644,14 @@ fn execute_conversation_attempt(
             task_id,
             &claim,
         ) else {
-            finish_worker_job(
-                &ctx.client,
-                task_id,
+            settle_attempt_refusal(
+                ctx,
+                &identity,
                 &claim,
-                "failed",
-                json!({"code":"project_model_reservation_missing"}),
+                "error",
+                "project_model_reservation_missing",
+                "Project model reservation missing",
+                "project_model_reservation_missing",
             );
             return;
         };
@@ -679,12 +681,14 @@ fn execute_conversation_attempt(
     {
         Some(m) => m.to_owned(),
         None => {
-            finish_worker_job(
-                &ctx.client,
-                task_id,
+            settle_attempt_refusal(
+                ctx,
+                &identity,
                 &claim,
-                "failed",
-                json!({"code": "missing_model"}),
+                "error",
+                "missing_model",
+                "Turn attempt config is missing a model",
+                "missing_model",
             );
             return;
         }
@@ -716,12 +720,14 @@ fn execute_conversation_attempt(
         Ok(guard) => guard,
         Err(err) => {
             eprintln!("tofu-engine serve: registry.register({task_id}) failed: {err}");
-            finish_worker_job(
-                &ctx.client,
-                task_id,
+            settle_attempt_refusal(
+                ctx,
+                &identity,
                 &claim,
-                "failed",
-                json!({"code": "active_turn_registration_failed", "detail": err}),
+                "error",
+                "active_turn_registration_failed",
+                &err,
+                "active_turn_registration_failed",
             );
             return;
         }
@@ -829,53 +835,67 @@ fn execute_conversation_attempt(
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !planner
-        && !restricted_project
-        && !deadline_notice
+    let session_role = super::super::tools::SessionRole::resolve_from_config(
+        &attempt_config,
+        Some(&ctx.data_root),
+        ctx.owner_user_id,
+    );
+    let worker_read_only = attempt_config
+        .get("workerReadOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let standard_turn_tools_allowed = !planner && !restricted_project && !deadline_notice;
+    let conversation_input_allowed = standard_turn_tools_allowed
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
-        && ctx.client.backend() == StorageBackend::Sqlite
-        && tofu_contracts::live_guidance::managed_source(
+        && matches!(
+            ctx.client.backend(),
+            StorageBackend::Sqlite | StorageBackend::TofuDb
+        )
+        && ((tofu_contracts::live_guidance::managed_source(
             &attempt_config,
             ctx.owner_user_id,
             conversation_id,
-        )
-        && super::super::tools::response_documents::verified_attended_workspace(
+        ) && super::super::tools::response_documents::verified_attended_workspace(
             &ctx.data_root,
             ctx.owner_user_id,
             conversation_id,
             &ctx.client,
             &attempt_config,
         )
-        .is_some();
-    let mut coordinator_report =
-        if ctx.coordinator_report_available && conversation_input_allowed && !attended_checkpoint {
-            attempt_config
-                .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
-                .and_then(|scope| {
-                    serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(
-                        scope.clone(),
-                    )
-                    .ok()
-                })
-                .filter(|scope| {
-                    scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id
-                })
-                .map(|scope| super::super::tools::coordinator_report::Binding {
-                    accepts_files: false,
-                    accepts_board_updates: ctx.coordinator_board_available,
-                    accepts_board_deadlines: ctx.coordinator_deadline_available,
-                    scope,
-                    turn_id: turn_id.to_owned(),
-                    attempt_id: attempt_id.to_owned(),
-                    worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
-                        worker_id: claim.worker_id.clone(),
-                        fencing_token: claim.fencing_token,
-                    },
-                })
-        } else {
-            None
-        };
+        .is_some())
+            || (ctx.client.backend() == StorageBackend::TofuDb
+                && attempt_config.contains_key("_conversationExecutionIdentity")));
+    let mut coordinator_report = if ctx.coordinator_report_available
+        && standard_turn_tools_allowed
+        && !attended_checkpoint
+    {
+        attempt_config
+            .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+            .and_then(|scope| {
+                serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(
+                    scope.clone(),
+                )
+                .ok()
+            })
+            .filter(|scope| {
+                scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id
+            })
+            .map(|scope| super::super::tools::coordinator_report::Binding {
+                accepts_files: false,
+                accepts_board_updates: ctx.coordinator_board_available,
+                accepts_board_deadlines: ctx.coordinator_deadline_available,
+                scope,
+                turn_id: turn_id.to_owned(),
+                attempt_id: attempt_id.to_owned(),
+                worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                    worker_id: claim.worker_id.clone(),
+                    fencing_token: claim.fencing_token,
+                },
+            })
+    } else {
+        None
+    };
     if let Some(specs) = attempt_config
         .get_mut("tools")
         .and_then(Value::as_array_mut)
@@ -901,22 +921,26 @@ fn execute_conversation_attempt(
         match super::super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
             Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
             Ok(_) => {
-                finish_worker_job(
-                    &ctx.client,
-                    task_id,
+                settle_attempt_refusal(
+                    ctx,
+                    &identity,
                     &claim,
-                    "failed",
-                    json!({"code": "client_tools_forbidden", "detail": "Delegated tasks cannot use client tools."}),
+                    "error",
+                    "client_tools_forbidden",
+                    "Delegated tasks cannot use client tools.",
+                    "client_tools_forbidden",
                 );
                 return;
             }
             Err(detail) => {
-                finish_worker_job(
-                    &ctx.client,
-                    task_id,
+                settle_attempt_refusal(
+                    ctx,
+                    &identity,
                     &claim,
-                    "failed",
-                    json!({"code": "client_tools_invalid", "detail": detail}),
+                    "error",
+                    "client_tools_invalid",
+                    &detail,
+                    "client_tools_invalid",
                 );
                 return;
             }
@@ -938,12 +962,19 @@ fn execute_conversation_attempt(
             )
         });
     }
-    let background_stop_allowed = conversation_input_allowed
+    let background_stop_allowed = standard_turn_tools_allowed
         && !conversation_id.is_empty()
-        && super::super::tools::command_background::permits_stop(&attempt_config);
-    let background_poll_allowed = conversation_input_allowed
+        && ((conversation_input_allowed
+            && super::super::tools::command_background::permits_stop(&attempt_config))
+            || (session_role == super::super::tools::SessionRole::TaskWorkerL2
+                && !worker_read_only));
+    let background_poll_allowed = standard_turn_tools_allowed
         && !conversation_id.is_empty()
-        && super::super::tools::command_background::permits_poll(&attempt_config);
+        && ((conversation_input_allowed
+            && super::super::tools::command_background::permits_poll(&attempt_config))
+            || session_role.is_coordination_role()
+            || (session_role == super::super::tools::SessionRole::TaskWorkerL2
+                && !worker_read_only));
     if let Some(specs) = attempt_config
         .get_mut("tools")
         .and_then(Value::as_array_mut)
@@ -1132,15 +1163,14 @@ fn execute_conversation_attempt(
     }
     let web_search_enabled =
         !restricted_project && super::super::tools::web::search_enabled(&attempt_config);
-    if !web_search_enabled {
-        if let Some(specs) = attempt_config
-            .get_mut("tools")
-            .and_then(Value::as_array_mut)
-        {
-            specs.retain(|spec| !super::super::tools::web::is_search_spec(spec));
-        }
-    } else if ctx.mcp_client.is_some() || ctx.web_config.search_endpoint.is_some() {
-        let fetch_enabled = !attempt_config
+    let fetch_enabled = !restricted_project
+        && super::super::tools::surface::bool_toggle(
+            &attempt_config,
+            "fetchEnabled",
+            "fetch_enabled",
+            true,
+        )
+        && !attempt_config
             .get("disabledTools")
             .or_else(|| attempt_config.get("disabled_tools"))
             .and_then(Value::as_array)
@@ -1149,13 +1179,34 @@ fn execute_conversation_attempt(
                     .iter()
                     .any(|name| name == "web_fetch" || name == "fetch_url")
             });
+    if !web_search_enabled {
+        if let Some(specs) = attempt_config
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+        {
+            specs.retain(|spec| !super::super::tools::web::is_search_spec(spec));
+        }
+    } else if ctx.mcp_client.is_some() || ctx.web_config.search_endpoint.is_some() {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
             super::super::tools::web::advertise_search(specs);
-            if fetch_enabled {
-                super::super::tools::web::advertise_fetch(specs);
-            }
         }
+    }
+    if fetch_enabled && standard_turn_tools_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            super::super::tools::web::advertise_fetch(specs);
+        }
+    } else if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
+        specs.retain(|spec| {
+            !matches!(
+                spec["function"]["name"].as_str(),
+                Some("web_fetch" | "fetch_url")
+            )
+        });
     }
 
     let browser = (!planner && !restricted_project)
@@ -1239,6 +1290,119 @@ fn execute_conversation_attempt(
     if let Some(scope) = &automation_mcp {
         attempt_config.insert("tools".into(), json!(scope.specs()));
     }
+    let disabled_tools = super::super::tools::surface::disabled_tool_set(&attempt_config);
+    let caller_supplied_tools = attempt["config"].get("tools").is_some();
+    let workspace_preview = response_publication
+        .as_ref()
+        .map(|publication| publication.path.clone())
+        .unwrap_or_else(|| {
+            attempt_config
+                .get("workspace")
+                .or_else(|| attempt_config.get("projectPath"))
+                .or_else(|| attempt_config.get("workingDir"))
+                .or_else(|| attempt_config.get("working_dir"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| ctx.data_root.clone())
+        });
+    let canonical_data_root = ctx
+        .data_root
+        .canonicalize()
+        .unwrap_or_else(|_| ctx.data_root.clone());
+    let is_external_project_path = |raw: &str| {
+        if raw.is_empty() {
+            return false;
+        }
+        let path = Path::new(raw);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        !path.starts_with(&ctx.data_root) && !canonical.starts_with(&canonical_data_root)
+    };
+    let has_project_workspace = attempt_config
+        .get("workspace")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        || attempt_config
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .is_some_and(is_external_project_path);
+    let has_git_workspace = workspace_preview.join(".git").exists();
+    let explicit_ledger_policy =
+        attempt_config.contains_key("ledgerPolicy") || attempt_config.contains_key("ledger_policy");
+    let ledger_operation_eligible = !has_resume_source
+        && !matches!(
+            attempt["operation"].as_str(),
+            Some("regenerate" | "checkpoint_resume" | "answer_guidance" | "continue")
+        );
+    let working_view_candidate = consultation.is_none()
+        && file_worker.is_none()
+        && session_role == super::super::tools::SessionRole::Unspecified
+        && !has_project_workspace
+        && !explicit_ledger_policy;
+    let ledger_will_be_active = ctx.client.backend() == StorageBackend::TofuDb
+        && ledger_operation_eligible
+        && !working_view_candidate
+        && !conversation_id.is_empty()
+        && consultation.is_none()
+        && file_worker.is_none()
+        && !planner
+        && !staged_automation_agent
+        && attempt_config
+            .get("contextWindow")
+            .or_else(|| attempt_config.get("context_window"))
+            .and_then(Value::as_u64)
+            .filter(|window| *window > 0)
+            .is_none();
+    let should_advertise_role_surface = standard_turn_tools_allowed
+        && automation_mcp.is_none()
+        && (!caller_supplied_tools
+            || session_role != super::super::tools::SessionRole::Unspecified)
+        && (session_role != super::super::tools::SessionRole::Unspecified
+            || attempt_config.contains_key("_conversationExecutionIdentity")
+            || has_project_workspace);
+    if should_advertise_role_surface {
+        let owner_mcp_tools = if session_role == super::super::tools::SessionRole::Unspecified {
+            ctx.mcp_client
+                .as_ref()
+                .map(|client| client.openai_tool_defs(ctx.owner_user_id))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut specs = attempt_config
+            .remove("tools")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        super::super::tools::surface::advertise_role_tools(
+            &mut specs,
+            &super::super::tools::surface::ToolSurfaceOptions {
+                role: session_role,
+                config: &attempt_config,
+                ledger_active: ledger_will_be_active,
+                can_write_worker: !worker_read_only,
+                has_git_workspace,
+                conversation_input_allowed,
+                has_project_workspace,
+                mcp_tools: &owner_mcp_tools,
+            },
+        );
+        attempt_config.insert("tools".into(), Value::Array(specs));
+    } else if !disabled_tools.is_empty()
+        || session_role != super::super::tools::SessionRole::Unspecified
+    {
+        if let Some(mut specs) = attempt_config
+            .remove("tools")
+            .and_then(|v| v.as_array().cloned())
+        {
+            super::super::tools::surface::apply_final_tool_filters(
+                &mut specs,
+                session_role,
+                &attempt_config,
+                &disabled_tools,
+            );
+            attempt_config.insert("tools".into(), Value::Array(specs));
+        }
+    }
     if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
         settle_attempt_refusal(
             ctx,
@@ -1288,12 +1452,14 @@ fn execute_conversation_attempt(
                 );
                 return;
             }
-            finish_worker_job(
-                &ctx.client,
-                task_id,
+            settle_attempt_refusal(
+                ctx,
+                &identity,
                 &claim,
-                "failed",
-                json!({"code": "provider_config_invalid", "detail": detail}),
+                "error",
+                "provider_config_invalid",
+                &detail,
+                "provider_config_invalid",
             );
             return;
         }
@@ -1376,6 +1542,7 @@ fn execute_conversation_attempt(
         .unwrap_or_else(|| {
             attempt_config
                 .get("workspace")
+                .or_else(|| attempt_config.get("projectPath"))
                 .or_else(|| attempt_config.get("workingDir"))
                 .or_else(|| attempt_config.get("working_dir"))
                 .and_then(Value::as_str)
@@ -1383,6 +1550,28 @@ fn execute_conversation_attempt(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| ctx.data_root.clone())
         });
+    let extra_workspace_roots: Vec<PathBuf> = attempt_config
+        .get("projectPaths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let read_only_roots: Vec<PathBuf> = attempt_config
+        .get("readOnlyPaths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let frame_id = attempt_config
         .get("frameId")
@@ -1399,7 +1588,14 @@ fn execute_conversation_attempt(
     .with_storage(Arc::clone(&ctx.client), conversation_id)
     .with_frame_id(frame_id)
     .with_web(turn_web_cfg)
-    .with_domain_cli(Arc::clone(&ctx.domain_cli));
+    .with_domain_cli(Arc::clone(&ctx.domain_cli))
+    .with_session_role(session_role)
+    .with_data_root(ctx.data_root.clone())
+    .with_disabled_tools(disabled_tools.clone())
+    .with_workspace_roots(extra_workspace_roots, read_only_roots);
+    if session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only {
+        tools = tools.with_dag_read_only();
+    }
     #[cfg(unix)]
     if let Some(tenant) = working_fact_scope {
         tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
@@ -1564,7 +1760,7 @@ fn execute_conversation_attempt(
         cfg
     });
 
-    let approval_tools: HashSet<String> = attempt_config
+    let mut approval_tools: HashSet<String> = attempt_config
         .get("requireApprovalTools")
         .or_else(|| attempt_config.get("require_approval_tools"))
         .and_then(Value::as_array)
@@ -1575,6 +1771,22 @@ fn execute_conversation_attempt(
                 .collect()
         })
         .unwrap_or_default();
+    if session_role == super::super::tools::SessionRole::Unspecified
+        && conversation_input_allowed
+        && attempt_config.get("autoApply") == Some(&Value::Bool(false))
+    {
+        for tool in [
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "delete_file",
+            "move_file",
+            "apply_patch",
+            "run_command",
+        ] {
+            approval_tools.insert(tool.to_owned());
+        }
+    }
     let approval_gate = (!approval_tools.is_empty()).then(|| ResidentApprovalGate {
         require_tools: approval_tools,
         owner_user_id: ctx.owner_user_id,
@@ -1590,25 +1802,17 @@ fn execute_conversation_attempt(
         .unwrap_or(true);
 
     let require_action_on_open_work = matches!(
-        attempt_config.get("sessionRole").and_then(Value::as_str),
-        Some("project_coordinator_l1" | "global_router")
+        session_role,
+        super::super::tools::SessionRole::AttendedCoordinator
+            | super::super::tools::SessionRole::ProjectCoordinatorL1
+            | super::super::tools::SessionRole::GlobalRouterL0
     ) || attempt_config.get("dagCoordinatorWake")
         == Some(&Value::Bool(true));
 
     // The ledger is an append-only transcript: it cannot rewind to an edited
-    // submitted Turn. A regenerate rebuilds the prompt from canonical Turns
-    // (the edited input replaces the earlier one), so binding the ledger would
-    // replay the replaced prompt and the discarded reply before appending the
-    // edited input.
+    // submitted Turn or clobber checkpoint-adopted guidance/tool rounds.
     let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
-        // The ledger is an append-only model-message cache. Regenerate and
-        // checkpoint resume rewrite the Turn projection (including edited
-        // attachments) or rewind it, so rebuilding from the authoritative Turn
-        // history is the only safe view; append-only operations keep using it.
-        && !matches!(
-            attempt["operation"].as_str(),
-            Some("regenerate" | "checkpoint_resume")
-        )
+        && ledger_operation_eligible
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()
@@ -1626,10 +1830,8 @@ fn execute_conversation_attempt(
             .get("ledgerPolicy")
             .or_else(|| attempt_config.get("ledger_policy"))
             .and_then(Value::as_str);
-        let session_role = attempt_config
-            .get("sessionRole")
-            .or_else(|| attempt_config.get("session_role"))
-            .and_then(Value::as_str);
+        let session_role_str = (session_role != super::super::tools::SessionRole::Unspecified)
+            .then(|| session_role.as_str());
         let is_autopilot = require_action_on_open_work
             || attempt_config.get("autopilot").and_then(Value::as_bool) == Some(true)
             || attempt_config.get("goalRunId").is_some();
@@ -1642,7 +1844,7 @@ fn execute_conversation_attempt(
             max_output_tokens,
             tool_tokens,
             explicit_policy,
-            session_role,
+            session_role_str,
             frame_id,
             is_autopilot,
             has_tools,
@@ -1796,7 +1998,11 @@ fn execute_conversation_attempt(
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let working_view = if consultation.is_none() && file_worker.is_none() {
+                // Keep legacy `WorkingView` ONLY for plain text-only non-project
+                // conversations without role prompts or explicit ledger policy;
+                // coordination roles, workers, and project chats always run on
+                // TofuDB's unified `turn.ledger.*` context ledger.
+                let working_view = if working_view_candidate {
                     working_view::WorkingView::read(
                         &ctx.client,
                         &identity,
@@ -1860,6 +2066,76 @@ fn execute_conversation_attempt(
                                 .take_while(|message| message.role == Role::System)
                                 .count();
                             messages.insert(end, material);
+                        }
+                        if !planner
+                            && !restricted_project
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                            && !staged_automation_agent
+                            && (session_role != super::super::tools::SessionRole::Unspecified
+                                || attempt_config.contains_key("_conversationExecutionIdentity"))
+                        {
+                            let owner_memories: Vec<Value> =
+                                if super::super::tools::surface::bool_toggle(
+                                    &attempt_config,
+                                    "memoryEnabled",
+                                    "memory_enabled",
+                                    true,
+                                ) && session_role != super::super::tools::SessionRole::Watchdog
+                                {
+                                    let list_p = json!({
+                                        "namespace": super::super::tools::MEMORY_NAMESPACE,
+                                        "user_id": ctx.owner_user_id,
+                                        "limit": 12,
+                                    });
+                                    ctx.client
+                                        .query("record.list", list_p.as_object(), None, None)
+                                        .ok()
+                                        .and_then(|v| match v {
+                                            Value::Array(arr) => Some(arr),
+                                            Value::Object(obj) => obj
+                                                .get("records")
+                                                .or_else(|| obj.get("items"))
+                                                .and_then(Value::as_array)
+                                                .cloned(),
+                                            _ => None,
+                                        })
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter_map(|r| r.get("value").cloned())
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                            if let Some(composed) =
+                                super::super::tools::surface::compose_system_prompt(
+                                    session_role,
+                                    &attempt_config,
+                                    Some(&turn),
+                                    &owner_memories,
+                                )
+                            {
+                                // Replace any bare leading system prompt copied from
+                                // `attempt_config.systemPrompt` so we never duplicate it.
+                                let has_custom_only = attempt_config
+                                    .get("systemPrompt")
+                                    .or_else(|| attempt_config.get("system_prompt"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(first) = messages.first_mut() {
+                                    if first.role == Role::System
+                                        && has_custom_only.is_some_and(|c| first.content == c)
+                                    {
+                                        first.content = composed;
+                                    } else if first.role != Role::System
+                                        || !first.content.contains(&composed)
+                                    {
+                                        messages.insert(0, Message::text(Role::System, composed));
+                                    }
+                                } else {
+                                    messages.insert(0, Message::text(Role::System, composed));
+                                }
+                            }
                         }
                         if resource_tools_allowed
                             && !planner
@@ -2051,6 +2327,10 @@ fn execute_conversation_attempt(
                 "succeeded"
             };
             let error_obj = if let Some(ref kind) = session_outcome.error_kind {
+                eprintln!(
+                    "tofu-engine serve: attempt {attempt_id} settled with error kind={kind} finish_reason={:?}",
+                    session_outcome.finish_reason
+                );
                 json!({"code": kind})
             } else if let Some(ref err) = session_outcome.settlement_error {
                 json!({"code": err.code, "detail": err.message})
@@ -2079,17 +2359,44 @@ fn execute_conversation_attempt(
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
             }
+            if let Some(worker_scope) = attempt_config
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                let worker_terminal = match terminal_status {
+                    "succeeded" => "completed",
+                    "cancelled" => "cancelled",
+                    _ => "failed",
+                };
+                super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    worker_scope,
+                    worker_terminal,
+                    &session_outcome.content,
+                    session_outcome.error_kind.as_deref(),
+                    &ctx.data_root,
+                );
+            }
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");
             ctx.registry.set_status(task_id, "failed");
-            finish_worker_job(
-                &ctx.client,
-                task_id,
-                &claim,
-                "failed",
-                json!({"code": code, "detail": detail}),
-            );
+            settle_attempt_refusal(ctx, &identity, &claim, "error", &code, &detail, &code);
+            if let Some(worker_scope) = attempt_config
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    worker_scope,
+                    "failed",
+                    "",
+                    Some(&detail),
+                    &ctx.data_root,
+                );
+            }
         }
     }
     #[cfg(target_os = "linux")]
@@ -2230,6 +2537,13 @@ fn settle_attempt_refusal(
         eprintln!(
             "tofu-engine serve: {cause} refusal could not settle {}",
             identity.attempt_id
+        );
+        finish_worker_job(
+            &ctx.client,
+            &identity.task_id,
+            claim,
+            "failed",
+            json!({"code": code, "detail": detail}),
         );
     }
 }

@@ -35,7 +35,7 @@ export function createArtifactsEndpoints(ports: EndpointPorts) {
     library:     (limit: number)            => get('/api/v4/artifacts',
                                             { query: { limit: limit || 120 }, onError: 'null' }),
     forConv:     (convId: string, signal?: AbortSignal)           => get('/api/v4/artifacts',
-                                            { query: { conv: convId }, onError: 'null', signal }),
+                                            { query: { conv: convId }, onError: 'null', signal, coalesce: true }),
     scan:        (convId: string)           => post('/api/v4/artifacts/scan',
                                              { conv_id: convId }, { onError: 'null' }),
     // Fetch raw bytes as text (markdown / html / svg). Returns a string

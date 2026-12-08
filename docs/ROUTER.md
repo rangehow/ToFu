@@ -164,6 +164,32 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   refusal.
 - The 15-second Tick (`spawn_sweeper`) retires stale redline cards and
   re-queues stalled DAG workers.
+- **Unified pure-Rust role tool surface and prompt assembly** (2026-12-08):
+  - *Problem*: After Python retirement, `tofu-engine serve` (`execute_job.rs`)
+    and `tofu-server` (`execution_host/storage.rs`) diverged: neither advertised
+    the full Global Router, Project Coordinator, Watchdog, Channel, or core
+    workspace toolsets; `sessionRole` and `ROUTER_ROLE_ADDENDUM` /
+    `WATCHDOG_ROLE` / `COORDINATOR_ROLE_GUIDANCE` were unwired; `wake_coordinator`
+    sent a bare `Role::System` message with zero tools and no `DomainCliPool`;
+    and `sweep_due_router_scheduler_tasks` matched underscored `system_key`s
+    while storing hyphenated keys and routed Watchdog reviews to the Global
+    Router.
+  - *Decision*: One shared authority in
+    `packages/tofu-core-rs/src/engine/tools/surface.rs` (backed by
+    `packages/tofu-channels-router/src/router/role_policy.rs`,
+    `coordination_runtime.rs`, and `router_channel_watchdog.rs`) builds
+    described OpenAI function schemas, normalizes reasoning intent
+    (`thinkingDepth`/`reasoningEffort`), composes role prompts, and executes
+    Coordinator/Router/Watchdog/Channel/delegated-Worker operations directly
+    against `StorageV2Client` for both `tofu-engine serve` and
+    `NativeExecutionHost`. Delegated Workers run with full workspace/shell/git
+    tools in isolated git worktrees and wake their parent Coordinator upon
+    terminal settlement.
+  - *Alternatives considered*: Keeping separate tool lists in `tofu-front-host`
+    and `tofu-server` (rejected: causes schema/policy drift and violates single
+    common owner); routing tools back through HTTP to `tofu-server` (rejected:
+    adds loopback coupling and breaks single-process / `tofu-engine serve`
+    autonomy).
 
 ## Verification
 

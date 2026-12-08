@@ -2021,10 +2021,15 @@ pub async fn sweep_due_router_scheduler_tasks(
             continue;
         }
         let system_key = task.get("system_key").and_then(Value::as_str).unwrap_or("");
-        if !matches!(
+        let is_watchdog = matches!(
             system_key,
-            "router_watchdog_review" | "router_portfolio_review"
-        ) {
+            "router-watchdog-review" | "router_watchdog_review"
+        );
+        let is_portfolio = matches!(
+            system_key,
+            "router-portfolio-review" | "router_portfolio_review"
+        );
+        if !is_watchdog && !is_portfolio {
             continue;
         }
         let Some(schedule) = task.get("schedule").and_then(Value::as_str) else {
@@ -2073,9 +2078,40 @@ pub async fn sweep_due_router_scheduler_tasks(
             continue;
         }
 
-        let Some(router_conv) =
+        let target_conv = if is_watchdog {
+            let watchdog_path = crate::routes::resolve_realpath_lexical(
+                &routes.data_dir().join("watchdog").join(user_id.to_string()),
+            )
+            .to_string_lossy()
+            .into_owned();
+            let norm = crate::routes::normalize_project_path(&watchdog_path);
+            let digest = crate::routes::sha256_hex(norm.as_bytes());
+            let mut q = Map::new();
+            q.insert(
+                "namespace".to_owned(),
+                Value::String("project.coordination.binding.v1".to_owned()),
+            );
+            q.insert("user_id".to_owned(), Value::from(user_id));
+            q.insert(
+                "key".to_owned(),
+                Value::String(format!("{user_id}:{digest}")),
+            );
+            let wd_conv = routes.query("record.get", q).await.ok().and_then(|rec| {
+                rec.get("value")
+                    .and_then(|v| v.get("conversationId").or_else(|| v.get("conversation_id")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            match wd_conv {
+                Some(id) => Some(id),
+                None => crate::routes::router::global_router_conversation_id(routes, user_id).await,
+            }
+        } else {
             crate::routes::router::global_router_conversation_id(routes, user_id).await
-        else {
+        };
+        let Some(router_conv) = target_conv else {
             continue;
         };
         let wake_key = format!("sched-wake:{task_id}:{now_iso}");
@@ -2083,15 +2119,18 @@ pub async fn sweep_due_router_scheduler_tasks(
             .get("command")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(
-                "Scheduled Router review due; inspect stalled leads and open project boards.",
-            )
+            .unwrap_or(if is_watchdog {
+                "Scheduled Watchdog review due; call watchdog_snapshot and inspect stalled leads or open fault signals."
+            } else {
+                "Scheduled Router portfolio review due; inspect bound projects, open boards, and pending opportunities."
+            })
             .to_owned();
         let wake_port = Arc::clone(&port);
         let wake_conv = router_conv.clone();
+        let wake_subdir = if is_watchdog { "watchdog" } else { "router" };
         let wake_project = routes
             .data_dir()
-            .join("router")
+            .join(wake_subdir)
             .join(user_id.to_string())
             .to_string_lossy()
             .into_owned();

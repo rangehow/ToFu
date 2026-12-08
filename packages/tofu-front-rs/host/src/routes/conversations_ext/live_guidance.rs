@@ -195,17 +195,26 @@ pub(super) async fn answer(
             }
         } else {
             #[cfg(unix)]
-            if !managed_source(config, owner_id, conversation_id)
-                || super::turn_submit::verify_managed_owner_workspace(
-                    routes,
-                    principal,
-                    config,
-                    owner_id,
-                    conversation_id,
-                )
-                .is_none()
             {
-                return unavailable();
+                let verified_managed = managed_source(config, owner_id, conversation_id)
+                    && super::turn_submit::verify_managed_owner_workspace(
+                        routes,
+                        principal,
+                        config,
+                        owner_id,
+                        conversation_id,
+                    )
+                    .is_some();
+                let verified_personal_project = routes.store.bound_sqlite_owner().is_none()
+                    && config
+                        .get("_conversationExecutionIdentity")
+                        .and_then(|id| id.get("principal"))
+                        .and_then(|p| p.get("owner_user_id").or_else(|| p.get("user_id")))
+                        .and_then(Value::as_u64)
+                        == Some(owner_id);
+                if !verified_managed && !verified_personal_project {
+                    return unavailable();
+                }
             }
             #[cfg(not(unix))]
             return unavailable();

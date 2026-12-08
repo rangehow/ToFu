@@ -1,0 +1,1791 @@
+//! Unified role tool surface, OpenAI function tool specifications, reasoning
+//! intent normalization, and role/system prompt assembly.
+//!
+//! Single authority shared by both `tofu-engine serve` (`execute_job.rs`) and
+//! `tofu-server`'s `NativeExecutionHost` (`execution_host/storage.rs`) so human
+//! turns, Coordinator wakes, Global Router turns, Watchdog sweeps, delegated
+//! Workers, and ordinary project chats all receive consistent, token-lean,
+//! described tool schemas and authoritative role prompts.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Map, Value};
+use tofu_channels_router::router::role_policy::{ROUTER_ROLE_ADDENDUM, WATCHDOG_ROLE};
+use tofu_turn_lifecycle::project_domain::{
+    coordination_request_lines, COORDINATOR_QUESTION_DISCIPLINE, COORDINATOR_ROLE_GUIDANCE,
+};
+
+use super::tool_role_policy::{human_gate_refusal, SessionRole, HUMAN_GATE_TOOLS};
+
+const DELEGATED_WORKER_ROLE_GUIDANCE: &str = "\
+You are a delegated Project Worker (`TaskWorkerL2`) executing a scoped assignment for your Coordinator. \
+You have full workspace filesystem, search, patch, git, and shell (`run_command`) tools inside your \
+assigned workspace/worktree. Execute the objective thoroughly, run the required verification commands \
+to prove your changes pass, commit clean worktree checkpoints when working in a git worktree \
+(`integration_checkpoint` or git commit as instructed), and return a concise, evidence-backed summary \
+listing files changed, verification commands run, and exact outcomes. Never ask the human directly; \
+resolve engineering choices within scope and report genuine blockers cleanly to your Coordinator.";
+
+fn fn_spec(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+        }
+    })
+}
+
+/// Normalize reasoning / thinking depth intent from `config["reasoning"]` and
+/// top-level composer keys (`thinkingDepth`, `thinkingEnabled`,
+/// `reasoningEffort`, `reasoningEnabled`).
+pub fn resolve_reasoning_config(config: &Map<String, Value>) -> Option<Value> {
+    let mut map = config
+        .get("reasoning")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let has_explicit = config
+        .get("reasoning")
+        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()));
+
+    let depth = config
+        .get("thinkingDepth")
+        .or_else(|| config.get("thinking_depth"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = config
+        .get("reasoningEffort")
+        .or_else(|| config.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let thinking_enabled = config
+        .get("thinkingEnabled")
+        .or_else(|| config.get("thinking_enabled"))
+        .or_else(|| config.get("reasoningEnabled"))
+        .or_else(|| config.get("reasoning_enabled"))
+        .and_then(Value::as_bool);
+
+    if let Some(d) = depth {
+        map.entry("thinking_depth".to_owned())
+            .or_insert_with(|| Value::String(d.to_owned()));
+    }
+    if let Some(e) = effort {
+        map.entry("effort".to_owned())
+            .or_insert_with(|| Value::String(e.to_owned()));
+    }
+    if let Some(en) = thinking_enabled {
+        map.entry("thinking_enabled".to_owned())
+            .or_insert(Value::Bool(en));
+    }
+
+    if !map.is_empty() {
+        Some(Value::Object(map))
+    } else if has_explicit {
+        config.get("reasoning").cloned()
+    } else {
+        None
+    }
+}
+
+/// Collect `disabledTools` / `disabled_tools` into a lookup set.
+pub fn disabled_tool_set(config: &Map<String, Value>) -> HashSet<String> {
+    config
+        .get("disabledTools")
+        .or_else(|| config.get("disabled_tools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Return whether a composer boolean toggle is enabled (defaults to `default`).
+pub fn bool_toggle(config: &Map<String, Value>, camel: &str, snake: &str, default: bool) -> bool {
+    config
+        .get(camel)
+        .or_else(|| config.get(snake))
+        .and_then(Value::as_bool)
+        .unwrap_or(default)
+}
+
+/// Assemble the authoritative system prompt for a Turn, combining role policy,
+/// custom `systemPrompt` / `systemPromptMode`, and optional owner memories.
+pub fn compose_system_prompt(
+    role: SessionRole,
+    config: &Map<String, Value>,
+    turn: Option<&Value>,
+    owner_memories: &[Value],
+) -> Option<String> {
+    let custom = config
+        .get("systemPrompt")
+        .or_else(|| config.get("system_prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mode = config
+        .get("systemPromptMode")
+        .or_else(|| config.get("system_prompt_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("append");
+
+    let mut sections: Vec<String> = Vec::new();
+    match role {
+        SessionRole::GlobalRouterL0 => {
+            sections.push(COORDINATOR_ROLE_GUIDANCE.to_owned());
+            sections.push(ROUTER_ROLE_ADDENDUM.to_owned());
+            if let Some(turn_val) = turn {
+                let req = coordination_request_lines(turn_val, true);
+                if !req.trim().is_empty() {
+                    sections.push(req.trim().to_owned());
+                }
+            }
+        }
+        SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
+            sections.push(COORDINATOR_ROLE_GUIDANCE.to_owned());
+            sections.push(COORDINATOR_QUESTION_DISCIPLINE.to_owned());
+            if let Some(turn_val) = turn {
+                let req = coordination_request_lines(turn_val, false);
+                if !req.trim().is_empty() {
+                    sections.push(req.trim().to_owned());
+                }
+            }
+        }
+        SessionRole::Watchdog => {
+            sections.push(WATCHDOG_ROLE.to_owned());
+        }
+        SessionRole::TaskWorkerL2 => {
+            if config.get("_delegatedWorkerScope").is_some()
+                || config.get("dagNodeId").is_some()
+                || config.get("dag_node_id").is_some()
+            {
+                sections.push(DELEGATED_WORKER_ROLE_GUIDANCE.to_owned());
+            }
+        }
+        SessionRole::Unspecified => {}
+    }
+
+    if mode == "replace" {
+        if let Some(c) = custom {
+            if role == SessionRole::Unspecified {
+                return Some(c.to_owned());
+            }
+            sections.push(c.to_owned());
+        }
+    } else if let Some(c) = custom {
+        sections.push(c.to_owned());
+    }
+
+    if !owner_memories.is_empty()
+        && bool_toggle(config, "memoryEnabled", "memory_enabled", true)
+        && role != SessionRole::Watchdog
+    {
+        let mut lines = vec!["# Relevant Owner Memories".to_owned()];
+        for mem in owner_memories.iter().take(12) {
+            let name = mem
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let body = mem
+                .get("body")
+                .or_else(|| mem.get("content"))
+                .or_else(|| mem.get("description"))
+                .or_else(|| mem.get("summary"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !name.is_empty() && !body.is_empty() && body != name {
+                lines.push(format!("- {name}: {body}"));
+            } else if !body.is_empty() {
+                lines.push(format!("- {body}"));
+            } else if !name.is_empty() {
+                lines.push(format!("- {name}"));
+            }
+        }
+        if lines.len() > 1 {
+            sections.push(lines.join("\n"));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+/// Token-lean, provider-universal OpenAI function-tool specifications for every
+/// built-in, coordination, router, watchdog, channel, DAG, memory, artifact,
+/// and scheduler tool implemented in `tofu-core-rs`.
+pub fn all_tool_specifications() -> HashMap<String, Value> {
+    let mut specs: HashMap<String, Value> = HashMap::new();
+    let mut add = |name: &str, description: &str, parameters: Value| {
+        specs.insert(name.to_owned(), fn_spec(name, description, parameters));
+    };
+
+    // ── Core filesystem, search, patch, shell, git ───────────────────────────
+    add(
+        "read_file",
+        "Read a workspace file (or tofu://workspace/ URI) with optional 1-based line range.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+                "limit": {"type": "integer", "minimum": 1},
+                "max_bytes": {"type": "integer", "minimum": 1}
+            },
+            "required": ["path"]
+        }),
+    );
+    add(
+        "write_file",
+        "Create, overwrite, or append to a file in the writable workspace.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "append": {"type": "boolean"},
+                "overwrite": {"type": "boolean"}
+            },
+            "required": ["path", "content"]
+        }),
+    );
+    add(
+        "edit_file",
+        "Apply exact target/replacement text edit(s) to an existing workspace file.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "target": {"type": "string"},
+                "replacement": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "target": {"type": "string"},
+                            "replacement": {"type": "string"},
+                            "replace_all": {"type": "boolean"}
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    add(
+        "multi_edit",
+        "Apply multiple non-overlapping text edits atomically across workspace files.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "target": {"type": "string"},
+                            "replacement": {"type": "string"},
+                            "replace_all": {"type": "boolean"}
+                        }
+                    }
+                }
+            },
+            "required": ["edits"]
+        }),
+    );
+    add(
+        "delete_file",
+        "Delete a file inside the writable workspace.",
+        json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+    );
+    add(
+        "move_file",
+        "Move or rename a file or directory inside the writable workspace.",
+        json!({
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "destination": {"type": "string"},
+                "overwrite": {"type": "boolean"}
+            },
+            "required": ["source", "destination"]
+        }),
+    );
+    add(
+        "apply_patch",
+        "Apply a unified diff patch to files in the writable workspace.",
+        json!({"type": "object", "properties": {"patch": {"type": "string"}}, "required": ["patch"]}),
+    );
+    add(
+        "glob",
+        "Find workspace files matching a glob pattern.",
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string"},
+                "include_ignored": {"type": "boolean"},
+                "max_results": {"type": "integer", "minimum": 1}
+            },
+            "required": ["pattern"]
+        }),
+    );
+    add(
+        "grep_search",
+        "Search text across workspace files and return file paths, line numbers, and matches.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "path": {"type": "string"},
+                "glob": {"type": "string"},
+                "case_insensitive": {"type": "boolean"},
+                "max_results": {"type": "integer", "minimum": 1}
+            },
+            "required": ["query"]
+        }),
+    );
+    add(
+        "list_files",
+        "List files and directories in the workspace or a registered tofu://workspace/ directory.",
+        super::search::list_files_schema(),
+    );
+    add(
+        "run_command",
+        "Execute a shell command in the workspace (set background=true for async commands managed via poll/kill).",
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "cwd": {"type": "string"},
+                "workspace": {"type": "string"},
+                "workspace_candidates": tofu_resource_fabric::placement_advice::WorkspaceCandidates::schema(
+                    "Select a workspace before dispatching; omit workspace and cwd."
+                ),
+                "runtimes": {"type": "array", "items": {"type": "string"}},
+                "services": {"type": "object", "additionalProperties": {"type": "string"}},
+                "timeout_seconds": {"type": "number", "minimum": 1},
+                "background": {"type": "boolean"}
+            },
+            "required": ["command"]
+        }),
+    );
+    add(
+        "git_status",
+        "Show git status for the workspace.",
+        json!({"type": "object", "properties": {}}),
+    );
+    add(
+        "git_diff",
+        "Show git diff (or staged diff when staged=true).",
+        json!({"type": "object", "properties": {"staged": {"type": "boolean"}}}),
+    );
+    add(
+        "git_log",
+        "Show recent git commits.",
+        json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200}}}),
+    );
+    add(
+        "integration_checkpoint",
+        "Commit a verified checkpoint in a delegated Worker git worktree.",
+        json!({
+            "type": "object",
+            "properties": {"note": {"type": "string"}},
+            "additionalProperties": false
+        }),
+    );
+
+    // ── Checklist, memory, artifacts, ledger, scheduler, human guidance ──────
+    add(
+        "todo_write",
+        "Update the session task checklist items.",
+        json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "content": {"type": "string"},
+                            "title": {"type": "string"},
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "done", "completed", "cancelled", "blocked"]}
+                        }
+                    }
+                }
+            },
+            "required": ["items"]
+        }),
+    );
+    add(
+        "todo_list",
+        "Read the session task checklist.",
+        json!({"type": "object", "properties": {}}),
+    );
+    add(
+        "ask_human",
+        "Ask the owner a concise question or decision when owner-only input is required.",
+        json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "response_type": {"type": "string", "enum": ["free_text", "choice"]},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "Choice labels when response_type=choice."}
+            },
+            "required": ["question"]
+        }),
+    );
+    add(
+        "search_memories",
+        "Search durable cross-conversation owner memories.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "category": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+            }
+        }),
+    );
+    add(
+        "create_memory",
+        "Save a durable owner memory (provide name and/or body/content).",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "body": {"type": "string"},
+                "content": {"type": "string"},
+                "description": {"type": "string"},
+                "scope": {"type": "string", "enum": ["global", "project"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "memory_id": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "update_memory",
+        "Update an existing owner memory by memory_id.",
+        json!({
+            "type": "object",
+            "properties": {
+                "memory_id": {"type": "string"},
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "body": {"type": "string"},
+                "content": {"type": "string"},
+                "description": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "enabled": {"type": "boolean"},
+                "updates": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "delete_memory",
+        "Delete an owner memory by memory_id.",
+        json!({"type": "object", "properties": {"memory_id": {"type": "string"}, "id": {"type": "string"}}}),
+    );
+    add(
+        "merge_memories",
+        "Merge multiple owner memories into one.",
+        json!({
+            "type": "object",
+            "properties": {
+                "memory_ids": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"},
+                "body": {"type": "string"},
+                "content": {"type": "string"},
+                "description": {"type": "string"},
+                "scope": {"type": "string", "enum": ["global", "project"]},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["memory_ids"]
+        }),
+    );
+    add(
+        "store_artifact",
+        "Store a named text artifact in conversation storage.",
+        json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "content": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["key", "content"]
+        }),
+    );
+    add(
+        "read_artifact",
+        "Read a stored artifact by key or artifact_id.",
+        json!({"type": "object", "properties": {"key": {"type": "string"}, "artifact_id": {"type": "string"}}}),
+    );
+    add(
+        "list_artifacts",
+        "List stored artifacts.",
+        json!({"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
+    );
+    add(
+        "schedule_create",
+        "Create a recurring or one-shot scheduled task (5-field cron).",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "schedule": {"type": "string"},
+                "command": {"type": "string"},
+                "task_type": {"type": "string", "enum": ["command", "python", "prompt", "agent"]},
+                "description": {"type": "string"},
+                "max_runtime": {"type": "integer", "minimum": 1, "maximum": 86400},
+                "max_executions": {"type": "integer", "minimum": 0},
+                "target_conv_id": {"type": "string"},
+                "task_id": {"type": "string"}
+            },
+            "required": ["name", "schedule", "command"]
+        }),
+    );
+    add(
+        "schedule_list",
+        "List owner scheduled tasks.",
+        json!({
+            "type": "object",
+            "properties": {
+                "include_disabled": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+            }
+        }),
+    );
+    add(
+        "schedule_manage",
+        "Manage an existing scheduled task (get, status, log, enable, disable, delete, update).",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "status", "log", "enable", "disable", "delete", "update"]},
+                "task_id": {"type": "string"},
+                "updates": {"type": "object"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+            },
+            "required": ["action"]
+        }),
+    );
+    add(
+        "recall_span",
+        "Retrieve full verbatim messages from compacted ledger span [seq_start, seq_end].",
+        json!({
+            "type": "object",
+            "properties": {
+                "seq_start": {"type": "integer", "minimum": 1},
+                "seq_end": {"type": "integer", "minimum": 1},
+                "child_frame_id": {"type": "integer", "minimum": 0},
+                "byte_offset": {"type": "integer", "minimum": 0},
+                "keyword_filter": {"type": "string"}
+            },
+            "required": ["seq_start"]
+        }),
+    );
+    add(
+        "rule_board",
+        "Set or remove pinned global sticky rules that survive compaction.",
+        json!({
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["set", "remove"]},
+                "key": {"type": "string"},
+                "value": {"type": "string"}
+            },
+            "required": ["op", "key"]
+        }),
+    );
+
+    // ── Project Coordinator & Delegated Worker Orchestration ─────────────────
+    add(
+        "delegate_project_work",
+        "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, and git tools.",
+        json!({
+            "type": "object",
+            "properties": {
+                "objective": {"type": "string"},
+                "title": {"type": "string"},
+                "project_path": {"type": "string"},
+                "acceptance_criteria": {"type": "string"},
+                "context": {"type": "string"},
+                "role": {"type": "string"},
+                "tier": {"type": "string", "enum": ["fast", "standard"]},
+                "model": {"type": "string"},
+                "use_worktree": {"type": "boolean"},
+                "read_only": {"type": "boolean"},
+                "dependencies": {"type": "array", "items": {"type": "string"}},
+                "board_task_keys": {"type": "array", "items": {"type": "string"}},
+                "idempotency_key": {"type": "string"}
+            },
+            "required": ["objective"]
+        }),
+    );
+    add(
+        "get_project_workers",
+        "List delegated project Workers and assignment status/branches.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "scope": {"type": "string", "enum": ["project", "all", "active"]},
+                "include_completed": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            }
+        }),
+    );
+    add(
+        "get_project_assignment",
+        "Inspect one delegated Worker assignment, output summary, and optional git diff/commits.",
+        json!({
+            "type": "object",
+            "properties": {
+                "assignment_id": {"type": "string"},
+                "worker_conversation_id": {"type": "string"},
+                "include_diff": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "dispatch_project_assignment",
+        "Send follow-up or rework instructions to an existing Worker assignment.",
+        json!({
+            "type": "object",
+            "properties": {
+                "assignment_id": {"type": "string"},
+                "instruction": {"type": "string"},
+                "model": {"type": "string"}
+            },
+            "required": ["assignment_id", "instruction"]
+        }),
+    );
+    add(
+        "cancel_project_work",
+        "Stop and cancel a running delegated Worker assignment.",
+        json!({
+            "type": "object",
+            "properties": {
+                "assignment_id": {"type": "string"},
+                "worker_conversation_id": {"type": "string"},
+                "reason": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "review_project_work",
+        "Inspect, rework, reject, or accept (and optionally merge/land) a Worker's worktree changes.",
+        json!({
+            "type": "object",
+            "properties": {
+                "assignment_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["inspect", "accept", "rework", "reject"]},
+                "feedback": {"type": "string"},
+                "land": {"type": "boolean"}
+            },
+            "required": ["assignment_id"]
+        }),
+    );
+    add(
+        "finish_project_request",
+        "Record final Coordinator outcome (complete, blocked, or cancelled).",
+        json!({
+            "type": "object",
+            "properties": {
+                "outcome": {"type": "string", "enum": ["complete", "blocked", "cancelled"]},
+                "summary": {"type": "string"},
+                "assignment_ids": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["outcome", "summary"]
+        }),
+    );
+    add(
+        "request_user_decision",
+        "Record a structured owner decision item and relay it to the Global Router.",
+        json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "recommendation": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}},
+                "blocking": {"type": "boolean"}
+            },
+            "required": ["question"]
+        }),
+    );
+    add(
+        "list_project_leads",
+        "List all bound Project Coordinators (leads) and their project paths.",
+        json!({"type": "object", "properties": {}}),
+    );
+    add(
+        "repair_project",
+        "Inspect and repair project coordination bindings or prune stale git worktrees.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "prune_worktrees": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "restart_server",
+        "Request a supervised Tofu server restart via tofu-manager.",
+        json!({"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}),
+    );
+
+    // ── Conversation inspection & control ────────────────────────────────────
+    add(
+        "list_conversations",
+        "List owner conversations with titles, project paths, and status.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "prefix": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            }
+        }),
+    );
+    add(
+        "get_conversation",
+        "Read metadata and recent turns of an owned conversation.",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "tail": {"type": "integer", "minimum": 1, "maximum": 100}
+            },
+            "required": ["conversation_id"]
+        }),
+    );
+    add(
+        "get_conversation_status",
+        "Inspect a conversation's latest turn/attempt status and active task.",
+        json!({"type": "object", "properties": {"conversation_id": {"type": "string"}}, "required": ["conversation_id"]}),
+    );
+    add(
+        "create_conversation",
+        "Create a new owned conversation (optionally bound to project_path with initial_message).",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "project_path": {"type": "string"},
+                "model": {"type": "string"},
+                "initial_message": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "control_conversation",
+        "Control an owned conversation (stop, abort, steer, follow_up, or status).",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["stop", "abort", "steer", "follow_up", "status"]},
+                "instruction": {"type": "string"},
+                "reason": {"type": "string"},
+                "model": {"type": "string"},
+                "idempotency_key": {"type": "string"}
+            },
+            "required": ["conversation_id", "action"]
+        }),
+    );
+
+    // ── Project mailbox messaging ────────────────────────────────────────────
+    add(
+        "send_project_message",
+        "Send a durable inter-project mailbox message to another Coordinator or Global Router.",
+        json!({
+            "type": "object",
+            "properties": {
+                "target_project_path": {"type": "string"},
+                "target_conversation_id": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "priority": {"type": "string", "enum": ["normal", "high"]},
+                "idempotency_key": {"type": "string"}
+            },
+            "required": ["body"]
+        }),
+    );
+    add(
+        "get_project_messages",
+        "Read messages in this project's mailbox.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "unread_only": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            }
+        }),
+    );
+    add(
+        "consider_project_message",
+        "Mark a project mailbox message acknowledged, handled, or deferred.",
+        json!({
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["acknowledged", "handled", "deferred"]},
+                "note": {"type": "string"}
+            },
+            "required": ["message_id"]
+        }),
+    );
+
+    // ── Global Router tools ──────────────────────────────────────────────────
+    add(
+        "get_router_projects",
+        "List all Global Router registered projects, Coordinators, open tasks, and active Workers.",
+        json!({"type": "object", "properties": {"include_archived": {"type": "boolean"}}}),
+    );
+    add(
+        "router_project",
+        "Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "get", "create", "register", "update_defaults", "configure_router", "pause", "resume", "archive"]},
+                "project_path": {"type": "string"},
+                "title": {"type": "string"},
+                "init_git": {"type": "boolean"},
+                "model": {"type": "string"},
+                "worker_model": {"type": "string"},
+                "fast_worker_model": {"type": "string"},
+                "reviewer_model": {"type": "string"},
+                "worker_thinking_depth": {"type": "string"},
+                "reason": {"type": "string"}
+            },
+            "required": ["action"]
+        }),
+    );
+    add(
+        "route_to_project",
+        "Forward an owner request (verbatim owner_excerpt or standing instruction) to a project's Coordinator.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "owner_excerpt": {"type": "string"},
+                "note": {"type": "string"},
+                "source_turn_id": {"type": "string"},
+                "source_steer_id": {"type": "string"},
+                "answers_question_id": {"type": "string"},
+                "instruction_id": {"type": "string"},
+                "idempotency_key": {"type": "string"}
+            },
+            "required": ["project_path"]
+        }),
+    );
+    add(
+        "router_portfolio",
+        "List or update cross-project portfolio opportunities.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "upsert", "update_state"]},
+                "opportunity_id": {"type": "string"},
+                "project_path": {"type": "string"},
+                "title": {"type": "string"},
+                "state": {"type": "string"},
+                "summary": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "router_instruction_create",
+        "Create a durable owner-authorized standing routing instruction.",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "trigger": {"type": "string"},
+                "action": {"type": "string"},
+                "project_path": {"type": "string"},
+                "source_turn_id": {"type": "string"}
+            },
+            "required": ["trigger", "action"]
+        }),
+    );
+    add(
+        "router_instruction_list",
+        "List owner standing routing instructions.",
+        json!({"type": "object", "properties": {"include_cancelled": {"type": "boolean"}}}),
+    );
+    add(
+        "router_instruction_cancel",
+        "Cancel, pause, or resume a standing instruction.",
+        json!({
+            "type": "object",
+            "properties": {
+                "instruction_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["cancel", "pause", "resume"]},
+                "reason": {"type": "string"}
+            },
+            "required": ["instruction_id"]
+        }),
+    );
+    add(
+        "owner_settings",
+        "Get or update owner default models and worker thinking depth.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "update"]},
+                "worker_model": {"type": "string"},
+                "fast_worker_model": {"type": "string"},
+                "reviewer_model": {"type": "string"},
+                "worker_thinking_depth": {"type": "string"}
+            }
+        }),
+    );
+
+    // ── Channel tools ────────────────────────────────────────────────────────
+    add(
+        "channel_threads",
+        "List connected external channel accounts and threads.",
+        json!({"type": "object", "properties": {"channel": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
+    );
+    add(
+        "channel_read",
+        "Read messages from an external channel thread or event_id.",
+        json!({"type": "object", "properties": {"thread_key": {"type": "string"}, "event_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
+    );
+    add(
+        "channel_send",
+        "Queue an outbound message to an external channel thread.",
+        json!({
+            "type": "object",
+            "properties": {
+                "thread_key": {"type": "string"},
+                "text": {"type": "string"},
+                "reply_to_event_id": {"type": "string"},
+                "require_approval": {"type": "boolean"},
+                "idempotency_key": {"type": "string"}
+            },
+            "required": ["thread_key", "text"]
+        }),
+    );
+    add(
+        "channel_configure_thread",
+        "Configure routing/reply policy on a channel thread.",
+        json!({
+            "type": "object",
+            "properties": {
+                "thread_key": {"type": "string"},
+                "mode": {"type": "string"},
+                "project_path": {"type": "string"},
+                "auto_reply": {"type": "boolean"}
+            },
+            "required": ["thread_key"]
+        }),
+    );
+    add(
+        "channel_subscribe",
+        "Subscribe Global Router to notifications from a channel thread.",
+        json!({"type": "object", "properties": {"thread_key": {"type": "string"}, "project_path": {"type": "string"}}, "required": ["thread_key"]}),
+    );
+    add(
+        "channel_unsubscribe",
+        "Unsubscribe from a channel thread.",
+        json!({"type": "object", "properties": {"thread_key": {"type": "string"}}, "required": ["thread_key"]}),
+    );
+    add(
+        "channel_outbox",
+        "List external channel outbox items.",
+        json!({"type": "object", "properties": {"status": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
+    );
+    add(
+        "channel_outbox_approve",
+        "Approve or cancel a pending channel outbox item.",
+        json!({
+            "type": "object",
+            "properties": {
+                "item_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["approve", "cancel"]}
+            },
+            "required": ["item_id"]
+        }),
+    );
+
+    // ── Watchdog tools ───────────────────────────────────────────────────────
+    add(
+        "watchdog_snapshot",
+        "Capture point-in-time health snapshot of Router, Coordinators, Workers, and signals.",
+        json!({"type": "object", "properties": {}}),
+    );
+    add(
+        "watchdog_resolve_signals",
+        "Resolve verified watchdog fault signals.",
+        json!({
+            "type": "object",
+            "properties": {
+                "signal_ids": {"type": "array", "items": {"type": "string"}},
+                "resolution": {"type": "string"}
+            },
+            "required": ["signal_ids", "resolution"]
+        }),
+    );
+    add(
+        "watchdog_schedule_recheck",
+        "Schedule a follow-up watchdog recheck.",
+        json!({
+            "type": "object",
+            "properties": {
+                "delay_minutes": {"type": "integer", "minimum": 1, "maximum": 1440},
+                "reason": {"type": "string"}
+            },
+            "required": ["reason"]
+        }),
+    );
+    add(
+        "watchdog_message",
+        "Send a steer or advisory notice to a running Worker or Coordinator.",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["steer", "notice"]},
+                "message": {"type": "string"}
+            },
+            "required": ["conversation_id", "message"]
+        }),
+    );
+    add(
+        "watchdog_notify_router",
+        "Notify the Global Router about an anomaly.",
+        json!({
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "summary": {"type": "string"},
+                "severity": {"type": "string", "enum": ["warning", "critical"]}
+            },
+            "required": ["summary"]
+        }),
+    );
+    add(
+        "watchdog_configure_review",
+        "Configure the Watchdog periodic review cron schedule.",
+        json!({"type": "object", "properties": {"schedule": {"type": "string"}, "enabled": {"type": "boolean"}}}),
+    );
+    add(
+        "resume_stalled_continuation",
+        "Re-verify a stalled idle Coordinator/Router and wake it with an audited resume turn.",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "project_path": {"type": "string"},
+                "reason": {"type": "string"}
+            },
+            "required": ["reason"]
+        }),
+    );
+
+    // ── DAG & Three-Tier Autonomy tools ──────────────────────────────────────
+    add(
+        "topology_board",
+        "Inspect a project's DAG topology board snapshot.",
+        json!({"type": "object", "properties": {"project_path": {"type": "string"}, "state": {"type": "object"}}}),
+    );
+    add(
+        "admit_dag",
+        "Compile and admit a task DAG for parallel Worker execution.",
+        json!({"type": "object", "properties": {"dag": {"type": "object"}, "state": {"type": "object"}}}),
+    );
+    add(
+        "verify_dag_node",
+        "Record verification outcome for a DAG node and pump unblocked downstream nodes.",
+        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "passed": {"type": "boolean"}, "evidence": {"type": "string"}, "state": {"type": "object"}}}),
+    );
+    add(
+        "pd_dag_park_redline",
+        "Park a DAG node on a Tier3 redline decision gate.",
+        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "decision_id": {"type": "string"}, "state": {"type": "object"}}}),
+    );
+    add(
+        "pd_dag_resolve_redline",
+        "Resolve a parked DAG node's Tier3 redline.",
+        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "decision": {"type": "string"}, "state": {"type": "object"}}}),
+    );
+    add(
+        "pd_dag_cancel_directive",
+        "Cancel an active DAG node or directive.",
+        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "reason": {"type": "string"}, "state": {"type": "object"}}}),
+    );
+    add(
+        "pd_dag_watchdog_sweep",
+        "Sweep DAG nodes for expired leases or redline timeouts.",
+        json!({"type": "object", "properties": {"state": {"type": "object"}}}),
+    );
+    add(
+        "evaluate_decision_proposal",
+        "Evaluate a decision proposal under the three-tier autonomy gate (Tier1/Tier2/Tier3).",
+        json!({"type": "object", "properties": {"proposal": {"type": "object"}, "summary": {"type": "string"}, "tier": {"type": "string"}}}),
+    );
+    add(
+        "resolve_decision_proposal",
+        "Record resolution of a Tier3 decision proposal.",
+        json!({"type": "object", "properties": {"decision_id": {"type": "string"}, "resolution": {"type": "string"}}}),
+    );
+    add(
+        "emit_scoped_directive",
+        "Issue a scoped directive to one exact project path.",
+        json!({"type": "object", "properties": {"project_path": {"type": "string"}, "directive": {"type": "string"}, "scope": {"type": "string"}}}),
+    );
+    add(
+        "revoke_scoped_directive",
+        "Revoke a scoped directive.",
+        json!({"type": "object", "properties": {"directive_id": {"type": "string"}, "reason": {"type": "string"}}}),
+    );
+    add(
+        "rework_decision_memo",
+        "Trigger rework of a Tier2 decision memo.",
+        json!({"type": "object", "properties": {"memo_id": {"type": "string"}, "reason": {"type": "string"}}}),
+    );
+
+    specs
+}
+
+/// Options driving unified tool advertisement for a single Turn.
+pub struct ToolSurfaceOptions<'a> {
+    pub role: SessionRole,
+    pub config: &'a Map<String, Value>,
+    pub ledger_active: bool,
+    pub can_write_worker: bool,
+    pub has_git_workspace: bool,
+    pub conversation_input_allowed: bool,
+    pub has_project_workspace: bool,
+    pub mcp_tools: &'a [Value],
+}
+
+fn push_unique(specs: &mut Vec<Value>, catalog: &HashMap<String, Value>, names: &[&str]) {
+    let mut existing: HashSet<String> = specs
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    for &name in names {
+        if existing.contains(name) {
+            continue;
+        }
+        if let Some(spec) = catalog.get(name) {
+            existing.insert(name.to_owned());
+            specs.push(spec.clone());
+        }
+    }
+}
+
+/// Populate `specs` with all role-appropriate, capability-gated OpenAI function
+/// tool definitions, then apply `disabledTools` and role human-gate pruning.
+pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_>) {
+    let catalog = all_tool_specifications();
+    let disabled = disabled_tool_set(opts.config);
+    let code_exec = bool_toggle(opts.config, "codeExecEnabled", "code_exec_enabled", true);
+    let memory_on = bool_toggle(opts.config, "memoryEnabled", "memory_enabled", true);
+    let human_on = bool_toggle(
+        opts.config,
+        "humanGuidanceEnabled",
+        "human_guidance_enabled",
+        true,
+    );
+    let scheduler_on = bool_toggle(opts.config, "schedulerEnabled", "scheduler_enabled", false);
+
+    match opts.role {
+        SessionRole::GlobalRouterL0 => {
+            push_unique(
+                specs,
+                &catalog,
+                &[
+                    "get_router_projects",
+                    "router_project",
+                    "route_to_project",
+                    "router_portfolio",
+                    "router_instruction_create",
+                    "router_instruction_list",
+                    "router_instruction_cancel",
+                    "owner_settings",
+                    "delegate_project_work",
+                    "get_project_workers",
+                    "get_project_assignment",
+                    "dispatch_project_assignment",
+                    "cancel_project_work",
+                    "review_project_work",
+                    "finish_project_request",
+                    "request_user_decision",
+                    "list_project_leads",
+                    "repair_project",
+                    "restart_server",
+                    "list_conversations",
+                    "get_conversation",
+                    "get_conversation_status",
+                    "create_conversation",
+                    "control_conversation",
+                    "send_project_message",
+                    "get_project_messages",
+                    "consider_project_message",
+                    "channel_threads",
+                    "channel_read",
+                    "channel_send",
+                    "channel_configure_thread",
+                    "channel_subscribe",
+                    "channel_unsubscribe",
+                    "channel_outbox",
+                    "channel_outbox_approve",
+                    "topology_board",
+                    "admit_dag",
+                    "verify_dag_node",
+                    "evaluate_decision_proposal",
+                    "resolve_decision_proposal",
+                    "emit_scoped_directive",
+                    "revoke_scoped_directive",
+                    "rework_decision_memo",
+                    "read_file",
+                    "glob",
+                    "grep_search",
+                    "list_files",
+                    "git_status",
+                    "git_diff",
+                    "git_log",
+                    "todo_write",
+                    "todo_list",
+                ],
+            );
+            if memory_on {
+                push_unique(specs, &catalog, &["search_memories"]);
+            }
+            if opts.conversation_input_allowed && human_on {
+                push_unique(specs, &catalog, &["ask_human"]);
+            }
+        }
+        SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
+            push_unique(
+                specs,
+                &catalog,
+                &[
+                    "delegate_project_work",
+                    "get_project_workers",
+                    "get_project_assignment",
+                    "dispatch_project_assignment",
+                    "cancel_project_work",
+                    "review_project_work",
+                    "finish_project_request",
+                    "request_user_decision",
+                    "list_project_leads",
+                    "repair_project",
+                    "list_conversations",
+                    "get_conversation",
+                    "get_conversation_status",
+                    "create_conversation",
+                    "control_conversation",
+                    "send_project_message",
+                    "get_project_messages",
+                    "consider_project_message",
+                    "topology_board",
+                    "admit_dag",
+                    "verify_dag_node",
+                    "pd_dag_park_redline",
+                    "pd_dag_resolve_redline",
+                    "pd_dag_cancel_directive",
+                    "pd_dag_watchdog_sweep",
+                    "evaluate_decision_proposal",
+                    "resolve_decision_proposal",
+                    "emit_scoped_directive",
+                    "revoke_scoped_directive",
+                    "rework_decision_memo",
+                    "read_file",
+                    "glob",
+                    "grep_search",
+                    "list_files",
+                    "git_status",
+                    "git_diff",
+                    "git_log",
+                    "todo_write",
+                    "todo_list",
+                ],
+            );
+            if memory_on {
+                push_unique(specs, &catalog, &["search_memories"]);
+            }
+            if opts.role == SessionRole::AttendedCoordinator
+                && opts.conversation_input_allowed
+                && human_on
+            {
+                push_unique(specs, &catalog, &["ask_human"]);
+            }
+        }
+        SessionRole::Watchdog => {
+            push_unique(
+                specs,
+                &catalog,
+                &[
+                    "watchdog_snapshot",
+                    "watchdog_resolve_signals",
+                    "watchdog_schedule_recheck",
+                    "watchdog_message",
+                    "watchdog_notify_router",
+                    "watchdog_configure_review",
+                    "resume_stalled_continuation",
+                    "pd_dag_watchdog_sweep",
+                    "topology_board",
+                    "list_conversations",
+                    "get_conversation",
+                    "get_conversation_status",
+                    "get_project_workers",
+                    "search_memories",
+                ],
+            );
+        }
+        SessionRole::TaskWorkerL2 => {
+            push_unique(
+                specs,
+                &catalog,
+                &[
+                    "read_file",
+                    "list_files",
+                    "glob",
+                    "grep_search",
+                    "git_status",
+                    "git_diff",
+                    "git_log",
+                    "todo_write",
+                    "todo_list",
+                    "store_artifact",
+                    "read_artifact",
+                    "list_artifacts",
+                    "search_memories",
+                ],
+            );
+            if opts.can_write_worker {
+                push_unique(
+                    specs,
+                    &catalog,
+                    &[
+                        "write_file",
+                        "edit_file",
+                        "multi_edit",
+                        "delete_file",
+                        "move_file",
+                        "apply_patch",
+                        "run_command",
+                    ],
+                );
+                if opts.has_git_workspace {
+                    push_unique(specs, &catalog, &["integration_checkpoint"]);
+                }
+            }
+        }
+        SessionRole::Unspecified => {
+            // Only expose filesystem, git, and shell execution tools when the
+            // conversation is bound to an explicit project workspace; plain
+            // unattached chats never receive write/shell access into `data_root`.
+            if opts.has_project_workspace {
+                push_unique(
+                    specs,
+                    &catalog,
+                    &[
+                        "read_file",
+                        "write_file",
+                        "edit_file",
+                        "multi_edit",
+                        "delete_file",
+                        "move_file",
+                        "apply_patch",
+                        "glob",
+                        "grep_search",
+                        "list_files",
+                        "git_status",
+                        "git_diff",
+                        "git_log",
+                        "todo_write",
+                        "todo_list",
+                        "store_artifact",
+                        "read_artifact",
+                        "list_artifacts",
+                    ],
+                );
+                if code_exec {
+                    push_unique(specs, &catalog, &["run_command"]);
+                }
+            }
+            if memory_on {
+                push_unique(
+                    specs,
+                    &catalog,
+                    &[
+                        "search_memories",
+                        "create_memory",
+                        "update_memory",
+                        "delete_memory",
+                        "merge_memories",
+                    ],
+                );
+            }
+            if opts.conversation_input_allowed && human_on {
+                push_unique(specs, &catalog, &["ask_human"]);
+            }
+            if scheduler_on {
+                push_unique(
+                    specs,
+                    &catalog,
+                    &["schedule_create", "schedule_list", "schedule_manage"],
+                );
+            }
+            if !opts.mcp_tools.is_empty() {
+                let mut existing: HashSet<String> = specs
+                    .iter()
+                    .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+                    .collect();
+                for tool in opts.mcp_tools {
+                    if let Some(name) = tool["function"]["name"].as_str() {
+                        if !existing.contains(name) {
+                            existing.insert(name.to_owned());
+                            specs.push(tool.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.ledger_active {
+        push_unique(specs, &catalog, &["recall_span", "rule_board"]);
+    }
+
+    apply_final_tool_filters(specs, opts.role, opts.config, &disabled);
+}
+
+/// Apply final uniform filters (`disabledTools`, `codeExecEnabled`, and role
+/// human-gate / dispatch-only restrictions) after all feature tools are added.
+pub fn apply_final_tool_filters(
+    specs: &mut Vec<Value>,
+    role: SessionRole,
+    config: &Map<String, Value>,
+    disabled: &HashSet<String>,
+) {
+    let code_exec = bool_toggle(config, "codeExecEnabled", "code_exec_enabled", true);
+    let deny_human = human_gate_refusal(role).is_some();
+    let dispatch_only = role.is_coordination_role();
+
+    specs.retain(|spec| {
+        let Some(name) = spec["function"]["name"].as_str() else {
+            return false;
+        };
+        if disabled.contains(name) {
+            return false;
+        }
+        if deny_human && HUMAN_GATE_TOOLS.contains(&name) {
+            return false;
+        }
+        if dispatch_only && is_direct_execution_tool(name) {
+            return false;
+        }
+        if !code_exec
+            && role == SessionRole::Unspecified
+            && matches!(
+                name,
+                "run_command"
+                    | "poll"
+                    | "check_background_command"
+                    | "kill"
+                    | "kill_background_command"
+            )
+        {
+            return false;
+        }
+        true
+    });
+}
+
+/// Tools prohibited for dispatch-only coordination roles (`GlobalRouterL0`,
+/// `AttendedCoordinator`, `ProjectCoordinatorL1`, `Watchdog`).
+pub fn is_direct_execution_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "delete_file"
+            | "move_file"
+            | "apply_patch"
+            | "run_command"
+            | "kill"
+            | "kill_background_command"
+            | "integration_checkpoint"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::context::estimate_tool_schemas_tokens;
+
+    #[test]
+    fn resolve_reasoning_config_reads_top_level_composer_keys() {
+        let cfg = json!({
+            "thinkingDepth": "high",
+            "thinkingEnabled": true,
+            "reasoningEffort": "medium"
+        });
+        let resolved = resolve_reasoning_config(cfg.as_object().unwrap()).unwrap();
+        assert_eq!(resolved["thinking_depth"], "high");
+        assert_eq!(resolved["thinking_enabled"], true);
+        assert_eq!(resolved["effort"], "medium");
+
+        let empty = Map::new();
+        assert!(resolve_reasoning_config(&empty).is_none());
+    }
+
+    #[test]
+    fn global_router_advertises_full_router_coordinator_channel_and_ledger_surface() {
+        let cfg = Map::new();
+        let mut specs = Vec::new();
+        advertise_role_tools(
+            &mut specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::GlobalRouterL0,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: false,
+                has_git_workspace: false,
+                conversation_input_allowed: true,
+                has_project_workspace: false,
+                mcp_tools: &[],
+            },
+        );
+        let names: HashSet<&str> = specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            "get_router_projects",
+            "router_project",
+            "route_to_project",
+            "delegate_project_work",
+            "get_project_workers",
+            "review_project_work",
+            "cancel_project_work",
+            "control_conversation",
+            "channel_send",
+            "channel_threads",
+            "ask_human",
+            "recall_span",
+            "rule_board",
+        ] {
+            assert!(names.contains(expected), "missing {expected}");
+        }
+        // Dispatch-only invariant: Global Router never gets direct code mutation/shell tools.
+        for forbidden in ["write_file", "edit_file", "run_command"] {
+            assert!(!names.contains(forbidden), "unexpected {forbidden}");
+        }
+        for spec in &specs {
+            let name = spec["function"]["name"].as_str().unwrap_or("");
+            let desc = spec["function"]["description"].as_str().unwrap_or("");
+            assert!(!desc.trim().is_empty(), "tool {name} missing description");
+        }
+        let tokens = estimate_tool_schemas_tokens(Some(&specs));
+        assert!(
+            tokens < 5_000,
+            "GlobalRouterL0 tool schemas should stay token-lean, got {tokens}"
+        );
+    }
+
+    #[test]
+    fn project_coordinator_omits_ask_human_while_attended_coordinator_allows_it() {
+        let cfg = Map::new();
+        let mut autonomous = Vec::new();
+        advertise_role_tools(
+            &mut autonomous,
+            &ToolSurfaceOptions {
+                role: SessionRole::ProjectCoordinatorL1,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: false,
+                has_git_workspace: true,
+                conversation_input_allowed: false,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let auto_names: HashSet<&str> = autonomous
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(!auto_names.contains("ask_human"));
+        assert!(!auto_names.contains("run_command"));
+        assert!(auto_names.contains("delegate_project_work"));
+        assert!(auto_names.contains("admit_dag"));
+        assert!(auto_names.contains("topology_board"));
+        assert!(auto_names.contains("evaluate_decision_proposal"));
+
+        let mut attended = Vec::new();
+        advertise_role_tools(
+            &mut attended,
+            &ToolSurfaceOptions {
+                role: SessionRole::AttendedCoordinator,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: false,
+                has_git_workspace: true,
+                conversation_input_allowed: true,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let attended_names: HashSet<&str> = attended
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(attended_names.contains("ask_human"));
+        assert!(attended_names.contains("delegate_project_work"));
+        assert!(!attended_names.contains("write_file"));
+        assert!(!attended_names.contains("run_command"));
+    }
+
+    #[test]
+    fn ordinary_chat_gates_workspace_tools_and_honors_composer_toggles() {
+        let plain_cfg = Map::new();
+        let mut plain_specs = Vec::new();
+        advertise_role_tools(
+            &mut plain_specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::Unspecified,
+                config: &plain_cfg,
+                ledger_active: false,
+                can_write_worker: false,
+                has_git_workspace: false,
+                conversation_input_allowed: true,
+                has_project_workspace: false,
+                mcp_tools: &[],
+            },
+        );
+        let plain_names: HashSet<&str> = plain_specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(plain_names.contains("ask_human"));
+        assert!(plain_names.contains("search_memories"));
+        assert!(!plain_names.contains("write_file"));
+        assert!(!plain_names.contains("run_command"));
+        assert!(
+            estimate_tool_schemas_tokens(Some(&plain_specs)) < 1_000,
+            "plain non-workspace chat tool schemas must stay ultra-lean"
+        );
+
+        let cfg = json!({
+            "codeExecEnabled": false,
+            "memoryEnabled": false,
+            "humanGuidanceEnabled": false,
+            "disabledTools": ["delete_file", "web_search"]
+        });
+        let mut specs = Vec::new();
+        advertise_role_tools(
+            &mut specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::Unspecified,
+                config: cfg.as_object().unwrap(),
+                ledger_active: false,
+                can_write_worker: false,
+                has_git_workspace: true,
+                conversation_input_allowed: true,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let names: HashSet<&str> = specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains("read_file"));
+        assert!(names.contains("edit_file"));
+        assert!(names.contains("git_status"));
+        assert!(!names.contains("run_command"));
+        assert!(!names.contains("search_memories"));
+        assert!(!names.contains("ask_human"));
+        assert!(!names.contains("delete_file"));
+        assert!(!names.contains("recall_span"));
+    }
+
+    #[test]
+    fn watchdog_and_worker_surfaces_and_role_prompts_are_authoritative() {
+        let cfg = Map::new();
+        let mut wd_specs = Vec::new();
+        advertise_role_tools(
+            &mut wd_specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::Watchdog,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: false,
+                has_git_workspace: false,
+                conversation_input_allowed: false,
+                has_project_workspace: false,
+                mcp_tools: &[],
+            },
+        );
+        let wd_names: HashSet<&str> = wd_specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(wd_names.contains("watchdog_snapshot"));
+        assert!(wd_names.contains("resume_stalled_continuation"));
+        assert!(!wd_names.contains("delegate_project_work"));
+        assert!(!wd_names.contains("ask_human"));
+
+        let mut worker_specs = Vec::new();
+        advertise_role_tools(
+            &mut worker_specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::TaskWorkerL2,
+                config: &cfg,
+                ledger_active: true,
+                can_write_worker: true,
+                has_git_workspace: true,
+                conversation_input_allowed: false,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let w_names: HashSet<&str> = worker_specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(w_names.contains("run_command"));
+        assert!(w_names.contains("write_file"));
+        assert!(w_names.contains("git_status"));
+        assert!(w_names.contains("integration_checkpoint"));
+        assert!(!w_names.contains("ask_human"));
+
+        let router_prompt =
+            compose_system_prompt(SessionRole::GlobalRouterL0, &cfg, None, &[]).unwrap();
+        assert!(router_prompt.contains("Global Router"));
+        assert!(router_prompt.contains("route_to_project"));
+        let wd_prompt = compose_system_prompt(SessionRole::Watchdog, &cfg, None, &[]).unwrap();
+        assert!(wd_prompt.contains("watchdog_snapshot"));
+    }
+}

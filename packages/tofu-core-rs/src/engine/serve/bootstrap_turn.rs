@@ -767,7 +767,7 @@ pub(super) fn build_provider_with_context_window(
         .get("tools")
         .and_then(Value::as_array)
         .cloned();
-    let reasoning = attempt_config.get("reasoning").cloned();
+    let reasoning = super::super::tools::surface::resolve_reasoning_config(attempt_config);
 
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
     let mut context = ResidentRouteContext::default();

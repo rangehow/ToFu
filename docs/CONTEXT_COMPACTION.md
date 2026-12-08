@@ -62,7 +62,10 @@ path for the native engine and the SQL/native authorities.
   breakpoint on an empty text block, and caps the global Anthropic
   `cache_control` count at four. The retired `ArtifactOffloadPort` and
   `read_tool_artifact` public tool are gone; only the hidden compatibility
-  shim remains.
+  shim remains. The resident binds the ledger only for append-only Attempts:
+  a `regenerate` Attempt rewrites an earlier submitted Turn and discards later
+  Turns, which an append-only ledger cannot rewind, so it rebuilds the prompt
+  from canonical Turns and does not bind the ledger for that Attempt.
 - **Host:** `packages/tofu-server/src/execution_host/compaction_worker.rs` owns the
   two-thread single-flight worker: it seals the server's `actual_seq_end`
   right edge, retries a validated `ProviderCompactionSummarizer` summary twice,

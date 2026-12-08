@@ -67,7 +67,7 @@ mod compile_domains;
 
 pub use error::SemanticExecutionError;
 pub use search::execute_search_admitted_request;
-pub(crate) use error::{COMMAND_ID_REUSED, conflict_fence, integrity_failure, internal_failure, map_storage_error, validation_fence};
+pub(crate) use error::{COMMAND_ID_REUSED, conflict_fence, integrity_failure, map_storage_error, validation_fence};
 pub(crate) use search::execute_search_admitted_on_database;
 pub(crate) use compile_domains::{scheduler_create_document, timer_poll_document, worker_job_request_digest};
 use validate::{AppendSettledRawFields, agent_id, canonical_json, canonical_request_raw, command_effects, command_effects_from_canonical, command_effects_with_outbox, conversation_clone_identity_seed, deterministic_attempt_id, deterministic_branch_lane_id, is_python_falsy_json, legacy_text_field, lossy_nonnegative_integer, missing_preference, normalized_turn_projection, normalized_turn_projection_raw, optional_nonnegative_integer, owner_user_id, payload_object, positive_identity, preference_key, present_preference, python_truthy, request_digest, required_text, split_append_settled_payload};

@@ -530,11 +530,23 @@ async fn handle_list_providers(
             request_id,
         ));
     }
-    let (revision, doc) = validate_stored_document(&row)?;
-    let providers_arr = doc.get("providers")?.as_array()?;
+    let Some((revision, doc)) = validate_stored_document(&row) else {
+        return Some(model_routing_unavailable_response(
+            method, instance, request_id,
+        ));
+    };
+    let Some(providers_arr) = doc.get("providers").and_then(Value::as_array) else {
+        return Some(model_routing_unavailable_response(
+            method, instance, request_id,
+        ));
+    };
     let mut bundles = Vec::with_capacity(providers_arr.len());
     for entry in providers_arr {
-        let provider_id = entry.get("provider_id").and_then(Value::as_str)?;
+        let Some(provider_id) = entry.get("provider_id").and_then(Value::as_str) else {
+            return Some(model_routing_unavailable_response(
+                method, instance, request_id,
+            ));
+        };
         if let Some(bundle) = provider_bundle(doc, provider_id) {
             bundles.push(bundle);
         }
@@ -573,7 +585,9 @@ async fn handle_get_provider(
     if row.is_null() {
         return Some(v4_not_found(method, "Provider not found", path, request_id));
     }
-    let (revision, doc) = validate_stored_document(&row)?;
+    let Some((revision, doc)) = validate_stored_document(&row) else {
+        return Some(model_routing_unavailable_response(method, path, request_id));
+    };
     let Some(bundle) = provider_bundle(doc, provider_id) else {
         return Some(v4_not_found(method, "Provider not found", path, request_id));
     };

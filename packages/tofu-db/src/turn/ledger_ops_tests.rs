@@ -396,8 +396,6 @@ fn seal_era_rolls_sixteen_episodes_into_one_logarithmic_block() {
         fallback_deterministic: true,
         era_payload: None,
         created_at_ms: 4,
-        b_hist_tokens: 10_000_000,
-        policy: POLICY_CODING_REACT,
     });
     let sealed = execute(&mut database, &era).unwrap();
     assert_eq!(sealed["era_id"], 1);
@@ -432,7 +430,6 @@ fn rule_board_mutations_stay_invisible_until_a_sweep_or_cold_resume() {
     execute(&mut database, &append(0, vec![user("hello")], 100_000)).unwrap();
     let set = LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
         owner: owner(0),
-        op: "set".to_owned(),
         key: "style".to_owned(),
         value: Some("compact".to_owned()),
         updated_by_seq: 1,
@@ -455,7 +452,6 @@ fn rule_board_mutations_stay_invisible_until_a_sweep_or_cold_resume() {
 
     let remove = LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
         owner: owner(0),
-        op: "remove".to_owned(),
         key: "style".to_owned(),
         value: None,
         updated_by_seq: 1,
@@ -476,7 +472,6 @@ fn sub_frames_inherit_rules_and_fold_into_one_parent_receipt() {
         &mut database,
         &LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
             owner: owner(0),
-            op: "set".to_owned(),
             key: "tone".to_owned(),
             value: Some("direct".to_owned()),
             updated_by_seq: 0,
@@ -912,7 +907,6 @@ fn conversation_purge_ranges_retire_all_ledger_namespaces() {
         &mut database,
         &LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
             owner: owner(0),
-            op: "set".to_owned(),
             key: "rule".to_owned(),
             value: Some("pinned".to_owned()),
             updated_by_seq: 1,

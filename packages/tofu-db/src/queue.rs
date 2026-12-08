@@ -1853,16 +1853,6 @@ fn expired_leases(
     Ok(out)
 }
 
-/// Offline queue import bypasses normal summary maintenance; invalidate the
-/// same-owner derived header in its restoring transaction before adding rows.
-pub(crate) fn invalidate_append_metadata(
-    database: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    conversation_id: &str,
-) -> io::Result<()> {
-    append_metadata::remove(database, tx, conversation_id)
-}
-
 pub(crate) fn delete_conversation(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,

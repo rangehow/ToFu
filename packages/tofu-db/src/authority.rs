@@ -2010,10 +2010,6 @@ impl AuthorityDatabase {
             .authorize_additional_scope_prefix(&mut transaction.entity, prefix.encoded().to_vec())
     }
 
-    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
-        self.entities.publish_first_catalog_locations()
-    }
-
     pub fn entity_scan(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -2936,6 +2932,7 @@ impl AuthorityDatabase {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_snapshot(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -2959,6 +2956,7 @@ impl AuthorityDatabase {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn receipt_restore_snapshot(
         &self,
         transaction: &mut AuthorityTransaction,

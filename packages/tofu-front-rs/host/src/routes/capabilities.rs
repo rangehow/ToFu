@@ -8,8 +8,8 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_seconds, query_param, require_owner_id, v4_conditional_read_response, v4_json_response,
-    v4_unauthorized, NativeRoutes,
+    now_seconds, query_param, require_owner_id, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderValue, CACHE_CONTROL};
@@ -431,7 +431,14 @@ pub async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            let mut payload = tools_static_doc().as_object()?.clone();
+            let Some(mut payload) = tools_static_doc().as_object().cloned() else {
+                return Some(v4_internal_error(
+                    method,
+                    "Static tools metadata is unavailable",
+                    path,
+                    request_id,
+                ));
+            };
             payload.insert("generated_at".to_owned(), json!(now_seconds()));
             let saved_feats =
                 std::fs::read_to_string(routes.config_dir().join("server_config.json"))
@@ -461,11 +468,19 @@ pub async fn handle(
             let project = parse_bool_flag(query, "project", false);
             let tools = parse_bool_flag(query, "tools", true);
             let key = format!("{}_{}", i32::from(project), i32::from(tools));
-            let prompt = defaults_doc()
+            let Some(prompt) = defaults_doc()
                 .get("default")
                 .and_then(Value::as_object)
                 .and_then(|map| map.get(&key))
-                .and_then(Value::as_str)?;
+                .and_then(Value::as_str)
+            else {
+                return Some(v4_internal_error(
+                    method,
+                    "Default system prompt is unavailable",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -481,10 +496,18 @@ pub async fn handle(
             let project = parse_bool_flag(query, "project", false);
             let tools = parse_bool_flag(query, "tools", true);
             let key = format!("{}_{}", i32::from(project), i32::from(tools));
-            let blocks = defaults_doc()
+            let Some(blocks) = defaults_doc()
                 .get("blocks")
                 .and_then(Value::as_object)
-                .and_then(|map| map.get(&key))?;
+                .and_then(|map| map.get(&key))
+            else {
+                return Some(v4_internal_error(
+                    method,
+                    "System prompt blocks are unavailable",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,

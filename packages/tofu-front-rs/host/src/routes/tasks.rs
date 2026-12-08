@@ -41,7 +41,7 @@ use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
@@ -57,8 +57,8 @@ use stream_and_replay::{handle_task_events};
 use archive_and_trace::{compact_trace_document, handle_task_raw_archive, handle_task_request_payload, handle_task_trace, persisted_task_accessible, read_persisted_task_trace};
 use event_folding::{StructuralEventRow, handle_task_requests, inspector_child_belongs_to_parent, round_key_str, shared_prefix_len, snapshot_kind, wire_projection_payload};
 
-fn task_stream_notifiers() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+fn task_stream_notifiers() -> &'static Mutex<HashMap<String, Weak<Notify>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Weak<Notify>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -71,19 +71,44 @@ pub(crate) fn task_notifier(task_id: &str) -> Arc<Notify> {
     let mut guard = task_stream_notifiers()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    Arc::clone(
-        guard
-            .entry(task_id.to_owned())
-            .or_insert_with(|| Arc::new(Notify::new())),
-    )
+    if let Some(existing) = guard.get(task_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() > 64 {
+        guard.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let notify = Arc::new(Notify::new());
+    guard.insert(task_id.to_owned(), Arc::downgrade(&notify));
+    notify
+}
+
+pub(super) fn prune_dead_task_notifier(task_id: &str) {
+    let mut guard = task_stream_notifiers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard
+        .get(task_id)
+        .is_some_and(|weak| weak.strong_count() == 0)
+    {
+        guard.remove(task_id);
+    }
 }
 
 pub(crate) fn wake_task_stream(task_id: &str) {
     let notifier = {
-        let guard = task_stream_notifiers()
+        let mut guard = task_stream_notifiers()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.get(task_id).cloned()
+        match guard.get(task_id) {
+            Some(weak) => match weak.upgrade() {
+                Some(notify) => Some(notify),
+                None => {
+                    guard.remove(task_id);
+                    None
+                }
+            },
+            None => None,
+        }
     };
     if let Some(n) = notifier {
         n.notify_waiters();
@@ -958,5 +983,69 @@ mod execution_port_tests {
         .await
         .expect("start is a native route");
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn task_stream_notifiers_reclaim_dropped_entries() {
+        let shared_id = "weak-notifier-test-reuse";
+        let first = task_notifier(shared_id);
+        let second = task_notifier(shared_id);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Active entry must survive pruning.
+        prune_dead_task_notifier(shared_id);
+        assert!(task_stream_notifiers()
+            .lock()
+            .unwrap()
+            .contains_key(shared_id));
+
+        drop(first);
+        prune_dead_task_notifier(shared_id);
+        assert!(task_stream_notifiers()
+            .lock()
+            .unwrap()
+            .contains_key(shared_id));
+
+        drop(second);
+        // `wake_task_stream` removes dead entries when upgrade returns None.
+        wake_task_stream(shared_id);
+        assert!(!task_stream_notifiers()
+            .lock()
+            .unwrap()
+            .contains_key(shared_id));
+
+        // `prune_dead_task_notifier` removes dead entries directly on stream drop.
+        let prune_id = "weak-notifier-test-prune";
+        let live = task_notifier(prune_id);
+        drop(live);
+        prune_dead_task_notifier(prune_id);
+        assert!(!task_stream_notifiers()
+            .lock()
+            .unwrap()
+            .contains_key(prune_id));
+
+        // Exceeding 64 entries opportunistically sweeps dead Weak entries so the
+        // map cannot grow unbounded even without explicit per-stream pruning.
+        let mut stale_ids = Vec::with_capacity(100);
+        for idx in 0..100 {
+            let id = format!("weak-notifier-test-bulk-{idx}");
+            let _ = task_notifier(&id);
+            stale_ids.push(id);
+        }
+        {
+            let map = task_stream_notifiers().lock().unwrap();
+            assert!(
+                !map.contains_key(&stale_ids[0]),
+                "oldest dead notifier should have been swept once map exceeded 64 entries"
+            );
+            let remaining = stale_ids.iter().filter(|id| map.contains_key(*id)).count();
+            assert!(
+                remaining <= 64,
+                "expected dead notifiers to stay bounded (<= 64), found {remaining}"
+            );
+        }
+        for id in &stale_ids {
+            prune_dead_task_notifier(id);
+        }
     }
 }

@@ -6,7 +6,9 @@ use crate::authority::AuthorityDatabase;
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::LEGACY_RECEIPT_OWNER_ID;
 use crate::generated_tofudb_ir::{MAX_LEGACY_RECEIPT_ROWS, MAX_LEGACY_RECEIPT_STORED_BYTES};
-use crate::receipt::{command_receipt_key, ReceiptSnapshot};
+use crate::receipt::command_receipt_key;
+#[cfg(test)]
+use crate::receipt::ReceiptSnapshot;
 use std::io;
 use uuid::Uuid;
 
@@ -45,6 +47,7 @@ fn decode_metadata(raw: &[u8]) -> io::Result<(Uuid, u64, u64)> {
     Ok((source, count, bytes))
 }
 
+#[cfg(test)]
 pub(crate) fn restore(
     database: &mut AuthorityDatabase,
     tenant: u64,

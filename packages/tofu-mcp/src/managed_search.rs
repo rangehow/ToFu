@@ -13,9 +13,59 @@ use tofu_search_native::http_fetch::{
     RuntimeConfig, SearchHttpTransport, SearchRequest, SearchResponse, SearchRuntime,
 };
 use tofu_search_native::json_lite;
+use tofu_search_native::safety::url_is_blocked;
+use tofu_search_native::vertical_parsers::EngineRow;
 
 use crate::errors::CallError;
 use crate::network::{NetworkClient, NetworkError};
+
+const DEFAULT_EXA_MCP_URL: &str = "https://mcp.exa.ai/mcp";
+
+fn exa_mcp_is_blocked(config: &RuntimeConfig, skip_domains: &[String]) -> bool {
+    let exa_url = config
+        .endpoints
+        .exa_mcp_url
+        .as_deref()
+        .unwrap_or(DEFAULT_EXA_MCP_URL);
+    url_is_blocked(exa_url, skip_domains)
+}
+
+fn exa_rows_to_candidates(rows: Vec<EngineRow>, skip_domains: &[String]) -> Vec<SearchCandidate> {
+    rows.into_iter()
+        .filter(|row| !url_is_blocked(&row.url, skip_domains))
+        .map(|row| {
+            let mut candidate = SearchCandidate {
+                title: row.title,
+                snippet: row.snippet,
+                url: row.url,
+                source: row.source,
+                full_content: row.full_content,
+                published_date: row.published_date,
+                ..SearchCandidate::default()
+            };
+            candidate.relevance = "lexical_match".into();
+            candidate
+        })
+        .collect()
+}
+
+fn merge_exa_candidates(results: &mut Vec<SearchCandidate>, candidates: Vec<SearchCandidate>) {
+    for candidate in candidates {
+        if let Some(existing) = results
+            .iter_mut()
+            .find(|existing| existing.url == candidate.url)
+        {
+            if existing.full_content.trim().is_empty() {
+                existing.full_content = candidate.full_content;
+            }
+            if existing.snippet.trim().is_empty() {
+                existing.snippet = candidate.snippet;
+            }
+            continue;
+        }
+        results.push(candidate);
+    }
+}
 
 fn candidates_cover(query: &str, candidates: &[SearchCandidate], budget: usize) -> bool {
     let pages: Vec<EvidencePage> = candidates
@@ -89,7 +139,9 @@ impl ManagedSearch {
             strict_saved_skip_domains(&settings).map_err(|_| policy_error())?;
         config.safety.block_private_addresses = true;
         config.safety.allow_private_hosts.clear();
+        let skip_domains = config.safety.skip_domains.clone();
         let fallback_config = config.clone();
+        let exa_blocked = exa_mcp_is_blocked(&fallback_config, &skip_domains);
         let runtime = SearchRuntime::with_transport(config, self.network.clone())
             .map_err(|_| CallError::Error("Web search transport could not start".into()))?;
         let request = SearchRequest {
@@ -113,28 +165,15 @@ impl ManagedSearch {
         let content_budget = request.content_budget_chars.unwrap_or(18_000);
         let free = runtime.web_search(&request);
         let exa = async {
+            if exa_blocked {
+                return None;
+            }
             let direct = direct_runtime.as_ref()?;
             let rows = direct
                 .search_exa_mcp(&request.query, request.max_results)
                 .await
                 .ok()?;
-            Some(
-                rows.into_iter()
-                    .map(|row| {
-                        let mut candidate = SearchCandidate {
-                            title: row.title,
-                            snippet: row.snippet,
-                            url: row.url,
-                            source: row.source,
-                            full_content: row.full_content,
-                            published_date: row.published_date,
-                            ..SearchCandidate::default()
-                        };
-                        candidate.relevance = "lexical_match".into();
-                        candidate
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            Some(exa_rows_to_candidates(rows, &skip_domains))
         };
         tokio::pin!(free, exa);
         let mut free_result: Option<SearchResponse> = None;
@@ -191,22 +230,7 @@ impl ManagedSearch {
         }
 
         if let Some(candidates) = exa_candidates {
-            for candidate in candidates {
-                if let Some(existing) = result
-                    .results
-                    .iter_mut()
-                    .find(|existing| existing.url == candidate.url)
-                {
-                    if existing.full_content.trim().is_empty() {
-                        existing.full_content = candidate.full_content;
-                    }
-                    if existing.snippet.trim().is_empty() {
-                        existing.snippet = candidate.snippet;
-                    }
-                    continue;
-                }
-                result.results.push(candidate);
-            }
+            merge_exa_candidates(&mut result.results, candidates);
         }
         result
             .results
@@ -317,5 +341,60 @@ mod tests {
         assert!(result.formatted.contains("https://utility.example/report"));
         assert!(!result.formatted.contains("blocked.example"));
         binding.close();
+    }
+
+    #[test]
+    fn skip_domains_blocks_exa_endpoint_and_filters_exa_rows() {
+        let mut config = RuntimeConfig::default();
+        assert!(exa_mcp_is_blocked(&config, &["exa.ai".into()]));
+        assert!(!exa_mcp_is_blocked(&config, &["blocked.example".into()]));
+
+        config.endpoints.exa_mcp_url = Some("https://custom.exa.test/mcp".into());
+        assert!(exa_mcp_is_blocked(&config, &["exa.test".into()]));
+        assert!(!exa_mcp_is_blocked(&config, &["exa.ai".into()]));
+
+        let skip_domains = vec!["blocked.example".to_string()];
+        let mut results = vec![SearchCandidate {
+            title: "Existing".into(),
+            url: "https://allowed.example/report".into(),
+            ..SearchCandidate::default()
+        }];
+        let candidates = exa_rows_to_candidates(
+            vec![
+                EngineRow {
+                    title: "Blocked".into(),
+                    snippet: "blocked snippet".into(),
+                    url: "https://sub.blocked.example/secret".into(),
+                    source: "Exa MCP".into(),
+                    full_content: "blocked body".into(),
+                    ..EngineRow::default()
+                },
+                EngineRow {
+                    title: "Existing".into(),
+                    snippet: "allowed snippet".into(),
+                    url: "https://allowed.example/report".into(),
+                    source: "Exa MCP".into(),
+                    full_content: "allowed body".into(),
+                    ..EngineRow::default()
+                },
+                EngineRow {
+                    title: "New Allowed".into(),
+                    snippet: "new snippet".into(),
+                    url: "https://other.example/page".into(),
+                    source: "Exa MCP".into(),
+                    full_content: "new body".into(),
+                    ..EngineRow::default()
+                },
+            ],
+            &skip_domains,
+        );
+        merge_exa_candidates(&mut results, candidates);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].url, "https://allowed.example/report");
+        assert_eq!(results[0].full_content, "allowed body");
+        assert_eq!(results[0].snippet, "allowed snippet");
+        assert_eq!(results[1].url, "https://other.example/page");
+        assert_eq!(results[1].relevance, "lexical_match");
+        assert!(!results.iter().any(|c| c.url.contains("blocked.example")));
     }
 }

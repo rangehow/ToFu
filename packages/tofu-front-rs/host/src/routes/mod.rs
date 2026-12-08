@@ -662,7 +662,10 @@ impl NativeRoutes {
     pub(crate) fn logs_dir(&self) -> PathBuf {
         self.logs_dir_override.clone().unwrap_or_else(|| {
             let data = self.data_dir();
-            data.parent().unwrap_or_else(|| Path::new(".")).join("logs")
+            data.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("logs")
         })
     }
 
@@ -670,6 +673,7 @@ impl NativeRoutes {
         self.uploads_dir_override.clone().unwrap_or_else(|| {
             let data = self.data_dir();
             data.parent()
+                .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
                 .join("uploads")
         })

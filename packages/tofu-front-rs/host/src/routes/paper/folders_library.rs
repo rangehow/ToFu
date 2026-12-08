@@ -310,6 +310,7 @@ pub(super) fn handle_reorder_paper_folders(
 fn paper_dir(routes: &NativeRoutes) -> PathBuf {
     let data = routes.data_dir();
     data.parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("uploads")
         .join("papers")

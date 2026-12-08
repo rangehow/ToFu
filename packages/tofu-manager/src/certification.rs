@@ -110,7 +110,10 @@ pub fn build_source_identity(binary: &Path) -> Result<String, String> {
     let environment = process_environment();
     let output = child::run(Spec {
         argv: vec![binary.to_string_lossy().into_owned(), "--build-info".into()],
-        cwd: binary.parent().unwrap_or(Path::new("/")),
+        cwd: binary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("/")),
         environment: &environment,
         timeout: BUILD_INFO_SECONDS,
         progress: None,

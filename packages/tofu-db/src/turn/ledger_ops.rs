@@ -132,10 +132,6 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn not_found(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, message)
-}
-
 fn resource_bound(message: &'static str) -> io::Error {
     invalid_input(message)
 }
@@ -575,14 +571,11 @@ pub(crate) struct SealEraRequest {
     pub fallback_deterministic: bool,
     pub era_payload: Option<Value>,
     pub created_at_ms: u64,
-    pub b_hist_tokens: u32,
-    pub policy: LoopProjectionPolicy,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct MutateRuleBoardRequest {
     pub owner: LedgerOwner,
-    pub op: String,
     pub key: String,
     pub value: Option<String>,
     pub updated_by_seq: SeqNo,
@@ -1017,6 +1010,8 @@ pub(crate) fn parse(
             if !fallback && era_payload.is_none() {
                 return Err(invalid_input("era_payload or fallback_deterministic"));
             }
+            let _ = history_budget_from_payload(payload)?;
+            let _ = policy_from_payload(payload)?;
             Some(LedgerOp::SealEra(SealEraRequest {
                 owner,
                 expected_prev_era_covered_ep: required_u64(
@@ -1027,8 +1022,6 @@ pub(crate) fn parse(
                 fallback_deterministic: fallback,
                 era_payload,
                 created_at_ms: optional_u64(payload, "created_at_ms")?.unwrap_or(0),
-                b_hist_tokens: history_budget_from_payload(payload)?,
-                policy: policy_from_payload(payload)?,
             }))
         }
         "turn.rule_board.mutate" => {
@@ -1065,7 +1058,6 @@ pub(crate) fn parse(
             };
             Some(LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
                 owner,
-                op,
                 key: key.to_owned(),
                 value,
                 updated_by_seq: optional_u64(payload, "updated_by_seq")?.unwrap_or(0),

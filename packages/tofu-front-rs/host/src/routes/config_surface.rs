@@ -1499,9 +1499,19 @@ pub(crate) async fn handle(
         }
         ConfigSurfaceRoute::FeishuStatus => {
             let config_dir = routes.config_dir();
-            let state = tokio::task::spawn_blocking(move || read_feishu_idle_state(&config_dir))
-                .await
-                .ok()??;
+            let Some(state) =
+                tokio::task::spawn_blocking(move || read_feishu_idle_state(&config_dir))
+                    .await
+                    .ok()
+                    .flatten()
+            else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to read Feishu status",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method, headers, &state, request_id,
             ))

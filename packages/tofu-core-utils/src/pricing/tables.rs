@@ -7,14 +7,19 @@
 //! - GPT-5.6+ contract pricing rows loaded from `lib/model_info/data/openai.json`
 //! - Dated-checkpoint pin folding (`-MMDD` / `-YYYYMMDD`)
 
+#[cfg(test)]
 use std::fs;
 
+#[cfg(test)]
 use serde_json::{json, Map, Value};
 
+#[cfg(test)]
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
+#[cfg(test)]
 pub const DEFAULT_USD_CNY_RATE: f64 = 7.24;
 
+#[cfg(test)]
 pub const DEFAULT_USD_DISPLAY_RATES: &[(&str, f64)] = &[
     ("USD", 1.0),
     ("CNY", DEFAULT_USD_CNY_RATE),
@@ -22,6 +27,7 @@ pub const DEFAULT_USD_DISPLAY_RATES: &[(&str, f64)] = &[
     ("KRW", 1385.0),
 ];
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct PeakSpec {
     mul: f64,
@@ -31,6 +37,7 @@ struct PeakSpec {
     effective_from: i64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct TierSpec {
     id: &'static str,
@@ -41,6 +48,7 @@ struct TierSpec {
     cache_read_mul: f64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ModelRowSpec {
     id: &'static str,
@@ -53,6 +61,7 @@ struct ModelRowSpec {
     context_tiers: &'static [TierSpec],
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct QwenRowSpec {
     id: &'static str,
@@ -61,6 +70,7 @@ struct QwenRowSpec {
     cache_write_mul: Option<f64>,
 }
 
+#[cfg(test)]
 const DEEPSEEK_V41_PEAK: PeakSpec = PeakSpec {
     mul: 2.0,
     windows: &[(1, 4), (6, 10)],
@@ -69,6 +79,7 @@ const DEEPSEEK_V41_PEAK: PeakSpec = PeakSpec {
     effective_from: 1_786_900_800,
 };
 
+#[cfg(test)]
 const GPT55_TIERS: &[TierSpec] = &[
     TierSpec {
         id: "ctx_le_272000",
@@ -88,6 +99,7 @@ const GPT55_TIERS: &[TierSpec] = &[
     },
 ];
 
+#[cfg(test)]
 const MUSE_EMBER_TIERS: &[TierSpec] = &[
     TierSpec {
         id: "ctx_le_200000",
@@ -107,6 +119,7 @@ const MUSE_EMBER_TIERS: &[TierSpec] = &[
     },
 ];
 
+#[cfg(test)]
 const fn flat_row(
     id: &'static str,
     input: f64,
@@ -130,6 +143,7 @@ const fn flat_row(
 // Entries declared before `gpt56_pricing_rows()` in `MODEL_PRICING`.
 // RETIRED 2026-07-24: `deepseek-chat` and `deepseek-reasoner` removed; do NOT re-add.
 // Note: `claude-sonnet-5` promo ($2/$10) ended 2026-08-31; standard $3.0/$15.0 applies.
+#[cfg(test)]
 const MODEL_ROWS_BEFORE_GPT56: &[ModelRowSpec] = &[
     flat_row("fable-5", 5.0, 25.0, 1.25, 0.1, "Fable 5"),
     flat_row("aws.fable-5", 5.0, 25.0, 1.25, 0.1, "Fable 5"),
@@ -794,6 +808,7 @@ const MODEL_ROWS_BEFORE_GPT56: &[ModelRowSpec] = &[
 ];
 
 // Entries declared after `gpt56_pricing_rows()` in `MODEL_PRICING`.
+#[cfg(test)]
 const MODEL_ROWS_AFTER_GPT56: &[ModelRowSpec] = &[
     ModelRowSpec {
         id: "gpt-5.5",
@@ -1055,6 +1070,7 @@ const MODEL_ROWS_AFTER_GPT56: &[ModelRowSpec] = &[
     flat_row("inkling-2-small", 0.3, 1.0, 1.0, 0.1, "Inkling 2 Small"),
 ];
 
+#[cfg(test)]
 const QWEN_ROWS: &[QwenRowSpec] = &[
     QwenRowSpec {
         id: "qwen3.6-plus",
@@ -1213,6 +1229,7 @@ const QWEN_ROWS: &[QwenRowSpec] = &[
     },
 ];
 
+#[cfg(test)]
 fn row_spec_to_value(spec: &ModelRowSpec) -> Value {
     let mut obj = Map::new();
     obj.insert("input".into(), json!(spec.input));
@@ -1253,6 +1270,7 @@ fn row_spec_to_value(spec: &ModelRowSpec) -> Value {
     Value::Object(obj)
 }
 
+#[cfg(test)]
 fn load_gpt56_pricing_rows(path: &str) -> CoreUtilsResult<Map<String, Value>> {
     let raw = fs::read_to_string(path).map_err(|e| {
         CoreUtilsError::os_error(format!("failed to read OpenAI contract {path}: {e}"))
@@ -1332,6 +1350,7 @@ fn load_gpt56_pricing_rows(path: &str) -> CoreUtilsResult<Map<String, Value>> {
     Ok(rows)
 }
 
+#[cfg(test)]
 pub fn static_tables_json(openai_contract_path: Option<&str>) -> CoreUtilsResult<Value> {
     let mut model_pricing = Map::new();
     for spec in MODEL_ROWS_BEFORE_GPT56 {

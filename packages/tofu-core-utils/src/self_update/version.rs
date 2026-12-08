@@ -1,12 +1,16 @@
 //! Semver parsing, failure backoff, proxy refusal classification, and release/upstream version selection.
 
+#[cfg(test)]
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use regex::Regex;
+#[cfg(test)]
 use serde_json::{json, Value};
 
+#[cfg(test)]
 use crate::error::CoreUtilsResult;
+#[cfg(test)]
 use crate::self_update::{opt_bool, opt_i64, opt_str, opt_str_vec, py_repr_str, truncate_chars};
 
 fn semver_re() -> &'static Regex {
@@ -23,18 +27,12 @@ pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[cfg(test)]
 pub(crate) fn format_semver(v: (u64, u64, u64)) -> String {
     format!("{}.{}.{}", v.0, v.1, v.2)
 }
 
-pub fn op_parse_semver(payload: &Value) -> CoreUtilsResult<Value> {
-    let tag = opt_str(payload, "tag").unwrap_or("");
-    match parse_semver(tag) {
-        Some((maj, min, pat)) => Ok(json!([maj, min, pat])),
-        None => Ok(Value::Null),
-    }
-}
-
+#[cfg(test)]
 pub fn op_eval_failure_backoff(payload: &Value) -> CoreUtilsResult<Value> {
     let raw = opt_str(payload, "raw_interval").unwrap_or("60");
     let (backoff, invalid_interval) = match raw.trim().parse::<f64>() {
@@ -65,6 +63,7 @@ pub fn op_eval_failure_backoff(payload: &Value) -> CoreUtilsResult<Value> {
     }))
 }
 
+#[cfg(test)]
 pub fn op_classify_network_error(payload: &Value) -> CoreUtilsResult<Value> {
     let is_proxy_error = opt_bool(payload, "is_proxy_error").unwrap_or(false);
     let text = opt_str(payload, "text").unwrap_or("");
@@ -82,6 +81,7 @@ pub fn op_classify_network_error(payload: &Value) -> CoreUtilsResult<Value> {
     }))
 }
 
+#[cfg(test)]
 pub fn op_plan_proxy_failover(payload: &Value) -> CoreUtilsResult<Value> {
     let raw_urls = opt_str_vec(payload, "urls");
     let first_exc_text = opt_str(payload, "first_exc_text").unwrap_or("");
@@ -105,6 +105,7 @@ pub fn op_plan_proxy_failover(payload: &Value) -> CoreUtilsResult<Value> {
     }))
 }
 
+#[cfg(test)]
 pub fn op_select_latest_release_tag(payload: &Value) -> CoreUtilsResult<Value> {
     let status_code = opt_i64(payload, "status_code").unwrap_or(200);
     let tags_url = opt_str(payload, "tags_url").unwrap_or("");
@@ -168,6 +169,7 @@ pub fn op_select_latest_release_tag(payload: &Value) -> CoreUtilsResult<Value> {
     }
 }
 
+#[cfg(test)]
 pub fn op_eval_upstream_version(payload: &Value) -> CoreUtilsResult<Value> {
     let remote = opt_str(payload, "remote").unwrap_or("");
     let branch = opt_str(payload, "branch").unwrap_or("");

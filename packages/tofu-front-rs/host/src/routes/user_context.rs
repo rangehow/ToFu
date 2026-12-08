@@ -1103,14 +1103,20 @@ async fn handle_put_context(
     };
     let items_val = parsed.get("items").cloned().unwrap_or(Value::Null);
     let data_dir = routes.data_dir();
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         save_context_items_locked(&data_dir, owner_id, &items_val, "manual")
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to save user context",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         Ok(map) => Some(v4_json_response(
@@ -1164,7 +1170,7 @@ async fn handle_create_context_item(
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
     let data_dir = routes.data_dir();
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, SaveContextErr> {
+    let Ok(res) = tokio::task::spawn_blocking(move || -> Result<Value, SaveContextErr> {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1192,8 +1198,14 @@ async fn handle_create_context_item(
         saved.insert("change_id".to_owned(), Value::String(String::new()));
         Ok(Value::Object(saved))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to create context item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         Ok(val) => Some(v4_json_response(
@@ -1259,7 +1271,7 @@ async fn handle_update_context_item(
         Io(String),
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1313,8 +1325,14 @@ async fn handle_update_context_item(
             Err(SaveContextErr::Io(msg)) => UpdateCtxOutcome::Io(msg),
         }
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to update context item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         UpdateCtxOutcome::Ok(val) => {
@@ -1358,7 +1376,7 @@ async fn handle_delete_context_item(
         Io(String),
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1413,8 +1431,14 @@ async fn handle_delete_context_item(
         append_context_change(&data_dir, &scope, "delete", Some(&removed), None);
         DelCtxOutcome::Deleted
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to delete context item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         DelCtxOutcome::Deleted => Some(v4_json_response(
@@ -1461,7 +1485,7 @@ async fn handle_undo_context_change(
         Io(String),
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1560,8 +1584,14 @@ async fn handle_undo_context_change(
         saved.insert("item".to_owned(), restored);
         UndoOutcome::Ok(Value::Object(saved))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to undo context change",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         UndoOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
@@ -1821,7 +1851,7 @@ async fn handle_resolve_profile_pending(
         Fallback,
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let scope = owner_id.to_string();
         let ppath = pending_path(&data_dir, &scope);
         let claim = short_id("", 16);
@@ -1981,8 +2011,14 @@ async fn handle_resolve_profile_pending(
             _ => PendingOutcome::Error,
         }
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to resolve pending profile proposal",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         PendingOutcome::Resolved(val) => {
@@ -2531,7 +2567,7 @@ async fn handle_owner_memory_explain(
         Fallback,
     }
 
-    let res = tokio::task::spawn_blocking(move || {
+    let Ok(res) = tokio::task::spawn_blocking(move || {
         let Some(doc) = ({
             let _guard = context_scope_mutex()
                 .lock()
@@ -2725,8 +2761,14 @@ async fn handle_owner_memory_explain(
             "used_in": Value::Null,
         }))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to explain owner memory item",
+            path,
+            request_id,
+        ));
+    };
 
     match res {
         ExplainOutcome::Found(val) => Some(v4_conditional_read_response(

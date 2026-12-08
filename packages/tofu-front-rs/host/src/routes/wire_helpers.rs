@@ -468,7 +468,7 @@ where
             .is_some_and(|name| name == "lifecycle_approvals.json")
     {
         let make_lock = || -> std::io::Result<std::fs::File> {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
             let mut options = std::fs::OpenOptions::new();

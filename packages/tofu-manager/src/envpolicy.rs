@@ -134,7 +134,10 @@ pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let temporary = parent.join(format!(
         ".env-{}-{}.tmp",
         std::process::id(),

@@ -58,6 +58,7 @@ pub(crate) fn html_escape(input: &str) -> String {
 /// Accepts a positive JSON integer (`>= 1`) or a base-10 integer string parsing
 /// to a positive integer (`>= 1`). Rejects booleans, floats, zero, negatives,
 /// and non-numeric values.
+#[cfg(test)]
 pub(crate) fn parse_positive_user_id(value: Option<&Value>) -> Option<i64> {
     let v = value?;
     match v {
@@ -104,6 +105,7 @@ pub(crate) fn parse_positive_user_id(value: Option<&Value>) -> Option<i64> {
 }
 
 /// POSIX `os.path.splitext` extension extraction (returns leading-dot extension or `""`).
+#[cfg(test)]
 pub(crate) fn posix_splitext_ext(path: &str) -> &str {
     let base = match path.rfind('/') {
         Some(idx) => &path[idx + 1..],

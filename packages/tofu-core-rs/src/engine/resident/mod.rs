@@ -55,13 +55,11 @@ use endpoint_auth::{generate_bearer_token};
 pub use background_handles::{BackgroundCommandHandle, BackgroundHandoffFn};
 pub(super) use background_handles::{BackgroundCommandScope};
 #[cfg(target_os = "linux")]
-pub(super) use background_handles::{BackgroundStopTarget, HandoffStop, RecoveredBackgroundObservation};
+pub(super) use background_handles::{BackgroundStopTarget, RecoveredBackgroundObservation};
 use background_handles::{ForegroundCommandSlot, background_start_instant};
 #[cfg(all(test, target_os = "linux"))]
 use background_handles::{wait_for_handoff_stop};
 pub use active_turns::{ActiveTurnGuard, ActiveTurnRegistration, ActiveTurnRegistry, CommandRoundGuard};
-pub(crate) use active_turns::{CommandEventsGuard};
-pub(super) use active_turns::{ClientToolWaiter};
 pub use swarm_registry::{SwarmAgentState, SwarmSessionRegistry, SwarmSessionState};
 pub use human_gates::{HumanGateWaiter, PendingHumanGateRegistry};
 pub use control_server::{ChannelWakeCallback, CommandControlServer, ControlHandler, ControlRequest, GitHubAccountProbe, ManualDetectCallback, McpReconcileCallback, ResidentControlHandler, RetainedSourceFingerprint, STORAGE_RPC_BUCKETS, ShutdownCallback, StorageRpcMetricsObserver, WakeCallback, validate_request};

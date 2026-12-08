@@ -533,7 +533,7 @@ pub(crate) fn validate_owner_id(owner_user_id: &str) -> Result<&str, StoreError>
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);

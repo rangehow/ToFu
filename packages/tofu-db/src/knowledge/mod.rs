@@ -59,7 +59,7 @@ mod tests;
 pub use records::ValidatedDocument;
 pub use ops::KnowledgeRequest;
 pub(crate) use keys::python_strip;
-pub(crate) use records::{ValidatedAsset, ValidatedAssetRef, ValidatedChunk, validate_document};
+pub(crate) use records::{ValidatedAssetRef, validate_document};
 pub(crate) use ops::{execute, retain_turn_attachments};
 use keys::{ASSET_LOGICAL_NAMESPACE, CHUNK_LOGICAL_NAMESPACE, DOCUMENT_CATEGORIES, DOCUMENT_LOGICAL_NAMESPACE, DOCUMENT_SCOPES, DOCUMENT_SEQUENCE_KEY, DOCUMENT_SORTS, ENRICHMENT_STATUSES, MUTABLE_ASSET_FIELDS, SETTINGS_KEY, asset_entity_key, asset_raw, category_of, chunk_entity_key, conflict, document_chunk_logical_key, document_entity_key, document_raw, in_issue_class, in_queue_class, invalid_data, invalid_input, is_python_whitespace, is_scoped, link_raw, ordinal_raw, owner_index_entity_key, owner_key, parse_chunk_key, push_text, python_casefold, queue_raw, read_text, reverse_raw, scan_prefix, seconds, term_raw};
 use records::{AssetRecord, ChunkRecord, DocumentRecord, SettingsRecord, read_asset_record, read_chunk_record, read_document_record, read_settings, search_terms, sha256_digest, write_asset_record, write_chunk_record, write_document_record, write_settings};

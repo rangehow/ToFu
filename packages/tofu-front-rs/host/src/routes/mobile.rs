@@ -376,7 +376,14 @@ pub(crate) async fn handle(
                 ));
             };
             let url = format!("{root}api/v4/mobile/android/apk");
-            let qr = qr_png_data_uri(&url)?;
+            let Some(qr) = qr_png_data_uri(&url) else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to encode QR code",
+                    path,
+                    request_id,
+                ));
+            };
             let file = apk_path(routes);
             let mut payload = Map::new();
             let available = file.is_file();
@@ -429,7 +436,14 @@ pub(crate) async fn handle(
                 pct_encode_all(&url),
                 pct_encode_all(&name)
             );
-            let qr = qr_png_data_uri(&deep_link)?;
+            let Some(qr) = qr_png_data_uri(&deep_link) else {
+                return Some(v4_internal_error(
+                    method,
+                    "Failed to encode QR code",
+                    path,
+                    request_id,
+                ));
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,

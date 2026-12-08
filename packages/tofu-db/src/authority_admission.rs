@@ -11,6 +11,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 #[cfg(test)]
 use std::task::Wake;
+#[cfg(test)]
 use std::task::Waker;
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -115,14 +116,18 @@ impl Drop for Permit<'_> {
 #[derive(Debug)]
 enum Waiter {
     Thread(Thread),
+    #[cfg(test)]
     Continuation(Waker),
+    #[cfg(test)]
     Immediate,
 }
 impl Waiter {
     fn notify(&self) {
         match self {
             Self::Thread(thread) => thread.unpark(),
+            #[cfg(test)]
             Self::Continuation(wake) => wake.wake_by_ref(),
+            #[cfg(test)]
             Self::Immediate => {}
         }
     }
@@ -130,21 +135,26 @@ impl Waiter {
 
 /// Unique registration; moving it into a permit preserves its FIFO position.
 /// Dropping either a pending or entered registration cancels that claim.
+#[cfg(test)]
 struct OwnedRegistration {
     admission: Arc<AuthorityAdmission>,
     waiter: Arc<Waiter>,
 }
+#[cfg(test)]
 impl Drop for OwnedRegistration {
     fn drop(&mut self) {
         self.admission.release(&self.waiter);
     }
 }
+#[cfg(test)]
 pub(crate) struct QueuedAdmission {
     registration: OwnedRegistration,
 }
+#[cfg(test)]
 pub(crate) struct OwnedPermit {
     _registration: OwnedRegistration,
 }
+#[cfg(test)]
 impl OwnedPermit {
     pub(crate) fn belongs_to(&self, admission: &AuthorityAdmission) -> bool {
         std::ptr::eq(self._registration.admission.as_ref(), admission)
@@ -154,10 +164,12 @@ impl OwnedPermit {
         self._registration.admission.as_ref()
     }
 }
+#[cfg(test)]
 pub(crate) enum AdmissionPoll {
     Entered(OwnedPermit),
     Waiting(QueuedAdmission),
 }
+#[cfg(test)]
 impl QueuedAdmission {
     /// Poll once, never park. There is only one owner of a queue position.
     /// The scheduler retains Waiting and resumes it through the registered wake.
@@ -186,6 +198,7 @@ impl AuthorityAdmission {
     /// Register on the same FIFO used by synchronous connections, returning an
     /// immediate permit when the queue is empty without allocating or firing a
     /// continuation wake.
+    #[cfg(test)]
     pub(crate) fn try_enter_or_enqueue(
         self: &Arc<Self>,
         make_wake: impl FnOnce() -> Waker,

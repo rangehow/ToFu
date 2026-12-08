@@ -799,7 +799,10 @@ pub(crate) fn write_text_file_atomic(
     content: &str,
     mode_0600: bool,
 ) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     stage_memory_write(parent, content, mode_0600)?
         .persist(path)
@@ -836,7 +839,10 @@ pub(super) fn replace_flat_memory_if_current(
     revision: &Metadata,
     content: &str,
 ) -> std::io::Result<bool> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let staged = stage_memory_write(parent, content, false)?;
     persist_flat_memory_if_current(path, revision, staged)
 }

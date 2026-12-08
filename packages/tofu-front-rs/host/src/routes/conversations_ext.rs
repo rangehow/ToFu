@@ -246,6 +246,7 @@ pub(crate) async fn handle(
                 Ok(Value::Array(a)) => a,
                 Ok(Value::Object(obj)) => obj
                     .get("conversations")
+                    .or_else(|| obj.get("items"))
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default(),

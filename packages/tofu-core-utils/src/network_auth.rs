@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod mihomo_healer;
+pub mod proxy_control;
 pub mod route_health;
 pub mod route_service;
 pub mod route_specs;

@@ -126,7 +126,7 @@ pub fn windows_proxy_from(enable: bool, server: &str) -> String {
     }
 }
 
-/// The system proxy in `scutil --proxy` output (HTTPS preferred).
+/// The system proxy in `scutil --proxy` output (HTTPS -> HTTP -> SOCKS5h).
 pub fn scutil_proxy_from(output: &str) -> String {
     let mut kv = HashMap::new();
     for line in output.lines() {
@@ -145,6 +145,12 @@ pub fn scutil_proxy_from(output: &str) -> String {
                 .map(String::as_str)
                 .unwrap_or("8080");
             return format!("http://{host}:{port}");
+        }
+    }
+    if kv.get("SOCKSEnable").map(String::as_str) == Some("1") {
+        if let Some(host) = kv.get("SOCKSProxy").filter(|h| !h.is_empty()) {
+            let port = kv.get("SOCKSPort").map(String::as_str).unwrap_or("1080");
+            return format!("socks5h://{host}:{port}");
         }
     }
     String::new()
@@ -251,7 +257,100 @@ fn os_proxy_url() -> String {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
+fn run_short_output(program: &str, args: &[&str]) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn os_proxy_url() -> String {
+    // 1. Ambient `ALL_PROXY` / `all_proxy` (upgrade `socks5://` -> `socks5h://`).
+    for key in ["ALL_PROXY", "all_proxy"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return if trimmed.starts_with("socks5://") {
+                    trimmed.replacen("socks5://", "socks5h://", 1)
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+        }
+    }
+    // 2. GNOME `gsettings` manual proxy (HTTPS -> HTTP -> SOCKS5h).
+    if let Some(mode) = run_short_output("gsettings", &["get", "org.gnome.system.proxy", "mode"]) {
+        if mode.trim_matches('\'') == "manual" {
+            for (schema, scheme) in [
+                ("org.gnome.system.proxy.https", "http"),
+                ("org.gnome.system.proxy.http", "http"),
+                ("org.gnome.system.proxy.socks", "socks5h"),
+            ] {
+                if let (Some(host_raw), Some(port_raw)) = (
+                    run_short_output("gsettings", &["get", schema, "host"]),
+                    run_short_output("gsettings", &["get", schema, "port"]),
+                ) {
+                    let host = host_raw.trim_matches('\'').trim();
+                    let port: u16 = port_raw.trim().parse().unwrap_or(0);
+                    if !host.is_empty() && port > 0 {
+                        return format!("{scheme}://{host}:{port}");
+                    }
+                }
+            }
+        }
+    }
+    // 3. KDE `kreadconfig6` / `kreadconfig5` (`kioslaverc`).
+    for tool in ["kreadconfig6", "kreadconfig5"] {
+        if let Some(ptype) = run_short_output(
+            tool,
+            &[
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+            ],
+        ) {
+            if ptype.trim() == "1" {
+                for (key, default_scheme) in [
+                    ("httpsProxy", "http"),
+                    ("httpProxy", "http"),
+                    ("socksProxy", "socks5h"),
+                ] {
+                    if let Some(val) = run_short_output(
+                        tool,
+                        &[
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            "Proxy Settings",
+                            "--key",
+                            key,
+                        ],
+                    ) {
+                        let cleaned = val.trim().replace(' ', ":");
+                        if !cleaned.is_empty() {
+                            return if cleaned.contains("://") {
+                                cleaned.replacen("socks5://", "socks5h://", 1)
+                            } else {
+                                format!("{default_scheme}://{cleaned}")
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
     String::new()
 }
 

@@ -134,6 +134,7 @@ fn redirect_policy(follow_redirects: bool) -> reqwest::redirect::Policy {
 fn build_reqwest_client(
     follow_redirects: bool,
     direct_loopback: bool,
+    explicit_proxy: Option<&str>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(redirect_policy(follow_redirects))
@@ -141,30 +142,119 @@ fn build_reqwest_client(
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS));
     if direct_loopback {
         builder = builder.no_proxy();
+    } else if let Some(proxy_url) = explicit_proxy {
+        let upgraded = if proxy_url.starts_with("socks5://") {
+            proxy_url.replacen("socks5://", "socks5h://", 1)
+        } else {
+            proxy_url.to_owned()
+        };
+        let proxy =
+            reqwest::Proxy::all(&upgraded).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        builder = builder.proxy(proxy);
     }
     builder
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }
 
-fn shared_reqwest_client(
-    follow_redirects: bool,
-    direct_loopback: bool,
-) -> Result<&'static reqwest::Client, OutboundError> {
-    static NO_REDIRECT_SYS: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    static REDIRECT_SYS: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    static NO_REDIRECT_LOOPBACK: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    static REDIRECT_LOOPBACK: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-
-    let slot = match (follow_redirects, direct_loopback) {
-        (false, false) => &NO_REDIRECT_SYS,
-        (true, false) => &REDIRECT_SYS,
-        (false, true) => &NO_REDIRECT_LOOPBACK,
-        (true, true) => &REDIRECT_LOOPBACK,
+fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
+    if is_loopback_url(parsed) {
+        return None;
+    }
+    // Consult `server_config.json` through the shared `NetworkRoutePolicy`
+    // (cached by mtime + size) whenever `TOFU_CONFIG_DIR` or `TOFU_DATA_DIR`
+    // is configured, so front-host outbound callers honor `proxy_pool`
+    // (including `socks5h://`) and `proxy_bypass_domains`.
+    static POLICY_CACHE: OnceLock<
+        std::sync::Mutex<
+            Option<(
+                std::path::PathBuf,
+                Option<(std::time::SystemTime, u64)>,
+                tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy,
+            )>,
+        >,
+    > = OnceLock::new();
+    let config_dir = std::env::var_os("TOFU_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("TOFU_DATA_DIR").map(|d| {
+                let p = std::path::PathBuf::from(d);
+                let sub = p.join("config");
+                if sub.is_dir() {
+                    sub
+                } else {
+                    p
+                }
+            })
+        })?;
+    let settings_file = config_dir.join("server_config.json");
+    let stamp = std::fs::metadata(&settings_file)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    let cache = POLICY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_reload = match guard.as_ref() {
+        Some((dir, cached_stamp, _)) => dir != &config_dir || cached_stamp != &stamp,
+        None => true,
     };
-    slot.get_or_init(|| build_reqwest_client(follow_redirects, direct_loopback))
-        .as_ref()
-        .map_err(|e| OutboundError::network(e.clone()))
+    if needs_reload {
+        let env = tofu_core_utils::network_auth::route_specs::ProxyEnvironment::capture();
+        if let Ok(policy) = tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy::load(
+            &config_dir,
+            env,
+            std::iter::empty::<String>(),
+            1,
+        ) {
+            *guard = Some((config_dir, stamp, policy));
+        } else {
+            return None;
+        }
+    }
+    let (_, _, policy) = guard.as_ref()?;
+    let specs = policy
+        .specs(
+            parsed,
+            None,
+            tofu_core_utils::network_auth::route_specs::RequestRoute::Managed,
+            |_| None,
+        )
+        .ok()?;
+    specs
+        .first()
+        .and_then(|spec| spec.proxy_url().map(|u| u.as_str().to_owned()))
+}
+
+fn shared_reqwest_client_for_url(
+    parsed: &url::Url,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, OutboundError> {
+    let direct_loopback = is_loopback_url(parsed);
+    let proxy = if direct_loopback {
+        None
+    } else {
+        resolve_managed_proxy_for_url(parsed)
+    };
+    static CLIENT_POOL: OnceLock<
+        std::sync::Mutex<HashMap<(bool, bool, Option<String>), reqwest::Client>>,
+    > = OnceLock::new();
+    let pool = CLIENT_POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (follow_redirects, direct_loopback, proxy.clone());
+    if let Some(existing) = pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(existing);
+    }
+    let built = build_reqwest_client(follow_redirects, direct_loopback, proxy.as_deref())
+        .map_err(OutboundError::network)?;
+    let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 32 {
+        map.clear();
+    }
+    map.insert(key, built.clone());
+    Ok(built)
 }
 
 fn is_loopback_url(parsed: &url::Url) -> bool {
@@ -370,8 +460,8 @@ pub(crate) async fn request_bytes(
     max_response_bytes: usize,
 ) -> Result<OutboundResponse, OutboundError> {
     let parsed = parse_http_url(raw_url)?;
-    let client = shared_reqwest_client(follow_redirects, is_loopback_url(&parsed))?;
-    let req = build_reqwest_request(client, method, parsed, headers, body)?;
+    let client = shared_reqwest_client_for_url(&parsed, follow_redirects)?;
+    let req = build_reqwest_request(&client, method, parsed, headers, body)?;
 
     let timeout_dur = Duration::from_secs(timeout_secs.max(1));
     let deadline = tokio::time::Instant::now() + timeout_dur;
@@ -463,8 +553,8 @@ pub(crate) async fn stream_post_lines(
     line_tx: mpsc::Sender<String>,
 ) -> Result<u16, OutboundError> {
     let parsed = parse_http_url(raw_url)?;
-    let client = shared_reqwest_client(false, is_loopback_url(&parsed))?;
-    let req = build_reqwest_request(client, "POST", parsed, headers, Some(body))?;
+    let client = shared_reqwest_client_for_url(&parsed, false)?;
+    let req = build_reqwest_request(&client, "POST", parsed, headers, Some(body))?;
 
     let chunk_timeout = Duration::from_secs(timeout_secs.max(1));
     let mut resp = tokio::time::timeout(chunk_timeout, req.send())

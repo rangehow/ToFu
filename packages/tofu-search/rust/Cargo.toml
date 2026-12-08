@@ -19,7 +19,7 @@ http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]
 unicode-normalization = "0.1"
 rustc-hash = "2"
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
-reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 idna = "1"

@@ -160,13 +160,21 @@ impl NetworkRoutePolicy {
                     Some("global") => RouteScope::Global,
                     _ => return Err(RoutePolicyError::InvalidSettings),
                 };
-                let url =
+                let mut url =
                     parse_proxy(text(entry.get("url"))?.ok_or(RoutePolicyError::InvalidProxy)?)?;
-                if !matches!(url.scheme(), "http" | "https")
+                if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
                     || !url.username().is_empty()
                     || url.password().is_some()
                 {
                     return Err(RoutePolicyError::InvalidProxy);
+                }
+                // Upgrade `socks5://` to `socks5h://` so DNS resolves on the
+                // proxy side rather than leaking locally.
+                if url.scheme() == "socks5" {
+                    let upgraded = url.as_str().replacen("socks5://", "socks5h://", 1);
+                    if let Ok(parsed_h) = Url::parse(&upgraded) {
+                        url = parsed_h;
+                    }
                 }
                 pool.push(PoolEntry {
                     id: id.into(),

@@ -968,22 +968,52 @@ async fn handle_network_proxy_test(
             ));
         }
     };
-    let host = parsed.host_str().unwrap_or("").to_owned();
-    let port = parsed
-        .port_or_known_default()
-        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-    let started = std::time::Instant::now();
-    let reachable = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((host.as_str(), port)),
-    )
-    .await;
-    let latency_ms = started.elapsed().as_millis() as i64;
-    let (verdict, status, error) = match reachable {
-        Ok(Ok(_)) => ("ok", 200, String::new()),
-        Ok(Err(error)) => ("network_error", 0, error.to_string()),
-        Err(_) => ("timeout", 0, "connect timed out".to_owned()),
+    // Upgrade `socks5://` to `socks5h://` so DNS resolves on the proxy side.
+    let probe_proxy_url = if parsed.scheme().eq_ignore_ascii_case("socks5") {
+        url.replacen("socks5://", "socks5h://", 1)
+    } else {
+        url.clone()
     };
+    let probe_target = match scope {
+        "search" => "https://www.bing.com/robots.txt",
+        "global" => "https://connectivitycheck.gstatic.com/generate_204",
+        _ => "https://api.openai.com/",
+    };
+    let started = std::time::Instant::now();
+    let (verdict, status, error) = match reqwest::Proxy::all(&probe_proxy_url).and_then(|proxy| {
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+    }) {
+        Err(err) => ("invalid_proxy", 0, err.to_string()),
+        Ok(client) => match client.head(probe_target).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16() as i64;
+                if code == 407 {
+                    (
+                        "proxy_auth_required",
+                        407,
+                        "Proxy requires authentication (HTTP 407)".to_owned(),
+                    )
+                } else if (200..500).contains(&code) {
+                    ("ok", code, String::new())
+                } else {
+                    (
+                        "upstream_error",
+                        code,
+                        format!("Proxy tunnel returned HTTP {code}"),
+                    )
+                }
+            }
+            Err(err) if err.is_timeout() => ("timeout", 0, format!("Proxy probe timed out: {err}")),
+            Err(err) => ("network_error", 0, err.to_string()),
+        },
+    };
+    let latency_ms = started.elapsed().as_millis() as i64;
     let ok = verdict == "ok";
     Some(v4_json_response(
         method,
@@ -991,7 +1021,8 @@ async fn handle_network_proxy_test(
         &json!({
             "results": [{
                 "label": scope,
-                "target": url,
+                "target": probe_target,
+                "proxy": probe_proxy_url,
                 "verdict": verdict,
                 "status": status,
                 "latency_ms": latency_ms,

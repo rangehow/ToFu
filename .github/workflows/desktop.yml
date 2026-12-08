@@ -45,6 +45,11 @@ jobs:
           rustup default stable
           rustc --version
 
+      - name: Install GNU make (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install make --no-progress -y
+
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}

@@ -760,6 +760,9 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         config.resource_budget.block_cache_bytes,
         config.resource_budget.entity_page_cache_bytes,
     )?;
+    authority.configure_resident_projections_budget(
+        config.resource_budget.resident_projections_max_bytes,
+    );
     // Probe-derived write-path budgets (overlay triggers, materialization
     // step, segment index cache) before any commit traffic.
     authority.configure_write_path_budgets(
@@ -834,11 +837,30 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         config.listener,
     )?;
+    #[cfg(unix)]
+    let (listener, unix_socket_path) = {
+        let candidate = unix_socket_path_for_authority(&config.data_dir, authority_uuid);
+        match listener.with_unix_socket(candidate.clone()) {
+            Ok(bound) => (bound, Some(candidate)),
+            Err(_) => {
+                // Filesystems that disallow Unix sockets (e.g. some network
+                // mounts) cleanly continue serving loopback TCP.
+                let tcp_only = LoopbackServer::bind(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    config.listener,
+                )?;
+                (tcp_only, None)
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let unix_socket_path: Option<PathBuf> = None;
     let address = listener.local_addr()?;
     let parent_lease = ParentLeaseMonitor::spawn(parent_lease_reader)?;
     write_readiness(
         readiness_writer,
         address.port(),
+        unix_socket_path.as_deref(),
         authority_uuid,
         &config,
         search_projection
@@ -1201,6 +1223,7 @@ pub(crate) fn resource_budget_json(
         "wholeBlobProofCacheBytes": resource_budget.block_cache_bytes / crate::blob::decode_cache::whole_cache_budget_divisor(),
         "decodedBlobChunkCacheBytes": resource_budget.block_cache_bytes / crate::blob::decode_cache::HOT_CACHE_BUDGET_DIVISOR,
         "entityPageCacheBytes": resource_budget.entity_page_cache_bytes,
+        "residentProjectionsMaxBytes": resource_budget.resident_projections_max_bytes,
         "overlayBudgetBytes": resource_budget.overlay_budget_bytes,
         "overlayWalWatermarkBytes": resource_budget.overlay_wal_watermark_bytes,
         "checkpointMaterializeBatchBytes": resource_budget.checkpoint_materialize_batch_bytes,
@@ -1225,14 +1248,25 @@ pub(crate) fn resource_budget_json(
     })
 }
 
+#[cfg(unix)]
+fn unix_socket_path_for_authority(_data_dir: &Path, authority_uuid: uuid::Uuid) -> PathBuf {
+    // Always place the `0600` AF_UNIX socket in local temp storage keyed by
+    // authority UUID so: (1) `sun_path` stays well under the 104-byte POSIX
+    // limit, (2) network/FUSE data_dir mounts never block socket creation, and
+    // (3) the readiness envelope never discloses the authority's `data_dir`.
+    let short_id = &authority_uuid.simple().to_string()[..16];
+    std::env::temp_dir().join(format!("tofu-db-{short_id}.sock"))
+}
+
 fn write_readiness(
     writer: &mut impl Write,
     port: u16,
+    unix_socket: Option<&Path>,
     authority_uuid: uuid::Uuid,
     config: &DaemonConfig,
     search_projection_available: bool,
 ) -> io::Result<()> {
-    let mut encoded = serde_json::to_vec(&serde_json::json!({
+    let mut payload = serde_json::json!({
         "type": "storage.ready",
         "authorityUuid": authority_uuid.to_string(),
         "protocol": PROTOCOL_VERSION,
@@ -1248,8 +1282,15 @@ fn write_readiness(
         "resourceBudget": resource_budget_json(config, search_projection_available),
         "nativeFastpath": config.fastpath,
         "nativeFastpathDeclined": config.fastpath_declined,
-    }))
-    .map_err(|error| io::Error::other(format!("encode tofu-db readiness: {error}")))?;
+    });
+    if let (Some(sock), Some(obj)) = (unix_socket, payload.as_object_mut()) {
+        obj.insert(
+            "unixSocket".to_owned(),
+            serde_json::Value::String(sock.to_string_lossy().into_owned()),
+        );
+    }
+    let mut encoded = serde_json::to_vec(&payload)
+        .map_err(|error| io::Error::other(format!("encode tofu-db readiness: {error}")))?;
     if encoded.len() + 1 > MAX_READINESS_BYTES {
         return Err(io::Error::other("tofu-db readiness exceeded its bound"));
     }

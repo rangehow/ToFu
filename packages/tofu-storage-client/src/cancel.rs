@@ -6,13 +6,49 @@
 //! handshake, so a cold connect is cancellable too.
 
 use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+/// Socket handle that [`Cancellation`] can shut down to wake a blocked read.
+pub enum InterruptSocket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl InterruptSocket {
+    fn shutdown(&self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+impl From<TcpStream> for InterruptSocket {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+#[cfg(unix)]
+impl From<UnixStream> for InterruptSocket {
+    fn from(stream: UnixStream) -> Self {
+        Self::Unix(stream)
+    }
+}
 
 #[derive(Default)]
 pub struct Cancellation {
     cancelled: AtomicBool,
-    bound: Mutex<Vec<(u64, TcpStream)>>,
+    bound: Mutex<Vec<(u64, InterruptSocket)>>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -24,7 +60,7 @@ impl Cancellation {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         for (_, stream) in self.bound.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown();
         }
     }
 
@@ -32,11 +68,12 @@ impl Cancellation {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    pub fn bind(&self, stream: TcpStream) -> CancellationBinding<'_> {
+    pub fn bind(&self, stream: impl Into<InterruptSocket>) -> CancellationBinding<'_> {
+        let stream = stream.into();
         let token = self.next.fetch_add(1, Ordering::SeqCst);
         let mut bound = self.bound.lock().unwrap_or_else(|p| p.into_inner());
         if self.is_cancelled() {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown();
         }
         bound.push((token, stream));
         CancellationBinding { owner: self, token }

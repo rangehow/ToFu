@@ -1681,6 +1681,11 @@ impl Engine {
         self.blocks.get_shared(block_id)
     }
 
+    /// Evict a decoded entity page's redundant raw copy from `BlockPayloadCache`.
+    pub(crate) fn evict_cached_block(&self, block_id: BlockId) {
+        self.blocks.evict_cached_block(block_id);
+    }
+
     pub fn write_block(&self, payload: &[u8]) -> io::Result<BlockId> {
         self.require_write_admission()?;
         let (block_id, _) = self.blocks.put_deferred(payload)?;

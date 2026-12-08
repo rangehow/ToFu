@@ -699,6 +699,12 @@ impl AuthorityDatabase {
         Ok(())
     }
 
+    /// Configure the byte-bounded LRU eviction budget for resident live Turn
+    /// projections (evict-only cache; never caps or rejects user work).
+    pub(crate) fn configure_resident_projections_budget(&self, max_bytes: usize) {
+        self.resident_projections.set_max_bytes(max_bytes);
+    }
+
     pub(crate) fn configure_blob_codecs(
         &self,
         snapshot: crate::resource_probe::LaunchResourceSnapshot,

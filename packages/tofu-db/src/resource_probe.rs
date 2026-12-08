@@ -79,6 +79,7 @@ pub struct DaemonResourceBudget {
     pub overlay_wal_watermark_bytes: u64,
     pub checkpoint_materialize_batch_bytes: u64,
     pub payload_segment_cache_bytes: usize,
+    pub resident_projections_max_bytes: usize,
     pub snapshot: LaunchResourceSnapshot,
     pub used_lean_fallback: bool,
 }
@@ -186,6 +187,7 @@ impl DaemonResourceBudget {
                 memory_headroom_bytes,
                 overrides.payload_segment_cache_bytes.as_deref(),
             ),
+            resident_projections_max_bytes: resident_projections_max_bytes(memory_headroom_bytes),
             snapshot,
             used_lean_fallback: false,
         }
@@ -212,6 +214,7 @@ impl DaemonResourceBudget {
             ),
             checkpoint_materialize_batch_bytes: MAX_CHECKPOINT_MATERIALIZE_BATCH_BYTES,
             payload_segment_cache_bytes: PAYLOAD_SEGMENT_CACHE_BYTES,
+            resident_projections_max_bytes: MIN_RESIDENT_PROJECTIONS_BYTES,
             snapshot,
             used_lean_fallback: true,
         }
@@ -340,6 +343,21 @@ fn payload_segment_cache_bytes(memory_headroom_bytes: u64, override_bytes: Optio
             crate::payload_segment::MAX_SEGMENT_CACHE_BUDGET_BYTES,
         );
     crate::payload_segment::segment_cache_budget_override(override_bytes).unwrap_or(probed)
+}
+
+const MIN_RESIDENT_PROJECTIONS_BYTES: usize = 8 * MIB as usize;
+const MAX_RESIDENT_PROJECTIONS_BYTES: usize = 256 * MIB as usize;
+
+/// Byte-bounded evict-only ceiling for `ResidentProjections`: headroom/128
+/// clamped strictly to 8..=256 MiB (64 MiB on 8 GiB headroom) so resident
+/// turn projections never scale unboundedly on large hosts.
+fn resident_projections_max_bytes(memory_headroom_bytes: u64) -> usize {
+    usize::try_from(memory_headroom_bytes / 128)
+        .unwrap_or(MAX_RESIDENT_PROJECTIONS_BYTES)
+        .clamp(
+            MIN_RESIDENT_PROJECTIONS_BYTES,
+            MAX_RESIDENT_PROJECTIONS_BYTES,
+        )
 }
 
 fn timer_live_capacity(_logical_cpus: usize) -> usize {

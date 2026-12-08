@@ -6,6 +6,10 @@
 
 use std::io::{self, Read};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -149,9 +153,24 @@ impl LoopbackListenerObserver {
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixSocketGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Debug)]
 pub struct LoopbackServer {
     listener: TcpListener,
+    #[cfg(unix)]
+    unix_listener: Option<UnixListener>,
+    #[cfg(unix)]
+    unix_socket_path: Option<UnixSocketGuard>,
     config: LoopbackListenerConfig,
     shared: Arc<Mutex<ListenerState>>,
 }
@@ -184,9 +203,39 @@ impl LoopbackServer {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            #[cfg(unix)]
+            unix_listener: None,
+            #[cfg(unix)]
+            unix_socket_path: None,
             config,
             shared: Arc::default(),
         })
+    }
+
+    /// Attach a local `AF_UNIX` stream listener (`0600` mode, same-UID peer
+    /// credential verification) alongside loopback TCP so local clients bypass
+    /// the TCP loopback stack and ephemeral port pool.
+    #[cfg(unix)]
+    pub fn with_unix_socket(mut self, path: PathBuf) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let unix = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        unix.set_nonblocking(true)?;
+        self.unix_listener = Some(unix);
+        self.unix_socket_path = Some(UnixSocketGuard(path));
+        Ok(self)
+    }
+
+    /// Bound `AF_UNIX` socket path, if attached.
+    #[cfg(unix)]
+    pub fn unix_socket_path(&self) -> Option<&Path> {
+        self.unix_socket_path.as_ref().map(|g| g.0.as_path())
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -265,7 +314,7 @@ impl LoopbackServer {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_with_published_queries(
-        self,
+        mut self,
         database: Arc<Mutex<AuthorityDatabase>>,
         search_projection: Option<Arc<Mutex<TurnSearchProjection>>>,
         authenticator: Arc<StorageV2Authenticator>,
@@ -324,8 +373,10 @@ impl LoopbackServer {
             {
                 workers.shrink_to(self.config.initial_connection_reservations);
             }
+            let mut accepted_any = false;
             match accept_connection(|| self.listener.accept()) {
                 Ok(Some((stream, peer))) => {
+                    accepted_any = true;
                     if !peer.ip().is_loopback() {
                         if let Err(error) = record_rejection(&self.shared) {
                             terminal_error = Some(error);
@@ -344,89 +395,118 @@ impl LoopbackServer {
                         terminal_error = Some(error);
                         break;
                     }
-                    // Share the socket without duplicating its descriptor. The
-                    // acceptor retains a read-shutdown handle until the worker
-                    // exits, so parent EOF can interrupt idle/partial frames.
-                    let socket = Arc::new(stream);
-                    let worker_socket = Arc::clone(&socket);
-                    let idle_timeout = self.config.idle_timeout;
-                    let database = Arc::clone(&database);
-                    let authority_admission = Arc::clone(&authority_admission);
-                    let published_queries = published_queries.clone();
-                    let published_search = published_search.clone();
-                    let search_projection = search_projection.clone();
-                    let authenticator = Arc::clone(&authenticator);
-                    let frame_budget = frame_budget.clone();
-                    let wal_barrier = wal_barrier.clone();
-                    let control_observers = control_observers.clone();
-                    let rotation_barrier = Arc::clone(&rotation_barrier);
-                    let connection_stopping = Arc::clone(&stopping);
-                    let checkpoint_control = checkpoint_control.clone();
-                    let worker_control = worker_control.clone();
-                    let worker = thread::Builder::new()
-                        .name("tofu-db-v2-connection".to_owned())
-                        .stack_size(self.config.connection_stack_bytes)
-                        .spawn(move || {
-                            let mut reader = worker_socket.as_ref();
-                            let mut writer = worker_socket.as_ref();
-                            let result = serve_connection_until(
-                                &mut reader,
-                                &mut writer,
-                                {
-                                    let stores = StorageV2Stores::new(
-                                        &database,
-                                        search_projection.as_deref(),
-                                    )
-                                    .with_authority_gc_budget(authority_gc_budget)
-                                    .with_authority_admission(authority_admission)
-                                    .with_control_observers(control_observers)
-                                    .with_checkpoint_control(checkpoint_control)
-                                    .with_worker_control(worker_control, authenticator.scope())
-                                    .with_rotation_barrier(rotation_barrier);
-                                    let stores = match published_queries {
-                                        Some(view) => stores.with_published_queries(view),
-                                        None => stores,
-                                    };
-                                    let stores = match published_search {
-                                        Some(view) => stores.with_published_search(view),
-                                        None => stores,
-                                    };
-                                    match &wal_barrier {
-                                        Some(barrier) => stores.with_wal_barrier(barrier.clone()),
-                                        None => stores,
-                                    }
-                                },
-                                &authenticator,
-                                &frame_budget,
-                                idle_timeout,
-                                current_unix_milliseconds,
-                                || !connection_stopping.load(Ordering::Acquire),
-                            );
-                            ownership.finish(result);
-                        });
-                    match worker {
-                        Ok(worker) => workers.push(ConnectionWorker { socket, worker }),
+                    let socket = ConnectionSocket::Tcp(Arc::new(stream));
+                    match spawn_connection_worker(
+                        socket,
+                        ownership,
+                        &self.config,
+                        &database,
+                        &authority_admission,
+                        &published_queries,
+                        &published_search,
+                        &search_projection,
+                        &authenticator,
+                        &frame_budget,
+                        authority_gc_budget,
+                        &wal_barrier,
+                        &control_observers,
+                        &rotation_barrier,
+                        &stopping,
+                        &checkpoint_control,
+                        &worker_control,
+                    ) {
+                        Ok(worker) => workers.push(worker),
                         Err(error) => {
                             terminal_error = Some(error);
                             break;
                         }
                     }
                 }
-                Ok(None) => {
-                    if let Err(error) =
-                        wait_for_connection(&self.listener, self.config.accept_poll_interval)
-                    {
+                Ok(None) => {}
+                Err(error) => {
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
+            #[cfg(unix)]
+            if let Some(ref unix_listener) = self.unix_listener {
+                match accept_connection(|| unix_listener.accept()) {
+                    Ok(Some((stream, _peer))) => {
+                        accepted_any = true;
+                        if !verify_unix_peer_same_uid(&stream) {
+                            if let Err(error) = record_rejection(&self.shared) {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                            continue;
+                        }
+                        let ownership = match ConnectionOwnership::acquire(&self.shared) {
+                            Ok(ownership) => ownership,
+                            Err(error) => {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                        };
+                        if let Err(error) = configure_unix_stream(&stream, self.config.io_timeout) {
+                            terminal_error = Some(error);
+                            break;
+                        }
+                        let socket = ConnectionSocket::Unix(Arc::new(stream));
+                        match spawn_connection_worker(
+                            socket,
+                            ownership,
+                            &self.config,
+                            &database,
+                            &authority_admission,
+                            &published_queries,
+                            &published_search,
+                            &search_projection,
+                            &authenticator,
+                            &frame_budget,
+                            authority_gc_budget,
+                            &wal_barrier,
+                            &control_observers,
+                            &rotation_barrier,
+                            &stopping,
+                            &checkpoint_control,
+                            &worker_control,
+                        ) {
+                            Ok(worker) => workers.push(worker),
+                            Err(error) => {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
                         terminal_error = Some(error);
                         break;
                     }
                 }
-                Err(error) => {
+            }
+            if !accepted_any {
+                #[cfg(unix)]
+                let wait_res = wait_for_connection_dual(
+                    &self.listener,
+                    self.unix_listener.as_ref(),
+                    self.config.accept_poll_interval,
+                );
+                #[cfg(not(unix))]
+                let wait_res =
+                    wait_for_connection(&self.listener, self.config.accept_poll_interval);
+                if let Err(error) = wait_res {
                     terminal_error = Some(error);
                     break;
                 }
             }
         }
         let observer = self.observer();
+        #[cfg(unix)]
+        {
+            drop(self.unix_listener.take());
+            drop(self.unix_socket_path.take());
+        }
         drop(self.listener);
         stopping.store(true, Ordering::Release);
         worker_control.close();
@@ -463,19 +543,37 @@ impl LoopbackServer {
     }
 }
 
-// Readiness wakes immediately for new connections. The timeout only bounds
-// parent-lease observation; it must not become a per-request latency floor.
-#[cfg(unix)]
+// Readiness wakes immediately for new connections on either loopback TCP or
+// optional `AF_UNIX`. The timeout only bounds parent-lease observation; it
+// must not become a per-request latency floor.
+#[cfg(all(unix, test))]
 fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<()> {
+    wait_for_connection_dual(listener, None, timeout)
+}
+
+#[cfg(unix)]
+fn wait_for_connection_dual(
+    listener: &TcpListener,
+    unix_listener: Option<&UnixListener>,
+    timeout: Duration,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let mut descriptor = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
+    let mut descriptors = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: unix_listener.map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if unix_listener.is_some() { 2 } else { 1 };
     let milliseconds = timeout.as_millis().max(1).min(i32::MAX as u128) as i32;
-    // SAFETY: one initialized pollfd, live borrowed socket, bounded timeout.
-    let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+    // SAFETY: initialized pollfd array, live borrowed sockets, bounded timeout.
+    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), nfds, milliseconds) };
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -483,6 +581,169 @@ fn wait_for_connection(listener: &TcpListener, timeout: Duration) -> io::Result<
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn configure_unix_stream(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_same_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let my_uid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: valid fd and aligned ucred buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        rc == 0 && cred.uid == my_uid
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        rc == 0 && euid == my_uid
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )))]
+    {
+        let _ = (stream, my_uid);
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_connection_worker(
+    socket: ConnectionSocket,
+    ownership: ConnectionOwnership,
+    config: &LoopbackListenerConfig,
+    database: &Arc<Mutex<AuthorityDatabase>>,
+    authority_admission: &Arc<crate::authority_admission::AuthorityAdmission>,
+    published_queries: &Option<crate::authority::PublishedQueryView>,
+    published_search: &Option<Arc<crate::turn_search_projection::PublishedSearchView>>,
+    search_projection: &Option<Arc<Mutex<TurnSearchProjection>>>,
+    authenticator: &Arc<StorageV2Authenticator>,
+    frame_budget: &FrameAdmissionBudget,
+    authority_gc_budget: AuthorityGarbageCollectionBudget,
+    wal_barrier: &Option<crate::wal::WalBarrier>,
+    control_observers: &crate::control_ops::ControlObservers,
+    rotation_barrier: &Arc<crate::rotation_barrier::RotationBarrier>,
+    stopping: &Arc<AtomicBool>,
+    checkpoint_control: &Arc<crate::daemon_checkpoint::DaemonCheckpointControl>,
+    worker_control: &Arc<crate::worker_control::WorkerControl>,
+) -> io::Result<ConnectionWorker> {
+    let worker_socket = socket.clone();
+    let idle_timeout = config.idle_timeout;
+    let database = Arc::clone(database);
+    let authority_admission = Arc::clone(authority_admission);
+    let published_queries = published_queries.clone();
+    let published_search = published_search.clone();
+    let search_projection = search_projection.clone();
+    let authenticator = Arc::clone(authenticator);
+    let frame_budget = frame_budget.clone();
+    let wal_barrier = wal_barrier.clone();
+    let control_observers = control_observers.clone();
+    let rotation_barrier = Arc::clone(rotation_barrier);
+    let connection_stopping = Arc::clone(stopping);
+    let checkpoint_control = Arc::clone(checkpoint_control);
+    let worker_control = Arc::clone(worker_control);
+    let worker = thread::Builder::new()
+        .name("tofu-db-v2-connection".to_owned())
+        .stack_size(config.connection_stack_bytes)
+        .spawn(move || {
+            let build_stores = || {
+                let stores = StorageV2Stores::new(&database, search_projection.as_deref())
+                    .with_authority_gc_budget(authority_gc_budget)
+                    .with_authority_admission(authority_admission)
+                    .with_control_observers(control_observers)
+                    .with_checkpoint_control(checkpoint_control)
+                    .with_worker_control(worker_control, authenticator.scope())
+                    .with_rotation_barrier(rotation_barrier);
+                let stores = match published_queries {
+                    Some(view) => stores.with_published_queries(view),
+                    None => stores,
+                };
+                let stores = match published_search {
+                    Some(view) => stores.with_published_search(view),
+                    None => stores,
+                };
+                match &wal_barrier {
+                    Some(barrier) => stores.with_wal_barrier(barrier.clone()),
+                    None => stores,
+                }
+            };
+            let result = match worker_socket {
+                ConnectionSocket::Tcp(ref tcp) => {
+                    let mut reader = tcp.as_ref();
+                    let mut writer = tcp.as_ref();
+                    serve_connection_until(
+                        &mut reader,
+                        &mut writer,
+                        build_stores(),
+                        &authenticator,
+                        &frame_budget,
+                        idle_timeout,
+                        current_unix_milliseconds,
+                        || !connection_stopping.load(Ordering::Acquire),
+                    )
+                }
+                #[cfg(unix)]
+                ConnectionSocket::Unix(ref unix) => {
+                    let mut reader = unix.as_ref();
+                    let mut writer = unix.as_ref();
+                    serve_connection_until(
+                        &mut reader,
+                        &mut writer,
+                        build_stores(),
+                        &authenticator,
+                        &frame_budget,
+                        idle_timeout,
+                        current_unix_milliseconds,
+                        || !connection_stopping.load(Ordering::Acquire),
+                    )
+                }
+            };
+            ownership.finish(result);
+        })?;
+    Ok(ConnectionWorker { socket, worker })
+}
+
+#[derive(Clone)]
+enum ConnectionSocket {
+    Tcp(Arc<TcpStream>),
+    #[cfg(unix)]
+    Unix(Arc<UnixStream>),
+}
+
+impl ConnectionSocket {
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -533,7 +794,7 @@ fn current_unix_milliseconds() -> u64 {
 }
 
 struct ConnectionWorker {
-    socket: Arc<TcpStream>,
+    socket: ConnectionSocket,
     worker: JoinHandle<()>,
 }
 

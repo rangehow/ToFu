@@ -6,11 +6,15 @@
 //! payloads larger than one frame, strict response-chunk reassembly, and
 //! pipelined reads in send-buffer segments. It holds no retry policy.
 
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::Path;
 use std::time::Duration;
 
-use crate::cancel::Cancellation;
+use crate::cancel::{Cancellation, InterruptSocket};
 
 use serde_json::{Map, Value};
 use tofu_contracts::storage_protocol::{
@@ -95,7 +99,7 @@ pub trait SessionTransport: Send {
     ) -> TransportResult<Vec<Option<WireResponse>>>;
     /// A handle that wakes an in-flight exchange; `None` when the transport
     /// cannot be interrupted (an in-process execute runs to completion).
-    fn interrupt_handle(&mut self) -> Option<TcpStream>;
+    fn interrupt_handle(&mut self) -> Option<InterruptSocket>;
     /// Whether an idle session is still usable.
     fn probe_liveness(&mut self) -> bool;
     /// Retire the session. Never blocks.
@@ -125,7 +129,7 @@ impl SessionTransport for Session {
         Session::request_many(self, requests, deadline_unix_ms)
     }
 
-    fn interrupt_handle(&mut self) -> Option<TcpStream> {
+    fn interrupt_handle(&mut self) -> Option<InterruptSocket> {
         Session::interrupt_handle(self).ok()
     }
 
@@ -256,9 +260,112 @@ pub(crate) fn idle_socket(stream: &TcpStream) -> bool {
     }
 }
 
+enum SessionStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl SessionStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(timeout),
+        }
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn into_interrupt_socket(&self) -> io::Result<InterruptSocket> {
+        match self {
+            Self::Tcp(s) => Ok(InterruptSocket::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            Self::Unix(s) => Ok(InterruptSocket::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        match self {
+            Self::Tcp(s) => idle_socket(s),
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                use std::os::fd::AsRawFd;
+                let mut descriptor = libc::pollfd {
+                    fd: s.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd for a descriptor this session owns.
+                let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+                ready == 0
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for SessionStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for SessionStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
 pub struct Session {
-    stream: TcpStream,
-    reader: BufReader<TcpStream>,
+    stream: SessionStream,
+    reader: BufReader<SessionStream>,
     owner_id: u64,
     tenant_id: Option<u64>,
     schema_id: u32,
@@ -277,18 +384,65 @@ impl Session {
         timeout: Duration,
         cancellation: Option<&Cancellation>,
     ) -> TransportResult<Self> {
+        let tcp = connect(host, port, timeout)?;
+        tcp.set_nodelay(true)?;
+        Self::handshake(
+            SessionStream::Tcp(tcp),
+            secret,
+            owner_id,
+            tenant_id,
+            schema_ids,
+            timeout,
+            cancellation,
+        )
+    }
+
+    /// Connect over a local `AF_UNIX` stream socket (bypassing loopback TCP
+    /// and ephemeral port allocation) using the exact same authenticated
+    /// `storage.v2` Hello framing.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_unix(
+        socket_path: &Path,
+        secret: &[u8],
+        owner_id: u64,
+        tenant_id: Option<u64>,
+        schema_ids: &[u32],
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<Self> {
+        let unix = UnixStream::connect(socket_path)?;
+        Self::handshake(
+            SessionStream::Unix(unix),
+            secret,
+            owner_id,
+            tenant_id,
+            schema_ids,
+            timeout,
+            cancellation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handshake(
+        stream: SessionStream,
+        secret: &[u8],
+        owner_id: u64,
+        tenant_id: Option<u64>,
+        schema_ids: &[u32],
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<Self> {
         let token = tofu_contracts::storage_protocol::derive_auth_token(secret)
             .map_err(|error| TransportError::Codec(error.to_string()))?;
         let mut schemas = schema_ids.to_vec();
         schemas.sort_unstable();
         schemas.dedup();
-        let stream = connect(host, port, timeout)?;
-        stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         // A cold connect is cancellable too: the caller's Stop must release a
-        // peer that accepted TCP but never answered Hello.
-        let interrupt = stream.try_clone().ok();
+        // peer that accepted the stream but never answered Hello.
+        let interrupt = stream.into_interrupt_socket().ok();
         let _binding = match (cancellation, interrupt) {
             (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
             _ => None,
@@ -349,8 +503,8 @@ impl Session {
     }
 
     /// A clone of the socket that `shutdown` wakes an in-flight exchange with.
-    pub fn interrupt_handle(&self) -> io::Result<TcpStream> {
-        self.stream.try_clone()
+    pub fn interrupt_handle(&self) -> io::Result<InterruptSocket> {
+        self.stream.into_interrupt_socket()
     }
 
     /// Idle receive readiness: the daemon never speaks first, so buffered
@@ -359,7 +513,7 @@ impl Session {
         if !self.reader.buffer().is_empty() {
             return false;
         }
-        idle_socket(&self.stream)
+        self.stream.is_idle()
     }
 
     pub fn close(&self) {
@@ -527,7 +681,6 @@ impl Session {
     fn send_capacity(&self) -> Option<usize> {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
             let mut value: libc::c_int = 0;
             let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             // SAFETY: getsockopt writes one c_int into a correctly sized buffer.

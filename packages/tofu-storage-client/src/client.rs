@@ -51,6 +51,7 @@ pub trait SessionConnector: Send + Sync {
 struct TcpConnector {
     host: String,
     port: u16,
+    unix_socket: Option<std::path::PathBuf>,
     secret: Vec<u8>,
     owner_id: u64,
     tenant_id: Option<u64>,
@@ -62,6 +63,22 @@ impl SessionConnector for TcpConnector {
         timeout: Duration,
         cancellation: Option<&Cancellation>,
     ) -> TransportResult<Box<dyn SessionTransport>> {
+        #[cfg(unix)]
+        if let Some(ref sock) = self.unix_socket {
+            if sock.exists() {
+                if let Ok(session) = Session::connect_unix(
+                    sock,
+                    &self.secret,
+                    self.owner_id,
+                    self.tenant_id,
+                    &[contract().storage_schema_version],
+                    timeout,
+                    cancellation,
+                ) {
+                    return Ok(Box::new(session) as Box<dyn SessionTransport>);
+                }
+            }
+        }
         Session::connect(
             &self.host,
             self.port,
@@ -178,6 +195,9 @@ pub struct ClientConfig {
     /// Attempt bound without a liveness witness; floored at 1.
     pub read_attempts: u32,
     pub session_pool_size: Option<usize>,
+    /// Optional local `AF_UNIX` stream socket path; when present and reachable
+    /// on Unix hosts, sessions prefer `AF_UNIX` over loopback TCP automatically.
+    pub unix_socket: Option<std::path::PathBuf>,
 }
 
 impl ClientConfig {
@@ -198,6 +218,7 @@ impl ClientConfig {
             timeout: Duration::from_secs(5),
             read_attempts: 3,
             session_pool_size: None,
+            unix_socket: None,
         }
     }
 }
@@ -358,6 +379,7 @@ impl StorageV2Client {
             StorageBackend::TofuDb => Arc::new(TcpConnector {
                 host: config.host.clone(),
                 port: config.port,
+                unix_socket: config.unix_socket.clone(),
                 secret: config.secret.clone(),
                 owner_id: config.owner_id,
                 tenant_id: config.tenant_id,

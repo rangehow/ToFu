@@ -100,5 +100,12 @@ pub fn read_connection_file_for_owner(
     };
     let mut config = ClientConfig::new(host, port, &token, owner_user_id, tenant_id);
     config.backend = backend;
+    config.unix_socket = cfg
+        .get("unixSocket")
+        .or_else(|| cfg.get("unix_socket"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
     Ok(config)
 }

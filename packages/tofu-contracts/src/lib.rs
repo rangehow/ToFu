@@ -32,6 +32,7 @@ pub mod integration_execution;
 pub mod knowledge_enrichment;
 pub mod legacy_json;
 pub mod live_guidance;
+pub mod openapi_components;
 pub mod orchestration_control_recovery;
 pub mod orchestration_human_gate;
 pub mod orchestration_parallel_control;

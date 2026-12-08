@@ -155,13 +155,19 @@ test-skill-runtime: ## Verify the resident skill provider with local Node fixtur
 
 test-all: test-full contracts-check package-map-check docs-paths-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 
-test-coverage: ## Run the recorded front-host line/function/region coverage gate
+test-coverage: ## Run the recorded line/function coverage floors for contract and execution owners
 	@command -v cargo-llvm-cov >/dev/null 2>&1 || { \
 		echo "cargo-llvm-cov is required: cargo install cargo-llvm-cov --locked" >&2; \
 		exit 1; \
 	}
 	$(CARGO) llvm-cov --locked --offline -p tofu-front-host --tests --summary-only \
 		--fail-under-lines 54 --fail-under-functions 55
+	$(CARGO) llvm-cov --locked --offline -p tofu-contracts --tests --summary-only \
+		--fail-under-lines 30 --fail-under-functions 26
+	$(CARGO) llvm-cov --locked --offline -p tofu-xtask --tests --summary-only \
+		--fail-under-lines 68 --fail-under-functions 62
+	$(CARGO) llvm-cov --locked --offline -p tofu-runtime --tests --summary-only \
+		--fail-under-lines 48 --fail-under-functions 54
 
 test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
 	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- native-proof engine-wire

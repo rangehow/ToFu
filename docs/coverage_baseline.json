@@ -1,11 +1,30 @@
 {
   "contract": "tofu.coverage-baseline/v1",
-  "package": "tofu-front-host",
-  "command": "cargo llvm-cov --locked --offline -p tofu-front-host --tests --summary-only --fail-under-lines 54 --fail-under-functions 55",
   "recordedAt": "2026-12-09",
-  "linesPercent": 54.31,
-  "functionsPercent": 55.45,
-  "regionsPercent": 55.89,
-  "minimumLinesPercent": 54,
-  "minimumFunctionsPercent": 55
+  "packages": {
+    "tofu-front-host": {
+      "linesPercent": 54.31,
+      "functionsPercent": 55.45,
+      "minimumLinesPercent": 54,
+      "minimumFunctionsPercent": 55
+    },
+    "tofu-contracts": {
+      "linesPercent": 31.37,
+      "functionsPercent": 26.53,
+      "minimumLinesPercent": 30,
+      "minimumFunctionsPercent": 26
+    },
+    "tofu-xtask": {
+      "linesPercent": 68.93,
+      "functionsPercent": 62.47,
+      "minimumLinesPercent": 68,
+      "minimumFunctionsPercent": 62
+    },
+    "tofu-runtime": {
+      "linesPercent": 48.45,
+      "functionsPercent": 54.47,
+      "minimumLinesPercent": 48,
+      "minimumFunctionsPercent": 54
+    }
+  }
 }

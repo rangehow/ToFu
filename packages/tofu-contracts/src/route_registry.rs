@@ -8058,7 +8058,7 @@ pub static ROUTES: &[RouteRegistration] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: true,
-        summary: "Serve an owner-confined Cinema Director media artifact",
+        summary: "Serve an owner-confined deliverable artifact (image, video, audio, PPTX, PDF)",
         tags: &["motion"],
         scope: Some(""),
         public: Some(false),

@@ -1,8 +1,10 @@
 /** Pure presentation renderers for Cinema Director, visual inspection, candidate tasting,
  * and pre-spend budget-quote tool receipts. Zero DOM, listener, cache, or network work.
+ * Interactive controls emit declarative `data-cinema-action` hooks handled by
+ * `cinema-director/controller.ts`.
  */
-import type { MotionPayload } from "./contracts";
-import { detailRow, list, section } from "./markup";
+import type { MotionCardPorts, MotionPayload } from "./contracts";
+import { detailRow, escapeValue, list, section } from "./markup";
 
 export interface CinemaToolDisplayMeta {
   title: string;
@@ -83,20 +85,28 @@ export const CINEMA_TOOL_META: Readonly<Record<string, CinemaToolDisplayMeta>> =
   },
   generate_image: {
     title: "Generated image plate (budget-gated)",
-    purpose: "Generates T2I/I2I plates after verifying pre-spend approval_token and updating ledger.jsonl.",
+    purpose: "Generates T2I/I2I plates after verifying pre-spend approval and updating ledger.jsonl.",
     source: "Media",
   },
   generate_video: {
     title: "Generated video clip (budget-gated)",
-    purpose: "Generates locked first-frame I2V or T2V clips after verifying pre-spend approval_token and updating ledger.jsonl.",
+    purpose: "Generates locked first-frame I2V or T2V clips after verifying pre-spend approval and updating ledger.jsonl.",
     source: "Media",
   },
   generate_audio_stem: {
     title: "Generated solo audio stem (budget-gated)",
-    purpose: "Generates a solo-instrument music stem after verifying pre-spend approval_token and updating ledger.jsonl.",
+    purpose: "Generates a solo-instrument music stem after verifying pre-spend approval and updating ledger.jsonl.",
     source: "Audio",
   },
 };
+
+const TASTE_TAG_CHIPS: readonly { id: string; label: string }[] = [
+  { id: "moving", label: "动感好" },
+  { id: "clean_composition", label: "构图稳" },
+  { id: "clean_sky", label: "干净" },
+  { id: "cluttered", label: "杂乱" },
+  { id: "needs_regen", label: "重绘" },
+];
 
 function asObj(v: unknown): Record<string, unknown> {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -106,7 +116,177 @@ function numStr(v: unknown, digits = 2, suffix = ""): string {
   return typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(digits)}${suffix}` : "";
 }
 
-export function renderCinemaReceipt(toolName: string, p: MotionPayload): string {
+function strVal(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function resolveConvId(ports?: MotionCardPorts): string {
+  if (!ports || !ports.convId) return "";
+  try {
+    const raw = typeof ports.convId === "function" ? ports.convId() : ports.convId;
+    return typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+function cinemaFileUrl(ports: MotionCardPorts | undefined, filePath: unknown): string {
+  const clean = strVal(filePath);
+  const convId = resolveConvId(ports);
+  if (!clean || !convId) return "";
+  if (ports?.resolveCinemaFileUrl) {
+    return ports.resolveCinemaFileUrl(convId, clean);
+  }
+  return `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(convId)}&path=${encodeURIComponent(clean)}`;
+}
+
+function mediaKindFromPath(filePath: string): "image" | "video" | "audio" | "" {
+  const lower = filePath.toLowerCase();
+  if (/\.(png|jpe?g|webp|gif)$/.test(lower)) return "image";
+  if (/\.(mp4|webm|mov)$/.test(lower)) return "video";
+  if (/\.(wav|mp3|m4a)$/.test(lower)) return "audio";
+  return "";
+}
+
+function baseName(filePath: string): string {
+  const parts = filePath.replace(/\\/g, "/").split("/");
+  return parts[parts.length - 1] || filePath;
+}
+
+function renderMediaPreview(
+  ports: MotionCardPorts | undefined,
+  filePath: unknown,
+  caption: string,
+  expectedKind?: "image" | "video" | "audio",
+): string {
+  const clean = strVal(filePath);
+  if (!clean) return "";
+  const kind = expectedKind || mediaKindFromPath(clean);
+  if (!kind) return "";
+  const url = cinemaFileUrl(ports, clean);
+  if (!url) return "";
+  const escUrl = escapeValue(url);
+  const escCap = escapeValue(caption || baseName(clean));
+  if (kind === "image") {
+    return `<div class="cinema-media-card cinema-media-image">`
+      + `<img class="cinema-preview-img" src="${escUrl}" alt="${escCap}" loading="lazy"`
+      + ` data-cinema-action="zoom" data-cinema-src="${escUrl}" data-cinema-caption="${escCap}" />`
+      + `<div class="cinema-media-meta"><span>${escCap}</span>`
+      + `<button type="button" class="cinema-link-btn" data-cinema-action="zoom" data-cinema-src="${escUrl}" data-cinema-caption="${escCap}">放大查看</button>`
+      + `</div></div>`;
+  }
+  if (kind === "video") {
+    return `<div class="cinema-media-card cinema-media-video">`
+      + `<video class="cinema-preview-video" src="${escUrl}" controls playsinline preload="metadata"></video>`
+      + `<div class="cinema-media-meta"><span>${escCap}</span>`
+      + `<a class="cinema-media-dl" href="${escUrl}" download="${escapeValue(baseName(clean))}">下载视频</a>`
+      + `</div></div>`;
+  }
+  return `<div class="cinema-media-card cinema-media-audio">`
+    + `<audio class="cinema-preview-audio" src="${escUrl}" controls preload="metadata"></audio>`
+    + `<div class="cinema-media-meta"><span>${escCap}</span>`
+    + `<a class="cinema-media-dl" href="${escUrl}" download="${escapeValue(baseName(clean))}">下载音频</a>`
+    + `</div></div>`;
+}
+
+function renderQuickActions(actions: { label: string; prompt: string; primary?: boolean }[]): string {
+  if (!actions.length) return "";
+  const btns = actions
+    .map((a) => {
+      const cls = a.primary ? "cinema-btn cinema-btn-primary" : "cinema-btn cinema-btn-secondary";
+      return `<button type="button" class="${cls}" data-cinema-action="quick-prompt"`
+        + ` data-cinema-prompt="${escapeValue(a.prompt)}">${escapeValue(a.label)}</button>`;
+    })
+    .join("");
+  return `<div class="cinema-quick-actions">${btns}</div>`;
+}
+
+function renderBudgetApprovalBar(raw: Record<string, unknown>, ports?: MotionCardPorts): string {
+  const quoteHash = strVal(raw.quote_hash);
+  if (!quoteHash) return "";
+  const ceiling = typeof raw.retry_ceiling_usd === "number" && Number.isFinite(raw.retry_ceiling_usd)
+    ? raw.retry_ceiling_usd
+    : (typeof raw.base_total_usd === "number" && Number.isFinite(raw.base_total_usd) ? raw.base_total_usd : 1.0);
+  const explicitCap = typeof raw.budget_cap_usd === "number" && Number.isFinite(raw.budget_cap_usd)
+    ? raw.budget_cap_usd
+    : Math.max(ceiling, 0.1);
+  const defaultCap = Math.max(explicitCap, 0.05).toFixed(2);
+  const projectDir = strVal(raw.project_dir);
+  const convId = resolveConvId(ports);
+  const hasCheaper = Array.isArray(raw.cheaper_alternatives) && raw.cheaper_alternatives.length > 0;
+  return `<div class="cinema-approval-bar" data-cinema-quote-bar data-quote-hash="${escapeValue(quoteHash)}"`
+    + ` data-project-dir="${escapeValue(projectDir)}" data-conv-id="${escapeValue(convId)}">`
+    + `<label class="cinema-cap-label">批准上限 ($ USD)`
+    + `<input type="number" step="0.05" min="0.01" class="cinema-cap-input" data-cinema-cap value="${escapeValue(defaultCap)}" />`
+    + `</label>`
+    + `<button type="button" class="cinema-btn cinema-btn-primary" data-cinema-action="approve-quote"`
+    + ` data-quote-hash="${escapeValue(quoteHash)}" data-project-dir="${escapeValue(projectDir)}"`
+    + ` data-base-usd="${escapeValue(numStr(raw.base_total_usd, 4) || defaultCap)}">✓ 批准预算并继续</button>`
+    + (hasCheaper
+      ? `<button type="button" class="cinema-btn cinema-btn-secondary" data-cinema-action="use-cheaper"`
+        + ` data-quote-hash="${escapeValue(quoteHash)}">切换更便宜模型</button>`
+      : "")
+    + `<span class="cinema-approval-status" data-cinema-status></span>`
+    + `</div>`;
+}
+
+function renderTastingGrid(raw: Record<string, unknown>, ports?: MotionCardPorts): string {
+  const records = asObj(raw.records);
+  const entries = Object.entries(records);
+  if (!entries.length) return "";
+  const lowConf = new Set(
+    Array.isArray(raw.low_confidence_plates) ? raw.low_confidence_plates.map((x) => String(x)) : [],
+  );
+  const projectDir = strVal(raw.project_dir);
+  const convId = resolveConvId(ports);
+
+  const cards = entries
+    .map(([plateName, recVal]) => {
+      const rec = asObj(recVal);
+      const platePath = strVal(rec.path || rec.plate_path);
+      const url = cinemaFileUrl(ports, platePath);
+      const isLow = lowConf.has(plateName);
+      const confText = typeof rec.confidence === "number" && Number.isFinite(rec.confidence)
+        ? `${Math.round(rec.confidence * 100)}%`
+        : "";
+      const thumbHtml = url
+        ? `<img class="cinema-taste-thumb" src="${escapeValue(url)}" alt="${escapeValue(plateName)}" loading="lazy"`
+          + ` data-cinema-action="zoom" data-cinema-src="${escapeValue(url)}" data-cinema-caption="${escapeValue(plateName)}" />`
+        : `<div class="cinema-taste-thumb-placeholder">${escapeValue(plateName)}</div>`;
+      const chips = TASTE_TAG_CHIPS.map(
+        (tag) => `<button type="button" class="cinema-tag-chip" data-cinema-action="toggle-tag"`
+          + ` data-tag="${escapeValue(tag.id)}" aria-pressed="false">${escapeValue(tag.label)}</button>`,
+      ).join("");
+      return `<div class="cinema-taste-item${isLow ? " cinema-taste-low" : ""}" data-cinema-plate="${escapeValue(plateName)}">`
+        + thumbHtml
+        + `<div class="cinema-taste-head">`
+        + `<span class="cinema-taste-name">${escapeValue(plateName)}</span>`
+        + (confText ? `<span class="cinema-taste-conf">${escapeValue(confText)}</span>` : "")
+        + `</div>`
+        + `<div class="cinema-taste-verdicts">`
+        + `<button type="button" class="cinema-verdict-btn" data-cinema-action="rate-plate" data-verdict="like" aria-pressed="false">👍 留用</button>`
+        + `<button type="button" class="cinema-verdict-btn" data-cinema-action="rate-plate" data-verdict="reject" aria-pressed="false">👎 淘汰</button>`
+        + `</div>`
+        + `<div class="cinema-taste-tags">${chips}</div>`
+        + `</div>`;
+    })
+    .join("");
+
+  return `<div class="cinema-taste-panel" data-cinema-taste-form data-project-dir="${escapeValue(projectDir)}"`
+    + ` data-conv-id="${escapeValue(convId)}">`
+    + `<div class="ptool-motion-section-title">候选画面品鉴（点选留用/淘汰与特征标签）</div>`
+    + `<div class="cinema-taste-grid">${cards}</div>`
+    + `<div class="cinema-taste-footer">`
+    + `<button type="button" class="cinema-btn cinema-btn-primary" data-cinema-action="submit-taste">提交品鉴结果给导演</button>`
+    + `<span class="cinema-approval-status" data-cinema-taste-status></span>`
+    + `</div></div>`;
+}
+
+export function renderCinemaReceipt(
+  toolName: string,
+  p: MotionPayload,
+  ports?: MotionCardPorts,
+): string {
   const raw = p as unknown as Record<string, unknown>;
   const rows: string[] = [];
 
@@ -118,7 +298,7 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     if (raw.path) rows.push(detailRow("Path", raw.path, true));
     if (raw.anchor_y != null) rows.push(detailRow("Anchor line", `${(Number(raw.anchor_y) * 100).toFixed(1)}%`, true));
     if (raw.attached_for_vision === true) rows.push(detailRow("Vision", "attached to model context"));
-    return rows.join("");
+    return renderMediaPreview(ports, raw.path, `Inspect: ${baseName(strVal(raw.path))}`, "image") + rows.join("");
   }
 
   if (toolName === "inspect_video") {
@@ -127,7 +307,8 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     if (raw.total_frames != null) rows.push(detailRow("Frames", `${raw.total_frames} (${numStr(raw.duration_s, 2, "s")})`, true));
     if (cad.status) rows.push(detailRow("Cadence", `${cad.status} (max ratio ${numStr(cad.max_phase_ratio, 3)})`, true));
     if (raw.attached_for_vision === true) rows.push(detailRow("Vision", "contact sheet attached"));
-    return rows.join("");
+    const sheet = renderMediaPreview(ports, raw.contact_sheet || raw.sheet_path, "Video Contact Sheet", "image");
+    return sheet + rows.join("");
   }
 
   if (toolName === "cinema_cost_quote") {
@@ -137,6 +318,14 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     if (raw.exceeds_budget_cap === true) rows.push(detailRow("Cap warning", "exceeds budget_cap_usd"));
     if (raw.pricing_known === false) rows.push(detailRow("Pricing", "unverified model — confirm provider rate"));
     if (raw.quote_hash) rows.push(detailRow("Quote hash", String(raw.quote_hash).slice(0, 16), true));
+    const items = Array.isArray(raw.items)
+      ? raw.items.map((it) => {
+          const obj = asObj(it);
+          const sub = obj.subtotal_usd != null ? `$${numStr(obj.subtotal_usd, 4)}` : "待确认";
+          const dur = obj.duration_s != null ? ` · ${obj.duration_s}s` : "";
+          return `${obj.creator_id ?? ""}/${obj.model_id ?? ""} ×${obj.count ?? 1}${dur} → ${sub}`;
+        })
+      : [];
     const alts = Array.isArray(raw.cheaper_alternatives)
       ? raw.cheaper_alternatives.map((a) => {
           const obj = asObj(a);
@@ -144,7 +333,10 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
           return `${obj.for_model ?? ""} → ${alt.creator_id ?? ""}/${alt.model_id ?? ""} ($${alt.unit_price_usd ?? "?"}/${alt.unit ?? "unit"})`;
         })
       : [];
-    return rows.join("") + section("Cheaper verified options", list(alts, "ptool-motion-hint", 6));
+    return rows.join("")
+      + section("Line items", list(items, "", 10))
+      + section("Cheaper verified options", list(alts, "ptool-motion-hint", 6))
+      + renderBudgetApprovalBar(raw, ports);
   }
 
   if (toolName === "cinema_taste_summary") {
@@ -165,7 +357,11 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     rows.push(detailRow("Raw crest IQR", numStr(raw.raw_crest_iqr_pct, 2, "%"), true));
     rows.push(detailRow("Locked crest IQR", numStr(raw.locked_crest_iqr_pct, 2, "%"), true));
     if (raw.lock_json) rows.push(detailRow("Lock file", raw.lock_json, true));
-    return rows.join("") + section("Low-confidence plates", list(raw.low_confidence_plates, "ptool-motion-warn", 8));
+    const sheet = renderMediaPreview(ports, raw.contact_sheet || raw.sheet_path, "Anchor Lock Contact Sheet", "image");
+    return sheet
+      + rows.join("")
+      + section("Low-confidence plates", list(raw.low_confidence_plates, "ptool-motion-warn", 8))
+      + renderTastingGrid(raw, ports);
   }
 
   if (toolName === "cinema_prepare_first_frame") {
@@ -173,7 +369,7 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     rows.push(detailRow("Output", raw.output_path, true));
     rows.push(detailRow("Size", `${raw.width ?? "?"}×${raw.height ?? "?"} (shift_only=${String(raw.shift_only ?? false)})`, true));
     if (raw.framing_binding_digest) rows.push(detailRow("Binding SHA-256", String(raw.framing_binding_digest).slice(0, 16), true));
-    return rows.join("");
+    return renderMediaPreview(ports, raw.output_path, `Locked First Frame: ${strVal(raw.plate)}`, "image") + rows.join("");
   }
 
   if (toolName === "cinema_check_clip" || toolName === "cinema_retime_clip") {
@@ -185,7 +381,18 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     if (outcome.verified_even != null) rows.push(detailRow("Verified even", String(outcome.verified_even), true));
     if (raw.output_dir) rows.push(detailRow("Frames dir", raw.output_dir, true));
     if (cad.recommendation) rows.push(detailRow("Action", cad.recommendation));
-    return rows.join("");
+    const sheet = renderMediaPreview(ports, raw.contact_sheet || raw.sheet_path, "Clip Cadence Sheet", "image");
+    const actions: { label: string; prompt: string; primary?: boolean }[] = [];
+    if (toolName === "cinema_check_clip" && (cad.status === "drop_frame_judder" || cad.status === "speed_drift")) {
+      const clipPath = strVal(raw.clip_path || raw.path);
+      const mode = cad.status === "drop_frame_judder" ? "drop_frame" : "even_speed";
+      actions.push({
+        label: "⚡ 一键光流重定时修复卡顿",
+        prompt: `请立即使用 cinema_retime_clip（mode="${mode}"${cad.jump_frame_mod4 != null ? `, jump_frame_mod4=${cad.jump_frame_mod4}` : ""}）修复刚才检测到节奏问题的片段${clipPath ? `（${clipPath}）` : ""}，并复检确认帧率均匀。`,
+        primary: true,
+      });
+    }
+    return sheet + rows.join("") + renderQuickActions(actions);
   }
 
   if (toolName === "cinema_analyze_reference") {
@@ -195,7 +402,8 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     if (rules.moving_ratio != null) rows.push(detailRow("Moving ratio", numStr(Number(rules.moving_ratio) * 100, 0, "%"), true));
     if (rules.crest_iqr_pct != null) rows.push(detailRow("Crest IQR", numStr(rules.crest_iqr_pct, 2, "%"), true));
     const glitches = Array.isArray(raw.glitches) ? raw.glitches.map((g) => `f=${asObj(g).frame} ${asObj(g).kind} (${asObj(g).shot})`) : [];
-    return rows.join("") + section("Detected glitches", list(glitches, "ptool-motion-err", 10));
+    const sheet = renderMediaPreview(ports, raw.lines_sheet || raw.contact_sheet, "Reference Forensics Sheet", "image");
+    return sheet + rows.join("") + section("Detected glitches", list(glitches, "ptool-motion-err", 10));
   }
 
   if (toolName === "cinema_render_cutlist" || toolName === "cinema_compare_versions") {
@@ -204,7 +412,29 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     if (raw.total_frames != null) rows.push(detailRow("Duration", `${raw.total_frames}f (${numStr(raw.duration_s, 2, "s")})`, true));
     if (raw.output_path) rows.push(detailRow("Output", raw.output_path, true));
     if (raw.sheet_path) rows.push(detailRow("Contact sheet", raw.sheet_path, true));
-    return rows.join("");
+    const video = renderMediaPreview(
+      ports,
+      raw.output_path,
+      toolName === "cinema_compare_versions" ? "A/B Version Comparison" : `Cut v${raw.version ?? 1}`,
+      "video",
+    );
+    const sheet = renderMediaPreview(ports, raw.sheet_path, "Cut Contact Sheet", "image");
+    const actions: { label: string; prompt: string; primary?: boolean }[] = [];
+    if (toolName === "cinema_render_cutlist") {
+      const ver = Number(raw.version ?? 0);
+      if (Number.isFinite(ver) && ver >= 2) {
+        actions.push({
+          label: `🔀 生成 v${ver - 1} vs v${ver} A/B 对比视频`,
+          prompt: `请调用 cinema_compare_versions 将上一版 v${ver - 1} 与当前 v${ver} 合成为上下分屏的 A/B 对比视频，并总结两版画质与节奏改进点。`,
+          primary: true,
+        });
+      }
+      actions.push({
+        label: "🎵 为本版剪辑生成卡点配乐",
+        prompt: `请根据当前剪辑（v${raw.version ?? 1}）的切点时间轴规划单乐器分轨配乐，先通过 cinema_cost_quote 报价，批准后再生成并卡点混音。`,
+      });
+    }
+    return video + sheet + rows.join("") + renderQuickActions(actions);
   }
 
   if (toolName === "cinema_audio_analyze" || toolName === "cinema_score_render") {
@@ -218,7 +448,13 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     }
     if (raw.measured_integrated_lufs != null) rows.push(detailRow("Loudness", `${numStr(raw.measured_integrated_lufs, 2, " LUFS")}`, true));
     if (raw.output_path) rows.push(detailRow("Output", raw.output_path, true));
-    return rows.join("");
+    const audio = renderMediaPreview(
+      ports,
+      raw.output_path || raw.audio_path,
+      toolName === "cinema_score_render" ? "Master Score Mix" : "Analyzed Stem",
+      "audio",
+    );
+    return audio + rows.join("");
   }
 
   // Budget-gated media generation (`generate_image`, `generate_video`, `generate_audio_stem`) & Blender
@@ -231,5 +467,19 @@ export function renderCinemaReceipt(toolName: string, p: MotionPayload): string 
     const cap = ledger.budget_cap_usd != null ? ` / $${numStr(ledger.budget_cap_usd, 2)}` : "";
     rows.push(detailRow("Spend ledger", `$${numStr(ledger.cumulative_usd, 4)}${cap} USD`, true));
   }
-  return rows.join("");
+  const preview = toolName === "generate_image"
+    ? renderMediaPreview(ports, raw.output_path, `Generated Plate: ${baseName(strVal(raw.output_path))}`, "image")
+    : toolName === "generate_video"
+      ? renderMediaPreview(ports, raw.output_path, `Generated Clip: ${baseName(strVal(raw.output_path))}`, "video")
+      : toolName === "generate_audio_stem"
+        ? renderMediaPreview(ports, raw.output_path, `Generated Stem: ${baseName(strVal(raw.output_path))}`, "audio")
+        : "";
+  const actions: { label: string; prompt: string }[] = [];
+  if (toolName === "generate_video" && strVal(raw.output_path)) {
+    actions.push({
+      label: "🔍 检测帧率与卡顿",
+      prompt: `请对刚生成的视频片段 ${strVal(raw.output_path)} 运行 cinema_check_clip 检查是否存在掉帧卡顿或锚点漂移。`,
+    });
+  }
+  return preview + rows.join("") + renderQuickActions(actions);
 }

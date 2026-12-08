@@ -153,6 +153,7 @@ let fetchEnabled = true,
   activeFlow = "",   // "" | "builtin:autopilot" | <orchestration id>
   imageGenEnabled = false,
   imageGenMode = false,
+  cinemaMode = false,
   humanGuidanceEnabled = false,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar

@@ -526,6 +526,17 @@ pub(super) fn resolve_conv_config_map(
         },
     );
     out.insert("planMode".to_owned(), Value::Bool(plan_mode));
+    out.insert(
+        "cinemaMode".to_owned(),
+        Value::Bool(if is_active {
+            coerce_bool_opt(
+                ov.get("cinemaMode"),
+                coerce_bool_opt(conv.get("cinemaMode"), false),
+            )
+        } else {
+            coerce_bool_opt(conv.get("cinemaMode"), false)
+        }),
+    );
     out.insert("delegateMode".to_owned(), Value::Bool(delegate_mode));
     if let Some(cm) = pick_val(is_active, ov.get("chatMode"), conv.get("chatMode"))
         .and_then(Value::as_str)
@@ -736,6 +747,10 @@ pub(in crate::routes) fn resolve_conv_settings_map(
     out.insert(
         "imageGenMode".to_owned(),
         Value::Bool(coerce_bool_opt(conv.get("imageGenMode"), false)),
+    );
+    out.insert(
+        "cinemaMode".to_owned(),
+        Value::Bool(coerce_bool_opt(conv.get("cinemaMode"), false)),
     );
     out.insert(
         "imageGenModel".to_owned(),

@@ -6,9 +6,10 @@
 //! require an owner-provided `explicit_unit_price_usd` or surface `pricing_known: false`
 //! with an explicit human confirmation requirement.
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -320,6 +321,7 @@ pub fn build_cost_quote(req: &CostQuoteRequest) -> io::Result<Value> {
         "budget_cap_usd": req.budget_cap_usd,
         "exceeds_budget_cap": exceeds_cap,
         "requires_human_approval": true,
+        "project_dir": req.project_dir,
         "items": line_items,
         "cheaper_alternatives": cheaper_alternatives,
         "notes": if !all_pricing_known {
@@ -407,6 +409,68 @@ pub fn verify_approval_token(
         ));
     }
     Ok(())
+}
+
+/// Persist a server-signed `ApprovalToken` into `<project_dir>/approvals.json`
+/// atomically so paid media generation tools can verify owner approval by
+/// `quote_hash` without requiring the LLM to transcribe 64-char signatures.
+pub fn save_approval_record(project_dir: &Path, token: &ApprovalToken) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(project_dir)?;
+    let path = project_dir.join("approvals.json");
+    let mut records: BTreeMap<String, ApprovalToken> = if path.is_file() {
+        let raw = std::fs::read(&path)?;
+        serde_json::from_slice(&raw).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    records.insert(token.quote_hash.clone(), token.clone());
+    let tmp = project_dir.join(format!(
+        ".approvals.{}.{}.tmp",
+        std::process::id(),
+        token.issued_at_ms
+    ));
+    let body = serde_json::to_vec_pretty(&records)?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Look up a persisted `ApprovalToken` for `quote_hash` from `<project_dir>/approvals.json`.
+pub fn load_approval_record(
+    project_dir: &Path,
+    quote_hash: &str,
+) -> io::Result<Option<ApprovalToken>> {
+    let path = project_dir.join("approvals.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read(&path)?;
+    let records: BTreeMap<String, ApprovalToken> = serde_json::from_slice(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid approvals.json: {e}"),
+        )
+    })?;
+    Ok(records.get(quote_hash).cloned())
+}
+
+/// List all persisted `ApprovalToken` records under `<project_dir>/approvals.json`,
+/// ordered by `issued_at_ms` ascending.
+pub fn list_approval_records(project_dir: &Path) -> io::Result<Vec<ApprovalToken>> {
+    let path = project_dir.join("approvals.json");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read(&path)?;
+    let records: BTreeMap<String, ApprovalToken> = serde_json::from_slice(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid approvals.json: {e}"),
+        )
+    })?;
+    let mut out: Vec<ApprovalToken> = records.into_values().collect();
+    out.sort_by_key(|t| t.issued_at_ms);
+    Ok(out)
 }
 
 /// Read total recorded spend (USD) from `<project_dir>/ledger.jsonl`.

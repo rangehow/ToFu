@@ -144,3 +144,75 @@ test('cinema director, vision inspection, tasting and budget-quote receipts rend
   const inspect = text(render('inspect_image', { source_width: 1920, source_height: 1080, output_width: 960, output_height: 540, anchor_y: 0.505, attached_for_vision: true }));
   for (const token of ['1920×1080', '960×540', '50.5%', 'attached to model context']) assert.ok(inspect.includes(token), token);
 });
+
+test('interactive cinema cards render inline media previews, approval bar, tasting grid and escape attributes', () => {
+  const ports = {
+    text: (_, fallback) => fallback,
+    convId: () => 'conv-42',
+    resolveCinemaFileUrl: (cid, p) => `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(cid)}&path=${encodeURIComponent(p)}`,
+  };
+  const renderCinema = (toolName, payload) =>
+    renderMotionCard({ toolName, roundNum: 9, toolContent: JSON.stringify(payload) }, '<svg></svg>', '', ports);
+
+  // 1. Quote approval bar renders editable cap + approve button + cheaper button
+  const quoteHtml = renderCinema('cinema_cost_quote', {
+    ok: true,
+    base_total_usd: 0.28,
+    retry_ceiling_usd: 0.42,
+    budget_cap_usd: 0.80,
+    quote_hash: 'hash_abc123',
+    project_dir: '.tofu_cinema',
+    cheaper_alternatives: [{ for_model: 'a', alternative: { creator_id: 'openai', model_id: 'mini', unit_price_usd: 0.01, unit: 'per_image' } }],
+  });
+  const qDom = new JSDOM(quoteHtml);
+  const approveBtn = qDom.window.document.querySelector('[data-cinema-action="approve-quote"]');
+  assert.ok(approveBtn);
+  assert.equal(approveBtn.dataset.quoteHash, 'hash_abc123');
+  assert.ok(qDom.window.document.querySelector('[data-cinema-action="use-cheaper"]'));
+  assert.equal(qDom.window.document.querySelector('details').hasAttribute('open'), true);
+  qDom.window.close();
+
+  // 2. Cut-list render emits inline <video> player, zoomable contact sheet, and A/B compare quick action for v2+
+  const cutHtml = renderCinema('cinema_render_cutlist', {
+    ok: true,
+    version: 2,
+    shots: 6,
+    total_frames: 240,
+    duration_s: 10.0,
+    output_path: 'renders/cut_v2.mp4',
+    sheet_path: 'renders/sheet_v2.jpg',
+  });
+  const cDom = new JSDOM(cutHtml);
+  assert.match(cDom.window.document.querySelector('video').getAttribute('src'), /conv_id=conv-42.*cut_v2\.mp4/);
+  assert.match(cDom.window.document.querySelector('img[data-cinema-action="zoom"]').getAttribute('src'), /sheet_v2\.jpg/);
+  assert.ok(cDom.window.document.querySelector('[data-cinema-action="quick-prompt"]'));
+  cDom.window.close();
+
+  // 3. Anchor lock emits interactive candidate tasting grid with safe attribute escaping
+  const lockHtml = renderCinema('cinema_lock_anchor', {
+    ok: true,
+    count: 2,
+    raw_crest_iqr_pct: 3.1,
+    locked_crest_iqr_pct: 0.2,
+    sheet_path: 'lock_sheet.jpg',
+    records: {
+      's01"<script>': { path: 'plates/s01.png', confidence: 0.92 },
+    },
+  });
+  assert.doesNotMatch(lockHtml, /<script>/);
+  const lDom = new JSDOM(lockHtml);
+  assert.ok(lDom.window.document.querySelector('[data-cinema-taste-form]'));
+  assert.ok(lDom.window.document.querySelector('[data-cinema-action="submit-taste"]'));
+  assert.equal(lDom.window.document.querySelector('[data-cinema-plate]').dataset.cinemaPlate, 's01"<script>');
+  lDom.window.close();
+
+  // 4. Audio score renders inline <audio controls> player
+  const scoreHtml = renderCinema('cinema_score_render', {
+    ok: true,
+    output_path: 'score/master.wav',
+    measured_integrated_lufs: -14.1,
+  });
+  const aDom = new JSDOM(scoreHtml);
+  assert.match(aDom.window.document.querySelector('audio').getAttribute('src'), /master\.wav/);
+  aDom.window.close();
+});

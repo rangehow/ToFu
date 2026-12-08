@@ -16,6 +16,7 @@
 //! missing `job.json` or `state == "running"`, returns `None` so Python's live
 //! `_motion_runtime` answers authoritatively.
 
+mod cinema_api;
 mod finished_poll;
 pub mod media_providers;
 mod replacement_media;
@@ -98,6 +99,10 @@ enum MotionRoute {
     Status,
     ShotRecipes,
     AudioContract,
+    CinemaFile,
+    CinemaWorkspace,
+    CinemaApproveQuote,
+    CinemaTaste,
     StartVideo,
     PollTask(String),
     AbortTask(String),
@@ -119,6 +124,18 @@ fn match_route(path: &str) -> Option<MotionRoute> {
     }
     if path == "/api/v4/motion/audio-contract" {
         return Some(MotionRoute::AudioContract);
+    }
+    if path == "/api/v4/motion/cinema/file" {
+        return Some(MotionRoute::CinemaFile);
+    }
+    if path == "/api/v4/motion/cinema/workspace" {
+        return Some(MotionRoute::CinemaWorkspace);
+    }
+    if path == "/api/v4/motion/cinema/approve-quote" {
+        return Some(MotionRoute::CinemaApproveQuote);
+    }
+    if path == "/api/v4/motion/cinema/taste" {
+        return Some(MotionRoute::CinemaTaste);
     }
     if path == "/api/v4/motion/videos" {
         return Some(MotionRoute::StartVideo);
@@ -174,6 +191,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             match_route(path),
             Some(
                 MotionRoute::StartVideo
+                    | MotionRoute::CinemaApproveQuote
+                    | MotionRoute::CinemaTaste
                     | MotionRoute::AbortTask(_)
                     | MotionRoute::SceneRegen { .. }
                     | MotionRoute::SceneEdit { .. }
@@ -498,6 +517,8 @@ pub(crate) async fn handle(
         MotionRoute::Status
         | MotionRoute::ShotRecipes
         | MotionRoute::AudioContract
+        | MotionRoute::CinemaFile
+        | MotionRoute::CinemaWorkspace
         | MotionRoute::PollTask(_)
         | MotionRoute::VideoFile { .. }
         | MotionRoute::Scenes { .. }
@@ -507,6 +528,8 @@ pub(crate) async fn handle(
             }
         }
         MotionRoute::StartVideo
+        | MotionRoute::CinemaApproveQuote
+        | MotionRoute::CinemaTaste
         | MotionRoute::AbortTask(_)
         | MotionRoute::SceneRegen { .. }
         | MotionRoute::SceneEdit { .. }
@@ -999,6 +1022,26 @@ pub(crate) async fn handle(
             audio_contract_value(),
             request_id,
         )),
+        MotionRoute::CinemaFile => Some(
+            cinema_api::handle_file(routes, owner_id, method, path, query, headers, request_id)
+                .await,
+        ),
+        MotionRoute::CinemaWorkspace => Some(
+            cinema_api::handle_workspace(
+                routes, owner_id, method, path, query, headers, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaApproveQuote => Some(
+            cinema_api::handle_approve_quote(
+                routes, owner_id, method, path, headers, body, request_id,
+            )
+            .await,
+        ),
+        MotionRoute::CinemaTaste => Some(
+            cinema_api::handle_taste(routes, owner_id, method, path, headers, body, request_id)
+                .await,
+        ),
         MotionRoute::PollTask(task_id) => {
             let Some((_, job)) = owned_motion_job(routes, &task_id, owner_id, motion_tenant) else {
                 return Some(v4_not_found(method, "not_found", path, request_id));

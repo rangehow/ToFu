@@ -30,6 +30,7 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly activeFlow?: unknown;
   readonly imageGenEnabled?: unknown;
   readonly imageGenMode?: unknown;
+  readonly cinemaMode?: unknown;
   readonly imageGenModel?: unknown;
   readonly imageGenProviderId?: unknown;
   readonly imageGenCount?: unknown;
@@ -133,6 +134,7 @@ export function buildConversationSettingsSnapshot(
     activeFlow: source.activeFlow || '',
     imageGenEnabled: source.imageGenEnabled,
     imageGenMode: source.imageGenMode,
+    cinemaMode: Boolean(source.cinemaMode),
     imageGenModel: source.imageGenModel,
     imageGenProviderId: source.imageGenProviderId,
     imageGenCount: source.imageGenCount,

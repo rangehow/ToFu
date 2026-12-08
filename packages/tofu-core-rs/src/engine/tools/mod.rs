@@ -43,6 +43,7 @@ mod human_guidance;
 pub mod lsp;
 pub mod mcp;
 pub mod media_inspect;
+pub mod media_provider_exec;
 pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;

@@ -13,7 +13,9 @@ The binding selects the Coordinator for autonomous project work. An ordinary
 attended chat may also select the project's roots; it remains an ordinary
 conversation and does not acquire Coordinator dispatch authority or a second
 binding. Its roots are canonicalized at admission and never created by the
-route.
+route. The conversation named by the binding is that project's Coordinator even
+when its identity does not use the `coordinator-` prefix; only other
+conversations selecting the same roots stay ordinary.
 
 ## Current owners
 
@@ -42,6 +44,12 @@ messaging app. Notification decisions belong to the owner's Global Router; a
 Project Coordinator has no inbound channel binding of its own. An explicit
 channel send uses the channel authority and the Router's owner-delegation
 rules.
+
+Report attachments resolve against the admitted conversation workspace: the
+managed conversation workspace, or the canonical project root selected at
+admission. The storage authority must advertise
+`ownerScopedCoordinatorReportFiles`; a report whose attachment set changes
+under one identity conflicts instead of replacing files.
 
 Continue, checkpoint rewind and Regenerate use the ordinary native Attempt
 commands. Attempt creation checks the saved source owner, tenant and Coordinator

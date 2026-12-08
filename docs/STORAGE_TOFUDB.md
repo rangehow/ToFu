@@ -2099,4 +2099,21 @@ because live post-settlement diagnostic contracts read `clientObservations`
 immediately after `request.terminal`; moving trace compaction to the archived
 slimming pass preserves both live diagnostics and long-term storage efficiency.
 
+## Context ledger apply scope (2026-12-08)
+
+**Problem:** the append-only context ledger caches the model-message view of a
+conversation. Regenerate and checkpoint resume replace or rewind the Turn
+projection (an input edit can even replace its retained images), so appending
+the edited user message on top of the cached history showed the model stale
+attachments and duplicate user turns.
+
+**Decision:** the resident compiles the ledger view only for append-only
+attempts (`generate`, `continue`, `answer_guidance`). `regenerate` and
+`checkpoint_resume` rebuild messages from the authoritative Turn history and
+do not append a ledger group.
+
+**Alternatives considered:** teaching the ledger to replace or rewind one
+group. Rejected: the ledger is deliberately append-only, and a regenerated
+Turn is bounded retry traffic where the rebuild cost is irrelevant.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

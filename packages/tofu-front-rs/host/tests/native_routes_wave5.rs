@@ -5106,11 +5106,11 @@ async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rou
     .await;
     assert_eq!(stored.status, 200, "{}", stored.text());
     assert_eq!(stored.json()["stored"], true);
-    assert!(store
-        .model_routing_secrets
-        .lock()
-        .unwrap()
-        .contains_key(&(1, String::new(), "oauth_token:claude".to_owned())));
+    assert!(store.model_routing_secrets.lock().unwrap().contains_key(&(
+        1,
+        String::new(),
+        "oauth_token:claude".to_owned()
+    )));
 
     let status = send(
         server.addr,
@@ -5144,11 +5144,11 @@ async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rou
     .await;
     assert_eq!(logout.status, 200, "{}", logout.text());
     assert_eq!(logout.json()["logged_out"], true);
-    assert!(!store
-        .model_routing_secrets
-        .lock()
-        .unwrap()
-        .contains_key(&(1, String::new(), "oauth_token:claude".to_owned())));
+    assert!(!store.model_routing_secrets.lock().unwrap().contains_key(&(
+        1,
+        String::new(),
+        "oauth_token:claude".to_owned()
+    )));
 
     let after_logout = send(
         server.addr,
@@ -5271,10 +5271,7 @@ async fn wave5_update_shutdown_forwards_to_attached_supervisor_stop() {
         }
     });
 
-    let base_dir = std::env::temp_dir().join(format!(
-        "tofu-wave5-shutdown-{}",
-        std::process::id()
-    ));
+    let base_dir = std::env::temp_dir().join(format!("tofu-wave5-shutdown-{}", std::process::id()));
     let data_dir = base_dir.join("data");
     std::fs::create_dir_all(data_dir.join("config")).unwrap();
 

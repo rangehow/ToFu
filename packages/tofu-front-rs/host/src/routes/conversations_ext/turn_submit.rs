@@ -1449,7 +1449,10 @@ mod tests {
         let mut plan_settings = Map::new();
         plan_settings.insert("projectPath".into(), project_value.clone());
         plan_settings.insert("planMode".into(), Value::Bool(true));
-        assert!(ordinary_project_chat("project-chat", &[Some(&plan_settings)]));
+        assert!(ordinary_project_chat(
+            "project-chat",
+            &[Some(&plan_settings)]
+        ));
         assert!(!ordinary_project_chat(
             "coordinator-1",
             &[Some(&plan_settings)]

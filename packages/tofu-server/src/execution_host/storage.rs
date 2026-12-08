@@ -875,6 +875,87 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         Some(&self.command_registry)
     }
 
+    fn enrich_messages(
+        &self,
+        task: &StartRequest,
+        messages: &mut Vec<tofu_core_rs::engine::types::Message>,
+    ) {
+        if task.context.get("headlessCheckpoint").is_some()
+            || task.context.get("plannerMode") == Some(&Value::Bool(true))
+        {
+            return;
+        }
+        let role_str = task
+            .context
+            .get("sessionRole")
+            .or_else(|| task.context.get("session_role"))
+            .and_then(Value::as_str);
+        if matches!(role_str, Some("watchdog")) {
+            return;
+        }
+        let memory_enabled = task
+            .context
+            .get("memoryEnabled")
+            .or_else(|| task.context.get("memory_enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let data_root = (!self.config.data_root.as_os_str().is_empty())
+            .then_some(self.config.data_root.as_path());
+        let workspace = self.workspace(task);
+        let workspace_opt = workspace.is_dir().then_some(workspace.as_path());
+
+        if let Some(stable_ctx) = tofu_core_rs::engine::memory_index::build_stable_turn1_context(
+            data_root,
+            workspace_opt,
+            task.identity.owner_user_id,
+        ) {
+            let already = messages
+                .iter()
+                .take_while(|m| m.role == tofu_core_rs::engine::types::Role::System)
+                .any(|m| m.content.contains(&stable_ctx));
+            if !already {
+                let end = messages
+                    .iter()
+                    .take_while(|m| m.role == tofu_core_rs::engine::types::Role::System)
+                    .count();
+                messages.insert(
+                    end,
+                    tofu_core_rs::engine::types::Message::text(
+                        tofu_core_rs::engine::types::Role::System,
+                        stable_ctx,
+                    ),
+                );
+            }
+        }
+
+        if let Some(last_user) = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == tofu_core_rs::engine::types::Role::User && !m.is_meta)
+            .map(|m| m.content.clone())
+        {
+            if let Some(tail_ctx) = tofu_core_rs::engine::memory_index::build_turn_tail_injection(
+                self.config.storage_client.as_deref(),
+                data_root,
+                workspace_opt,
+                task.identity.owner_user_id,
+                &last_user,
+                memory_enabled,
+            ) {
+                let mut note = tofu_core_rs::engine::types::Message::text(
+                    tofu_core_rs::engine::types::Role::User,
+                    tail_ctx,
+                );
+                note.is_meta = true;
+                let insert_at = messages
+                    .iter()
+                    .rposition(|m| m.role == tofu_core_rs::engine::types::Role::User)
+                    .unwrap_or(messages.len());
+                messages.insert(insert_at, note);
+            }
+        }
+    }
+
     fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
         if task.context.get("headlessCheckpoint").is_some() {
             return self.headless_ports(task).map(|_| ());

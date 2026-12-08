@@ -2151,6 +2151,15 @@ fn execute_conversation_attempt(
                                 .count();
                             messages.insert(end, material);
                         }
+                        let memory_enabled = super::super::tools::surface::bool_toggle(
+                            &attempt_config,
+                            "memoryEnabled",
+                            "memory_enabled",
+                            true,
+                        ) && session_role
+                            != super::super::tools::SessionRole::Watchdog;
+                        let workspace_opt =
+                            has_project_workspace.then_some(workspace_preview.as_path());
                         if !planner
                             && !restricted_project
                             && consultation.is_none()
@@ -2159,44 +2168,15 @@ fn execute_conversation_attempt(
                             && (session_role != super::super::tools::SessionRole::Unspecified
                                 || attempt_config.contains_key("_conversationExecutionIdentity"))
                         {
-                            let owner_memories: Vec<Value> =
-                                if super::super::tools::surface::bool_toggle(
-                                    &attempt_config,
-                                    "memoryEnabled",
-                                    "memory_enabled",
-                                    true,
-                                ) && session_role != super::super::tools::SessionRole::Watchdog
-                                {
-                                    let list_p = json!({
-                                        "namespace": super::super::tools::MEMORY_NAMESPACE,
-                                        "user_id": ctx.owner_user_id,
-                                        "limit": 12,
-                                    });
-                                    ctx.client
-                                        .query("record.list", list_p.as_object(), None, None)
-                                        .ok()
-                                        .and_then(|v| match v {
-                                            Value::Array(arr) => Some(arr),
-                                            Value::Object(obj) => obj
-                                                .get("records")
-                                                .or_else(|| obj.get("items"))
-                                                .and_then(Value::as_array)
-                                                .cloned(),
-                                            _ => None,
-                                        })
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .filter_map(|r| r.get("value").cloned())
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
+                            // Keep Layer 1 System Prompt static across turns for KV-cache
+                            // stability: never inject volatile per-turn memories here
+                            // (they are injected dynamically at Layer 4 tail below).
                             if let Some(composed) =
                                 super::super::tools::surface::compose_system_prompt(
                                     session_role,
                                     &attempt_config,
                                     Some(&turn),
-                                    &owner_memories,
+                                    &[],
                                 )
                             {
                                 // Replace any bare leading system prompt copied from
@@ -2218,6 +2198,33 @@ fn execute_conversation_attempt(
                                     }
                                 } else {
                                     messages.insert(0, Message::text(Role::System, composed));
+                                }
+                            }
+                        }
+                        if !planner
+                            && !restricted_project
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                            && !staged_automation_agent
+                            && session_role != super::super::tools::SessionRole::Watchdog
+                        {
+                            if let Some(stable_ctx) =
+                                super::super::memory_index::build_stable_turn1_context(
+                                    Some(&ctx.data_root),
+                                    workspace_opt,
+                                    ctx.owner_user_id,
+                                )
+                            {
+                                let already_present = messages
+                                    .iter()
+                                    .take_while(|m| m.role == Role::System)
+                                    .any(|m| m.content.contains(&stable_ctx));
+                                if !already_present {
+                                    let end = messages
+                                        .iter()
+                                        .take_while(|message| message.role == Role::System)
+                                        .count();
+                                    messages.insert(end, Message::text(Role::System, stable_ctx));
                                 }
                             }
                         }
@@ -2258,6 +2265,25 @@ fn execute_conversation_attempt(
                                     "<disclosed_tools>\nPreviously disclosed tools available via `execute`: {}\n</disclosed_tools>",
                                     initial_disclosed_tools.join(", ")
                                 ));
+                            }
+                            if let Some(last_user_text) = messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == Role::User && !m.is_meta)
+                                .map(|m| m.content.as_str())
+                            {
+                                if let Some(tail_ctx) =
+                                    super::super::memory_index::build_turn_tail_injection(
+                                        Some(&ctx.client),
+                                        Some(&ctx.data_root),
+                                        workspace_opt,
+                                        ctx.owner_user_id,
+                                        last_user_text,
+                                        memory_enabled,
+                                    )
+                                {
+                                    tail_notes.push(tail_ctx);
+                                }
                             }
                             if !tail_notes.is_empty() {
                                 let mut note_msg =

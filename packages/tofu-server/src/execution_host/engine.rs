@@ -67,6 +67,15 @@ pub trait EnginePortsFactory: Send + Sync {
     fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
         None
     }
+
+    /// Optional KV-prefix-safe 2-layer context enrichment (`My Context` / `AGENTS.md` /
+    /// `skills_index` at Layer 1, hybrid memories & `$skill-id` expansion at Layer 4 tail).
+    fn enrich_messages(
+        &self,
+        _task: &StartRequest,
+        _messages: &mut Vec<tofu_core_rs::engine::types::Message>,
+    ) {
+    }
 }
 
 /// Execute one accepted task and return its settled report.
@@ -189,9 +198,11 @@ impl SessionLauncher for CoreSessionLauncher {
             ledger,
             require_action_on_open_work,
         };
+        let mut messages = task.messages.clone();
+        self.factory.enrich_messages(task, &mut messages);
         let outcome = run_with_runtime(
             &config,
-            task.messages.clone(),
+            messages,
             task.content.clone(),
             &Ports {
                 provider: ports.provider.as_ref(),

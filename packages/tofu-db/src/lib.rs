@@ -103,6 +103,7 @@ mod generated_model_context_projection;
 mod generated_paper_build;
 mod generated_project_dispatch_storage;
 mod generated_request_inspector_projection;
+pub mod hybrid_index;
 pub use tofu_contracts::generated_storage_operations;
 pub use tofu_contracts::generated_storage_v2;
 mod generated_system_note_vocabulary;

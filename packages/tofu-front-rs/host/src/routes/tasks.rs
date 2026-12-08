@@ -456,12 +456,9 @@ pub(crate) async fn handle(
                         path,
                         request_id,
                     ),
-                    Err(_) => v4_internal_error(
-                        method,
-                        "Task start execution failed",
-                        path,
-                        request_id,
-                    ),
+                    Err(_) => {
+                        v4_internal_error(method, "Task start execution failed", path, request_id)
+                    }
                 });
             }
             let kind = parsed
@@ -621,10 +618,9 @@ pub(crate) async fn handle(
                     return Some(v4_not_found(method, "Task not found", path, request_id));
                 };
                 let execution = Arc::clone(execution);
-                let removed = tokio::task::spawn_blocking(move || {
-                    execution.remove_task(owner_id, &task_id)
-                })
-                .await;
+                let removed =
+                    tokio::task::spawn_blocking(move || execution.remove_task(owner_id, &task_id))
+                        .await;
                 Some(match removed {
                     Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
                     Ok(Err(error)) => v4_problem(
@@ -636,9 +632,7 @@ pub(crate) async fn handle(
                         path,
                         request_id,
                     ),
-                    Err(_) => {
-                        v4_internal_error(method, "Task removal failed", path, request_id)
-                    }
+                    Err(_) => v4_internal_error(method, "Task removal failed", path, request_id),
                 })
             }
             _ => None,

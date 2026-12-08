@@ -683,10 +683,7 @@ pub(crate) async fn handle(
             );
             put_payload.insert("key".to_owned(), Value::String(record_key));
             put_payload.insert("user_id".to_owned(), Value::from(owner));
-            put_payload.insert(
-                "expected_version".to_owned(),
-                Value::from(expected_version),
-            );
+            put_payload.insert("expected_version".to_owned(), Value::from(expected_version));
             put_payload.insert(
                 "value".to_owned(),
                 json!({

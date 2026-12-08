@@ -880,7 +880,8 @@ mod conversation_abort_tests {
             }
         }));
 
-        host.start(request("conv-slow")).expect("start first attempt");
+        host.start(request("conv-slow"))
+            .expect("start first attempt");
         // Worker is now terminal in `active` but still blocked inside settlement observer.
         observer_entered.wait();
 

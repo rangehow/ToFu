@@ -101,3 +101,18 @@ jobs:
       - run: make contracts-check test-frontend test-sdk
         env:
           TOFU_CHROMIUM: /usr/bin/google-chrome
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: Fetch unified workspace dependencies
+        run: cargo fetch --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Run the recorded front-host coverage floor
+        run: make test-coverage

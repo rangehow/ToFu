@@ -19,6 +19,8 @@ still govern the Rust and browser suites.
 - `make test-native` runs the focused standalone suites.
 - `make test-contract-wiring` runs the authz matcher, registration,
   strict-storage and real-authority core-read audits together.
+- `make test-coverage` runs the recorded `tofu-front-host` line/function/region
+  coverage floor from `docs/coverage_baseline.json`.
 - `make test-api`, `test-api-core`, `test-server`, `test-execution-host`,
   `test-engine`, `test-storage`, `test-project`, `test-contracts`,
   `test-mcp`, `test-harness-index` and the other `test-*` targets select one
@@ -144,13 +146,22 @@ endpoint and the behavior a production request actually reaches:
 - `frontend_api_inventory` requires the real source scan's computed URLs to
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.
-- `tofu-xtask contracts` resolves every endpoint `owner` through
-  `contracts/route_owners_v1.json`, rewrites it to a native Rust module, keeps
-  the historical path in `legacyOwner`, and fails on a missing module.
+- `tofu-xtask contracts` generates `OPERATIONS` and the endpoint index from
+  `packages/tofu-contracts/src/route_registry.rs`; `api_v1.yaml` remains the
+  OpenAPI schema source and is checked against the registration table.
   `tofu-contracts::api_contract` rechecks the generated index independently.
 
 When adding a route, run the nearest audit above in addition to the focused
 handler test. A new storage operation must be added to the contract first.
+
+## Coverage
+
+`make test-coverage` runs `cargo llvm-cov -p tofu-front-host --tests` and
+enforces the recorded floor in `docs/coverage_baseline.json` (currently 54%
+lines and 55% functions; region coverage is recorded for comparison). The
+baseline is a ratchet: raise it when a change improves coverage; never lower it
+to pass a change. The command fails with an install hint when
+`cargo-llvm-cov` is absent rather than silently skipping the gate.
 
 ## Frontend policy
 

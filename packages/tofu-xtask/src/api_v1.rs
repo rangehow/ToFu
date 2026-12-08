@@ -31,16 +31,15 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::json::{array, boolean, field, integer, object, string, truthy, Object};
+use crate::json::{array, field, integer, object, string, truthy, Object};
 use crate::names::{doc_text, rust_field_name, rust_string, rust_type_name};
+use tofu_contracts::route_registry::RouteRegistration;
 
 pub const CONTRACT: &str = "contracts/api_v1.yaml";
 pub const CONTRACT_ID: &str = "tofu.api-contract/v1";
-pub const ROUTE_OWNERS_CONTRACT: &str = "contracts/route_owners_v1.json";
 pub const RUST_OUTPUT: &str = "packages/tofu-contracts/src/generated_api_v1.rs";
 pub const INDEX_OUTPUT: &str = "contracts/api_endpoint_index_v1.json";
 /// The index's `$comment`.
@@ -623,14 +622,28 @@ fn is_bare_ref(schema: &Value) -> bool {
         .is_some_and(|map| map.len() == 1 && map.contains_key("$ref"))
 }
 
-fn optional_string(value: Option<&Value>, what: &str) -> Result<String, String> {
-    match value {
-        None | Some(Value::Null) => Ok("None".into()),
-        Some(value) => Ok(format!("Some({})", rust_string(string(value, what)?))),
-    }
+fn optional_rust_string(value: Option<&str>) -> String {
+    value
+        .map(|value| format!("Some({})", rust_string(value)))
+        .unwrap_or_else(|| "None".to_owned())
 }
 
-pub fn render_rust(contract: &Value, route_owners: &Value) -> Result<String, String> {
+fn optional_rust_bool(value: Option<bool>) -> String {
+    value
+        .map(|value| format!("Some({value})"))
+        .unwrap_or_else(|| "None".to_owned())
+}
+
+fn rust_scopes(value: Option<&[&str]>) -> String {
+    value
+        .map(|values| {
+            let literals: Vec<String> = values.iter().map(|value| rust_string(value)).collect();
+            format!("Some(&[{}])", literals.join(", "))
+        })
+        .unwrap_or_else(|| "None".to_owned())
+}
+
+pub fn render_rust(contract: &Value, routes: &[RouteRegistration]) -> Result<String, String> {
     let mut renderer = Renderer::new(contract);
     if let Some(schemas) = component_schemas(contract) {
         for (name, schema) in schemas {
@@ -809,89 +822,38 @@ pub fn render_rust(contract: &Value, route_owners: &Value) -> Result<String, Str
         ]
         .map(String::from),
     );
-    let mut sorted = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let rule = string(field(row.record, "rule", ROUTE_KEY)?, ROUTE_KEY)?;
-        let transport = string(field(row.record, "transport", ROUTE_KEY)?, ROUTE_KEY)?;
-        sorted.push(((rule, row.method.to_uppercase(), transport), row));
-    }
-    sorted.sort_by(|left, right| left.0.cmp(&right.0));
-    for ((rule, method, transport), row) in sorted {
-        let record = row.record;
-        let public = match record.get("public") {
-            None | Some(Value::Null) => "None".to_string(),
-            Some(value) => format!("Some({})", boolean(value, "public")?),
-        };
-        let scopes = match record.get("requiredScopes") {
-            None | Some(Value::Null) => "None".to_string(),
-            Some(values) => {
-                let mut literals = Vec::new();
-                for value in array(values, "requiredScopes")? {
-                    literals.push(rust_string(string(value, "requiredScopes")?));
-                }
-                format!("Some(&[{}])", literals.join(", "))
-            }
-        };
-        let operation_id = row
-            .operation
-            .and_then(|operation| operation.get("operationId"));
-        let path = row.path.map(|path| Value::String(path.to_string()));
+    for route in routes {
         lines.extend([
             "    Operation {".to_string(),
-            format!("        method: {},", rust_string(&method)),
-            format!("        path: {},", optional_string(path.as_ref(), "path")?),
-            format!("        rule: {},", rust_string(rule)),
+            format!("        method: {},", rust_string(route.method)),
+            format!("        path: {},", optional_rust_string(route.path)),
+            format!("        rule: {},", rust_string(route.rule)),
             format!(
                 "        operation_id: {},",
-                optional_string(operation_id, "operationId")?
+                optional_rust_string(route.operation_id)
             ),
             format!(
                 "        transport: Transport::{},",
-                if transport == "websocket" {
-                    "Websocket"
-                } else {
-                    "Http"
+                match route.transport {
+                    tofu_contracts::generated_api_v1::Transport::Http => "Http",
+                    tofu_contracts::generated_api_v1::Transport::Websocket => "Websocket",
                 }
             ),
             format!(
                 "        response_contract: {},",
-                optional_string(record.get("responseContract"), "responseContract")?
+                optional_rust_string(route.response_contract)
             ),
+            format!("        raw_success: {},", route.raw_success),
+            format!("        scope: {},", optional_rust_string(route.scope)),
+            format!("        public: {},", optional_rust_bool(route.public)),
             format!(
-                "        raw_success: {},",
-                record.get("rawSuccess").is_some_and(truthy)
+                "        required_scopes: {},",
+                rust_scopes(route.required_scopes)
             ),
-            format!(
-                "        scope: {},",
-                optional_string(record.get("scope"), "scope")?
-            ),
-            format!("        public: {public},"),
-            format!("        required_scopes: {scopes},"),
-            format!(
-                "        bridge: {},",
-                record.get("bridge").is_some_and(truthy)
-            ),
-            format!(
-                "        documented: {},",
-                boolean(field(record, "documented", ROUTE_KEY)?, "documented")?
-            ),
-            format!(
-                "        owner: {},",
-                rust_string(
-                    &route_owner_paths(
-                        route_owners,
-                        record
-                            .get("owner")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                    )?
-                    .0
-                )
-            ),
-            format!(
-                "        handler: {},",
-                rust_string(string(field(record, "handler", ROUTE_KEY)?, "handler")?)
-            ),
+            format!("        bridge: {},", route.bridge),
+            format!("        documented: {},", route.documented),
+            format!("        owner: {},", rust_string(route.owner)),
+            format!("        handler: {},", rust_string(route.handler)),
             "    },".to_string(),
         ]);
     }
@@ -915,167 +877,96 @@ pub fn render_rust(contract: &Value, route_owners: &Value) -> Result<String, Str
     Ok(lines.join("\n"))
 }
 
-/// Load the legacy-owner to native-module map. The map is the single place
-/// that turns an YAML `owner` into the Rust file a maintainer can open.
-pub fn load_route_owners(text: &str) -> Result<Value, String> {
-    let document: Value =
-        serde_json::from_str(text).map_err(|error| format!("{ROUTE_OWNERS_CONTRACT}: {error}"))?;
-    if document.get("contract").and_then(Value::as_str) != Some("tofu.route-owners/v1") {
-        return Err(format!(
-            "{ROUTE_OWNERS_CONTRACT}: contract must be tofu.route-owners/v1"
-        ));
-    }
-    let owners = document
-        .get("owners")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
-    for (owner, files) in owners {
-        let Some(files) = files.as_array() else {
-            return Err(format!(
-                "{ROUTE_OWNERS_CONTRACT}: {owner} must map to an array of files"
-            ));
-        };
-        if files.is_empty() {
-            return Err(format!("{ROUTE_OWNERS_CONTRACT}: {owner} has no files"));
-        }
-        for file in files {
-            let Some(file) = file.as_str().filter(|file| !file.is_empty()) else {
-                return Err(format!(
-                    "{ROUTE_OWNERS_CONTRACT}: {owner} has an empty file"
-                ));
-            };
-            if file.starts_with('/') || file.contains('\\') || file.contains("..") {
-                return Err(format!(
-                    "{ROUTE_OWNERS_CONTRACT}: {owner} file {file:?} must be a relative forward-slash path"
-                ));
-            }
-        }
-    }
-    Ok(document)
-}
-
-/// Verify every mapped module exists under the declared implementation root.
-/// This is the gate that stops the owner map from drifting into dead paths.
-pub fn validate_route_owners(root: &Path, document: &Value) -> Result<(), String> {
-    let implementation_root = document
-        .get("implementationRoot")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: implementationRoot must be a string"))?;
-    let owners = document
-        .get("owners")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
-    let base = root.join(implementation_root);
-    for (owner, files) in owners {
-        for file in files.as_array().into_iter().flatten() {
-            let relative = file.as_str().unwrap_or_default();
-            if !base.join(relative).is_file() {
-                return Err(format!(
-                    "{ROUTE_OWNERS_CONTRACT}: {owner} -> {relative} is not a tracked file"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resolve one legacy YAML owner to repo-relative native module paths. The
-/// first path is the primary owner; every path is checked by
-/// `validate_route_owners` during generation.
-fn route_owner_paths(
-    route_owners: &Value,
-    legacy_owner: &str,
-) -> Result<(String, Vec<String>), String> {
-    if legacy_owner.is_empty() {
-        return Ok((String::new(), Vec::new()));
-    }
-    let implementation_root = route_owners
-        .get("implementationRoot")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: implementationRoot must be a string"))?;
-    let owner_map = route_owners
-        .get("owners")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
-    let files = owner_map
-        .get(legacy_owner)
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            format!(
-                "{INDEX_OUTPUT}: no native route owner for {legacy_owner:?} \
-                 (add it to {ROUTE_OWNERS_CONTRACT})"
-            )
-        })?;
-    let paths: Vec<String> = files
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|file| format!("{implementation_root}/{file}"))
-        .collect();
-    let primary = paths
-        .first()
-        .cloned()
-        .ok_or_else(|| format!("{INDEX_OUTPUT}: empty native owner for {legacy_owner:?}"))?;
-    Ok((primary, paths))
-}
-
 /// The endpoint index: every route record as `{method, path: rule, ...}`,
 /// sorted by (path, method, transport). `owner` is rewritten to the first
 /// native module; `legacyOwner` keeps the historical YAML path and
 /// `nativeOwner` lists every relevant module.
-pub fn render_index(contract: &Value, route_owners: &Value) -> Result<String, String> {
-    let owner_map = route_owners
-        .get("owners")
-        .and_then(Value::as_object)
-        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
-    let mut used_owners = HashSet::new();
+pub fn render_index(contract: &Value, routes: &[RouteRegistration]) -> Result<String, String> {
     let mut endpoints = Vec::new();
-    for row in operation_rows(contract)? {
+    let mut ordered: Vec<&RouteRegistration> = routes.iter().collect();
+    ordered.sort_by_key(|route| {
+        (
+            route.rule,
+            route.method,
+            match route.transport {
+                tofu_contracts::generated_api_v1::Transport::Http => "http",
+                tofu_contracts::generated_api_v1::Transport::Websocket => "websocket",
+            },
+        )
+    });
+    for route in ordered {
+        let transport = match route.transport {
+            tofu_contracts::generated_api_v1::Transport::Http => "http",
+            tofu_contracts::generated_api_v1::Transport::Websocket => "websocket",
+        };
         let mut entry = Object::new();
-        entry.insert("method".into(), Value::String(row.method.to_uppercase()));
-        entry.insert("path".into(), field(row.record, "rule", ROUTE_KEY)?.clone());
-        for (key, value) in row.record {
-            if key != "rule" && key != "method" {
-                entry.insert(key.clone(), value.clone());
-            }
+        entry.insert("method".into(), Value::String(route.method.to_owned()));
+        entry.insert("path".into(), Value::String(route.rule.to_owned()));
+        entry.insert("transport".into(), Value::String(transport.to_owned()));
+        entry.insert(
+            "responseContract".into(),
+            route
+                .response_contract
+                .map(|value| Value::String(value.to_owned()))
+                .unwrap_or(Value::Null),
+        );
+        if route.raw_success {
+            entry.insert("rawSuccess".into(), Value::Bool(true));
         }
-        let legacy_owner = entry
-            .get("owner")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        used_owners.insert(legacy_owner.clone());
-        let (primary, native_paths) = route_owner_paths(route_owners, &legacy_owner)?;
-        entry.insert("owner".into(), Value::String(primary.clone()));
+        entry.insert("summary".into(), Value::String(route.summary.to_owned()));
+        entry.insert(
+            "tags".into(),
+            Value::Array(
+                route
+                    .tags
+                    .iter()
+                    .map(|tag| Value::String((*tag).to_owned()))
+                    .collect(),
+            ),
+        );
+        entry.insert(
+            "scope".into(),
+            route
+                .scope
+                .map(|value| Value::String(value.to_owned()))
+                .unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "public".into(),
+            route.public.map(Value::Bool).unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "requiredScopes".into(),
+            route
+                .required_scopes
+                .map(|scopes| {
+                    Value::Array(
+                        scopes
+                            .iter()
+                            .map(|scope| Value::String((*scope).to_owned()))
+                            .collect(),
+                    )
+                })
+                .unwrap_or(Value::Null),
+        );
+        entry.insert("documented".into(), Value::Bool(route.documented));
+        entry.insert("owner".into(), Value::String(route.owner.to_owned()));
+        entry.insert("handler".into(), Value::String(route.handler.to_owned()));
         entry.insert(
             "nativeOwner".into(),
-            Value::Array(native_paths.into_iter().map(Value::String).collect()),
+            Value::Array(
+                route
+                    .native_owner
+                    .iter()
+                    .map(|owner| Value::String((*owner).to_owned()))
+                    .collect(),
+            ),
         );
-        if legacy_owner != primary {
-            entry.insert("legacyOwner".into(), Value::String(legacy_owner));
+        if let Some(legacy) = route.legacy_owner {
+            entry.insert("legacyOwner".into(), Value::String(legacy.to_owned()));
         }
         endpoints.push(entry);
     }
-    let mut unused: Vec<&String> = owner_map
-        .keys()
-        .filter(|owner| !used_owners.contains(*owner))
-        .collect();
-    unused.sort();
-    if !unused.is_empty() {
-        return Err(format!(
-            "{ROUTE_OWNERS_CONTRACT}: unused route owner mappings: {unused:?}"
-        ));
-    }
-    let key = |entry: &Object| -> (String, String, String) {
-        let text = |name: &str| {
-            entry
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        (text("path"), text("method"), text("transport"))
-    };
-    endpoints.sort_by_key(key);
     let contract_map = object(contract, CONTRACT)?;
     let mut document = Object::new();
     document.insert("$comment".into(), Value::String(INDEX_COMMENT.into()));
@@ -1104,6 +995,7 @@ pub fn render_index(contract: &Value, route_owners: &Value) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::boolean;
 
     fn contract(schemas: Value) -> Value {
         json!({
@@ -1112,20 +1004,54 @@ mod tests {
         })
     }
 
-    fn route_owners_for_tests() -> Value {
-        json!({
-            "contract": "tofu.route-owners/v1",
-            "implementationRoot": "packages/tofu-front-rs/host/src",
-            "owners": {
-                "example": ["routes/example.rs"],
-                "trading": ["routes/trading.rs"],
-                "routes/example.py": ["routes/example.rs"],
+    fn test_routes() -> Vec<RouteRegistration> {
+        vec![
+            RouteRegistration {
+                method: "GET",
+                path: Some("/api/v4/example/{id}"),
+                rule: "/api/v4/example/<id>",
+                operation_id: Some("getExample"),
+                transport: tofu_contracts::generated_api_v1::Transport::Http,
+                response_contract: None,
+                raw_success: false,
+                summary: "",
+                tags: &[],
+                scope: None,
+                public: None,
+                required_scopes: None,
+                bridge: false,
+                documented: true,
+                owner: "packages/tofu-front-rs/host/src/routes/example.rs",
+                handler: "example::get",
+                native_owner: &["packages/tofu-front-rs/host/src/routes/example.rs"],
+                legacy_owner: Some("routes/example.py"),
             },
-        })
+            RouteRegistration {
+                method: "GET",
+                path: Some("/api/v4/trading/market/history"),
+                rule: "/api/v4/trading/market/history",
+                operation_id: Some("getTradingProviderMarketHistory"),
+                transport: tofu_contracts::generated_api_v1::Transport::Http,
+                response_contract: None,
+                raw_success: false,
+                summary: "",
+                tags: &[],
+                scope: None,
+                public: None,
+                required_scopes: None,
+                bridge: false,
+                documented: true,
+                owner: "packages/tofu-front-rs/host/src/routes/trading.rs",
+                handler: "trading::history",
+                native_owner: &["packages/tofu-front-rs/host/src/routes/trading.rs"],
+                legacy_owner: None,
+            },
+        ]
     }
 
     fn render_rust(contract: &Value) -> Result<String, String> {
-        super::render_rust(contract, &route_owners_for_tests())
+        let routes = test_routes();
+        super::render_rust(contract, &routes)
     }
 
     fn field_line(rendered: &str, name: &str) -> String {
@@ -1139,11 +1065,6 @@ mod tests {
 
     #[test]
     fn native_route_rules_reject_openapi_parameter_spelling() {
-        let owners = json!({
-            "contract": "tofu.route-owners/v1",
-            "implementationRoot": "packages/tofu-front-rs/host/src",
-            "owners": {"routes/example.py": ["routes/example.rs"]},
-        });
         let mut document = contract(json!({}));
         document["paths"] = json!({
             "/api/v4/example/{id}": {"get": {"x-tofu-route": {
@@ -1151,15 +1072,140 @@ mod tests {
                 "owner":"routes/example.py",
             }}}
         });
-        let problem = render_index(&document, &owners).unwrap_err();
+        let problem = operation_rows(&document).err().unwrap();
         assert!(problem.contains("GET /api/v4/example/{id}"), "{problem}");
         assert!(problem.contains("<parameter>"), "{problem}");
         document["paths"]["/api/v4/example/{id}"]["get"][ROUTE_KEY]["rule"] =
             json!("/api/v4/example/<id>");
-        let index = render_index(&document, &owners).unwrap();
+        let routes = test_routes();
+        let index = render_index(&document, &routes).unwrap();
         assert!(index.contains("/api/v4/example/<id>"));
         assert!(index.contains("packages/tofu-front-rs/host/src/routes/example.rs"));
         assert!(index.contains("routes/example.py"));
+    }
+
+    #[test]
+    fn committed_yaml_matches_the_route_registry() {
+        use tofu_contracts::route_registry::ROUTES;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("contracts/api_v1.yaml")).unwrap();
+        let contract = load(&text).unwrap();
+        let rows = operation_rows(&contract).unwrap();
+        assert_eq!(rows.len(), ROUTES.len(), "route count");
+        for row in rows {
+            let rule = string(field(row.record, "rule", ROUTE_KEY).unwrap(), ROUTE_KEY).unwrap();
+            let method = row.method.to_uppercase();
+            let transport = string(
+                field(row.record, "transport", ROUTE_KEY).unwrap(),
+                ROUTE_KEY,
+            )
+            .unwrap();
+            let route = ROUTES
+                .iter()
+                .find(|route| {
+                    route.method.eq_ignore_ascii_case(&method)
+                        && route.rule == rule
+                        && matches!(
+                            (route.transport, transport),
+                            (tofu_contracts::generated_api_v1::Transport::Http, "http")
+                                | (
+                                    tofu_contracts::generated_api_v1::Transport::Websocket,
+                                    "websocket"
+                                )
+                        )
+                })
+                .unwrap_or_else(|| panic!("{method} {rule} is missing from route_registry.rs"));
+            let yaml_owner =
+                string(field(row.record, "owner", ROUTE_KEY).unwrap(), ROUTE_KEY).unwrap();
+            assert_eq!(
+                route.handler,
+                string(field(row.record, "handler", ROUTE_KEY).unwrap(), ROUTE_KEY).unwrap(),
+                "{method} {rule} handler"
+            );
+            assert_eq!(
+                route.documented,
+                boolean(
+                    field(row.record, "documented", ROUTE_KEY).unwrap(),
+                    ROUTE_KEY
+                )
+                .unwrap(),
+                "{method} {rule} documented"
+            );
+            assert_eq!(
+                route.raw_success,
+                row.record.get("rawSuccess").is_some_and(truthy),
+                "{method} {rule} rawSuccess"
+            );
+            assert_eq!(
+                route.bridge,
+                row.record.get("bridge").is_some_and(truthy),
+                "{method} {rule} bridge"
+            );
+            assert_eq!(
+                route.scope,
+                row.record.get("scope").and_then(Value::as_str),
+                "{method} {rule} scope"
+            );
+            assert_eq!(
+                route.response_contract,
+                row.record.get("responseContract").and_then(Value::as_str),
+                "{method} {rule} responseContract"
+            );
+            assert_eq!(
+                route.operation_id,
+                row.operation
+                    .and_then(|operation| operation.get("operationId"))
+                    .and_then(Value::as_str),
+                "{method} {rule} operationId"
+            );
+            assert_eq!(
+                route.public,
+                row.record.get("public").and_then(Value::as_bool),
+                "{method} {rule} public"
+            );
+            let required: Option<Vec<&str>> = row
+                .record
+                .get("requiredScopes")
+                .and_then(Value::as_array)
+                .map(|values| values.iter().filter_map(Value::as_str).collect());
+            assert_eq!(
+                route.required_scopes.map(|scopes| scopes.to_vec()),
+                required,
+                "{method} {rule} requiredScopes"
+            );
+            let (summary, tags) = match row.operation {
+                Some(operation) => (
+                    operation
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    operation
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|values| values.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                ),
+                None => (
+                    row.record
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    row.record
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|values| values.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                ),
+            };
+            assert_eq!(route.summary, summary, "{method} {rule} summary");
+            assert_eq!(route.tags.to_vec(), tags, "{method} {rule} tags");
+            assert_eq!(route.path, row.path, "{method} {rule} OpenAPI path");
+            if let Some(legacy) = route.legacy_owner {
+                assert_eq!(legacy, yaml_owner, "{method} {rule} legacy owner");
+            } else {
+                assert_eq!(route.owner, yaml_owner, "{method} {rule} native owner");
+            }
+        }
     }
 
     #[test]

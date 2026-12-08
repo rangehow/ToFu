@@ -138,6 +138,34 @@ fn operations_table_is_a_complete_route_registration_table() {
 }
 
 #[test]
+fn operations_match_the_route_registry() {
+    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
+    use tofu_contracts::route_registry::ROUTES;
+    assert_eq!(ROUTES.len(), OPERATIONS.len());
+    for route in ROUTES {
+        let operation = OPERATIONS
+            .iter()
+            .find(|operation| {
+                operation.method.eq_ignore_ascii_case(route.method)
+                    && operation.rule == route.rule
+                    && matches!(
+                        (operation.transport, route.transport),
+                        (Transport::Http, Transport::Http)
+                            | (Transport::Websocket, Transport::Websocket)
+                    )
+            })
+            .unwrap_or_else(|| panic!("{} {} not in OPERATIONS", route.method, route.rule));
+        assert_eq!(operation.owner, route.owner, "{} owner", route.rule);
+        assert_eq!(operation.handler, route.handler, "{} handler", route.rule);
+        assert_eq!(
+            operation.required_scopes, route.required_scopes,
+            "{} scopes",
+            route.rule
+        );
+    }
+}
+
+#[test]
 fn conversation_sync_fixtures_round_trip() {
     round_trip::<api::ConversationSyncV3ConversationSyncSnapshot>("ConversationSyncSnapshot.json");
     round_trip::<api::ConversationSyncV3ConversationTurnPage>("ConversationTurnPage.json");

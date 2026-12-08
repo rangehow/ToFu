@@ -57,7 +57,7 @@ use super::{AppendSettledRequest, ProjectionUpdateRequest, ledger_ops, model_con
 use super::projection::{materialize_turn, materialize_turn_at};
 use super::mutations::delete_owned_identity_claim;
 use super::attempts::{load_attempt_for_update, read_attempt_document};
-use super::reads::{revision, tolerant_activity_timestamp};
+use super::reads::tolerant_activity_timestamp;
 
 pub(super) const DOCUMENT_IDENTITY: &str = "turns";
 pub(super) const SYNC_DOCUMENT_IDENTITY: &str = "conversation_sync_events";
@@ -3203,6 +3203,7 @@ pub(super) fn store_projection_sync_event(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn main_turn_count(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

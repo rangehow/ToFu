@@ -1393,7 +1393,7 @@ fn managed_search_evidence_depth_reads_structured_results() {
             let read = socket.read(&mut buffer).unwrap_or(0);
             let request = String::from_utf8_lossy(&buffer[..read]);
             let html = if request.starts_with("GET /candidate ") {
-                "<html><body><article><h1>Candidate fact</h1><p>The candidate value is 7 units.</p></article></body></html>"
+                "<html><body><article><h1>Candidate fact</h1><p>The candidate benchmark is 7 units.</p></article></body></html>"
             } else {
                 "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>"
             };
@@ -1438,7 +1438,7 @@ done
         id: "search-evidence".into(),
         name: "web_search".into(),
         arguments: json!({
-            "query": "controlling value",
+            "query": "controlling value candidate benchmark",
             "depth": "standard",
             "max_chars": 8000
         })
@@ -1458,7 +1458,12 @@ done
         output.contains("The controlling value is 42 units."),
         "{output}"
     );
+    assert!(
+        output.contains("The candidate benchmark is 7 units."),
+        "{output}"
+    );
     assert!(output.contains(&format!("{address}/doc")), "{output}");
+    assert!(output.contains(&format!("{address}/candidate")), "{output}");
     assert!(output.contains("Source: search"), "{output}");
     assert!(output.contains("Read 2 source page(s)"), "{output}");
     client.close();

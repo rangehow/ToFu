@@ -50,7 +50,9 @@ pub fn replace_positional_placeholders(sql: &str) -> String {
                 out.push('\'');
                 i += 1;
                 while i < len {
-                    let ch = sql[i..].chars().next().unwrap();
+                    let Some(ch) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(ch);
                     i += ch.len_utf8();
                     if ch == '\'' {
@@ -67,7 +69,9 @@ pub fn replace_positional_placeholders(sql: &str) -> String {
                 out.push('"');
                 i += 1;
                 while i < len {
-                    let ch = sql[i..].chars().next().unwrap();
+                    let Some(ch) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(ch);
                     i += ch.len_utf8();
                     if ch == '"' {
@@ -82,7 +86,9 @@ pub fn replace_positional_placeholders(sql: &str) -> String {
             }
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
                 while i < len && bytes[i] != b'\n' {
-                    let ch = sql[i..].chars().next().unwrap();
+                    let Some(ch) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(ch);
                     i += ch.len_utf8();
                 }
@@ -96,7 +102,9 @@ pub fn replace_positional_placeholders(sql: &str) -> String {
                         i += 2;
                         break;
                     }
-                    let ch = sql[i..].chars().next().unwrap();
+                    let Some(ch) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(ch);
                     i += ch.len_utf8();
                 }
@@ -108,7 +116,9 @@ pub fn replace_positional_placeholders(sql: &str) -> String {
                 i += 1;
             }
             _ => {
-                let ch = sql[i..].chars().next().unwrap();
+                let Some(ch) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -122,7 +132,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
 
     // 1. INSERT OR IGNORE INTO ... -> INSERT INTO ... ON CONFLICT DO NOTHING
     static RE_INSERT_IGNORE: OnceLock<Regex> = OnceLock::new();
-    let re_ignore = RE_INSERT_IGNORE.get_or_init(|| Regex::new(r"(?i)\bINSERT\s+OR\s+IGNORE\s+INTO\b").unwrap());
+    let re_ignore = RE_INSERT_IGNORE
+        .get_or_init(|| Regex::new(r"(?i)\bINSERT\s+OR\s+IGNORE\s+INTO\b").expect("valid static regex"));
     if re_ignore.is_match(&s) {
         s = re_ignore.replace(&s, "INSERT INTO").into_owned();
         if !s.to_ascii_uppercase().contains("ON CONFLICT") {
@@ -138,7 +149,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
     // 2. INSERT OR REPLACE INTO table(cols) VALUES (...) -> ON CONFLICT DO UPDATE
     static RE_INSERT_REPLACE: OnceLock<Regex> = OnceLock::new();
     let re_replace = RE_INSERT_REPLACE.get_or_init(|| {
-        Regex::new(r"(?is)^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)\s*;?\s*$").unwrap()
+        Regex::new(r"(?is)^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)\s*;?\s*$")
+            .expect("valid static regex")
     });
     if let Some(caps) = re_replace.captures(&s) {
         let table = caps[1].trim();
@@ -163,7 +175,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
 
     // 3. COLLATE BINARY -> COLLATE "C"
     static RE_COLLATE_BINARY: OnceLock<Regex> = OnceLock::new();
-    let re_collate = RE_COLLATE_BINARY.get_or_init(|| Regex::new(r"(?i)\bCOLLATE\s+BINARY\b").unwrap());
+    let re_collate = RE_COLLATE_BINARY
+        .get_or_init(|| Regex::new(r"(?i)\bCOLLATE\s+BINARY\b").expect("valid static regex"));
     if re_collate.is_match(&s) {
         s = re_collate.replace_all(&s, r#"COLLATE "C""#).into_owned();
     }
@@ -171,7 +184,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
     // 4. LENGTH(CAST(expr AS BLOB)) -> octet_length(convert_to(CAST(expr AS TEXT), 'UTF8'))
     static RE_LEN_CAST_BLOB: OnceLock<Regex> = OnceLock::new();
     let re_len_blob = RE_LEN_CAST_BLOB.get_or_init(|| {
-        Regex::new(r"(?i)\bLENGTH\s*\(\s*CAST\s*\(\s*([^()]+?|\([^()]*\))\s+AS\s+BLOB\s*\)\s*\)").unwrap()
+        Regex::new(r"(?i)\bLENGTH\s*\(\s*CAST\s*\(\s*([^()]+?|\([^()]*\))\s+AS\s+BLOB\s*\)\s*\)")
+            .expect("valid static regex")
     });
     if re_len_blob.is_match(&s) {
         s = re_len_blob.replace_all(&s, "octet_length(convert_to(CAST($1 AS TEXT), 'UTF8'))").into_owned();
@@ -179,8 +193,9 @@ fn rewrite_sql_constructs(sql: &str) -> String {
 
     // 5. CAST(expr AS BLOB) -> convert_to(CAST(expr AS TEXT), 'UTF8')
     static RE_CAST_BLOB: OnceLock<Regex> = OnceLock::new();
-    let re_cast_blob =
-        RE_CAST_BLOB.get_or_init(|| Regex::new(r"(?i)\bCAST\s*\(\s*([^()]+?|\([^()]*\))\s+AS\s+BLOB\s*\)").unwrap());
+    let re_cast_blob = RE_CAST_BLOB.get_or_init(|| {
+        Regex::new(r"(?i)\bCAST\s*\(\s*([^()]+?|\([^()]*\))\s+AS\s+BLOB\s*\)").expect("valid static regex")
+    });
     if re_cast_blob.is_match(&s) {
         s = re_cast_blob.replace_all(&s, "convert_to(CAST($1 AS TEXT), 'UTF8')").into_owned();
     }
@@ -188,8 +203,10 @@ fn rewrite_sql_constructs(sql: &str) -> String {
     // 6. json_extract(expr, '$.a.b') -> ((expr)::jsonb #>> '{a,b}')
     //    json_extract(expr, '$[0]') -> ((expr)::jsonb -> 0)
     static RE_JSON_EXTRACT_PATH: OnceLock<Regex> = OnceLock::new();
-    let re_jpath = RE_JSON_EXTRACT_PATH
-        .get_or_init(|| Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\.([A-Za-z0-9_.]+)'\s*\)").unwrap());
+    let re_jpath = RE_JSON_EXTRACT_PATH.get_or_init(|| {
+        Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\.([A-Za-z0-9_.]+)'\s*\)")
+            .expect("valid static regex")
+    });
     if re_jpath.is_match(&s) {
         s = re_jpath
             .replace_all(&s, |caps: &regex::Captures<'_>| {
@@ -200,40 +217,45 @@ fn rewrite_sql_constructs(sql: &str) -> String {
             .into_owned();
     }
     static RE_JSON_EXTRACT_IDX: OnceLock<Regex> = OnceLock::new();
-    let re_jidx = RE_JSON_EXTRACT_IDX
-        .get_or_init(|| Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\[(\d+)\]'\s*\)").unwrap());
+    let re_jidx = RE_JSON_EXTRACT_IDX.get_or_init(|| {
+        Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\[(\d+)\]'\s*\)").expect("valid static regex")
+    });
     if re_jidx.is_match(&s) {
         s = re_jidx.replace_all(&s, "(($1)::jsonb -> $2)").into_owned();
     }
 
     // 7. json_valid(expr) -> ((expr) IS NOT NULL) and json_type(expr) -> jsonb_typeof((expr)::jsonb)
     static RE_JSON_VALID: OnceLock<Regex> = OnceLock::new();
-    let re_jvalid = RE_JSON_VALID.get_or_init(|| Regex::new(r"(?i)\bjson_valid\s*\(([^()]+)\)").unwrap());
+    let re_jvalid = RE_JSON_VALID
+        .get_or_init(|| Regex::new(r"(?i)\bjson_valid\s*\(([^()]+)\)").expect("valid static regex"));
     if re_jvalid.is_match(&s) {
         s = re_jvalid.replace_all(&s, "(($1) IS NOT NULL)").into_owned();
     }
     static RE_JSON_TYPE: OnceLock<Regex> = OnceLock::new();
-    let re_jtype = RE_JSON_TYPE.get_or_init(|| Regex::new(r"(?i)\bjson_type\s*\(([^()]+)\)").unwrap());
+    let re_jtype = RE_JSON_TYPE
+        .get_or_init(|| Regex::new(r"(?i)\bjson_type\s*\(([^()]+)\)").expect("valid static regex"));
     if re_jtype.is_match(&s) {
         s = re_jtype.replace_all(&s, "jsonb_typeof(($1)::jsonb)").into_owned();
     }
 
     // 8. datetime('now') and strftime('%s', 'now')
     static RE_DATETIME_NOW: OnceLock<Regex> = OnceLock::new();
-    let re_dt = RE_DATETIME_NOW.get_or_init(|| Regex::new(r"(?i)\bdatetime\s*\(\s*'now'\s*\)").unwrap());
+    let re_dt = RE_DATETIME_NOW
+        .get_or_init(|| Regex::new(r"(?i)\bdatetime\s*\(\s*'now'\s*\)").expect("valid static regex"));
     if re_dt.is_match(&s) {
         s = re_dt.replace_all(&s, "CURRENT_TIMESTAMP").into_owned();
     }
     static RE_STRFTIME_EPOCH: OnceLock<Regex> = OnceLock::new();
-    let re_epoch =
-        RE_STRFTIME_EPOCH.get_or_init(|| Regex::new(r"(?i)\bstrftime\s*\(\s*'%s'\s*,\s*'now'\s*\)").unwrap());
+    let re_epoch = RE_STRFTIME_EPOCH
+        .get_or_init(|| Regex::new(r"(?i)\bstrftime\s*\(\s*'%s'\s*,\s*'now'\s*\)").expect("valid static regex"));
     if re_epoch.is_match(&s) {
         s = re_epoch.replace_all(&s, "EXTRACT(EPOCH FROM NOW())::BIGINT").into_owned();
     }
 
     // 9. GLOB -> POSIX regex match (~) using glob pattern conversion
     static RE_GLOB: OnceLock<Regex> = OnceLock::new();
-    let re_glob = RE_GLOB.get_or_init(|| Regex::new(r"(?i)\b([A-Za-z_][A-Za-z0-9_.]*)\s+GLOB\s+\?").unwrap());
+    let re_glob = RE_GLOB
+        .get_or_init(|| Regex::new(r"(?i)\b([A-Za-z_][A-Za-z0-9_.]*)\s+GLOB\s+\?").expect("valid static regex"));
     if re_glob.is_match(&s) {
         s = re_glob
             .replace_all(
@@ -246,7 +268,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
     // 10. sqlite_master / sqlite_schema table/index probes
     static RE_SQLITE_TABLE_PROBE: OnceLock<Regex> = OnceLock::new();
     let re_tbl = RE_SQLITE_TABLE_PROBE.get_or_init(|| {
-        Regex::new(r"(?i)FROM\s+sqlite_(?:master|schema)\s+WHERE\s+type\s*=\s*'table'\s+AND\s+name\s*=\s*\?").unwrap()
+        Regex::new(r"(?i)FROM\s+sqlite_(?:master|schema)\s+WHERE\s+type\s*=\s*'table'\s+AND\s+name\s*=\s*\?")
+            .expect("valid static regex")
     });
     if re_tbl.is_match(&s) {
         s = re_tbl

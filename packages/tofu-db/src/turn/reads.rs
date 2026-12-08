@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 
-use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::json;
 use serde_json::Map;

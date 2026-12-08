@@ -19,11 +19,19 @@ pub(super) async fn handle_list_memories(
         .unwrap_or(false);
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
-    let memories = tokio::task::spawn_blocking(move || {
+    let Some(memories) = tokio::task::spawn_blocking(move || {
         scan_flat_memories(&data_dir, &project_path, &scope, summary, false)
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to list memories",
+            "/api/v4/memory",
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method,
@@ -60,7 +68,7 @@ pub(super) async fn handle_get_memory(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         run_storage_migrations(&data_dir, &project_path);
         // Check server global skills package shadow first.
         let global_pkg = data_dir.join("skills").join("global").join(&id_owned);
@@ -98,8 +106,14 @@ pub(super) async fn handle_get_memory(
         }
         ProbeOutcome::NotFound
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to read memory",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         ProbeOutcome::Found(mem) => Some(v4_conditional_read_response(
@@ -133,11 +147,19 @@ pub(super) async fn handle_preview_clear_memories(
     }
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
-    let memories = tokio::task::spawn_blocking(move || {
+    let Some(memories) = tokio::task::spawn_blocking(move || {
         scan_flat_memories(&data_dir, &project_path, "all", true, false)
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to preview clear memories",
+            path,
+            request_id,
+        ));
+    };
 
     let total = memories.len();
     let global = memories
@@ -498,10 +520,9 @@ pub(super) async fn handle_create_memory(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    let (Some(owner_id), Some(ctx)) = (require_owner_id(principal), principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let ctx = principal?;
     let parsed = match parse_json_body(
         body,
         headers,
@@ -577,7 +598,7 @@ pub(super) async fn handle_create_memory(
         IoError(String),
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         run_storage_migrations(&data_dir, &project_path);
         let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
@@ -599,8 +620,14 @@ pub(super) async fn handle_create_memory(
         invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
         WriteOutcome::Created(Value::Object(record))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to create memory",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         WriteOutcome::Created(val) => Some(v4_json_response(
@@ -626,10 +653,9 @@ pub(super) async fn handle_update_memory(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    let (Some(owner_id), Some(ctx)) = (require_owner_id(principal), principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let ctx = principal?;
     let parsed = match parse_json_body(body, headers, true, true, None) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -677,7 +703,7 @@ pub(super) async fn handle_update_memory(
         IoError(String),
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let (filepath, scope, mut target, retained_frontmatter, revision) =
             match locate_flat_memory(&data_dir, &project_path, &id_clean) {
@@ -718,8 +744,14 @@ pub(super) async fn handle_update_memory(
         }
         UpdateOutcome::Updated(Value::Object(target))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to update memory",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         UpdateOutcome::Updated(val) => {
@@ -770,7 +802,7 @@ pub(super) async fn handle_delete_memory(
         RevisionConflict,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         match locate_flat_memory(&data_dir, &project_path, &id_clean) {
             LocatedMemory::Flat {
@@ -795,8 +827,14 @@ pub(super) async fn handle_delete_memory(
             LocatedMemory::RevisionConflict => DeleteOutcome::RevisionConflict,
         }
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to delete memory",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         DeleteOutcome::Deleted => Some(v4_json_response(
@@ -869,7 +907,7 @@ pub(super) async fn handle_toggle_memory(
         IoError(String),
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let owner_package = skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
         let located = if owner_package.join("SKILL.md").is_file() {
@@ -931,8 +969,14 @@ pub(super) async fn handle_toggle_memory(
         }
         ToggleOutcome::Ok(Value::Object(target))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to toggle memory",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         ToggleOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
@@ -970,10 +1014,9 @@ pub(super) async fn handle_merge_memories(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    let (Some(owner_id), Some(ctx)) = (require_owner_id(principal), principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let ctx = principal?;
     let parsed = match parse_json_body(
         body,
         headers,
@@ -1056,7 +1099,7 @@ pub(super) async fn handle_merge_memories(
         IoError(String),
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if has_pending_legacy_migration(&data_dir, &project_path) {
             return MergeOutcome::SourceUnavailable(
@@ -1238,8 +1281,14 @@ pub(super) async fn handle_merge_memories(
             "failed_ids": failed_ids,
         }))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to merge memories",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         MergeOutcome::Merged(val) => Some(v4_json_response(
@@ -1305,7 +1354,7 @@ pub(super) async fn handle_clear_memories(
     }
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
-    let result = tokio::task::spawn_blocking(move || {
+    let Some(result) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let memories = scan_flat_memories(&data_dir, &project_path, "all", true, false)?;
         let total = memories.len();
@@ -1346,7 +1395,15 @@ pub(super) async fn handle_clear_memories(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to clear memories",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_json_response(
         method,

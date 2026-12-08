@@ -315,7 +315,7 @@ impl FrontDoorChild {
         log_path: &Path,
         ready_timeout_secs: f64,
     ) -> Result<Self, String> {
-        if let Some(parent) = log_path.parent() {
+        if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(parent);
         }
         let log = OpenOptions::new()

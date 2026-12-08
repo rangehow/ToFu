@@ -375,7 +375,7 @@ pub(super) fn install(
     let mut path = uploads.canonicalize()?;
     let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut directory = open(&path, directory_flags, Mode::empty())?;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fsync(open(parent, directory_flags, Mode::empty())?)?;
     }
     let owner = owner.to_string();

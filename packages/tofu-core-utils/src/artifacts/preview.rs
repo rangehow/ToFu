@@ -4,12 +4,15 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::{json, Value};
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::{opt_i64, opt_str};
 
+#[cfg(test)]
 pub const PPTX_MIME: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
@@ -44,6 +47,7 @@ fn clamp_unit(v: Option<&Value>) -> CoreUtilsResult<f64> {
     Ok(raw.clamp(0.0, 1.0))
 }
 
+#[cfg(test)]
 pub fn op_check_mime(payload: &Value) -> CoreUtilsResult<Value> {
     let mime = opt_str(payload, "mime").unwrap_or("");
     if mime != PPTX_MIME {
@@ -55,6 +59,7 @@ pub fn op_check_mime(payload: &Value) -> CoreUtilsResult<Value> {
     Ok(Value::Bool(true))
 }
 
+#[cfg(test)]
 pub fn op_pages_manifest(payload: &Value) -> CoreUtilsResult<Value> {
     let artifact_id = opt_str(payload, "artifact_id").unwrap_or("");
     let sha256 = opt_str(payload, "sha256").unwrap_or("");
@@ -84,6 +89,7 @@ pub fn op_pages_manifest(payload: &Value) -> CoreUtilsResult<Value> {
     Ok(Value::Object(out))
 }
 
+#[cfg(test)]
 pub fn op_check_index(payload: &Value) -> CoreUtilsResult<Value> {
     let index_val = payload.get("index");
     let Some(index) = index_val.and_then(Value::as_i64) else {

@@ -1336,7 +1336,11 @@ impl ResidentService {
         } else {
             None
         };
-        if let Some(parent) = self.state_path.parent() {
+        if let Some(parent) = self
+            .state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent).map_err(|e| ServiceError::Failed(e.to_string()))?;
         }
         let lease = acquire_service_lock(&self.lock_path)?;

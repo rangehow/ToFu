@@ -585,39 +585,6 @@ impl StoredHead {
     }
 }
 
-pub(super) fn read_updated_at_ms(
-    database: &AuthorityDatabase,
-    transaction: &mut AuthorityTransaction,
-    key: &EntityKey,
-) -> io::Result<Option<u64>> {
-    let raw_key = std::str::from_utf8(key.key_bytes())
-        .map_err(|_| invalid_data("model continuation key is malformed"))?;
-    let h_key = head_key(transaction, raw_key)?;
-    if let Some(stored_head) = database.entity_get(transaction, &h_key)? {
-        let (_, raw) = materialize_stored_document_bounded(
-            database,
-            transaction.tenant_id(),
-            transaction.owner_user_id(),
-            &stored_head,
-            CONTINUATION_HEAD_NAMESPACE,
-            MAX_PROJECTION_BYTES + 4 * 1024,
-        )?;
-        let ts = serde_json::from_slice::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("updatedAtMs").and_then(Value::as_u64))
-            .ok_or_else(|| invalid_data("model continuation head timestamp is malformed"))?;
-        return Ok(Some(ts));
-    }
-    let Some(raw) = read_record_bytes(database, transaction, key)? else {
-        return Ok(None);
-    };
-    let ts = serde_json::from_slice::<Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("updatedAtMs").and_then(Value::as_u64))
-        .ok_or_else(|| invalid_data("model continuation timestamp is malformed"))?;
-    Ok(Some(ts))
-}
-
 fn read_head(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

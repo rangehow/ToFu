@@ -34,7 +34,7 @@ use super::keys_and_indexes::{AttemptEventAppend, AttemptLocator, CloneTurnSumma
 use super::projection::{LoadedTurnForAttempt, ProjectionUpdateMode, StagedProjectionUpdate, encode_response, materialize_projection_head, materialize_turn, projection_head_from_document, public_turn, py_string, retire_projection_head, retire_updated_projection_head, terminalize_restored_projection, visible_flow_kind, visible_shape};
 use super::attempts::{attempt_dispatch_worker, attempt_get, bind_accepted_capabilities, json_truthy, load_attempt_for_update, load_current_turn_for_attempt, public_attempt, store_attempt_document, update_attempt_turn_lifecycle};
 use super::events_and_recovery::{event_record, pending_stop_matches};
-use super::reads::{get, revision};
+use super::reads::get;
 
 /// Refuse to discard later history nobody acknowledged by exact identity.
 ///

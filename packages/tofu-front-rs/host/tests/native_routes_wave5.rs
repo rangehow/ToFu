@@ -56,6 +56,8 @@ struct Wave5MockStore {
     task_results: Mutex<HashMap<(i64, String), Value>>,
     events: Mutex<HashMap<String, Vec<Value>>>,
     research_artifacts: Mutex<HashMap<(i64, String, String), Value>>,
+    catalog_page_limit: Mutex<Option<usize>>,
+    wrap_catalog_page_metadata: Mutex<bool>,
 }
 
 impl Wave5MockStore {
@@ -192,14 +194,50 @@ impl ApiStoragePort for Wave5MockStore {
                     .filter(|((u, _), _)| *u == owner)
                     .map(|(_, v)| v.clone())
                     .collect();
-                items.sort_by_key(|v| {
-                    std::cmp::Reverse(v.get("updated_at").and_then(Value::as_i64).unwrap_or(0))
+                items.sort_by(|a, b| {
+                    let a_ts = a.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                    let b_ts = b.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                    let a_id = a.get("id").and_then(Value::as_str).unwrap_or("");
+                    let b_id = b.get("id").and_then(Value::as_str).unwrap_or("");
+                    (b_ts, b_id).cmp(&(a_ts, a_id))
                 });
                 if payload.get("catalog_page") == Some(&Value::Bool(true)) {
+                    let before_ts = payload.get("before_updated_at").and_then(Value::as_i64);
+                    let before_id = payload
+                        .get("before_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(ts) = before_ts {
+                        items.retain(|v| {
+                            let row_ts = v.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                            let row_id = v.get("id").and_then(Value::as_str).unwrap_or("");
+                            (row_ts, row_id) < (ts, before_id)
+                        });
+                    }
+                    let total_count = items.len();
+                    let page_limit = self
+                        .catalog_page_limit
+                        .lock()
+                        .unwrap()
+                        .unwrap_or(usize::MAX);
+                    let has_more = items.len() > page_limit;
+                    items.truncate(page_limit);
+                    if *self.wrap_catalog_page_metadata.lock().unwrap() {
+                        items = items
+                            .into_iter()
+                            .map(|meta| {
+                                json!({
+                                    "metadata": meta,
+                                    "messages": [],
+                                    "source": "sidecar",
+                                })
+                            })
+                            .collect();
+                    }
                     Ok(json!({
                         "items": items,
-                        "total_count": items.len(),
-                        "has_more": false,
+                        "total_count": total_count,
+                        "has_more": has_more,
                     }))
                 } else if payload.get("ids").is_some() {
                     Ok(Value::Array(
@@ -4586,4 +4624,126 @@ async fn turn_review_follows_the_current_owned_continuation_source() {
     seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&bound));
     seed_turn("origin", "replacement-attempt");
     assert_eq!(send(server.addr, "GET", &continuation, &[AUTH1]).await.status, 404);
+}
+
+#[tokio::test]
+async fn project_coordination_conversations_unwraps_sidecar_metadata_envelope_and_paginates() {
+    let store = Wave5MockStore::new();
+    let project = "/tmp/sidecar-coord-proj";
+    let enc_project = project.replace('/', "%2F");
+
+    store.seed_conversation(
+        1,
+        "conv_3",
+        json!({
+            "id": "conv_3",
+            "title": "Worker Three",
+            "msg_count": 5,
+            "created_at": 1_000,
+            "updated_at": 3_000,
+            "settings": {
+                "projectPath": project,
+                "_coordinatorSource": "coord-lead-1",
+                "folderId": "fld_1",
+            },
+        }),
+    );
+    store.seed_conversation(
+        1,
+        "conv_2",
+        json!({
+            "id": "conv_2",
+            "title": "Worker Two",
+            "msg_count": 3,
+            "created_at": 900,
+            "updated_at": 2_000,
+            "settings": {
+                "projectPath": project,
+                "_coordinatorSource": "coord-lead-1",
+            },
+        }),
+    );
+    store.seed_conversation(
+        1,
+        "conv_1",
+        json!({
+            "id": "conv_1",
+            "title": "Worker One",
+            "msg_count": 1,
+            "created_at": 800,
+            "updated_at": 1_000,
+            "settings": {
+                "projectPath": project,
+                "_coordinatorSource": "coord-lead-1",
+            },
+        }),
+    );
+    // Archived and non-coordinator rows should be filtered out cleanly.
+    store.seed_conversation(
+        1,
+        "conv_archived",
+        json!({
+            "id": "conv_archived",
+            "title": "Archived Worker",
+            "msg_count": 2,
+            "created_at": 700,
+            "updated_at": 2_500,
+            "settings": {
+                "projectPath": project,
+                "_coordinatorSource": "coord-lead-1",
+                "archived": true,
+            },
+        }),
+    );
+    store.active_workers.lock().unwrap().push(json!({
+        "user_id": 1,
+        "conversation_id": "conv_3",
+    }));
+    *store.catalog_page_limit.lock().unwrap() = Some(2);
+    *store.wrap_catalog_page_metadata.lock().unwrap() = true;
+
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(store).await;
+
+    let page1 = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/conversations?path={enc_project}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(page1.status, 200, "page1: {}", page1.text());
+    let p1 = page1.json();
+    assert_eq!(p1["data"]["coverage"], "page");
+    let rows1 = p1["data"]["conversations"].as_array().unwrap();
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(rows1[0]["conversationId"], "conv_3");
+    assert_eq!(rows1[0]["title"], "Worker Three");
+    assert_eq!(rows1[0]["turnCount"], 5);
+    assert_eq!(rows1[0]["busy"], true);
+    assert_eq!(rows1[0]["coordinatorId"], "coord-lead-1");
+    assert_eq!(rows1[0]["folderId"], "fld_1");
+    let cursor1 = p1["data"]["nextCursor"]
+        .as_str()
+        .expect("page1 must emit nextCursor when has_more is true");
+    assert!(!cursor1.is_empty());
+
+    let page2 = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/conversations?path={enc_project}&cursor={cursor1}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(page2.status, 200, "page2: {}", page2.text());
+    let p2 = page2.json();
+    assert_eq!(p2["data"]["coverage"], "complete");
+    assert!(p2["data"]["nextCursor"].is_null());
+    let rows2 = p2["data"]["conversations"].as_array().unwrap();
+    assert_eq!(rows2.len(), 2);
+    assert_eq!(rows2[0]["conversationId"], "conv_2");
+    assert_eq!(rows2[0]["title"], "Worker Two");
+    assert_eq!(rows2[0]["turnCount"], 3);
+    assert_eq!(rows2[1]["conversationId"], "conv_1");
+    assert_eq!(rows2[1]["title"], "Worker One");
+    assert_eq!(rows2[1]["turnCount"], 1);
 }

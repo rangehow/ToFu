@@ -436,7 +436,7 @@ pub(crate) async fn handle(
             .unwrap_or(&Value::Null);
         let repo_root = site_packs::repo_root_dir(routes);
         let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
-        let (local_browser, served_ext_version, extension_path) =
+        let Ok((local_browser, served_ext_version, extension_path)) =
             tokio::task::spawn_blocking(move || {
                 let lb = detect_local_browser_cached();
                 let ver = served_ext_version_cached(&repo_root);
@@ -449,7 +449,14 @@ pub(crate) async fn handle(
                 (lb, ver, ext_path)
             })
             .await
-            .ok()?;
+        else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to inspect local browser environment",
+                path,
+                request_id,
+            ));
+        };
         let local_browser_json = local_browser.map(|lb| {
             json!({
                 "family": lb.family,

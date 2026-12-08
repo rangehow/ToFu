@@ -47,13 +47,6 @@ fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "task result checkpoint conflict")
 }
 
-fn snapshot_conflict() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "task result snapshot already differs",
-    )
-}
-
 fn text_within(value: &str, maximum: usize, allow_empty: bool) -> bool {
     (allow_empty || !value.is_empty()) && value.chars().count() <= maximum
 }
@@ -587,18 +580,6 @@ fn value_text(value: Option<&Value>, default: &str) -> io::Result<String> {
         None | Some(Value::Null) => Ok(default.to_owned()),
         Some(Value::String(value)) => Ok(value.clone()),
         _ => Err(invalid_input("task result text projection is invalid")),
-    }
-}
-
-/// Optional abort-source projection shared with the offline migration adapter.
-fn abort_source_value(document: &Value) -> io::Result<String> {
-    let Some(value) = document.get("abort_source") else {
-        return Ok(String::new());
-    };
-    match value {
-        Value::Null => Ok(String::new()),
-        Value::String(value) => Ok(value.clone()),
-        _ => Err(invalid_input("task result abort source is invalid")),
     }
 }
 

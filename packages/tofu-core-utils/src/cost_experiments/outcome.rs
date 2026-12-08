@@ -1,14 +1,16 @@
 //! Outcome construction and task-result row projection for `cost_experiments`.
 
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::{json, Value};
 
 use crate::error::CoreUtilsResult;
 
-use super::{
-    f64_opt_to_json, optional_number, py_str_from_value, py_str_or_empty, py_truthy, safe_int,
-    safe_number,
-};
+#[cfg(test)]
+use super::{f64_opt_to_json, optional_number, py_str_or_empty, safe_number};
+use super::{py_str_from_value, py_truthy, safe_int};
 
+#[cfg(test)]
 const ALLOWED_ASSIGNMENT_KEYS: &[&str] = &[
     "contractVersion",
     "experimentId",
@@ -35,6 +37,7 @@ fn first_truthy<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
     None
 }
 
+#[cfg(test)]
 fn benchmark_assignment(task: Option<&Map<String, Value>>) -> Option<Map<String, Value>> {
     let task_map = task?;
     let empty = Map::new();
@@ -65,6 +68,7 @@ fn benchmark_assignment(task: Option<&Map<String, Value>>) -> Option<Map<String,
     Some(out)
 }
 
+#[cfg(test)]
 fn precise_cost(cost: &Map<String, Value>, usd: bool) -> Option<f64> {
     let (keys, total_key): ([&str; 4], &str) = if usd {
         (
@@ -105,6 +109,7 @@ fn precise_cost(cost: &Map<String, Value>, usd: bool) -> Option<f64> {
     safe_number(cost.get(total_key))
 }
 
+#[cfg(test)]
 fn public_price_values(value: Option<&Value>) -> (Option<f64>, Option<f64>) {
     let Some(v) = value else {
         return (None, None);
@@ -122,6 +127,7 @@ fn public_price_values(value: Option<&Value>) -> (Option<f64>, Option<f64>) {
     (safe_number(Some(v)), None)
 }
 
+#[cfg(test)]
 fn collect_dict_rows(value: Option<&Value>) -> Vec<Value> {
     match value.and_then(Value::as_array) {
         Some(arr) => arr
@@ -133,6 +139,7 @@ fn collect_dict_rows(value: Option<&Value>) -> Vec<Value> {
     }
 }
 
+#[cfg(test)]
 fn context_rollup(rows: &[Value]) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("contextRoundSamples".into(), Value::from(rows.len() as i64));
@@ -152,6 +159,7 @@ fn context_rollup(rows: &[Value]) -> Map<String, Value> {
     out
 }
 
+#[cfg(test)]
 fn api_round_observations(api_rounds: &[Value], round_usage_parts: &[Value]) -> Vec<Value> {
     let empty = Map::new();
     let mut observations = Vec::new();
@@ -200,6 +208,7 @@ fn api_round_observations(api_rounds: &[Value], round_usage_parts: &[Value]) -> 
     observations
 }
 
+#[cfg(test)]
 pub(crate) fn op_build_outcome(payload: &Value) -> CoreUtilsResult<Value> {
     let task_map = payload.get("task").and_then(Value::as_object);
     let owned_assignment: Map<String, Value>;

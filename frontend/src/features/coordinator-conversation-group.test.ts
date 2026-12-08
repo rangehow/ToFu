@@ -537,3 +537,248 @@ it('ages a row label in place instead of replacing the expanded rows', async () 
   expect(after.querySelector('.coordinator-conversations-time')?.textContent).not.toBe(before);
   group.destroy();
 });
+
+it('does not re-fetch permanent HTTP 404 errors across repeated refreshes and updates', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    const host = document.createElement('div');
+    document.body.replaceChildren(host);
+    const notFound = () => Object.assign(new Error('not found'), { status: 404 });
+    const readPage = vi.fn(async () => { throw notFound(); });
+    const groups = createCoordinatorConversationGroups({
+      pinned: () => [{ id: 'coordinator-1', path: '/project', host }], historySettled: () => true, projectPath: () => '',
+      listHost: document.createElement('div'), rows: () => [], readPage,
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    });
+    groups.refresh();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+    for (let i = 0; i < 5; i += 1) groups.refresh();
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(1);
+    groups.destroy();
+
+    const singleHost = document.createElement('div');
+    document.body.replaceChildren(singleHost);
+    const singleReadPage = vi.fn(async () => { throw notFound(); });
+    const group = createCoordinatorConversationGroup({
+      host: singleHost,
+      rows: () => [{ id: 'worker-1', title: 'Work', _coordinatorSource: 'coordinator-1' }],
+      readPage: singleReadPage,
+      open: vi.fn(), renderRow: row => `<div class="conv-item" data-conv-id="${row.id}">${row.id}</div>`,
+      activeConversationId: () => '', readExpanded: () => null, writeExpanded: vi.fn(),
+    });
+    group.update('coordinator-1');
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+    for (let i = 0; i < 5; i += 1) {
+      group.update('coordinator-1');
+      group.revalidate();
+    }
+    singleHost.querySelector<HTMLButtonElement>('.coordinator-conversations-toggle')!.click();
+    await Promise.resolve();
+    expect(singleReadPage).toHaveBeenCalledTimes(1);
+    group.destroy();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it('retries once on transient failure, backs off repeated failures, and recovers once backoff elapses', async () => {
+  let now = 1_000_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    const host = document.createElement('div');
+    document.body.replaceChildren(host);
+    const rows: CoordinatorConversationRow[] = [];
+    const readPage = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary history contention'))
+      .mockRejectedValueOnce(Object.assign(new Error('service unavailable'), { status: 503 }))
+      .mockResolvedValue({
+        conversations: [{ conversationId: 'legacy-worker', title: 'Legacy work', turnCount: 1,
+          coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
+        nextCursor: null, coverage: 'complete' as const,
+      });
+    const groups = createCoordinatorConversationGroups({
+      pinned: () => [{ id: 'coordinator-1', path: '/project', host }], historySettled: () => true, projectPath: () => '',
+      listHost: document.createElement('div'), rows: () => rows, readPage,
+      adoptPage: page => {
+        for (const item of page.conversations) rows.push({
+          id: item.conversationId, title: item.title,
+          _coordinatorSource: item.coordinatorId, updatedAt: item.updatedAt,
+        });
+      },
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+    });
+    groups.refresh();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+    expect(readPage).toHaveBeenCalledTimes(1);
+
+    // First transient error permits one immediate retry on the next refresh.
+    groups.refresh();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+    expect(readPage).toHaveBeenCalledTimes(2);
+
+    // Second consecutive failure enters exponential backoff (2s) instead of storming refreshes.
+    for (let i = 0; i < 5; i += 1) groups.refresh();
+    now += 1_999;
+    groups.refresh();
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(2);
+
+    // Once backoff elapses, the next refresh retries and recovers.
+    now += 1;
+    groups.refresh();
+    await vi.waitFor(() => expect(rows.map(row => row.id)).toEqual(['legacy-worker']));
+    expect(readPage).toHaveBeenCalledTimes(3);
+    groups.refresh();
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(3);
+    groups.destroy();
+  } finally {
+    nowSpy.mockRestore();
+    warn.mockRestore();
+  }
+});
+
+it('stops automatic transient retries after MAX_RETRIES and lets user toggle reset backoff', async () => {
+  let now = 2_000_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    const host = document.createElement('div');
+    document.body.replaceChildren(host);
+    const readPage = vi.fn(async (): Promise<CoordinatorConversationPage> => {
+      throw Object.assign(new Error('too many requests'), { status: 429 });
+    });
+    const group = createCoordinatorConversationGroup({
+      host,
+      rows: () => [{ id: 'worker-1', title: 'Work', _coordinatorSource: 'coordinator-1' }],
+      readPage,
+      open: vi.fn(), renderRow: row => `<div class="conv-item" data-conv-id="${row.id}">${row.id}</div>`,
+      activeConversationId: () => '', readExpanded: () => null, writeExpanded: vi.fn(),
+    });
+    group.update('coordinator-1');
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+
+    const delays = [0, 2_000, 4_000, 8_000, 16_000, 32_000];
+    for (let retry = 0; retry < delays.length; retry += 1) {
+      const delay = delays[retry];
+      if (delay > 0) {
+        now += delay - 1;
+        group.revalidate();
+        expect(readPage).toHaveBeenCalledTimes(retry + 1);
+        now += 1;
+      }
+      group.revalidate();
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(retry + 2));
+      expect(readPage).toHaveBeenCalledTimes(retry + 2);
+    }
+
+    // After 6 automatic retries (7 attempts total), further revalidate calls stay suppressed.
+    now += 120_000;
+    group.revalidate();
+    group.update('coordinator-1');
+    await Promise.resolve();
+    expect(readPage).toHaveBeenCalledTimes(7);
+
+    // Explicitly toggling the group clears transient backoff and retries once.
+    readPage.mockResolvedValueOnce({ conversations: [], nextCursor: null, coverage: 'complete' });
+    host.querySelector<HTMLButtonElement>('.coordinator-conversations-toggle')!.click();
+    await vi.waitFor(() => expect(readPage).toHaveBeenCalledTimes(8));
+    group.destroy();
+  } finally {
+    nowSpy.mockRestore();
+    warn.mockRestore();
+  }
+});
+
+it('clears permanent and backoff suppression when revalidate is called with force: true', async () => {
+  let now = 3_000_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  try {
+    // Permanent 404 suppression cleared by force: true, re-suppressed if forced retry still 404s.
+    const hostA = document.createElement('div');
+    document.body.replaceChildren(hostA);
+    const rowsA: CoordinatorConversationRow[] = [];
+    const readPageA = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404 }))
+      .mockRejectedValueOnce(Object.assign(new Error('still not found'), { status: 404 }))
+      .mockResolvedValueOnce({
+        conversations: [{ conversationId: 'worker-recovered', title: 'Recovered', turnCount: 1,
+          coordinatorId: 'coordinator-1', folderId: null, createdAt: 1, updatedAt: 2 }],
+        nextCursor: null, coverage: 'complete' as const,
+      });
+    const groupA = createCoordinatorConversationGroup({
+      host: hostA, rows: () => rowsA, readPage: readPageA,
+      adoptPage: page => {
+        for (const item of page.conversations) rowsA.push({
+          id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+        });
+      },
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+      readExpanded: () => null, writeExpanded: vi.fn(),
+    });
+    groupA.update('coordinator-1');
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+    groupA.update('coordinator-1');
+    groupA.revalidate();
+    expect(readPageA).toHaveBeenCalledTimes(1);
+
+    groupA.revalidate({ force: true });
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+    expect(readPageA).toHaveBeenCalledTimes(2);
+    // Still suppressed on ordinary revalidate after forced retry also returned 404.
+    groupA.revalidate();
+    groupA.update('coordinator-1');
+    await Promise.resolve();
+    expect(readPageA).toHaveBeenCalledTimes(2);
+
+    groupA.revalidate({ force: true });
+    await vi.waitFor(() => expect(rowsA.map(row => row.id)).toEqual(['worker-recovered']));
+    expect(readPageA).toHaveBeenCalledTimes(3);
+    groupA.revalidate({ force: true });
+    await Promise.resolve();
+    expect(readPageA).toHaveBeenCalledTimes(3);
+    groupA.destroy();
+
+    // Transient backoff suppression cleared immediately by force: true.
+    const hostB = document.createElement('div');
+    document.body.replaceChildren(hostB);
+    const rowsB: CoordinatorConversationRow[] = [];
+    const readPageB = vi.fn()
+      .mockRejectedValueOnce(new Error('transient 1'))
+      .mockRejectedValueOnce(new Error('transient 2'))
+      .mockResolvedValueOnce({
+        conversations: [{ conversationId: 'worker-after-force', title: 'Recovered', turnCount: 1,
+          coordinatorId: 'coordinator-2', folderId: null, createdAt: 1, updatedAt: 2 }],
+        nextCursor: null, coverage: 'complete' as const,
+      });
+    const groupB = createCoordinatorConversationGroup({
+      host: hostB, rows: () => rowsB, readPage: readPageB,
+      adoptPage: page => {
+        for (const item of page.conversations) rowsB.push({
+          id: item.conversationId, title: item.title, _coordinatorSource: item.coordinatorId,
+        });
+      },
+      open: vi.fn(), renderRow: () => '', activeConversationId: () => '',
+      readExpanded: () => null, writeExpanded: vi.fn(),
+    });
+    groupB.update('coordinator-2');
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(3));
+    groupB.revalidate();
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(4));
+    expect(readPageB).toHaveBeenCalledTimes(2);
+    // Inside backoff window: ordinary revalidate does not retry.
+    groupB.revalidate();
+    expect(readPageB).toHaveBeenCalledTimes(2);
+    // Forced revalidate bypasses backoff immediately.
+    groupB.revalidate({ force: true });
+    await vi.waitFor(() => expect(rowsB.map(row => row.id)).toEqual(['worker-after-force']));
+    expect(readPageB).toHaveBeenCalledTimes(3);
+    groupB.destroy();
+  } finally {
+    nowSpy.mockRestore();
+    warn.mockRestore();
+  }
+});

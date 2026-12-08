@@ -119,6 +119,7 @@ pub fn op_resolve_snapshot_path(payload: &Value) -> CoreUtilsResult<Value> {
     }))
 }
 
+#[cfg(test)]
 pub fn op_verify_snapshot_stats(payload: &Value) -> CoreUtilsResult<Value> {
     let size = payload.get("size").and_then(Value::as_i64).unwrap_or(-1);
     let before = payload

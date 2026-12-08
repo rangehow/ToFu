@@ -767,6 +767,32 @@ impl ConversationWakeBroker {
 
 // ── Streaming Body + Disconnect Cancellation ──────────────────────────
 
+struct SubscriptionCloseGuard {
+    subscription: Option<Arc<ConversationWakeSubscription>>,
+    reason: &'static str,
+}
+
+impl SubscriptionCloseGuard {
+    fn new(subscription: Arc<ConversationWakeSubscription>, reason: &'static str) -> Self {
+        Self {
+            subscription: Some(subscription),
+            reason,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.subscription = None;
+    }
+}
+
+impl Drop for SubscriptionCloseGuard {
+    fn drop(&mut self) {
+        if let Some(sub) = self.subscription.take() {
+            sub.close(self.reason);
+        }
+    }
+}
+
 struct DisconnectGroup {
     cancelled: AtomicBool,
     notify: Notify,
@@ -1109,6 +1135,8 @@ impl ConversationSse {
             &parsed.stream_client_id,
             parsed.stream_generation,
         );
+        let mut setup_guard =
+            SubscriptionCloseGuard::new(Arc::clone(&subscription), "setup_cancelled");
         if subscription.is_closed() {
             return stream_stop_response(&subscription.close_reason());
         }
@@ -1148,6 +1176,7 @@ impl ConversationSse {
         let (tx, rx) = mpsc::channel::<Bytes>(4);
         let disconnect = DisconnectGroup::new();
         disconnect.register(Arc::clone(&subscription));
+        setup_guard.disarm();
 
         let sse = Arc::clone(self);
         let disconnect_task = Arc::clone(&disconnect);
@@ -1155,6 +1184,8 @@ impl ConversationSse {
             .supplied_cursor
             .unwrap_or_else(|| stream_start_cursor(&parsed.conversation_id, user_id));
         tokio::spawn(async move {
+            let _close_guard =
+                SubscriptionCloseGuard::new(Arc::clone(&subscription), "generator_closed");
             let _ = sse
                 .run_change_frames(
                     &parsed.conversation_id,
@@ -1213,6 +1244,8 @@ impl ConversationSse {
             &stream_client_id,
             stream.stream_generation,
         );
+        let _close_guard =
+            SubscriptionCloseGuard::new(Arc::clone(&subscription), "generator_closed");
         disconnect.register(Arc::clone(&subscription));
 
         if subscription.is_closed() {

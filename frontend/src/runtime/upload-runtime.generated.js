@@ -658,7 +658,10 @@ async function _waitForImageProcessing() {
       try { URL.revokeObjectURL(image._objectUrl); } catch (e) { /* ignore */ }
     }
   }
-  pendingImages = ready;
+  /* `pendingImages` is shared live composer state. The lazy runtime binds it
+   * as a const alias of the resident array, so filtering must mutate that
+   * array in place rather than rebinding the name. */
+  pendingImages.splice(0, pendingImages.length, ...ready);
   if (pendingImages.length < before) {
     const message = t('upload.imageSkipped');
     if (typeof showToast === 'function') showToast(message, 'warning');

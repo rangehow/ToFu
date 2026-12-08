@@ -129,6 +129,14 @@ endpoint and the behavior a production request actually reaches:
   `/api/...` literal in route source and fails when the path is absent from
   `contracts/api_v1.yaml` paths or `x-tofu-unpublished-routes`. Static/docs
   routes are documented as pre-auth.
+- In debug/test builds, `NativeRoutes::registration_guard()` fences every
+  `/api/` dispatch against the generated `OPERATIONS` table: an unpublished
+  path returns `None`, and `claims_mutation` refuses it before body collection.
+  The wave7/wave8 audits run under this fence, so registration is enforced by
+  the dispatcher rather than only compared in a test.
+- `tofu-contracts::api_contract` asserts `OPERATIONS` is a complete registration
+  table: every row has a method, rule, transport, native owner and handler, with
+  no duplicate `(method, rule, transport)`.
 - `storage_backed_route::core_read_routes_are_storage_wired_on_a_fresh_authority`
   sends core reads through the real HTTP server and a real `AuthorityDatabase`
   and requires `200`. This is the composed storage-wiring proof that a mock

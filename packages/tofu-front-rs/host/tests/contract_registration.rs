@@ -3,10 +3,16 @@
 //! dispatcher directly, so a contract path that `authz::operation_for` cannot
 //! resolve would still pass there and become a production 404.
 
+use bytes::Bytes;
+use http::{HeaderMap, Method};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tofu_front_host::authz::{operation_for, path_has_any_operation};
+use tofu_front_host::routes::{
+    registration_guard, ApiStoragePort, NativeRoutes, RouteStorageError,
+};
 
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -87,6 +93,64 @@ fn every_published_http_operation_resolves_through_the_authz_matcher() {
         failures.is_empty(),
         "published operations must resolve through the production authz matcher:\n{}",
         failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn registration_guard_refuses_unpublished_native_paths() {
+    struct PermissiveStore;
+
+    impl ApiStoragePort for PermissiveStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    let routes = NativeRoutes::with_store(Arc::new(PermissiveStore));
+    let _guard = registration_guard();
+    let headers = HeaderMap::new();
+    let unpublished = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/keys/k_1/extra",
+            None,
+            &headers,
+            Bytes::new(),
+            None,
+            "registration-guard",
+        )
+        .await;
+    assert!(
+        unpublished.is_none(),
+        "an unpublished native path must not dispatch under the registration guard"
+    );
+    let published = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/folders",
+            None,
+            &headers,
+            Bytes::new(),
+            None,
+            "registration-guard",
+        )
+        .await;
+    assert!(
+        published.is_some(),
+        "a published route must still dispatch under the registration guard"
     );
 }
 

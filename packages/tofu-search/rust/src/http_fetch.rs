@@ -66,7 +66,7 @@ use crate::vertical_parsers::{
 };
 
 pub const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
-    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 pub const DEFAULT_API_UA: &str = "TofuSearch/0.12 (+https://github.com/tofu-search)";
 
 const MAX_REDIRECTS: usize = 10;
@@ -562,21 +562,32 @@ impl SearchRuntime {
         config: RuntimeConfig,
         transport: Option<Arc<dyn SearchHttpTransport>>,
     ) -> Result<Self, String> {
+        let uses_proxy = transport.is_some()
+            || config
+                .proxy_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty());
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            // The managed HTTP proxy tunnels some hosts (notably Wikipedia)
-            // into a route where the HTTP/2 preface never settles. Plain
-            // HTTP/1.1 works through the same CONNECT tunnel, and every
-            // supported search host speaks it.
-            .http1_only()
             .connect_timeout(Duration::from_secs(config.timeout_secs.clamp(2, 15)))
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
             .danger_accept_invalid_certs(config.allow_insecure_ssl);
+        if uses_proxy {
+            // Legacy HTTP CONNECT proxies can stall HTTP/2 prefaces on certain
+            // hosts (e.g. Wikipedia); use HTTP/1.1 only when proxied while
+            // letting direct connections multiplex over HTTP/2.
+            builder = builder.http1_only();
+        }
 
         if transport.is_some() {
             builder = builder.no_proxy();
         } else if let Some(proxy_str) = config.proxy_url.as_deref().filter(|url| !url.is_empty()) {
-            let proxy = Proxy::all(proxy_str).map_err(|e| format!("invalid proxy URL: {e}"))?;
+            let upgraded = if proxy_str.starts_with("socks5://") {
+                proxy_str.replacen("socks5://", "socks5h://", 1)
+            } else {
+                proxy_str.to_owned()
+            };
+            let proxy = Proxy::all(&upgraded).map_err(|e| format!("invalid proxy URL: {e}"))?;
             builder = builder.proxy(proxy);
         }
 
@@ -1458,11 +1469,10 @@ impl SearchRuntime {
             ("mkt".to_string(), mkt.to_string()),
             ("setlang".to_string(), setlang.to_string()),
         ];
-        // The mainland market uses the domestic index, which truncates
-        // multi-token queries unless `ensearch=1` selects the international
-        // index. Never send it for zh-HK/zh-TW: there it forces an English
-        // search for Traditional Chinese and returns query-unrelated SERPs.
-        if mkt == "zh-CN" {
+        // Only request Bing's international index (`ensearch=1`) for non-CJK
+        // queries routed through mainland IPs; sending `ensearch=1` on Chinese
+        // queries degrades Chinese SERP recall and pushes results toward English.
+        if mkt == "zh-CN" && !is_cjk_query(query) {
             params.push(("ensearch".to_string(), "1".to_string()));
         }
         match freshness {
@@ -1481,6 +1491,79 @@ impl SearchRuntime {
         }
         let (html, _) = decode_html_bytes(&resp.body, resp.charset_hint.as_deref());
         Ok(parse_bing_html(&html, max_results, "Bing"))
+    }
+
+    /// Free Chinese web search via Sogou (HTML SERP parser, no API key).
+    pub async fn search_sogou(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let params = vec![("query".to_string(), query.to_string())];
+        let headers = vec![(
+            "Accept-Language".into(),
+            "zh-CN,zh;q=0.9,en;q=0.5".to_string(),
+        )];
+        let resp = self
+            .fetch_raw(
+                Method::GET,
+                "https://www.sogou.com/web",
+                &headers,
+                &params,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(r, d)| format!("{r}: {d}"))?;
+        if resp.status >= 400 {
+            return Err(format!("Sogou HTTP {}", resp.status));
+        }
+        let (html, _) = decode_html_bytes(&resp.body, resp.charset_hint.as_deref());
+        Ok(parse_generic_cjk_serp_html(
+            &html,
+            max_results,
+            "Sogou",
+            "sogou.com",
+        ))
+    }
+
+    /// Free Chinese web search via Baidu (HTML SERP parser, no API key).
+    pub async fn search_baidu(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let params = vec![
+            ("wd".to_string(), query.to_string()),
+            ("rn".to_string(), max_results.clamp(5, 20).to_string()),
+        ];
+        let headers = vec![(
+            "Accept-Language".into(),
+            "zh-CN,zh;q=0.9,en;q=0.5".to_string(),
+        )];
+        let resp = self
+            .fetch_raw(
+                Method::GET,
+                "https://www.baidu.com/s",
+                &headers,
+                &params,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(r, d)| format!("{r}: {d}"))?;
+        if resp.status >= 400 {
+            return Err(format!("Baidu HTTP {}", resp.status));
+        }
+        let (html, _) = decode_html_bytes(&resp.body, resp.charset_hint.as_deref());
+        Ok(parse_generic_cjk_serp_html(
+            &html,
+            max_results,
+            "Baidu",
+            "baidu.com",
+        ))
     }
 
     /// Keyless Exa MCP search. This is the fallback lane for the free stack:
@@ -2464,6 +2547,8 @@ impl SearchRuntime {
         let freshness = req.freshness.as_str();
         let rows = match name {
             "Bing" => self.search_bing(q, limit, freshness).await,
+            "Sogou" => self.search_sogou(q, limit).await,
+            "Baidu" => self.search_baidu(q, limit).await,
             "Brave" => self.search_brave(q, limit, freshness).await,
             "DuckDuckGo" | "DDG" => self.search_ddg(q, limit, freshness).await,
             "Marginalia" => self.search_marginalia(q, limit).await,
@@ -2822,6 +2907,10 @@ impl SearchRuntime {
             }
             list.push("DuckDuckGo".into());
             list.push("Bing".into());
+            if is_cjk_query(&req.query) {
+                list.push("Sogou".into());
+                list.push("Baidu".into());
+            }
             list.push("Brave".into());
             list.push("Marginalia".into());
             list.push("Mwmbl".into());
@@ -3466,6 +3555,120 @@ pub fn describe_vertical_domains_map() -> BTreeMap<&'static str, &'static str> {
     m.insert("security", "NVD/NIST CVE");
     m.insert("network", "IP geolocation (ipinfo)");
     m
+}
+
+fn strip_html_tags_inline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extract search result rows from Sogou/Baidu Chinese SERP HTML pages using
+/// heading/anchor (`<h3>...<a href="...">title</a>...</h3>`) blocks plus
+/// trailing snippet text, filtering out internal navigation links.
+fn parse_generic_cjk_serp_html(
+    html: &str,
+    max_results: usize,
+    source_name: &str,
+    engine_host: &str,
+) -> Vec<EngineRow> {
+    let mut rows = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while rows.len() < max_results {
+        let Some(h3_rel) = lower[cursor..].find("<h3") else {
+            break;
+        };
+        let h3_start = cursor + h3_rel;
+        let Some(h3_end_rel) = lower[h3_start..].find("</h3>") else {
+            break;
+        };
+        let h3_end = h3_start + h3_end_rel + 5;
+        let h3_block = &html[h3_start..h3_end];
+        let h3_lower = &lower[h3_start..h3_end];
+        cursor = h3_end;
+
+        let Some(a_rel) = h3_lower.find("<a ") else {
+            continue;
+        };
+        let a_slice = &h3_block[a_rel..];
+        let a_lower = &h3_lower[a_rel..];
+        let Some(href_pos) = a_lower.find("href=") else {
+            continue;
+        };
+        let after_href = &a_slice[href_pos + 5..];
+        let quote = after_href.as_bytes().first().copied().unwrap_or(b'"');
+        let raw_url = if quote == b'"' || quote == b'\'' {
+            let rest = &after_href[1..];
+            let end = rest.find(quote as char).unwrap_or(rest.len());
+            &rest[..end]
+        } else {
+            let end = after_href
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(after_href.len());
+            &after_href[..end]
+        };
+        let url = raw_url.trim().replace("&amp;", "&");
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        // Skip internal engine chrome/settings links while allowing Sogou/Baidu
+        // outbound redirectors (`/link?url=` on Baidu/Sogou carry real results).
+        let is_internal_chrome = url.contains(&format!("{engine_host}/help"))
+            || url.contains(&format!("{engine_host}/home"))
+            || url.contains("javascript:");
+        if is_internal_chrome || !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        let title = strip_html_tags_inline(h3_block);
+        if title.chars().count() < 2 {
+            continue;
+        }
+        // Extract a compact snippet from the next ~900 bytes following `</h3>`.
+        let next_end = (h3_end + 900).min(html.len());
+        let mut snippet_end = next_end;
+        while snippet_end > h3_end && !html.is_char_boundary(snippet_end) {
+            snippet_end -= 1;
+        }
+        let trailing = &html[h3_end..snippet_end];
+        let cut = trailing
+            .to_ascii_lowercase()
+            .find("<h3")
+            .unwrap_or(trailing.len());
+        let snippet: String = strip_html_tags_inline(&trailing[..cut])
+            .chars()
+            .take(280)
+            .collect();
+        rows.push(EngineRow {
+            title,
+            url,
+            snippet,
+            source: source_name.to_string(),
+            full_content: String::new(),
+            published_date: String::new(),
+            ..EngineRow::default()
+        });
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -4115,5 +4318,22 @@ data: {"result":{"content":[{"type":"text","text":"Title: Understanding Success 
             result.diagnostics.engine_warnings["Mwmbl"],
             ["freshness_unsupported"]
         );
+    }
+
+    #[test]
+    fn parses_cjk_serp_html_for_sogou_and_baidu() {
+        let html = r#"<html><body>
+            <div class="result"><h3><a href="https://example.cn/rust-guide">Rust 异步编程实战</a></h3>
+            <p>深入探讨 Tokio 与无锁并发架构设计。</p></div>
+            <div class="result"><h3><a href="https://www.baidu.com/help/privacy">帮助</a></h3></div>
+            <div class="result"><h3><a href="https://example.cn/mihomo">Mihomo 分流规则指南</a></h3>
+            <p>基于 loopback controller 的自动节点切换。</p></div>
+        </body></html>"#;
+        let rows = parse_generic_cjk_serp_html(html, 5, "Baidu", "baidu.com");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "Rust 异步编程实战");
+        assert_eq!(rows[0].url, "https://example.cn/rust-guide");
+        assert!(rows[0].snippet.contains("Tokio"));
+        assert_eq!(rows[1].source, "Baidu");
     }
 }

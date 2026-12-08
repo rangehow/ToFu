@@ -1602,3 +1602,73 @@ fn openai_compat_cache_honoring_routes_preserve_breakpoints_and_replay_reasoning
         "role:tool never carries cache_control on OpenAI"
     );
 }
+
+#[test]
+fn http_streaming_transport_reuses_keep_alive_tcp_connection() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tofu_core_rs::engine::provider_wire::{HttpStreamingTransport, StreamingTransportPort};
+    use tofu_core_rs::wire::SealedRequest;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accepts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        for idx in 1..=2 {
+            let mut req_line = String::new();
+            assert!(reader.read_line(&mut req_line).unwrap() > 0);
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let resp_body = format!("round-{idx}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let transport = HttpStreamingTransport::new().unwrap();
+    let req = SealedRequest {
+        url: format!("http://{addr}/v1/chat/completions"),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        payload: br#"{"ok":true}"#.to_vec(),
+        tool_names: Vec::new(),
+    };
+    let cancel = CancelToken::new();
+    for expected in ["round-1", "round-2"] {
+        let mut body = transport.open_stream(&req, "trace-ka", &cancel).unwrap();
+        assert_eq!(body.status, 200);
+        let mut text = String::new();
+        body.reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, expected);
+        // Drop `body` so the clean EOF connection is returned to the pool.
+    }
+    server.join().unwrap();
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "2 sequential requests must reuse 1 keep-alive TCP connection"
+    );
+}

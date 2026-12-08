@@ -26,9 +26,10 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{json, Value};
 
 use crate::canonical::{self, BodySpec};
@@ -64,7 +65,7 @@ pub(super) const GEMINI_INLINE_VIDEO_REQUEST_BYTES: u64 = 20_000_000;
 
 #[cfg(test)]
 mod owned_image_wire_tests {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::engine::general_purpose::STANDARD;
     use tofu_contracts::image_attachments::ImageReference;
 
     use super::*;
@@ -189,7 +190,7 @@ mod owned_image_wire_tests {
 
 #[cfg(test)]
 mod owned_video_wire_tests {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::engine::general_purpose::STANDARD;
     use tofu_contracts::video_attachments::VideoReference;
 
     use super::*;
@@ -1010,6 +1011,12 @@ pub struct Http1ResponseHead {
 /// Read an HTTP/1.1 response status line and headers (skipping any `100 Continue`
 /// interim header blocks) without buffering body bytes past the header boundary.
 pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHead> {
+    read_http1_head_with_connection(reader).map(|(head, _)| head)
+}
+
+fn read_http1_head_with_connection<R: BufRead>(
+    reader: &mut R,
+) -> io::Result<(Http1ResponseHead, bool)> {
     loop {
         let mut status_line = String::new();
         let read = reader.read_line(&mut status_line)?;
@@ -1028,6 +1035,7 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
                 format!("invalid HTTP status line: {trimmed}"),
             ));
         }
+        let is_http10 = version == "HTTP/1.0";
         let status: u16 = parts
             .next()
             .and_then(|code| code.parse().ok())
@@ -1040,6 +1048,8 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
         let mut chunked = false;
         let mut content_length: Option<u64> = None;
         let mut retry_after_secs: Option<u64> = None;
+        let mut saw_close = false;
+        let mut saw_keep_alive = false;
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
@@ -1083,18 +1093,31 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
                     if let Ok(secs) = value.parse::<u64>() {
                         retry_after_secs = Some(secs);
                     }
+                } else if name.eq_ignore_ascii_case("connection") {
+                    for token in value.split(',') {
+                        let t = token.trim();
+                        if t.eq_ignore_ascii_case("close") {
+                            saw_close = true;
+                        } else if t.eq_ignore_ascii_case("keep-alive") {
+                            saw_keep_alive = true;
+                        }
+                    }
                 }
             }
         }
         if status == 100 {
             continue;
         }
-        return Ok(Http1ResponseHead {
-            status,
-            chunked,
-            content_length: if chunked { None } else { content_length },
-            retry_after_secs,
-        });
+        let connection_close = saw_close || (is_http10 && !saw_keep_alive);
+        return Ok((
+            Http1ResponseHead {
+                status,
+                chunked,
+                content_length: if chunked { None } else { content_length },
+                retry_after_secs,
+            },
+            connection_close,
+        ));
     }
 }
 
@@ -1129,6 +1152,17 @@ impl<R: BufRead> Http1BodyReader<R> {
             BodyFraming::CloseDelimited
         };
         Self { reader, framing }
+    }
+
+    fn is_reusable_eof(&self) -> bool {
+        matches!(
+            self.framing,
+            BodyFraming::ContentLength(0) | BodyFraming::Chunked { eof: true, .. }
+        )
+    }
+
+    fn into_inner_reader(self) -> R {
+        self.reader
     }
 
     fn consume_crlf(&mut self) -> io::Result<()> {
@@ -1311,13 +1345,24 @@ fn encode_http1_post_request(
     request: &SealedRequest,
     trace_id: &str,
 ) -> Result<Vec<u8>, TransportFailure> {
+    encode_http1_post_request_mode(target, host_header, request, trace_id, false)
+}
+
+fn encode_http1_post_request_mode(
+    target: &str,
+    host_header: &str,
+    request: &SealedRequest,
+    trace_id: &str,
+    keep_alive: bool,
+) -> Result<Vec<u8>, TransportFailure> {
     reject_header_injection("request target", target)?;
     reject_header_injection("Host header", host_header)?;
     reject_header_injection("trace_id", trace_id)?;
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut wire = Vec::with_capacity(256 + request.payload.len());
     let _ = write!(
         wire,
-        "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {conn_hdr}\r\nContent-Length: {}\r\n",
         request.payload.len()
     );
     let mut has_trace = false;
@@ -1379,7 +1424,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
 }
 
 /// Supported wire schemes for [`HttpStreamingTransport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpScheme {
     Http,
     Https,
@@ -1576,28 +1621,218 @@ fn establish_http_connect_tunnel(
     Ok(())
 }
 
+const KEEP_ALIVE_IDLE_TTL: Duration = Duration::from_secs(45);
+const KEEP_ALIVE_MAX_IDLE_TOTAL: usize = 16;
+const KEEP_ALIVE_MAX_PER_ORIGIN: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct KeepAliveKey {
+    scheme: HttpScheme,
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+}
+
+enum PooledTransportStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl PooledTransportStream {
+    fn try_clone_socket(&self) -> io::Result<TcpStream> {
+        match self {
+            Self::Plain(tcp) => tcp.try_clone(),
+            Self::Tls(tls) => tls.get_ref().try_clone(),
+        }
+    }
+}
+
+impl Read for PooledTransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for PooledTransportStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct KeepAlivePool {
+    idle: HashMap<KeepAliveKey, Vec<(PooledTransportStream, Instant)>>,
+}
+
+impl KeepAlivePool {
+    fn pop(&mut self, key: &KeepAliveKey) -> Option<PooledTransportStream> {
+        let now = Instant::now();
+        let list = self.idle.get_mut(key)?;
+        while let Some((stream, stored_at)) = list.pop() {
+            if now.saturating_duration_since(stored_at) <= KEEP_ALIVE_IDLE_TTL {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    fn put(&mut self, key: KeepAliveKey, stream: PooledTransportStream) {
+        let now = Instant::now();
+        self.idle.retain(|_, entries| {
+            entries.retain(|(_, ts)| now.saturating_duration_since(*ts) <= KEEP_ALIVE_IDLE_TTL);
+            !entries.is_empty()
+        });
+        let total: usize = self.idle.values().map(Vec::len).sum();
+        if total >= KEEP_ALIVE_MAX_IDLE_TOTAL {
+            return;
+        }
+        let entries = self.idle.entry(key).or_default();
+        if entries.len() < KEEP_ALIVE_MAX_PER_ORIGIN {
+            entries.push((stream, now));
+        }
+    }
+}
+
+struct PooledBodyReader {
+    inner: Option<Http1BodyReader<BufReader<PooledTransportStream>>>,
+    _guard: CancelGuard,
+    reusable: bool,
+    cancel: CancelToken,
+    pool_key: KeepAliveKey,
+    pool: Arc<Mutex<KeepAlivePool>>,
+}
+
+impl Read for PooledBodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.as_mut() {
+            Some(reader) => reader.read(buf),
+            None => Ok(0),
+        }
+    }
+}
+
+impl Drop for PooledBodyReader {
+    fn drop(&mut self) {
+        if !self.reusable || self.cancel.is_cancelled() {
+            return;
+        }
+        let Some(body) = self.inner.take() else {
+            return;
+        };
+        if !body.is_reusable_eof() {
+            return;
+        }
+        let buf_reader = body.into_inner_reader();
+        if !buf_reader.buffer().is_empty() {
+            return;
+        }
+        let stream = buf_reader.into_inner();
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.put(self.pool_key.clone(), stream);
+        }
+    }
+}
+
+/// Pure-Rust PEM `CERTIFICATE` block loader for enterprise `SSL_CERT_FILE`,
+/// `SSL_CERT_DIR`, and standard OS CA bundles alongside `webpki-roots`.
+pub fn append_pem_certificates_to_store(pem: &str, roots: &mut rustls::RootCertStore) -> usize {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut added = 0usize;
+    let mut rest = pem;
+    while let Some(start_idx) = rest.find(BEGIN) {
+        let after_begin = &rest[start_idx + BEGIN.len()..];
+        let Some(end_idx) = after_begin.find(END) else {
+            break;
+        };
+        let b64_block: String = after_begin[..end_idx]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if let Ok(der) = BASE64_STANDARD.decode(b64_block.as_bytes()) {
+            if roots.add(CertificateDer::from(der)).is_ok() {
+                added += 1;
+            }
+        }
+        rest = &after_begin[end_idx + END.len()..];
+    }
+    added
+}
+
+fn load_extra_ca_roots(roots: &mut rustls::RootCertStore) {
+    if let Ok(path) = std::env::var("SSL_CERT_FILE") {
+        if !path.trim().is_empty() {
+            if let Ok(pem) = std::fs::read_to_string(path.trim()) {
+                append_pem_certificates_to_store(&pem, roots);
+            }
+        }
+    }
+    if let Ok(dir) = std::env::var("SSL_CERT_DIR") {
+        if let Ok(entries) = std::fs::read_dir(dir.trim()) {
+            for entry in entries.flatten().take(256) {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Ok(pem) = std::fs::read_to_string(&p) {
+                        append_pem_certificates_to_store(&pem, roots);
+                    }
+                }
+            }
+        }
+    }
+    // Load standard system CA bundles so corporate/enterprise roots installed
+    // into the OS trust store work seamlessly without overriding `webpki-roots`.
+    for bundle in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ] {
+        if let Ok(pem) = std::fs::read_to_string(bundle) {
+            if append_pem_certificates_to_store(&pem, roots) > 0 {
+                break;
+            }
+        }
+    }
+}
+
 /// Real outbound HTTP/1.1 and HTTPS/TLS incremental streaming transport
-/// (`rustls` + `ring` + Mozilla `webpki-roots`).
+/// (`rustls` + `ring` + Mozilla `webpki-roots` + enterprise `SSL_CERT_FILE`/OS CAs)
+/// with per-origin HTTP/1.1 Keep-Alive connection pooling.
 ///
 /// Enforces strict TLS certificate and hostname verification by default,
 /// observes `CancelToken` via immediate socket shutdown, accepts an explicit
 /// proxy route from the caller (no ambient env-var route selection), and never
-/// performs blind retries.
+/// performs blind retries after response headers or bytes are observed.
 #[derive(Clone)]
 pub struct HttpStreamingTransport {
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<ParsedHttpUrl>,
+    pool: Arc<Mutex<KeepAlivePool>>,
 }
 
 impl HttpStreamingTransport {
     /// Build a shared default `rustls::ClientConfig` trusting Mozilla roots
-    /// (`webpki-roots`) over safe TLS 1.2 / 1.3 versions using `ring`.
+    /// (`webpki-roots`) plus enterprise `SSL_CERT_FILE`/`SSL_CERT_DIR` and OS
+    /// CA bundles over safe TLS 1.2 / 1.3 versions using `ring`.
     pub fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, TransportFailure> {
         static DEFAULT: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
         DEFAULT
             .get_or_init(|| {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                load_extra_ca_roots(&mut roots);
                 Self::build_tls_config(roots).map_err(|e| format!("{e:?}"))
             })
             .clone()
@@ -1616,11 +1851,12 @@ impl HttpStreamingTransport {
         Ok(Arc::new(config))
     }
 
-    /// Create a direct outbound HTTP/HTTPS streaming transport with Mozilla roots.
+    /// Create a direct outbound HTTP/HTTPS streaming transport with Mozilla + OS/enterprise roots.
     pub fn new() -> Result<Self, TransportFailure> {
         Ok(Self {
             tls: Self::default_tls_config()?,
             proxy: None,
+            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         })
     }
 
@@ -1629,12 +1865,17 @@ impl HttpStreamingTransport {
         Ok(Self {
             tls: Self::build_tls_config(roots)?,
             proxy: None,
+            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
         })
     }
 
     /// Create an outbound transport with a caller-supplied `rustls::ClientConfig`.
     pub fn with_tls_config(tls: Arc<rustls::ClientConfig>) -> Self {
-        Self { tls, proxy: None }
+        Self {
+            tls,
+            proxy: None,
+            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
+        }
     }
 
     /// Route outbound connections through an explicitly injected HTTP proxy
@@ -1649,19 +1890,12 @@ impl HttpStreamingTransport {
         self.proxy = Some(parsed);
         Ok(self)
     }
-}
 
-impl StreamingTransportPort for HttpStreamingTransport {
-    fn open_stream(
+    fn dial_fresh(
         &self,
-        request: &SealedRequest,
-        trace_id: &str,
+        target: &ParsedHttpUrl,
         cancel: &CancelToken,
-    ) -> Result<StreamingHttpBody, TransportFailure> {
-        if cancel.is_cancelled() {
-            return Err(TransportFailure::Cancelled);
-        }
-        let target = ParsedHttpUrl::parse(&request.url)?;
+    ) -> Result<(PooledTransportStream, CancelGuard), TransportFailure> {
         let (connect_host, connect_port) = match &self.proxy {
             Some(proxy) => (proxy.host.as_str(), proxy.port),
             None => (target.host.as_str(), target.port),
@@ -1678,21 +1912,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
         if cancel.is_cancelled() {
             return Err(TransportFailure::Cancelled);
         }
-        match target.scheme {
-            HttpScheme::Http => {
-                let request_target = if self.proxy.is_some() {
-                    request.url.as_str()
-                } else {
-                    target.path.as_str()
-                };
-                let wire = encode_http1_post_request(
-                    request_target,
-                    &target.host_header(),
-                    request,
-                    trace_id,
-                )?;
-                write_and_open_http1_stream(stream, &wire, guard, cancel)
-            }
+        let pooled = match target.scheme {
+            HttpScheme::Http => PooledTransportStream::Plain(stream),
             HttpScheme::Https => {
                 if self.proxy.is_some() {
                     establish_http_connect_tunnel(&mut stream, &target.authority(), cancel)?;
@@ -1704,16 +1925,112 @@ impl StreamingTransportPort for HttpStreamingTransport {
                     .map_err(|err| {
                         TransportFailure::Internal(format!("TLS connection init failed: {err}"))
                     })?;
-                let tls_stream = rustls::StreamOwned::new(conn, stream);
-                let wire = encode_http1_post_request(
-                    &target.path,
-                    &target.host_header(),
-                    request,
-                    trace_id,
-                )?;
-                write_and_open_http1_stream(tls_stream, &wire, guard, cancel)
+                PooledTransportStream::Tls(Box::new(rustls::StreamOwned::new(conn, stream)))
+            }
+        };
+        Ok((pooled, guard))
+    }
+
+    fn send_on_stream(
+        &self,
+        mut stream: PooledTransportStream,
+        wire: &[u8],
+        guard: CancelGuard,
+        cancel: &CancelToken,
+        pool_key: KeepAliveKey,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        if let Err(err) = stream.write_all(wire).and_then(|()| stream.flush()) {
+            return Err(if cancel.is_cancelled() {
+                TransportFailure::Cancelled
+            } else {
+                TransportFailure::Dropped(format!("request write failed: {err}"))
+            });
+        }
+        let mut reader = BufReader::new(stream);
+        let (head, connection_close) = match read_http1_head_with_connection(&mut reader) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Err(if cancel.is_cancelled() {
+                    TransportFailure::Cancelled
+                } else {
+                    TransportFailure::Dropped(format!("response head failed: {err}"))
+                });
+            }
+        };
+        let body_reader = Http1BodyReader::new(reader, &head);
+        Ok(StreamingHttpBody {
+            status: head.status,
+            retry_after_secs: head.retry_after_secs,
+            reader: Box::new(PooledBodyReader {
+                inner: Some(body_reader),
+                _guard: guard,
+                reusable: !connection_close && self.proxy.is_none(),
+                cancel: cancel.clone(),
+                pool_key,
+                pool: Arc::clone(&self.pool),
+            }),
+        })
+    }
+}
+
+impl StreamingTransportPort for HttpStreamingTransport {
+    fn open_stream(
+        &self,
+        request: &SealedRequest,
+        trace_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<StreamingHttpBody, TransportFailure> {
+        if cancel.is_cancelled() {
+            return Err(TransportFailure::Cancelled);
+        }
+        let target = ParsedHttpUrl::parse(&request.url)?;
+        let request_target = if target.scheme == HttpScheme::Http && self.proxy.is_some() {
+            request.url.as_str()
+        } else {
+            target.path.as_str()
+        };
+        let keep_alive = self.proxy.is_none();
+        let wire = encode_http1_post_request_mode(
+            request_target,
+            &target.host_header(),
+            request,
+            trace_id,
+            keep_alive,
+        )?;
+        let pool_key = KeepAliveKey {
+            scheme: target.scheme,
+            host: target.host.clone(),
+            port: target.port,
+            proxy: self.proxy.as_ref().map(|p| p.authority()),
+        };
+
+        // 1. Try reusing a warm keep-alive TCP/TLS connection from the pool.
+        let cached = if keep_alive {
+            self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key))
+        } else {
+            None
+        };
+        if let Some(stream) = cached {
+            if let Ok(cancel_socket) = stream.try_clone_socket() {
+                let guard = cancel.on_cancel(move || {
+                    let _ = cancel_socket.shutdown(Shutdown::Both);
+                });
+                if cancel.is_cancelled() {
+                    return Err(TransportFailure::Cancelled);
+                }
+                match self.send_on_stream(stream, &wire, guard, cancel, pool_key.clone()) {
+                    Ok(body) => return Ok(body),
+                    Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                    // Pooled idle connection closed by peer before response headers -> redial fresh.
+                    Err(TransportFailure::Dropped(_)) => {}
+                    Err(other) => return Err(other),
+                }
             }
         }
+
+        // 2. Dial a fresh TCP (+ optional CONNECT + TLS) connection.
+        let (stream, guard) = self.dial_fresh(&target, cancel)?;
+        self.send_on_stream(stream, &wire, guard, cancel, pool_key)
     }
 }
 

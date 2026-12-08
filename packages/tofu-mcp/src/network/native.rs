@@ -14,7 +14,6 @@ use tofu_core_utils::network_auth::route_service::{
 use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
 use tofu_storage_client::CredentialFiles;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
 
 use crate::callback::BindingCalls;
 use crate::errors::CallError;
@@ -159,6 +158,18 @@ impl NativeNetworkBinding {
             options.report_key,
             options.backoff_jitter,
         );
+        service.set_exhaustion_hook(Arc::new(|url| {
+            let outcome =
+                tofu_core_utils::network_auth::mihomo_healer::heal_discovered_controller_for_url(
+                    url,
+                );
+            if !matches!(
+                outcome,
+                tofu_core_utils::network_auth::mihomo_healer::HealOutcome::NoAction { .. }
+            ) {
+                eprintln!("tofu-mcp network auto-heal ({url}): {outcome:?}");
+            }
+        }));
         Arc::new(Self {
             owner_id,
             service,
@@ -198,14 +209,7 @@ impl BindingCalls for NativeNetworkBinding {
         let owner = self.owner_id;
         let service = self.service.clone();
         let method = method.to_owned();
-        let (reply, result) = oneshot::channel();
-        std::thread::Builder::new()
-            .name("tofu-outbound-binding".into())
-            .spawn(move || {
-                let _ = reply.send(service.dispatch(owner, &method, &params));
-            })
-            .map_err(|_| CallError::Error("Network route authority could not dispatch".into()))?;
-        result
+        tokio::task::spawn_blocking(move || service.dispatch(owner, &method, &params))
             .await
             .map_err(|_| CallError::Error("Network route callback terminated".into()))?
             .map_err(|error| {

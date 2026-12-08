@@ -1,10 +1,11 @@
 //! Trusted host adapter for the shared network.route_candidates/report callbacks.
 //! It runs probe I/O outside the authority lock and exposes only admitted routes.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};
@@ -71,10 +72,24 @@ pub trait ProxyVault: Send + Sync {
     fn resolve(&self, name: &str) -> Option<String>;
 }
 
+/// Optional background auto-heal callback invoked when an origin exhausts all
+/// healthy routes (e.g., to trigger Mihomo/Clash controller rotation or
+/// in-memory `tofu-egress` bypass).
+pub type ExhaustionHealHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+const EXHAUSTION_HEAL_COOLDOWN: Duration = Duration::from_secs(60);
+
+struct CachedSettings {
+    stamp: Option<(SystemTime, u64)>,
+    value: Value,
+}
+
 struct State {
     topology: Option<[u8; 32]>,
     generation: u64,
     health: RouteHealth,
+    cached_settings: Option<CachedSettings>,
+    last_heal_by_origin: HashMap<String, Instant>,
 }
 
 pub struct OutboundRouteService {
@@ -88,6 +103,7 @@ pub struct OutboundRouteService {
     state: Mutex<State>,
     changed: Condvar,
     stopping: Arc<AtomicBool>,
+    exhaustion_hook: Mutex<Option<ExhaustionHealHook>>,
 }
 
 impl OutboundRouteService {
@@ -117,10 +133,52 @@ impl OutboundRouteService {
                 topology: None,
                 generation: 0,
                 health: RouteHealth::new(0, jitter),
+                cached_settings: None,
+                last_heal_by_origin: HashMap::new(),
             }),
             changed: Condvar::new(),
             stopping: Arc::new(AtomicBool::new(false)),
+            exhaustion_hook: Mutex::new(None),
         })
+    }
+
+    /// Install an origin-coalesced callback triggered on route exhaustion
+    /// (cooldown 60s per origin) so local proxy controllers can self-heal in
+    /// the background without stalling concurrent traffic.
+    pub fn set_exhaustion_hook(&self, hook: ExhaustionHealHook) {
+        let mut slot = self
+            .exhaustion_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(hook);
+    }
+
+    fn maybe_trigger_exhaustion_heal(&self, state: &mut State, destination: &Url) {
+        let hook = self
+            .exhaustion_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(hook) = hook else {
+            return;
+        };
+        let origin = origin_key(destination.as_str());
+        if origin.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if state
+            .last_heal_by_origin
+            .get(&origin)
+            .is_some_and(|last| now.saturating_duration_since(*last) < EXHAUSTION_HEAL_COOLDOWN)
+        {
+            return;
+        }
+        state.last_heal_by_origin.insert(origin, now);
+        let url_str = destination.as_str().to_owned();
+        let _ = std::thread::Builder::new()
+            .name("tofu-mihomo-heal".into())
+            .spawn(move || hook(&url_str));
     }
 
     /// The caller passes the authenticated owner from the callback session,
@@ -158,7 +216,29 @@ impl OutboundRouteService {
     }
 
     fn refresh(&self, state: &mut State) -> Result<NetworkRoutePolicy, RouteServiceError> {
-        let settings = read_settings(&self.config_dir).map_err(RouteServiceError::Policy)?;
+        let settings_path = self.config_dir.join("server_config.json");
+        let file_stamp = std::fs::metadata(&settings_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        let settings = if let (Some(stamp), Some(cached)) = (file_stamp, &state.cached_settings) {
+            if cached.stamp == Some(stamp) {
+                cached.value.clone()
+            } else {
+                let fresh = read_settings(&self.config_dir).map_err(RouteServiceError::Policy)?;
+                state.cached_settings = Some(CachedSettings {
+                    stamp: Some(stamp),
+                    value: fresh.clone(),
+                });
+                fresh
+            }
+        } else {
+            let fresh = read_settings(&self.config_dir).map_err(RouteServiceError::Policy)?;
+            state.cached_settings = Some(CachedSettings {
+                stamp: file_stamp,
+                value: fresh.clone(),
+            });
+            fresh
+        };
         let topology = json!({
             "proxy_config": settings["proxy_config"],
             "proxy_pool": settings["proxy_pool"],
@@ -234,6 +314,7 @@ impl OutboundRouteService {
                 }).collect()));
             }
             if !admission.probes_pending || Instant::now() >= deadline {
+                self.maybe_trigger_exhaustion_heal(&mut state, &destination);
                 return Ok(json!([]));
             }
             if probe_submission_failed {

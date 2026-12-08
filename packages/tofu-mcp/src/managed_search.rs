@@ -112,9 +112,70 @@ impl SearchHttpTransport for SearchNetwork {
     }
 }
 
+struct CachedSearchRuntimes {
+    fingerprint: String,
+    routed: Arc<SearchRuntime>,
+    direct: Option<Arc<SearchRuntime>>,
+}
+
 pub(crate) struct ManagedSearch {
     config_dir: PathBuf,
     network: Arc<SearchNetwork>,
+    runtimes: std::sync::Mutex<Option<CachedSearchRuntimes>>,
+}
+
+fn read_search_setting(settings: &json_lite::JsonValue, keys: &[&str]) -> Option<String> {
+    let lookup_in = |obj: &json_lite::JsonValue| -> Option<String> {
+        for key in keys {
+            if let Some(val) = obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_owned());
+            }
+        }
+        None
+    };
+    lookup_in(settings)
+        .or_else(|| settings.get("web_search").and_then(lookup_in))
+        .or_else(|| settings.get("search").and_then(lookup_in))
+        .or_else(|| settings.get("search_config").and_then(lookup_in))
+}
+
+fn apply_settings_byok_keys(config: &mut RuntimeConfig, settings: &json_lite::JsonValue) {
+    if config.tavily_api_key.is_none() {
+        config.tavily_api_key = read_search_setting(settings, &["tavily_api_key", "tavilyApiKey"]);
+    }
+    if config.brave_api_key.is_none() {
+        config.brave_api_key = read_search_setting(settings, &["brave_api_key", "braveApiKey"]);
+    }
+    if config.exa_api_key.is_none() {
+        config.exa_api_key = read_search_setting(settings, &["exa_api_key", "exaApiKey"]);
+    }
+    if config.serper_api_key.is_none() {
+        config.serper_api_key = read_search_setting(settings, &["serper_api_key", "serperApiKey"]);
+    }
+    if config.bocha_api_key.is_none() {
+        config.bocha_api_key = read_search_setting(settings, &["bocha_api_key", "bochaApiKey"]);
+    }
+    if config.searxng_url.is_none() {
+        config.searxng_url = read_search_setting(settings, &["searxng_url", "searxngUrl"]);
+    }
+}
+
+fn runtime_config_fingerprint(config: &RuntimeConfig) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        config.safety.skip_domains,
+        config.tavily_api_key,
+        config.brave_api_key,
+        config.exa_api_key,
+        config.serper_api_key,
+        config.bocha_api_key,
+        config.searxng_url
+    )
 }
 
 impl ManagedSearch {
@@ -122,7 +183,33 @@ impl ManagedSearch {
         Self {
             config_dir,
             network: Arc::new(SearchNetwork(network)),
+            runtimes: std::sync::Mutex::new(None),
         }
+    }
+
+    fn get_or_build_runtimes(
+        &self,
+        config: RuntimeConfig,
+    ) -> Result<(Arc<SearchRuntime>, Option<Arc<SearchRuntime>>), CallError> {
+        let fp = runtime_config_fingerprint(&config);
+        let mut guard = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.fingerprint == fp {
+                return Ok((Arc::clone(&cached.routed), cached.direct.clone()));
+            }
+        }
+        let fallback_config = config.clone();
+        let routed = Arc::new(
+            SearchRuntime::with_transport(config, self.network.clone())
+                .map_err(|_| CallError::Error("Web search transport could not start".into()))?,
+        );
+        let direct = SearchRuntime::new(fallback_config).ok().map(Arc::new);
+        *guard = Some(CachedSearchRuntimes {
+            fingerprint: fp,
+            routed: Arc::clone(&routed),
+            direct: direct.clone(),
+        });
+        Ok((routed, direct))
     }
 
     pub(crate) async fn run(&self, params: &Value) -> Result<Value, CallError> {
@@ -135,15 +222,16 @@ impl ManagedSearch {
             .map_err(|_| policy_error())?;
         let settings = json_lite::parse(&settings).map_err(|_| policy_error())?;
         let mut config = RuntimeConfig::from_env();
+        apply_settings_byok_keys(&mut config, &settings);
         config.safety.skip_domains =
             strict_saved_skip_domains(&settings).map_err(|_| policy_error())?;
         config.safety.block_private_addresses = true;
         config.safety.allow_private_hosts.clear();
         let skip_domains = config.safety.skip_domains.clone();
-        let fallback_config = config.clone();
-        let exa_blocked = exa_mcp_is_blocked(&fallback_config, &skip_domains);
-        let runtime = SearchRuntime::with_transport(config, self.network.clone())
-            .map_err(|_| CallError::Error("Web search transport could not start".into()))?;
+        let exa_blocked = exa_mcp_is_blocked(&config, &skip_domains);
+        // Reuse persistent SearchRuntime instances across queries so FetchCache,
+        // DomainCircuitBreaker, and HTTP connection pools stay warm.
+        let (runtime, direct_runtime) = self.get_or_build_runtimes(config)?;
         let request = SearchRequest {
             query: query.into(),
             freshness: params["freshness"].as_str().unwrap_or_default().into(),
@@ -161,7 +249,6 @@ impl ManagedSearch {
         // only let the content lane win when its text covers every facet.
         // Otherwise keep the free/official rows, which carry the source
         // coverage the content lane may lack.
-        let direct_runtime = SearchRuntime::new(fallback_config).ok();
         let content_budget = request.content_budget_chars.unwrap_or(18_000);
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let free = runtime.web_search_with_progress(&request, Some(progress_tx));

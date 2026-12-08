@@ -1,0 +1,1823 @@
+//! Pure-Rust audio stem forensics (`pick`, `strokes`, `notes`, `cuts`, `arc`) and
+//! declarative beat/cut-synced multi-bus score engine (`motion-audio-v2`), inspired
+//! by `zahT3/china/audio/{score_v11.py, v11/{pick,strokes,notes,cuts,arc}.py}`.
+//!
+//! Powered by `rustfft` + native PCM WAV I/O (zero Python dependencies, works offline
+//! in pure Rust even without FFmpeg, and uses FFmpeg when available for non-WAV input
+//! decoding and iterative EBU R128 `loudnorm` targeting `±0.15 LUFS`).
+
+use std::collections::BTreeMap;
+use std::f32::consts::PI;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use rustfft::{num_complex::Complex, FftPlanner};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const SCORE_CONTRACT_VERSION: &str = "motion-audio-v2";
+
+/// Interleaved stereo or mono floating-point audio buffer normalized to `[-1.0, 1.0]`.
+#[derive(Clone, Debug)]
+pub struct AudioBuffer {
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub samples: Vec<f32>,
+}
+
+impl AudioBuffer {
+    pub fn new(sample_rate: u32, channels: usize, frames: usize) -> Self {
+        Self {
+            sample_rate,
+            channels: channels.max(1),
+            samples: vec![0.0; frames * channels.max(1)],
+        }
+    }
+
+    pub fn num_frames(&self) -> usize {
+        self.samples.len() / self.channels.max(1)
+    }
+
+    pub fn duration_s(&self) -> f64 {
+        self.num_frames() as f64 / self.sample_rate.max(1) as f64
+    }
+
+    pub fn to_mono(&self) -> Vec<f32> {
+        let n = self.num_frames();
+        let ch = self.channels.max(1);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut sum = 0.0f32;
+            for c in 0..ch {
+                sum += self.samples[i * ch + c];
+            }
+            out.push(sum / ch as f32);
+        }
+        out
+    }
+
+    pub fn to_stereo(&self) -> AudioBuffer {
+        if self.channels == 2 {
+            return self.clone();
+        }
+        let n = self.num_frames();
+        let mut samples = Vec::with_capacity(n * 2);
+        let ch = self.channels.max(1);
+        for i in 0..n {
+            let l = self.samples[i * ch];
+            let r = if ch > 1 { self.samples[i * ch + 1] } else { l };
+            samples.push(l);
+            samples.push(r);
+        }
+        AudioBuffer {
+            sample_rate: self.sample_rate,
+            channels: 2,
+            samples,
+        }
+    }
+}
+
+/// Pure-Rust WAV reader supporting 16-bit PCM (`format=1`) and 32-bit float (`format=3`).
+pub fn read_wav_file(path: &Path) -> io::Result<AudioBuffer> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a valid RIFF/WAVE file",
+        ));
+    }
+    let mut offset = 12usize;
+    let mut audio_fmt = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        offset += 8;
+        let end = (offset + chunk_len).min(bytes.len());
+        if chunk_id == b"fmt " && end - offset >= 16 {
+            audio_fmt = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            channels = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[offset + 14], bytes[offset + 15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[offset..end]);
+        }
+        offset = end + (chunk_len & 1);
+    }
+
+    let data = data_slice.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "WAV missing data chunk")
+    })?;
+    if channels == 0 || sample_rate == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV missing valid fmt chunk",
+        ));
+    }
+
+    let samples = match (audio_fmt, bits_per_sample) {
+        (1, 16) => data
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect(),
+        (3, 32) => data
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported WAV format={audio_fmt} bits={bits_per_sample}"),
+            ));
+        }
+    };
+
+    Ok(AudioBuffer {
+        sample_rate,
+        channels: channels as usize,
+        samples,
+    })
+}
+
+/// Pure-Rust 16-bit PCM WAV writer.
+pub fn write_wav_file(buf: &AudioBuffer, path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let ch = buf.channels.max(1) as u16;
+    let sr = buf.sample_rate.max(8000);
+    let data_bytes = (buf.samples.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sr * ch as u32 * 2;
+    let block_align = ch * 2;
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&ch.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in &buf.samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, out)
+}
+
+/// Load any audio/video file: tries native WAV first, then falls back to FFmpeg float32 PCM.
+pub fn load_audio_file(
+    path: &Path,
+    ffmpeg: Option<&Path>,
+    target_sr: Option<u32>,
+) -> io::Result<AudioBuffer> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false)
+    {
+        if let Ok(buf) = read_wav_file(path) {
+            if target_sr.map(|sr| sr == buf.sample_rate).unwrap_or(true) {
+                return Ok(buf);
+            }
+            return Ok(resample_linear(&buf, target_sr.unwrap_or(buf.sample_rate)));
+        }
+    }
+    let ff = ffmpeg.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "ffmpeg required to decode non-WAV audio '{}'",
+                path.display()
+            ),
+        )
+    })?;
+    let sr = target_sr.unwrap_or(48000);
+    let out = Command::new(ff)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ac",
+            "2",
+            "-ar",
+            &sr.to_string(),
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "ffmpeg audio decode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let samples = out
+        .stdout
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Ok(AudioBuffer {
+        sample_rate: sr,
+        channels: 2,
+        samples,
+    })
+}
+
+pub fn resample_linear(buf: &AudioBuffer, dst_sr: u32) -> AudioBuffer {
+    if buf.sample_rate == dst_sr || buf.num_frames() < 2 {
+        return buf.clone();
+    }
+    let ratio = dst_sr as f64 / buf.sample_rate as f64;
+    let src_frames = buf.num_frames();
+    let dst_frames = ((src_frames as f64 * ratio).round() as usize).max(1);
+    let ch = buf.channels;
+    let mut out = vec![0.0f32; dst_frames * ch];
+    for i in 0..dst_frames {
+        let src_pos = i as f64 / ratio;
+        let idx0 = (src_pos.floor() as usize).min(src_frames - 1);
+        let idx1 = (idx0 + 1).min(src_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        for c in 0..ch {
+            let a = buf.samples[idx0 * ch + c];
+            let b = buf.samples[idx1 * ch + c];
+            out[i * ch + c] = a + (b - a) * frac;
+        }
+    }
+    AudioBuffer {
+        sample_rate: dst_sr,
+        channels: ch,
+        samples: out,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stem Forensics (`pick`, `strokes`, `notes`, `cuts`, `arc`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioAnalyzeMode {
+    Pick,
+    Strokes,
+    Notes,
+    Cuts,
+    Arc,
+}
+
+fn hann_window(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n.max(1) as f32).cos())
+        .collect()
+}
+
+fn stft_magnitudes(mono: &[f32], n_fft: usize, hop: usize) -> Vec<Vec<f32>> {
+    if mono.len() < n_fft {
+        return Vec::new();
+    }
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let win = hann_window(n_fft);
+    let bins = n_fft / 2 + 1;
+    let mut frames = Vec::new();
+    let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+
+    let mut pos = 0usize;
+    while pos + n_fft <= mono.len() {
+        for i in 0..n_fft {
+            buf[i] = Complex::new(mono[pos + i] * win[i], 0.0);
+        }
+        fft.process(&mut buf);
+        let mags = (0..bins).map(|k| buf[k].norm()).collect();
+        frames.push(mags);
+        pos += hop;
+    }
+    frames
+}
+
+/// Detect spectral-flux onsets in seconds using adaptive median thresholding.
+pub fn detect_onsets_s(mono: &[f32], sample_rate: u32) -> Vec<f64> {
+    let n_fft = 1024usize;
+    let hop = 256usize;
+    let specs = stft_magnitudes(mono, n_fft, hop);
+    if specs.len() < 3 {
+        return Vec::new();
+    }
+    let mut flux = vec![0.0f32; specs.len()];
+    for i in 1..specs.len() {
+        let mut s = 0.0f32;
+        for k in 0..specs[i].len() {
+            let diff = (1.0 + 10.0 * specs[i][k]).ln() - (1.0 + 10.0 * specs[i - 1][k]).ln();
+            if diff > 0.0 {
+                s += diff;
+            }
+        }
+        flux[i] = s;
+    }
+
+    let max_flux = flux.iter().copied().fold(0.0f32, f32::max);
+    if max_flux < 1e-4 {
+        return Vec::new();
+    }
+    let mut sorted = flux.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let global_med = sorted[sorted.len() / 2];
+
+    let min_gap_frames = ((0.065 * sample_rate as f64) / hop as f64).round() as usize;
+    let mut onsets = Vec::new();
+    let mut last_pick: isize = -(min_gap_frames as isize);
+
+    for i in 1..(flux.len() - 1) {
+        let lo = i.saturating_sub(12);
+        let hi = (i + 13).min(flux.len());
+        let mut local: Vec<f32> = flux[lo..hi].to_vec();
+        local.sort_by(|a, b| a.total_cmp(b));
+        let local_med = local[local.len() / 2];
+        let thresh = (local_med * 1.9 + global_med * 0.6).max(max_flux * 0.14);
+
+        if flux[i] > thresh
+            && flux[i] >= flux[i - 1]
+            && flux[i] > flux[i + 1]
+            && (i as isize - last_pick) >= min_gap_frames as isize
+        {
+            last_pick = i as isize;
+            let t_s = (i * hop) as f64 / sample_rate as f64;
+            onsets.push((t_s * 10000.0).round() / 10000.0);
+        }
+    }
+    onsets
+}
+
+fn estimate_key_ks(chroma: &[f64; 12]) -> (&'static str, f64) {
+    // Krumhansl-Schmuckler tonal profiles
+    const MAJOR: [f64; 12] = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ];
+    const MINOR: [f64; 12] = [
+        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+    ];
+    const NAMES: [&str; 24] = [
+        "C major", "C# major", "D major", "Eb major", "E major", "F major", "F# major", "G major",
+        "Ab major", "A major", "Bb major", "B major", "C minor", "C# minor", "D minor", "Eb minor",
+        "E minor", "F minor", "F# minor", "G minor", "Ab minor", "A minor", "Bb minor", "B minor",
+    ];
+    let mean_c = chroma.iter().sum::<f64>() / 12.0;
+    let mut best_name = "C major";
+    let mut best_corr = -2.0f64;
+    for mode in 0..2 {
+        let prof = if mode == 0 { &MAJOR } else { &MINOR };
+        let mean_p = prof.iter().sum::<f64>() / 12.0;
+        for root in 0..12 {
+            let mut num = 0.0;
+            let mut dc = 0.0;
+            let mut dp = 0.0;
+            for i in 0..12 {
+                let c = chroma[(root + i) % 12] - mean_c;
+                let p = prof[i] - mean_p;
+                num += c * p;
+                dc += c * c;
+                dp += p * p;
+            }
+            let corr = if dc > 1e-12 && dp > 1e-12 {
+                num / (dc.sqrt() * dp.sqrt())
+            } else {
+                0.0
+            };
+            if corr > best_corr {
+                best_corr = corr;
+                best_name = NAMES[mode * 12 + root];
+            }
+        }
+    }
+    (best_name, (best_corr * 1000.0).round() / 1000.0)
+}
+
+fn estimate_bpm_from_onsets(onsets: &[f64]) -> Option<f64> {
+    if onsets.len() < 4 {
+        return None;
+    }
+    let mut hist = [0.0f64; 141]; // 60..=200 BPM
+    for i in 0..onsets.len() {
+        for j in (i + 1)..onsets.len().min(i + 5) {
+            let dt = onsets[j] - onsets[i];
+            if dt <= 0.15 || dt >= 2.0 {
+                continue;
+            }
+            let mut bpm = 60.0 / dt;
+            while bpm < 60.0 {
+                bpm *= 2.0;
+            }
+            while bpm > 200.0 {
+                bpm *= 0.5;
+            }
+            let bin = (bpm.round() as usize).clamp(60, 200) - 60;
+            hist[bin] += 1.0;
+            if bin > 0 {
+                hist[bin - 1] += 0.4;
+            }
+            if bin + 1 < hist.len() {
+                hist[bin + 1] += 0.4;
+            }
+        }
+    }
+    let (best_idx, &best_v) = hist
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    if best_v <= 0.0 {
+        None
+    } else {
+        Some((60 + best_idx) as f64)
+    }
+}
+
+/// YIN fundamental pitch estimator for a single mono analysis window (`50..=1800 Hz`).
+pub fn yin_pitch_hz(frame: &[f32], sample_rate: u32) -> Option<(f64, f64)> {
+    let half = frame.len() / 2;
+    let tau_min = (sample_rate as usize / 1800).max(2);
+    let tau_max = (sample_rate as usize / 50).min(half.saturating_sub(1));
+    if tau_max <= tau_min + 2 {
+        return None;
+    }
+    let rms = (frame.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+        / frame.len().max(1) as f64)
+        .sqrt();
+    if rms < 0.004 {
+        return None;
+    }
+
+    let mut d = vec![0.0f64; tau_max + 1];
+    for tau in 1..=tau_max {
+        let mut sum = 0.0;
+        for j in 0..half {
+            let diff = frame[j] as f64 - frame[j + tau] as f64;
+            sum += diff * diff;
+        }
+        d[tau] = sum;
+    }
+
+    let mut cmnd = vec![1.0f64; tau_max + 1];
+    let mut running = 0.0;
+    for tau in 1..=tau_max {
+        running += d[tau];
+        cmnd[tau] = if running > 1e-12 {
+            d[tau] * tau as f64 / running
+        } else {
+            1.0
+        };
+    }
+
+    let threshold = 0.15;
+    let mut chosen = None;
+    let mut tau = tau_min;
+    while tau < tau_max {
+        if cmnd[tau] < threshold {
+            while tau + 1 < tau_max && cmnd[tau + 1] < cmnd[tau] {
+                tau += 1;
+            }
+            chosen = Some(tau);
+            break;
+        }
+        tau += 1;
+    }
+    let best_tau = chosen?;
+    let confidence = (1.0 - cmnd[best_tau]).clamp(0.0, 1.0);
+    // Parabolic interpolation around best_tau
+    let refined_tau = if best_tau > 1 && best_tau < tau_max {
+        let a = cmnd[best_tau - 1];
+        let b = cmnd[best_tau];
+        let c = cmnd[best_tau + 1];
+        let denom = a - 2.0 * b + c;
+        if denom.abs() > 1e-12 {
+            best_tau as f64 + 0.5 * (a - c) / denom
+        } else {
+            best_tau as f64
+        }
+    } else {
+        best_tau as f64
+    };
+    Some((sample_rate as f64 / refined_tau, confidence))
+}
+
+fn hz_to_midi_and_name(hz: f64) -> (f64, String) {
+    const PITCH_CLASSES: [&str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+    let m_round = midi.round() as i32;
+    let pc = m_round.rem_euclid(12) as usize;
+    let oct = m_round.div_euclid(12) - 1;
+    ((midi * 100.0).round() / 100.0, format!("{}{}", PITCH_CLASSES[pc], oct))
+}
+
+fn rms_db(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return -96.0;
+    }
+    let ms = samples
+        .iter()
+        .map(|&s| (s as f64) * (s as f64))
+        .sum::<f64>()
+        / samples.len() as f64;
+    if ms <= 1e-12 {
+        -96.0
+    } else {
+        10.0 * ms.log10()
+    }
+}
+
+fn spectral_centroid_and_flatness(mono: &[f32], sr: u32) -> (f64, f64, f64) {
+    let n_fft = 2048usize;
+    if mono.len() < n_fft {
+        return (0.0, 0.0, 0.0);
+    }
+    let specs = stft_magnitudes(mono, n_fft, n_fft / 2);
+    if specs.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let bins = n_fft / 2 + 1;
+    let mut avg_mag = vec![0.0f64; bins];
+    for frame in &specs {
+        for (k, &m) in frame.iter().enumerate() {
+            avg_mag[k] += m as f64 / specs.len() as f64;
+        }
+    }
+    let bin_hz = sr as f64 / n_fft as f64;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    let mut high_e = 0.0;
+    let mut total_e = 0.0;
+    let mut log_sum = 0.0;
+    for (k, &m) in avg_mag.iter().enumerate().skip(1) {
+        let hz = k as f64 * bin_hz;
+        num += hz * m;
+        den += m;
+        let e = m * m;
+        total_e += e;
+        if hz >= 6000.0 {
+            high_e += e;
+        }
+        log_sum += (m + 1e-9).ln();
+    }
+    let centroid = if den > 1e-12 { num / den } else { 0.0 };
+    let geo_mean = (log_sum / (bins - 1) as f64).exp();
+    let arith_mean = den / (bins - 1) as f64;
+    let flatness = if arith_mean > 1e-12 {
+        (geo_mean / arith_mean).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hf_ratio = if total_e > 1e-12 {
+        high_e / total_e
+    } else {
+        0.0
+    };
+    (centroid, flatness, hf_ratio)
+}
+
+/// Analyze an in-memory `AudioBuffer` in one of 5 cinema audio forensics modes:
+/// `pick`, `strokes`, `notes`, `cuts`, or `arc`.
+pub fn analyze_audio_buffer(
+    buf: &AudioBuffer,
+    mode: AudioAnalyzeMode,
+    cut_timestamps_s: Option<&[f64]>,
+    fps: f64,
+    title_drop_s: Option<f64>,
+) -> Value {
+    let mono = buf.to_mono();
+    let sr = buf.sample_rate;
+    let dur_s = buf.duration_s();
+    let onsets = detect_onsets_s(&mono, sr);
+
+    match mode {
+        AudioAnalyzeMode::Pick => {
+            let n_secs = (dur_s.ceil() as usize).max(1);
+            let mut per_sec = Vec::with_capacity(n_secs);
+            let mut chroma = [0.0f64; 12];
+            let n_fft = 4096usize;
+            let specs = stft_magnitudes(&mono, n_fft, n_fft / 2);
+            let bin_hz = sr as f64 / n_fft as f64;
+            for frame in &specs {
+                for (k, &m) in frame.iter().enumerate().skip(1) {
+                    let hz = k as f64 * bin_hz;
+                    if (65.0..=2200.0).contains(&hz) {
+                        let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                        let pc = (midi.round() as i32).rem_euclid(12) as usize;
+                        chroma[pc] += (m as f64) * (m as f64);
+                    }
+                }
+            }
+            let (key_name, key_corr) = estimate_key_ks(&chroma);
+            let bpm = estimate_bpm_from_onsets(&onsets);
+
+            for sec in 0..n_secs {
+                let s0 = sec * sr as usize;
+                let s1 = ((sec + 1) * sr as usize).min(mono.len());
+                if s1 <= s0 {
+                    continue;
+                }
+                let slice = &mono[s0..s1];
+                let rdb = rms_db(slice);
+                let (centroid, flatness, hf_ratio) = spectral_centroid_and_flatness(slice, sr);
+                let sec_onsets = onsets
+                    .iter()
+                    .filter(|&&t| t >= sec as f64 && t < (sec + 1) as f64)
+                    .count();
+                per_sec.push(json!({
+                    "sec": sec,
+                    "rms_db": (rdb * 10.0).round() / 10.0,
+                    "onsets": sec_onsets,
+                    "centroid_hz": centroid.round(),
+                    "flatness": (flatness * 1000.0).round() / 1000.0,
+                    "hf_gt_6khz_ratio": (hf_ratio * 1000.0).round() / 1000.0,
+                }));
+            }
+
+            let c_sum = chroma.iter().sum::<f64>().max(1e-12);
+            let chroma_norm: Vec<f64> = chroma
+                .iter()
+                .map(|&v| ((v / c_sum) * 1000.0).round() / 1000.0)
+                .collect();
+            json!({
+                "ok": true,
+                "mode": "pick",
+                "duration_s": (dur_s * 1000.0).round() / 1000.0,
+                "sample_rate": sr,
+                "estimated_key": key_name,
+                "key_confidence": key_corr,
+                "estimated_bpm": bpm,
+                "total_onsets": onsets.len(),
+                "chroma": chroma_norm,
+                "per_second": per_sec,
+            })
+        }
+
+        AudioAnalyzeMode::Strokes => {
+            let mut strokes = Vec::with_capacity(onsets.len());
+            for (idx, &t0) in onsets.iter().enumerate() {
+                let t1 = onsets
+                    .get(idx + 1)
+                    .copied()
+                    .unwrap_or(dur_s)
+                    .min(t0 + 2.5);
+                let i0 = (t0 * sr as f64).round() as usize;
+                let i1 = ((t1 * sr as f64).round() as usize).min(mono.len());
+                if i1 <= i0 + 64 {
+                    continue;
+                }
+                let seg = &mono[i0..i1];
+                let peak = seg.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                let peak_db = if peak > 1e-6 {
+                    20.0 * (peak as f64).log10()
+                } else {
+                    -96.0
+                };
+                // -30 dB ring decay time
+                let thresh = peak * 0.03162; // 10^(-30/20)
+                let win = (sr as usize / 100).max(16);
+                let mut ring_s = (i1 - i0) as f64 / sr as f64;
+                for pos in (0..seg.len()).step_by(win) {
+                    let end = (pos + win).min(seg.len());
+                    let local_pk = seg[pos..end]
+                        .iter()
+                        .map(|x| x.abs())
+                        .fold(0.0f32, f32::max);
+                    if pos > win * 2 && local_pk < thresh {
+                        ring_s = pos as f64 / sr as f64;
+                        break;
+                    }
+                }
+                let (centroid, flatness, _) = spectral_centroid_and_flatness(seg, sr);
+                // Measure pitch glide between t+0.05s and t+0.40s
+                let win_len = 2048usize;
+                let p_early_start = (0.05 * sr as f64) as usize;
+                let p_late_start = (0.40 * sr as f64) as usize;
+                let glide_semitones = if p_late_start + win_len <= seg.len() {
+                    match (
+                        yin_pitch_hz(&seg[p_early_start..p_early_start + win_len], sr),
+                        yin_pitch_hz(&seg[p_late_start..p_late_start + win_len], sr),
+                    ) {
+                        (Some((f1, _)), Some((f2, _))) if f1 > 30.0 && f2 > 30.0 => {
+                            Some(((12.0 * (f2 / f1).log2()) * 100.0).round() / 100.0)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let guess = if centroid < 450.0 && ring_s < 0.7 {
+                    "drum"
+                } else if flatness > 0.25 && ring_s >= 0.45 {
+                    "gong_cymbal"
+                } else if ring_s < 0.22 && centroid > 900.0 {
+                    "woodblock"
+                } else if flatness < 0.12 && ring_s >= 0.35 {
+                    "plucked_string"
+                } else {
+                    "percussive_hit"
+                };
+
+                strokes.push(json!({
+                    "index": idx,
+                    "start_s": (t0 * 10000.0).round() / 10000.0,
+                    "end_s": (t1 * 10000.0).round() / 10000.0,
+                    "peak_db": (peak_db * 10.0).round() / 10.0,
+                    "ring_minus30db_ms": (ring_s * 1000.0).round(),
+                    "centroid_hz": centroid.round(),
+                    "flatness": (flatness * 1000.0).round() / 1000.0,
+                    "pitch_glide_semitones": glide_semitones,
+                    "guess": guess,
+                }));
+            }
+            json!({
+                "ok": true,
+                "mode": "strokes",
+                "duration_s": (dur_s * 1000.0).round() / 1000.0,
+                "stroke_count": strokes.len(),
+                "strokes": strokes,
+            })
+        }
+
+        AudioAnalyzeMode::Notes => {
+            let win = 2048usize;
+            let hop = 512usize;
+            let mut raw_frames: Vec<(f64, Option<(f64, f64)>)> = Vec::new();
+            let mut pos = 0usize;
+            while pos + win <= mono.len() {
+                let t = pos as f64 / sr as f64;
+                raw_frames.push((t, yin_pitch_hz(&mono[pos..pos + win], sr)));
+                pos += hop;
+            }
+            // Group contiguous voiced frames within ±0.85 semitone into held notes
+            let mut notes = Vec::new();
+            let mut cur_start: Option<f64> = None;
+            let mut cur_pitches: Vec<f64> = Vec::new();
+            let mut cur_confs: Vec<f64> = Vec::new();
+
+            let flush_note = |notes: &mut Vec<Value>,
+                              start: f64,
+                              end: f64,
+                              pitches: &[f64],
+                              confs: &[f64]| {
+                if pitches.len() < 3 {
+                    return;
+                }
+                let mut sp = pitches.to_vec();
+                sp.sort_by(|a, b| a.total_cmp(b));
+                let med_hz = sp[sp.len() / 2];
+                let mean_conf = confs.iter().sum::<f64>() / confs.len().max(1) as f64;
+                let (midi, name) = hz_to_midi_and_name(med_hz);
+                notes.push(json!({
+                    "start_s": (start * 10000.0).round() / 10000.0,
+                    "end_s": (end * 10000.0).round() / 10000.0,
+                    "duration_s": ((end - start) * 1000.0).round() / 1000.0,
+                    "median_hz": (med_hz * 100.0).round() / 100.0,
+                    "midi": midi,
+                    "note": name,
+                    "confidence": (mean_conf * 1000.0).round() / 1000.0,
+                }));
+            };
+
+            let step_s = hop as f64 / sr as f64;
+            for (t, pitch) in raw_frames {
+                match pitch {
+                    Some((hz, conf)) => {
+                        let fits = cur_pitches
+                            .last()
+                            .map(|&prev| (12.0 * (hz / prev).log2()).abs() <= 0.85)
+                            .unwrap_or(true);
+                        if cur_start.is_none() {
+                            cur_start = Some(t);
+                            cur_pitches.push(hz);
+                            cur_confs.push(conf);
+                        } else if fits {
+                            cur_pitches.push(hz);
+                            cur_confs.push(conf);
+                        } else {
+                            if let Some(st) = cur_start {
+                                flush_note(&mut notes, st, t, &cur_pitches, &cur_confs);
+                            }
+                            cur_start = Some(t);
+                            cur_pitches.clear();
+                            cur_confs.clear();
+                            cur_pitches.push(hz);
+                            cur_confs.push(conf);
+                        }
+                    }
+                    None => {
+                        if let Some(st) = cur_start.take() {
+                            flush_note(&mut notes, st, t + step_s, &cur_pitches, &cur_confs);
+                            cur_pitches.clear();
+                            cur_confs.clear();
+                        }
+                    }
+                }
+            }
+            if let Some(st) = cur_start {
+                flush_note(&mut notes, st, dur_s, &cur_pitches, &cur_confs);
+            }
+
+            json!({
+                "ok": true,
+                "mode": "notes",
+                "duration_s": (dur_s * 1000.0).round() / 1000.0,
+                "note_count": notes.len(),
+                "notes": notes,
+            })
+        }
+
+        AudioAnalyzeMode::Cuts => {
+            let cuts = cut_timestamps_s.unwrap_or(&[]);
+            let one_frame_ms = 1000.0 / fps.max(1.0);
+            let mut per_cut = Vec::with_capacity(cuts.len());
+            let mut abs_errs = Vec::with_capacity(cuts.len());
+            let mut within_one_frame = 0usize;
+
+            for (idx, &ct) in cuts.iter().enumerate() {
+                let nearest = onsets
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| (a - ct).abs().total_cmp(&(b - ct).abs()));
+                if let Some(nt) = nearest {
+                    let delta_ms = (nt - ct) * 1000.0;
+                    let abs_ms = delta_ms.abs();
+                    abs_errs.push(abs_ms);
+                    if abs_ms <= one_frame_ms {
+                        within_one_frame += 1;
+                    }
+                    per_cut.push(json!({
+                        "cut_index": idx,
+                        "cut_s": (ct * 10000.0).round() / 10000.0,
+                        "nearest_onset_s": nt,
+                        "delta_ms": (delta_ms * 10.0).round() / 10.0,
+                        "within_one_frame": abs_ms <= one_frame_ms,
+                    }));
+                } else {
+                    per_cut.push(json!({
+                        "cut_index": idx,
+                        "cut_s": ct,
+                        "nearest_onset_s": null,
+                        "delta_ms": null,
+                        "within_one_frame": false,
+                    }));
+                }
+            }
+            abs_errs.sort_by(|a, b| a.total_cmp(b));
+            let med_ms = if abs_errs.is_empty() {
+                0.0
+            } else {
+                abs_errs[abs_errs.len() / 2]
+            };
+            let p90_ms = if abs_errs.is_empty() {
+                0.0
+            } else {
+                abs_errs[(abs_errs.len() * 9 / 10).min(abs_errs.len() - 1)]
+            };
+            let hit_rate = if cuts.is_empty() {
+                0.0
+            } else {
+                within_one_frame as f64 / cuts.len() as f64
+            };
+            json!({
+                "ok": true,
+                "mode": "cuts",
+                "fps": fps,
+                "one_frame_ms": (one_frame_ms * 10.0).round() / 10.0,
+                "cut_count": cuts.len(),
+                "onset_count": onsets.len(),
+                "within_one_frame_count": within_one_frame,
+                "within_one_frame_rate": (hit_rate * 1000.0).round() / 1000.0,
+                "median_abs_error_ms": (med_ms * 10.0).round() / 10.0,
+                "p90_abs_error_ms": (p90_ms * 10.0).round() / 10.0,
+                "per_cut": per_cut,
+            })
+        }
+
+        AudioAnalyzeMode::Arc => {
+            let drop_s = title_drop_s.unwrap_or(dur_s * 0.75);
+            let pre_secs = (drop_s.ceil() as usize).max(1);
+            let mut pre_build_db = Vec::with_capacity(pre_secs);
+            for s in 0..pre_secs {
+                let i0 = (s * sr as usize).min(mono.len());
+                let i1 = ((s + 1) * sr as usize).min(mono.len());
+                let db = if i1 > i0 { rms_db(&mono[i0..i1]) } else { -96.0 };
+                pre_build_db.push(json!({
+                    "sec": s,
+                    "rms_db": (db * 10.0).round() / 10.0,
+                }));
+            }
+
+            // 10ms-step 5-band drop profile around title_drop_s [-0.10s, +0.40s]
+            let n_fft = 1024usize;
+            let step_samples = (sr as f64 * 0.010).round() as usize;
+            let bin_hz = sr as f64 / n_fft as f64;
+            let mut planner = FftPlanner::<f32>::new();
+            let fft = planner.plan_fft_forward(n_fft);
+            let win = hann_window(n_fft);
+            let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+
+            let mut drop_profile = Vec::new();
+            for step in -10i32..=40i32 {
+                let t = drop_s + step as f64 * 0.010;
+                if t < 0.0 {
+                    continue;
+                }
+                let start = (t * sr as f64).round() as usize;
+                if start + n_fft > mono.len() {
+                    break;
+                }
+                for i in 0..n_fft {
+                    fft_buf[i] = Complex::new(mono[start + i] * win[i], 0.0);
+                }
+                fft.process(&mut fft_buf);
+                let mut bands = [0.0f64; 5]; // sub, low, mid, high, air
+                for (k, c) in fft_buf.iter().enumerate().take(n_fft / 2 + 1).skip(1) {
+                    let hz = k as f64 * bin_hz;
+                    let p = (c.norm() as f64).powi(2);
+                    let bi = if hz < 90.0 {
+                        0
+                    } else if hz < 300.0 {
+                        1
+                    } else if hz < 1500.0 {
+                        2
+                    } else if hz < 6000.0 {
+                        3
+                    } else {
+                        4
+                    };
+                    bands[bi] += p;
+                }
+                let to_db = |p: f64| {
+                    if p <= 1e-12 {
+                        -96.0
+                    } else {
+                        (10.0 * p.log10() * 10.0).round() / 10.0
+                    }
+                };
+                drop_profile.push(json!({
+                    "offset_ms": step * 10,
+                    "sub_db": to_db(bands[0]),
+                    "low_db": to_db(bands[1]),
+                    "mid_db": to_db(bands[2]),
+                    "high_db": to_db(bands[3]),
+                    "air_db": to_db(bands[4]),
+                }));
+                let _ = step_samples;
+            }
+
+            let build_rise_db = if pre_build_db.len() >= 2 {
+                let first = pre_build_db.first().and_then(|v| v["rms_db"].as_f64()).unwrap_or(-96.0);
+                let last = pre_build_db.last().and_then(|v| v["rms_db"].as_f64()).unwrap_or(-96.0);
+                ((last - first) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+
+            json!({
+                "ok": true,
+                "mode": "arc",
+                "duration_s": (dur_s * 1000.0).round() / 1000.0,
+                "title_drop_s": drop_s,
+                "pre_build_rise_db": build_rise_db,
+                "pre_build": pre_build_db,
+                "drop_profile_10ms": drop_profile,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Multi-Bus Score Engine (`motion-audio-v2`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BpmKeyframe {
+    pub beat: f64,
+    pub bpm: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BusSpec {
+    pub name: String,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub highpass_hz: Option<f32>,
+    #[serde(default)]
+    pub lowpass_hz: Option<f32>,
+    #[serde(default)]
+    pub reverb_send: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScoreEvent {
+    Slice {
+        bus: String,
+        source_path: String,
+        #[serde(default)]
+        at_s: Option<f64>,
+        #[serde(default)]
+        at_beat: Option<f64>,
+        #[serde(default)]
+        src_start_s: f64,
+        #[serde(default)]
+        src_end_s: Option<f64>,
+        #[serde(default)]
+        align_attack: bool,
+        #[serde(default)]
+        pitch_shift_semitones: f32,
+        #[serde(default)]
+        gain_db: f32,
+        #[serde(default)]
+        pan: f32,
+        #[serde(default = "default_fade_s")]
+        fade_in_s: f64,
+        #[serde(default = "default_fade_s")]
+        fade_out_s: f64,
+    },
+    LoopBed {
+        bus: String,
+        source_path: String,
+        start_s: f64,
+        end_s: f64,
+        #[serde(default)]
+        src_start_s: f64,
+        #[serde(default)]
+        src_end_s: Option<f64>,
+        #[serde(default = "default_crossfade_s")]
+        crossfade_s: f64,
+        #[serde(default)]
+        gain_db: f32,
+    },
+    SubDrone {
+        bus: String,
+        start_s: f64,
+        end_s: f64,
+        #[serde(default = "default_sub_hz")]
+        freq_hz: f64,
+        #[serde(default)]
+        gain_db: f32,
+        #[serde(default = "default_drone_fade")]
+        fade_s: f64,
+    },
+    SubDrop {
+        bus: String,
+        #[serde(default)]
+        at_s: Option<f64>,
+        #[serde(default)]
+        at_beat: Option<f64>,
+        #[serde(default = "default_drop_dur")]
+        duration_s: f64,
+        #[serde(default = "default_drop_start_hz")]
+        start_hz: f64,
+        #[serde(default = "default_drop_end_hz")]
+        end_hz: f64,
+        #[serde(default)]
+        gain_db: f32,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScoreSpec {
+    #[serde(default = "default_score_contract")]
+    pub contract_version: String,
+    #[serde(default = "default_sr")]
+    pub sample_rate: u32,
+    pub duration_s: f64,
+    #[serde(default = "default_lufs")]
+    pub target_lufs: f64,
+    #[serde(default = "default_true_peak")]
+    pub true_peak_db: f64,
+    #[serde(default = "default_soft_clip_drive")]
+    pub soft_clip_drive: f32,
+    #[serde(default = "default_reverb_decay")]
+    pub reverb_decay_s: f32,
+    #[serde(default)]
+    pub bpm_ramp: Vec<BpmKeyframe>,
+    #[serde(default)]
+    pub buses: Vec<BusSpec>,
+    pub events: Vec<ScoreEvent>,
+    #[serde(default)]
+    pub cut_timestamps_s: Vec<f64>,
+    #[serde(default = "default_fps_score")]
+    pub fps: f64,
+    #[serde(default)]
+    pub title_drop_s: Option<f64>,
+}
+
+fn default_fade_s() -> f64 {
+    0.008
+}
+fn default_crossfade_s() -> f64 {
+    0.15
+}
+fn default_sub_hz() -> f64 {
+    55.0
+}
+fn default_drone_fade() -> f64 {
+    0.35
+}
+fn default_drop_dur() -> f64 {
+    1.1
+}
+fn default_drop_start_hz() -> f64 {
+    98.0
+}
+fn default_drop_end_hz() -> f64 {
+    34.0
+}
+fn default_score_contract() -> String {
+    SCORE_CONTRACT_VERSION.to_string()
+}
+fn default_sr() -> u32 {
+    48000
+}
+fn default_lufs() -> f64 {
+    -14.0
+}
+fn default_true_peak() -> f64 {
+    -1.0
+}
+fn default_soft_clip_drive() -> f32 {
+    1.15
+}
+fn default_reverb_decay() -> f32 {
+    1.1
+}
+fn default_fps_score() -> f64 {
+    24.0
+}
+
+/// Convert a beat index into exact seconds along a piecewise-linear BPM ramp.
+pub fn beat_to_seconds(beat: f64, ramp: &[BpmKeyframe]) -> f64 {
+    if beat <= 0.0 {
+        return 0.0;
+    }
+    if ramp.is_empty() {
+        return beat * 60.0 / 120.0;
+    }
+    let mut sorted = ramp.to_vec();
+    sorted.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    let mut elapsed = 0.0;
+    let mut prev_b = 0.0;
+    let mut prev_bpm = sorted[0].bpm.max(20.0);
+
+    for kf in &sorted {
+        let kb = kf.beat.max(prev_b);
+        let kbpm = kf.bpm.max(20.0);
+        if beat <= kb {
+            let frac = if kb > prev_b {
+                (beat - prev_b) / (kb - prev_b)
+            } else {
+                0.0
+            };
+            let end_bpm = prev_bpm + (kbpm - prev_bpm) * frac;
+            let avg_bpm = 0.5 * (prev_bpm + end_bpm);
+            elapsed += (beat - prev_b) * 60.0 / avg_bpm;
+            return elapsed;
+        }
+        let avg_bpm = 0.5 * (prev_bpm + kbpm);
+        elapsed += (kb - prev_b) * 60.0 / avg_bpm;
+        prev_b = kb;
+        prev_bpm = kbpm;
+    }
+    elapsed + (beat - prev_b) * 60.0 / prev_bpm
+}
+
+fn db_to_lin(db: f32) -> f32 {
+    10.0f32.powf(db / 20.0)
+}
+
+fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let angle = (p + 1.0) * 0.25 * PI;
+    (angle.cos(), angle.sin())
+}
+
+fn apply_biquad_stereo(samples: &mut [f32], sr: f32, cutoff_hz: f32, highpass: bool) {
+    let fc = cutoff_hz.clamp(15.0, sr * 0.45);
+    let w0 = 2.0 * PI * fc / sr;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+    let a0 = 1.0 + alpha;
+    let (b0, b1, b2) = if highpass {
+        (
+            (1.0 + cos_w0) * 0.5 / a0,
+            -(1.0 + cos_w0) / a0,
+            (1.0 + cos_w0) * 0.5 / a0,
+        )
+    } else {
+        (
+            (1.0 - cos_w0) * 0.5 / a0,
+            (1.0 - cos_w0) / a0,
+            (1.0 - cos_w0) * 0.5 / a0,
+        )
+    };
+    let a1 = -2.0 * cos_w0 / a0;
+    let a2 = (1.0 - alpha) / a0;
+
+    for ch in 0..2 {
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for frame in (ch..samples.len()).step_by(2) {
+            let x0 = samples[frame];
+            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            samples[frame] = y0;
+        }
+    }
+}
+
+/// 4× oversampled `tanh` soft-clipper preventing inter-sample clipping distortion.
+pub fn soft_clip_4x(samples: &mut [f32], drive: f32) {
+    let d = drive.max(0.1);
+    let norm = 1.0 / d.tanh();
+    let frames = samples.len() / 2;
+    if frames < 2 {
+        return;
+    }
+    for ch in 0..2 {
+        let mut prev = samples[ch];
+        for i in 0..frames {
+            let cur = samples[i * 2 + ch];
+            let mut acc = 0.0f32;
+            for sub in 0..4 {
+                let t = (sub as f32 + 0.5) / 4.0;
+                let s = prev + (cur - prev) * t;
+                acc += (s * d).tanh() * norm;
+            }
+            samples[i * 2 + ch] = acc * 0.25;
+            prev = cur;
+        }
+    }
+}
+
+/// Overlap-add `rustfft` stereo convolution room reverb using a deterministic synthetic
+/// early-reflection + exponentially decaying velvet-noise impulse response.
+fn convolve_stereo_reverb(send_stereo: &[f32], sr: u32, decay_s: f32) -> Vec<f32> {
+    let frames = send_stereo.len() / 2;
+    if frames == 0 || decay_s <= 0.05 {
+        return vec![0.0; send_stereo.len()];
+    }
+    let ir_len = ((decay_s.clamp(0.15, 2.5) * sr as f32) as usize).min(sr as usize * 2);
+    let mut ir_l = vec![0.0f32; ir_len];
+    let mut ir_r = vec![0.0f32; ir_len];
+    let mut rng: u64 = 0x5EED_C0DE_1234_5678;
+    let mut next_f = || -> f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let tau = (decay_s * sr as f32 / 6.91).max(1.0); // -60 dB at decay_s
+    for i in 0..ir_len {
+        let env = (-(i as f32) / tau).exp();
+        // Sparse velvet noise + gentle density ramp
+        if i % 7 == 0 {
+            ir_l[i] = next_f() * env * 0.14;
+        }
+        if i % 7 == 3 {
+            ir_r[i] = next_f() * env * 0.14;
+        }
+    }
+    // Early reflections
+    for &(ms, gain) in &[(13.0f32, 0.22f32), (27.0, 0.16), (41.0, 0.12)] {
+        let idx = ((ms * 0.001 * sr as f32) as usize).min(ir_len.saturating_sub(1));
+        ir_l[idx] += gain;
+        ir_r[(idx + 97).min(ir_len.saturating_sub(1))] += gain * 0.92;
+    }
+
+    let n_fft = (frames + ir_len).next_power_of_two();
+    let mut planner = FftPlanner::<f32>::new();
+    let fwd = planner.plan_fft_forward(n_fft);
+    let inv = planner.plan_fft_inverse(n_fft);
+
+    let mut out = vec![0.0f32; send_stereo.len()];
+    for ch in 0..2 {
+        let mut x = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+        let mut h = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+        for i in 0..frames {
+            x[i].re = send_stereo[i * 2 + ch];
+        }
+        let ir = if ch == 0 { &ir_l } else { &ir_r };
+        for i in 0..ir_len {
+            h[i].re = ir[i];
+        }
+        fwd.process(&mut x);
+        fwd.process(&mut h);
+        for k in 0..n_fft {
+            x[k] *= h[k];
+        }
+        inv.process(&mut x);
+        let scale = 1.0 / n_fft as f32;
+        for i in 0..frames {
+            out[i * 2 + ch] = x[i].re * scale;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_slice_into_bus(
+    bus: &mut [f32],
+    sr: u32,
+    src: &AudioBuffer,
+    at_s: f64,
+    src_start_s: f64,
+    src_end_s: Option<f64>,
+    align_attack: bool,
+    pitch_shift_semitones: f32,
+    gain_db: f32,
+    pan: f32,
+    fade_in_s: f64,
+    fade_out_s: f64,
+) {
+    let stereo = src.to_stereo();
+    let src_sr = stereo.sample_rate as f64;
+    let i0 = (src_start_s.max(0.0) * src_sr).round() as usize;
+    let i1 = src_end_s
+        .map(|e| (e.max(src_start_s) * src_sr).round() as usize)
+        .unwrap_or_else(|| stereo.num_frames())
+        .min(stereo.num_frames());
+    if i1 <= i0 + 4 {
+        return;
+    }
+
+    // Attack peak detection within first 180ms if requested
+    let mut attack_offset_src = 0usize;
+    if align_attack {
+        let search_len = ((0.18 * src_sr) as usize).min(i1 - i0);
+        let mut best_mag = 0.0f32;
+        for k in 0..search_len {
+            let l = stereo.samples[(i0 + k) * 2].abs();
+            let r = stereo.samples[(i0 + k) * 2 + 1].abs();
+            let m = l.max(r);
+            if m > best_mag {
+                best_mag = m;
+                attack_offset_src = k;
+            }
+        }
+    }
+
+    let pitch_ratio = 2.0f64.powf(pitch_shift_semitones as f64 / 12.0);
+    let step = (src_sr / sr as f64) * pitch_ratio;
+    let out_len = (((i1 - i0) as f64) / step).floor() as usize;
+    if out_len == 0 {
+        return;
+    }
+    let attack_offset_out = (attack_offset_src as f64 / step).round() as isize;
+    let dst_start = (at_s * sr as f64).round() as isize - attack_offset_out;
+
+    let lin = db_to_lin(gain_db);
+    let (gl, gr) = pan_gains(pan);
+    let fin = (fade_in_s.max(0.0) * sr as f64).round() as usize;
+    let fout = (fade_out_s.max(0.0) * sr as f64).round() as usize;
+    let bus_frames = bus.len() / 2;
+
+    for k in 0..out_len {
+        let di = dst_start + k as isize;
+        if di < 0 || di as usize >= bus_frames {
+            continue;
+        }
+        let pos = i0 as f64 + k as f64 * step;
+        let idx0 = (pos.floor() as usize).min(i1 - 1);
+        let idx1 = (idx0 + 1).min(i1 - 1);
+        let frac = (pos - idx0 as f64) as f32;
+        let sl = stereo.samples[idx0 * 2] * (1.0 - frac) + stereo.samples[idx1 * 2] * frac;
+        let sr_s = stereo.samples[idx0 * 2 + 1] * (1.0 - frac) + stereo.samples[idx1 * 2 + 1] * frac;
+
+        let mut env = 1.0f32;
+        if fin > 0 && k < fin {
+            env *= 0.5 - 0.5 * (PI * k as f32 / fin as f32).cos();
+        }
+        if fout > 0 && k + fout >= out_len {
+            let rem = out_len - 1 - k;
+            env *= 0.5 - 0.5 * (PI * rem as f32 / fout as f32).cos();
+        }
+        let d = di as usize;
+        bus[d * 2] += sl * env * lin * gl;
+        bus[d * 2 + 1] += sr_s * env * lin * gr;
+    }
+}
+
+/// Render a declarative `ScoreSpec` in pure Rust, returning the master `AudioBuffer`,
+/// per-bus stems, and automatic `cuts` + `arc` verification receipt.
+pub fn render_score_buffer(
+    spec: &ScoreSpec,
+    base_dir: &Path,
+    ffmpeg: Option<&Path>,
+) -> io::Result<(AudioBuffer, BTreeMap<String, AudioBuffer>, Value)> {
+    let sr = spec.sample_rate.max(8000);
+    let total_frames = ((spec.duration_s.max(0.1) * sr as f64).ceil() as usize).max(1);
+
+    let mut bus_configs: BTreeMap<String, BusSpec> = BTreeMap::new();
+    for b in &spec.buses {
+        bus_configs.insert(b.name.clone(), b.clone());
+    }
+    let mut bus_buffers: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut stem_cache: BTreeMap<String, AudioBuffer> = BTreeMap::new();
+
+    for ev in &spec.events {
+        match ev {
+            ScoreEvent::Slice {
+                bus,
+                source_path,
+                at_s,
+                at_beat,
+                src_start_s,
+                src_end_s,
+                align_attack,
+                pitch_shift_semitones,
+                gain_db,
+                pan,
+                fade_in_s,
+                fade_out_s,
+            } => {
+                let resolved = resolve_path(base_dir, source_path);
+                let key = resolved.to_string_lossy().into_owned();
+                if !stem_cache.contains_key(&key) {
+                    let loaded = load_audio_file(&resolved, ffmpeg, Some(sr))?;
+                    stem_cache.insert(key.clone(), loaded);
+                }
+                let src = &stem_cache[&key];
+                let t = at_s
+                    .or_else(|| at_beat.map(|b| beat_to_seconds(b, &spec.bpm_ramp)))
+                    .unwrap_or(0.0);
+                let buf = bus_buffers
+                    .entry(bus.clone())
+                    .or_insert_with(|| vec![0.0; total_frames * 2]);
+                mix_slice_into_bus(
+                    buf,
+                    sr,
+                    src,
+                    t,
+                    *src_start_s,
+                    *src_end_s,
+                    *align_attack,
+                    *pitch_shift_semitones,
+                    *gain_db,
+                    *pan,
+                    *fade_in_s,
+                    *fade_out_s,
+                );
+            }
+            ScoreEvent::LoopBed {
+                bus,
+                source_path,
+                start_s,
+                end_s,
+                src_start_s,
+                src_end_s,
+                crossfade_s,
+                gain_db,
+            } => {
+                let resolved = resolve_path(base_dir, source_path);
+                let key = resolved.to_string_lossy().into_owned();
+                if !stem_cache.contains_key(&key) {
+                    let loaded = load_audio_file(&resolved, ffmpeg, Some(sr))?;
+                    stem_cache.insert(key.clone(), loaded);
+                }
+                let src = &stem_cache[&key];
+                let seg_end = src_end_s.unwrap_or_else(|| src.duration_s());
+                let seg_len = (seg_end - *src_start_s).max(0.2);
+                let xfade = crossfade_s.clamp(0.02, seg_len * 0.4);
+                let step = (seg_len - xfade).max(0.1);
+                let buf = bus_buffers
+                    .entry(bus.clone())
+                    .or_insert_with(|| vec![0.0; total_frames * 2]);
+                let mut cursor = *start_s;
+                while cursor < *end_s {
+                    let remain = (*end_s - cursor).min(seg_len);
+                    mix_slice_into_bus(
+                        buf,
+                        sr,
+                        src,
+                        cursor,
+                        *src_start_s,
+                        Some(*src_start_s + remain),
+                        false,
+                        0.0,
+                        *gain_db,
+                        0.0,
+                        xfade,
+                        xfade,
+                    );
+                    cursor += step;
+                }
+            }
+            ScoreEvent::SubDrone {
+                bus,
+                start_s,
+                end_s,
+                freq_hz,
+                gain_db,
+                fade_s,
+            } => {
+                let buf = bus_buffers
+                    .entry(bus.clone())
+                    .or_insert_with(|| vec![0.0; total_frames * 2]);
+                let i0 = (start_s.max(0.0) * sr as f64).round() as usize;
+                let i1 = ((end_s.max(*start_s) * sr as f64).round() as usize).min(total_frames);
+                let fade = (fade_s.max(0.005) * sr as f64).round() as usize;
+                let lin = db_to_lin(*gain_db);
+                let len = i1.saturating_sub(i0);
+                for k in 0..len {
+                    let t = k as f64 / sr as f64;
+                    let phase = 2.0 * std::f64::consts::PI * *freq_hz * t;
+                    let val = (phase.sin() * 0.85 + (2.0 * phase).sin() * 0.15) as f32;
+                    let mut env = 1.0f32;
+                    if k < fade {
+                        env *= k as f32 / fade.max(1) as f32;
+                    }
+                    if k + fade >= len {
+                        env *= (len - 1 - k) as f32 / fade.max(1) as f32;
+                    }
+                    let d = i0 + k;
+                    buf[d * 2] += val * env * lin;
+                    buf[d * 2 + 1] += val * env * lin;
+                }
+            }
+            ScoreEvent::SubDrop {
+                bus,
+                at_s,
+                at_beat,
+                duration_s,
+                start_hz,
+                end_hz,
+                gain_db,
+            } => {
+                let buf = bus_buffers
+                    .entry(bus.clone())
+                    .or_insert_with(|| vec![0.0; total_frames * 2]);
+                let t0 = at_s
+                    .or_else(|| at_beat.map(|b| beat_to_seconds(b, &spec.bpm_ramp)))
+                    .unwrap_or(0.0);
+                let i0 = (t0.max(0.0) * sr as f64).round() as usize;
+                let len = ((duration_s.max(0.05) * sr as f64).round() as usize)
+                    .min(total_frames.saturating_sub(i0));
+                let lin = db_to_lin(*gain_db);
+                let mut phase = 0.0f64;
+                for k in 0..len {
+                    let frac = k as f64 / len.max(1) as f64;
+                    let hz = start_hz * (end_hz / start_hz.max(1.0)).powf(frac);
+                    phase += 2.0 * std::f64::consts::PI * hz / sr as f64;
+                    let env = ((-3.8 * frac).exp() * (k as f64 / (sr as f64 * 0.004)).min(1.0)) as f32;
+                    let val = (phase.sin() as f32) * env * lin;
+                    let d = i0 + k;
+                    buf[d * 2] += val;
+                    buf[d * 2 + 1] += val;
+                }
+            }
+        }
+    }
+
+    // Apply per-bus EQ/gain/pan, accumulate master & reverb send
+    let mut master = vec![0.0f32; total_frames * 2];
+    let mut reverb_send = vec![0.0f32; total_frames * 2];
+    let mut stems_out = BTreeMap::new();
+
+    for (name, mut buf) in bus_buffers {
+        if let Some(cfg) = bus_configs.get(&name) {
+            if let Some(hp) = cfg.highpass_hz {
+                apply_biquad_stereo(&mut buf, sr as f32, hp, true);
+            }
+            if let Some(lp) = cfg.lowpass_hz {
+                apply_biquad_stereo(&mut buf, sr as f32, lp, false);
+            }
+            let gain = db_to_lin(cfg.gain_db);
+            let (gl, gr) = pan_gains(cfg.pan);
+            let rev = cfg.reverb_send.clamp(0.0, 1.0);
+            for i in 0..total_frames {
+                let l = buf[i * 2] * gain * gl;
+                let r = buf[i * 2 + 1] * gain * gr;
+                buf[i * 2] = l;
+                buf[i * 2 + 1] = r;
+                master[i * 2] += l;
+                master[i * 2 + 1] += r;
+                if rev > 1e-4 {
+                    reverb_send[i * 2] += l * rev;
+                    reverb_send[i * 2 + 1] += r * rev;
+                }
+            }
+        } else {
+            for i in 0..master.len() {
+                master[i] += buf[i];
+            }
+        }
+        stems_out.insert(
+            name,
+            AudioBuffer {
+                sample_rate: sr,
+                channels: 2,
+                samples: buf,
+            },
+        );
+    }
+
+    let wet = convolve_stereo_reverb(&reverb_send, sr, spec.reverb_decay_s);
+    for i in 0..master.len() {
+        master[i] += wet[i];
+    }
+
+    // 4x oversampled tanh soft-clipper
+    soft_clip_4x(&mut master, spec.soft_clip_drive);
+
+    // Pure-Rust RMS loudness trim to approximate target_lufs (then FFmpeg loudnorm refines to ±0.15 LUFS)
+    let cur_rms = rms_db(&master);
+    let peak = master.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+    if cur_rms > -80.0 && peak > 1e-5 {
+        let desired_gain_db = (spec.target_lufs - cur_rms).clamp(-24.0, 18.0) as f32;
+        let max_gain_for_tp =
+            (db_to_lin(spec.true_peak_db as f32) / peak).min(db_to_lin(desired_gain_db));
+        for s in &mut master {
+            *s = (*s * max_gain_for_tp).clamp(-0.999, 0.999);
+        }
+    }
+
+    let master_buf = AudioBuffer {
+        sample_rate: sr,
+        channels: 2,
+        samples: master,
+    };
+
+    let cuts_report = if !spec.cut_timestamps_s.is_empty() {
+        Some(analyze_audio_buffer(
+            &master_buf,
+            AudioAnalyzeMode::Cuts,
+            Some(&spec.cut_timestamps_s),
+            spec.fps,
+            spec.title_drop_s,
+        ))
+    } else {
+        None
+    };
+    let arc_report = analyze_audio_buffer(
+        &master_buf,
+        AudioAnalyzeMode::Arc,
+        None,
+        spec.fps,
+        spec.title_drop_s,
+    );
+    let receipt = json!({
+        "ok": true,
+        "contract_version": spec.contract_version,
+        "sample_rate": sr,
+        "duration_s": (master_buf.duration_s() * 1000.0).round() / 1000.0,
+        "target_lufs": spec.target_lufs,
+        "true_peak_db": spec.true_peak_db,
+        "buses": stems_out.keys().cloned().collect::<Vec<_>>(),
+        "rms_db": (rms_db(&master_buf.samples) * 10.0).round() / 10.0,
+        "cuts_verification": cuts_report,
+        "arc_verification": arc_report,
+    });
+
+    Ok((master_buf, stems_out, receipt))
+}
+
+/// Render a declarative `ScoreSpec` to WAV on disk, optionally export per-bus stem WAVs,
+/// and run iterative FFmpeg EBU R128 `loudnorm` refinement (target ±0.15 LUFS) when FFmpeg
+/// is available.
+pub fn render_score_to_file(
+    spec: &ScoreSpec,
+    base_dir: &Path,
+    out_wav: &Path,
+    stems_dir: Option<&Path>,
+    ffmpeg: Option<&Path>,
+) -> io::Result<Value> {
+    let (master, stems, mut receipt) = render_score_buffer(spec, base_dir, ffmpeg)?;
+    write_wav_file(&master, out_wav)?;
+
+    if let Some(dir) = stems_dir {
+        std::fs::create_dir_all(dir)?;
+        for (name, stem) in &stems {
+            write_wav_file(stem, &dir.join(format!("bus_{name}.wav")))?;
+        }
+    }
+
+    let mut loudnorm_applied = false;
+    let mut measured_lufs: Option<f64> = None;
+    if let Some(ff) = ffmpeg {
+        if let Ok(measured) = run_iterative_loudnorm(ff, out_wav, spec.target_lufs, spec.true_peak_db)
+        {
+            loudnorm_applied = true;
+            measured_lufs = measured;
+        }
+    }
+
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("output_path".into(), json!(out_wav.to_string_lossy()));
+        obj.insert(
+            "stems_dir".into(),
+            json!(stems_dir.map(|p| p.to_string_lossy().into_owned())),
+        );
+        obj.insert("loudnorm_applied".into(), json!(loudnorm_applied));
+        obj.insert("measured_integrated_lufs".into(), json!(measured_lufs));
+    }
+    Ok(receipt)
+}
+
+fn run_iterative_loudnorm(
+    ffmpeg: &Path,
+    wav_path: &Path,
+    target_lufs: f64,
+    true_peak_db: f64,
+) -> io::Result<Option<f64>> {
+    let tmp_path = wav_path.with_extension("loudnorm.tmp.wav");
+    let mut last_measured: Option<f64> = None;
+
+    for _pass in 0..3 {
+        let filter_measure = format!(
+            "loudnorm=I={target_lufs:.2}:TP={true_peak_db:.2}:LRA=11:print_format=json"
+        );
+        let probe = Command::new(ffmpeg)
+            .args(["-v", "info", "-i"])
+            .arg(wav_path)
+            .args(["-af", &filter_measure, "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        let Some((mi, mtp, mlra, mthresh, offset)) = parse_loudnorm_json(&stderr) else {
+            break;
+        };
+        last_measured = Some(mi);
+        if (mi - target_lufs).abs() <= 0.15 {
+            break;
+        }
+        let filter_apply = format!(
+            "loudnorm=I={target_lufs:.2}:TP={true_peak_db:.2}:LRA=11:measured_I={mi:.2}:measured_TP={mtp:.2}:measured_LRA={mlra:.2}:measured_thresh={mthresh:.2}:offset={offset:.2}:linear=true"
+        );
+        let apply = Command::new(ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(wav_path)
+            .args(["-af", &filter_apply, "-ar", "48000", "-c:a", "pcm_s16le"])
+            .arg(&tmp_path)
+            .output()?;
+        if !apply.status.success() {
+            let _ = std::fs::remove_file(&tmp_path);
+            break;
+        }
+        std::fs::rename(&tmp_path, wav_path)?;
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Ok(last_measured)
+}
+
+fn parse_loudnorm_json(stderr: &str) -> Option<(f64, f64, f64, f64, f64)> {
+    let start = stderr.rfind('{')?;
+    let end = stderr.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&stderr[start..=end]).ok()?;
+    let parse_f = |k: &str| v.get(k)?.as_str()?.parse::<f64>().ok();
+    Some((
+        parse_f("input_i")?,
+        parse_f("input_tp")?,
+        parse_f("input_lra")?,
+        parse_f("input_thresh")?,
+        parse_f("target_offset")?,
+    ))
+}
+
+fn resolve_path(base_dir: &Path, raw: &str) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}

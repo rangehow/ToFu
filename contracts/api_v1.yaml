@@ -96758,7 +96758,9 @@ paths:
         the re-attachable task_id) while a download is verifiably alive in this process. Additionally
         ``code_pending`` compares the checkout HEAD against the revision the running process loaded
         (or against a boot-frozen source digest for a manually built binary), and ``can_apply``
-        reports whether a fast-forward is currently possible.'
+        reports whether a fast-forward is currently possible. ``runtime_prepared`` reports whether
+        the manager has already built the exact checkout revision in the background, so the UI can
+        distinguish "restart is already warm" from "the first restart still builds".'
       parameters: []
       responses:
         '200':

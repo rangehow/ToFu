@@ -720,6 +720,17 @@ function _revisionSummary(r) {
   } else if (pending && running && checkout && running !== checkout) {
     rows.push(t('update.commitPending', { running: running, checkout: checkout }));
   }
+  if (pending && r.runtime_prepared) {
+    const prewarm = r.runtime_prepared.prewarm;
+    if (prewarm && prewarm.status === 'error') {
+      rows.push(t('update.prewarmFailed', {
+        error: String(prewarm.error || '').slice(0, 240),
+      }));
+    } else {
+      rows.push(t(r.runtime_prepared.ready
+        ? 'update.prewarmReady' : 'update.prewarmPending'));
+    }
+  }
   return rows.length
     ? '<p class="upd-hint">' + rows.map(escapeHtml).join('<br>') + '</p>'
     : '';

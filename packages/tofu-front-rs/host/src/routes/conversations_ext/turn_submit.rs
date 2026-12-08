@@ -865,6 +865,9 @@ pub(super) async fn submit(
     };
     let mut defaults = requested_defaults.cloned().unwrap_or_default();
     // Existing owners control saved settings; only public title and creation defaults are caller-owned here.
+    // `desktopEnabled` is deliberately absent: it authorizes durable desktop
+    // waits for the whole conversation, so only the conversation-settings
+    // owner may change it. A Turn's resolved client echo must not rewrite it.
     let mut defaults_settings = [
         "model",
         "externalRuntime",
@@ -885,7 +888,6 @@ pub(super) async fn submit(
         "fetchEnabled",
         "codeExecEnabled",
         "browserEnabled",
-        "desktopEnabled",
         "memoryEnabled",
         "disabledTools",
         "autoApply",
@@ -1305,6 +1307,38 @@ mod tests {
         assert!(config.get("tools").is_none());
         assert!(config.get("_explicitToolSchemas").is_none());
         assert!(config.get("providerRoute").is_none());
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn turn_composer_desktop_echo_never_rewrites_the_conversation_authorization() {
+        let store = Arc::new(Store {
+            settings: json!({"desktopEnabled":false}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-submit-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["config"]["desktopEnabled"] = json!(true);
+        let (status, response) = request(&routes, "desktop-scope", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        // The Turn runs with the client's resolved toggle...
+        assert_eq!(writes[0].1["config"]["desktopEnabled"], true);
+        // ...but the durable conversation authorization is owned by settings,
+        // so a Turn echo can never re-enable desktop waits the owner disabled.
+        assert!(
+            writes[0].1["conversation_defaults"]["settings"]
+                .get("desktopEnabled")
+                .is_none(),
+            "{}",
+            writes[0].1["conversation_defaults"]
+        );
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);
     }

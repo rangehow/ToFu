@@ -209,6 +209,11 @@ pub struct FrameMeta {
     /// L3 cold-archive pointer: eras up to this id left the active view.
     pub evicted_era_upto: u64,
     pub evicted_seq_upto: SeqNo,
+    /// Highest `seq_no` whose heavy cold-horizon raw `SPAN_NAMESPACE` blobs
+    /// (`ToolResult` / `Assistant` with inline `SpanL1Preview`) were reclaimed
+    /// after sliding past `evicted_seq_upto`.
+    #[serde(default)]
+    pub reclaimed_blob_seq_upto: SeqNo,
     /// Layer 3 rule revision anchored by the last sweep. It trails
     /// `RuleBoard::revision` until the next sweep.
     pub anchored_rule_revision: u64,
@@ -241,6 +246,7 @@ impl FrameMeta {
             projected_era_covered_ep: 0,
             evicted_era_upto: 0,
             evicted_seq_upto: 0,
+            reclaimed_blob_seq_upto: 0,
             anchored_rule_revision: 0,
             anchored_rules_snapshot: BTreeMap::new(),
             pinned_tombstones: BTreeMap::new(),

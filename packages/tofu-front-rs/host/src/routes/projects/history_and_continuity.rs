@@ -257,16 +257,31 @@ pub(super) async fn handle_coordination_conversations(
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let page_obj = page_raw.as_object()?;
-    let items = page_obj
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let has_more = page_obj
-        .get("has_more")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (items, has_more) = match page_raw {
+        Value::Object(page_obj) => {
+            let items = page_obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let has_more = page_obj
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (items, has_more)
+        }
+        Value::Array(items) => (items, false),
+        _ => {
+            let err = RouteStorageError::new(
+                "database_protocol_error",
+                "Invalid conversation list page",
+                false,
+                None,
+                Some("conversation.list".to_owned()),
+            );
+            return Some(v4_storage_problem(method, &err, path, request_id, false));
+        }
+    };
 
     // Fetch live busy conversation IDs from worker_job.active.list.
     let mut busy_ids: HashSet<String> = HashSet::new();

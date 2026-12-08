@@ -192,3 +192,39 @@ describe('forwarded owner answer provenance', () => {
     expect(text?.markdown).not.toContain('Global Router context');
   });
 });
+
+describe('slimmed terminal segment hydration', () => {
+  it('hydrates omitted tool_use input and result.content from canonical toolRounds', () => {
+    const source = {
+      turnId: 'slim-turn', conversationId: 'project', laneId: 'main', actor: 'assistant',
+      status: 'completed', projectionRevision: 3,
+      projection: {
+        content: 'Done.',
+        toolRounds: [{
+          roundNum: 1,
+          toolCallId: 'call_slim_1',
+          toolName: 'read_file',
+          toolArgs: { path: 'packages/tofu-db/src/lib.rs' },
+          toolContent: 'canonical tool output text',
+          status: 'done',
+        }],
+        segments: [
+          {
+            type: 'tool_use',
+            id: 'call_slim_1',
+            name: 'read_file',
+            result: { status: 'done' },
+          },
+          { type: 'text', text: 'Done.', terminal: true, deliverable: true },
+        ],
+      },
+    } as unknown as TurnRecord;
+    const blocks = selectTurnBlocks(source);
+    const tool = blocks.find(
+      (block): block is Extract<ConversationBlockViewModel, { kind: 'tool' }> => block.kind === 'tool',
+    );
+    expect(tool).toBeDefined();
+    expect(tool?.input).toEqual({ path: 'packages/tofu-db/src/lib.rs' });
+    expect(tool?.round?.toolContent).toBe('canonical tool output text');
+  });
+});

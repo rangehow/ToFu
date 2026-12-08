@@ -2049,4 +2049,52 @@ RAII guard eliminates 2× redundant compression with zero persistent memory.
 rehearsal warms cold B-tree/blob pages off-lock; memoizing its chunk encodings
 keeps the page-warming win while moving Zstd work off the writer mutex.
 
+## Terminal Turn projection slimming and offline `slim-storage` (2026-12-08)
+
+**Problem:** Settled Coordinator and long-running agent Turns accumulated up to
+18 MB per Turn (104.9 MB across 485 messages on a single Coordinator, causing
+12.6 s transcript loads and exceeding the 4 MiB CLI inspection probe cap) due to
+four structural redundancies: (1) dead provider-private replay ciphertext
+(`_responsesItems`, `_anthropicContentBlocks`, `thinkingSignature`, segment
+`signature`) left behind after settlement; (2) verbatim duplication of tool
+arguments and outputs across `toolRounds[*]` (`toolArgs`/`toolContent`),
+`segments[*]` (`input`/`result.content`), and `toolRounds[*].results[*]`;
+(3) verbose per-round debug telemetry inside `apiRounds[*]` (`promptAdmission`,
+`cacheBreak`, `toolCalls`, `cost.pricingSnapshot`, and internal `usage._*` maps
+other than `_reasoning_resolution`); and (4) historical `timingTrace` arrays
+(`clientObservations`, `statusHistory`, non-compaction `spans`).
+
+**Decision:**
+1. **`packages/tofu-db/src/turn/projection_slim.rs`:**
+   - `slim_terminal_projection` runs automatically inside `turn.event.record`
+     terminal settlement and restart-recovery terminalization (stripping items
+     1–3 while preserving `timingTrace`, visible prose, billing/usage,
+     `_reasoning_resolution`, and valid `tool_use` segment object structure;
+     frontend `segment-blocks.ts` hydrates omitted `segment.input` from
+     `toolRounds[*].toolArgs`). A top-level patch fallback handles legacy turns
+     whose element-level slimming diff exceeds the patch operation bound.
+   - `slim_archived_turn_projection` adds compaction of historical `timingTrace`
+     (keeping duration/summary fields and `kind == "compaction"` spans) and
+     `toolRounds[*].results[*]` payload dumps (keeping the 17 UI metadata keys).
+2. **Offline maintenance (`tofu-db slim-storage`):**
+   `AuthorityDatabase::slim_conversation_storage` (exposed via
+   `tofu-db slim-storage --data-dir <dir> --tenant-id <id> --owner-id <id> [--conversation-id <id>] [--execute]`)
+   idempotently slims settled historical Turns (in bounded transactions derived
+   from `wal::MAX_TRANSACTION_BYTES`, keeping `projectionRevision` and
+   `updatedAt` intact while updating `TURN_LANE_INDEX_NAMESPACE` and
+   invalidating `transcript_archive`), reclaims redundant compaction archive
+   snapshots, and reclaims already-evicted Cold-Horizon context ledger blobs.
+3. **Unbounded inspection reads:** `tofu-cli` `inspect_api` uses
+   `http_client::request_json_with_headers_unbounded` so `tofu inspect-conversation`
+   never fails on legitimate multi-MB loopback transcripts.
+
+**Alternatives considered:** (a) Truncating `toolContent` or `content` at a byte
+threshold — rejected under Design Principle 5 and because visible user/tool
+evidence must stay lossless; eliminating structural duplication and dead replay
+ciphertext removes the bulk of the bloat without discarding any visible data.
+(b) Stripping `timingTrace.clientObservations` at terminal commit — rejected
+because live post-settlement diagnostic contracts read `clientObservations`
+immediately after `request.terminal`; moving trace compaction to the archived
+slimming pass preserves both live diagnostics and long-term storage efficiency.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

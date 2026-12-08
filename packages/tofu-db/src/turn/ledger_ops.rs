@@ -446,6 +446,28 @@ impl SpanMeta {
             created_at_ms: self.created_at_ms,
         }
     }
+
+    /// Materializes a recall-ready `SpanRecord` after the raw cold-horizon blob
+    /// has been reclaimed, populating `content_text` and `arguments_json` from
+    /// the preserved inline `l1_preview` so `render_recall_span_page` stays
+    /// informative without hitting missing storage rows.
+    fn to_recalled_l1_span_record(&self, owner: &LedgerOwner) -> SpanRecord {
+        let mut record = self.to_inline_span_record(owner);
+        record.content_text = if record.l1_stub_text.is_empty() {
+            "[reclaimed cold-horizon raw span]".to_owned()
+        } else {
+            format!(
+                "[reclaimed cold-horizon raw span; showing L1 preview]\n{}",
+                record.l1_stub_text
+            )
+        };
+        for call in &mut record.tool_calls {
+            if call.arguments_json.is_empty() {
+                call.arguments_json = call.arguments_l1_json.clone();
+            }
+        }
+        record
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2334,6 +2356,7 @@ fn append_spans(
         &mut |meta| archive.breakdown(meta),
         &mut |era_id| archive.era_end(era_id),
     );
+    reclaim_cold_horizon_span_blobs(database, transaction, request_owner, &mut meta)?;
     store_meta(database, transaction, request_owner, &meta, at_ms)?;
 
     Ok(json!({
@@ -2775,6 +2798,7 @@ impl LedgerOp {
                         &mut |era_id| archive.era_end(era_id),
                     );
                 }
+                reclaim_cold_horizon_span_blobs(database, transaction, &request.owner, &mut meta)?;
                 store_meta(database, transaction, &request.owner, &meta, at_ms)?;
                 Ok(json!({
                     "episode_id": episode_id,
@@ -2910,13 +2934,38 @@ impl LedgerOp {
                         ));
                     }
                 }
-                let spans = read_spans_range(
+                let meta = load_meta(database, transaction, &request.owner)?;
+                let span_metas = read_span_metas_range(
                     database,
                     transaction,
                     &request.owner,
                     request.seq_start,
                     request.seq_end,
                 )?;
+                let mut spans = Vec::with_capacity(span_metas.len());
+                let mut reclaimed_cold_horizon = false;
+                if span_metas.is_empty() {
+                    spans = read_spans_range(
+                        database,
+                        transaction,
+                        &request.owner,
+                        request.seq_start,
+                        request.seq_end,
+                    )?;
+                } else {
+                    for span_meta in &span_metas {
+                        if let Some(full) =
+                            read_span(database, transaction, &request.owner, span_meta.seq_no)?
+                        {
+                            spans.push(full);
+                        } else if span_meta.seq_no <= meta.reclaimed_blob_seq_upto
+                            && span_meta.l1_preview.is_some()
+                        {
+                            reclaimed_cold_horizon = true;
+                            spans.push(span_meta.to_recalled_l1_span_record(&request.owner));
+                        }
+                    }
+                }
                 let page_text = render_recall_span_page(
                     &spans,
                     request.byte_offset,
@@ -2925,6 +2974,7 @@ impl LedgerOp {
                 Ok(json!({
                     "page_text": page_text,
                     "span_count": spans.len(),
+                    "reclaimed_cold_horizon": reclaimed_cold_horizon,
                 }))
             }
             LedgerOp::FoldFrame(request) => match &request.op {
@@ -3076,6 +3126,12 @@ impl LedgerOp {
                         |meta| archive.breakdown(meta),
                         |era_id| archive.era_end(era_id),
                     );
+                    reclaim_cold_horizon_span_blobs(
+                        database,
+                        transaction,
+                        &request.owner,
+                        &mut meta,
+                    )?;
                     store_meta(database, transaction, &request.owner, &meta, at_ms)?;
                     Ok(json!({
                         "op": "settle_cold_resume",
@@ -3088,6 +3144,108 @@ impl LedgerOp {
             },
         }
     }
+}
+
+fn reclaim_cold_horizon_span_blobs(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    owner: &LedgerOwner,
+    meta: &mut FrameMeta,
+) -> io::Result<u64> {
+    if meta.evicted_seq_upto <= meta.reclaimed_blob_seq_upto {
+        return Ok(0);
+    }
+    let start_seq = meta.reclaimed_blob_seq_upto.saturating_add(1);
+    let end_seq = meta.evicted_seq_upto;
+    let metas = read_span_metas_range(database, transaction, owner, start_seq, end_seq)?;
+    let mut reclaimed = 0u64;
+    for span_meta in &metas {
+        if matches!(span_meta.role, SpanRole::ToolResult { .. } | SpanRole::Assistant)
+            && span_meta.l1_preview.is_some()
+        {
+            let logical = span_key(&owner.conversation_id, owner.frame_id, span_meta.seq_no)?;
+            let key = record_entity(transaction, SPAN_NAMESPACE, &logical)?;
+            database.entity_delete(transaction, key)?;
+            reclaimed += 1;
+        }
+    }
+    meta.reclaimed_blob_seq_upto = end_seq;
+    Ok(reclaimed)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct LedgerSlimReport {
+    pub frames_scanned: u64,
+    pub blobs_reclaimed: u64,
+    pub bytes_reclaimed: u64,
+}
+
+/// Offline / maintenance sweep for frames whose Cold Horizon (`evicted_seq_upto`)
+/// already advanced before automatic blob reclamation shipped. Reclaims raw
+/// `SPAN_NAMESPACE` blobs for `ToolResult` / `Assistant` spans with inline
+/// `l1_preview` in `(reclaimed_blob_seq_upto + 1)..=evicted_seq_upto`.
+pub(crate) fn slim_conversation_ledger(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    _tenant_id: u64,
+    owner_user_id: u64,
+    conversation_id: &str,
+    committed_at_ms: u64,
+    dry_run: bool,
+) -> io::Result<LedgerSlimReport> {
+    let prefix = conversation_tag(conversation_id)?;
+    let (start, end) = record_prefix_range(transaction, META_NAMESPACE, &prefix)?;
+    let mut report = LedgerSlimReport::default();
+    for (logical, raw) in scan_docs(database, transaction, META_NAMESPACE, &start, &end, 4096)? {
+        let Some(suffix) = logical.get(prefix.len()..) else {
+            continue;
+        };
+        let Ok(frame_raw) = u64::from_str_radix(suffix, 16) else {
+            continue;
+        };
+        let mut meta: FrameMeta = serde_json::from_value(raw)
+            .map_err(|err| invalid_data(&format!("corrupt ledger frame meta: {err}")))?;
+        report.frames_scanned += 1;
+        if meta.evicted_seq_upto <= meta.reclaimed_blob_seq_upto {
+            continue;
+        }
+        let owner = LedgerOwner {
+            owner_user_id,
+            conversation_id: conversation_id.to_owned(),
+            frame_id: FrameId(frame_raw),
+        };
+        let start_seq = meta.reclaimed_blob_seq_upto.saturating_add(1);
+        let end_seq = meta.evicted_seq_upto;
+        let metas = read_span_metas_range(database, transaction, &owner, start_seq, end_seq)?;
+        let mut frame_reclaimed = 0u64;
+        for span_meta in &metas {
+            if matches!(span_meta.role, SpanRole::ToolResult { .. } | SpanRole::Assistant)
+                && span_meta.l1_preview.is_some()
+            {
+                let span_logical =
+                    span_key(&owner.conversation_id, owner.frame_id, span_meta.seq_no)?;
+                let key = record_entity(transaction, SPAN_NAMESPACE, &span_logical)?;
+                if let Some(existing) = database.entity_get(transaction, &key)? {
+                    let logical_bytes = crate::versioned_document::stored_document_logical_bytes(
+                        &existing,
+                        SPAN_NAMESPACE,
+                    )
+                    .unwrap_or(span_meta.content_bytes as u64);
+                    report.blobs_reclaimed += 1;
+                    report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(logical_bytes);
+                    frame_reclaimed += 1;
+                    if !dry_run {
+                        database.entity_delete(transaction, key)?;
+                    }
+                }
+            }
+        }
+        if !dry_run && (frame_reclaimed > 0 || meta.reclaimed_blob_seq_upto < end_seq) {
+            meta.reclaimed_blob_seq_upto = end_seq;
+            store_meta(database, transaction, &owner, &meta, committed_at_ms)?;
+        }
+    }
+    Ok(report)
 }
 
 fn subframe_receipt_logical_key(

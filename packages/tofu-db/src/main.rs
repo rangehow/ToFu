@@ -45,7 +45,7 @@ use zeroize::Zeroize;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> ! {
-    eprintln!("usage: tofu-db <init|inspect> --data-dir <persistent-path>\n       tofu-db serve --data-dir <existing-authority> --owner-id <positive-id> [--tenant-id <positive-id>] [--search-projection-dir <persistent-path>] [--durability strict|normal] [--wal-flush-interval-ms <1..1000>] [--backup-dir <persistent-path>] [--fastpath-dir <existing-local-base> [--fastpath-admission required|auto]] [--fastpath-sync-interval-ms <1000..3600000>]\n       tofu-db fastpath-export --data-dir <durable-seed> --backup-dir <NEW-authority-target>\n       tofu-db <certify-filesystem|{FILESYSTEM_CERTIFICATION_MATRIX_COMMAND}> --data-dir <persistent-empty-path>\n       tofu-db certify-resource-gate --data-dir <persistent-empty-path>\n       tofu-db collect-garbage --data-dir <existing-authority> [--execute [--max-rounds <1..{MAX_AUTHORITY_GC_SESSION_CALLS}>] [--budget-ms <1..{MAX_AUTHORITY_GC_OPERATOR_MILLISECONDS}>]]\n       tofu-db backfill-activity-index --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..256>] --execute\n       tofu-db backfill-integration-checkout-claims --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..128>] --execute\n       tofu-db backup --data-dir <source> --backup-dir <persistent-path>\n       tofu-db verify --data-dir <existing-authority>\n       tofu-db gc-census --data-dir <closed-authority-or-copy>\n       tofu-db rewrite-history-routing --data-dir <existing-authority> [--execute]\n       tofu-db salvage --data-dir <existing-authority> --backup-dir <persistent-empty-target>\n       tofu-db restore --backup-dir <source> --data-dir <restore-target> [--manifest-sha256 <64-hex> --source-control-generation <positive-id>]\n       tofu-db certify-release --manifest <SHA256SUMS> --signature <SHA256SUMS.sig> --binary <packaged-tofu-db> [--pubkey <public-key.json>]\n       tofu-db certify-release-keygen --key-out <secret-key.json> --pubkey-out <public-key.json>");
+    eprintln!("usage: tofu-db <init|inspect> --data-dir <persistent-path>\n       tofu-db serve --data-dir <existing-authority> --owner-id <positive-id> [--tenant-id <positive-id>] [--search-projection-dir <persistent-path>] [--durability strict|normal] [--wal-flush-interval-ms <1..1000>] [--backup-dir <persistent-path>] [--fastpath-dir <existing-local-base> [--fastpath-admission required|auto]] [--fastpath-sync-interval-ms <1000..3600000>]\n       tofu-db fastpath-export --data-dir <durable-seed> --backup-dir <NEW-authority-target>\n       tofu-db <certify-filesystem|{FILESYSTEM_CERTIFICATION_MATRIX_COMMAND}> --data-dir <persistent-empty-path>\n       tofu-db certify-resource-gate --data-dir <persistent-empty-path>\n       tofu-db collect-garbage --data-dir <existing-authority> [--execute [--max-rounds <1..{MAX_AUTHORITY_GC_SESSION_CALLS}>] [--budget-ms <1..{MAX_AUTHORITY_GC_OPERATOR_MILLISECONDS}>]]\n       tofu-db backfill-activity-index --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..256>] --execute\n       tofu-db backfill-integration-checkout-claims --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--maximum-rows <1..128>] --execute\n       tofu-db slim-storage --data-dir <existing-authority> --tenant-id <positive-id> --owner-id <positive-id> [--conversation-id <id>] [--execute]\n       tofu-db backup --data-dir <source> --backup-dir <persistent-path>\n       tofu-db verify --data-dir <existing-authority>\n       tofu-db gc-census --data-dir <closed-authority-or-copy>\n       tofu-db rewrite-history-routing --data-dir <existing-authority> [--execute]\n       tofu-db salvage --data-dir <existing-authority> --backup-dir <persistent-empty-target>\n       tofu-db restore --backup-dir <source> --data-dir <restore-target> [--manifest-sha256 <64-hex> --source-control-generation <positive-id>]\n       tofu-db certify-release --manifest <SHA256SUMS> --signature <SHA256SUMS.sig> --binary <packaged-tofu-db> [--pubkey <public-key.json>]\n       tofu-db certify-release-keygen --key-out <secret-key.json> --pubkey-out <public-key.json>");
     std::process::exit(2)
 }
 
@@ -57,6 +57,7 @@ struct Arguments {
     exact_backup_manifest: Option<ExactBackupManifest>,
     owner_id: Option<u64>,
     tenant_id: Option<u64>,
+    conversation_id: Option<String>,
     search_projection_dir: Option<PathBuf>,
     maximum_rows: Option<usize>,
     execute: bool,
@@ -85,6 +86,7 @@ fn arguments() -> Arguments {
     let mut source_control_generation = None;
     let mut owner_id = None;
     let mut tenant_id = None;
+    let mut conversation_id = None;
     let mut search_projection_dir = None;
     let mut maximum_rows = None;
     let mut execute = false;
@@ -196,6 +198,13 @@ fn arguments() -> Arguments {
                         .parse()
                         .unwrap_or_else(|_| usage()),
                 );
+            }
+            "--conversation-id" if command == "slim-storage" && conversation_id.is_none() => {
+                let value = args.next().unwrap_or_else(|| usage());
+                if value.trim().is_empty() {
+                    usage();
+                }
+                conversation_id = Some(value);
             }
             "--durability" if durability.is_none() => {
                 let value = args.next().unwrap_or_else(|| usage());
@@ -353,6 +362,13 @@ fn arguments() -> Arguments {
                 && maximum_rows
                     .is_none_or(|rows| (1..=MAX_LEGACY_CHECKOUT_BACKFILL).contains(&rows))
                 && execute => {}
+        "slim-storage"
+            if backup_dir.is_none()
+                && retain_generations.is_none()
+                && owner_id.is_some_and(|id| id > 0)
+                && tenant_id.is_some_and(|id| id > 0)
+                && search_projection_dir.is_none()
+                && maximum_rows.is_none() => {}
         "serve"
             if retain_generations.is_none()
                 && owner_id.is_some()
@@ -412,6 +428,7 @@ fn arguments() -> Arguments {
         exact_backup_manifest,
         owner_id,
         tenant_id,
+        conversation_id,
         search_projection_dir,
         maximum_rows,
         execute,
@@ -936,6 +953,42 @@ fn run() -> io::Result<()> {
                 progress.durable_sequence,
                 MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION,
                 MAX_ACTIVITY_CANDIDATE_BACKFILL_SOURCE_BYTES_PER_TRANSACTION
+            );
+            return Ok(());
+        }
+        "slim-storage" => {
+            let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
+            let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
+            let started = Instant::now();
+            let report = database.slim_conversation_storage(
+                arguments.tenant_id.unwrap(),
+                arguments.owner_id.unwrap(),
+                arguments.conversation_id.as_deref(),
+                arguments.execute,
+            )?;
+            let elapsed_ms = started.elapsed().as_millis();
+            let total_reclaimed = report
+                .turn_bytes_reclaimed
+                .saturating_add(report.archive_bytes_reclaimed)
+                .saturating_add(report.ledger_bytes_reclaimed);
+            println!(
+                "format=tofu-db.storage-slim.v1 mode={} conversations_scanned={} turns_scanned={} turns_slimmed={} turn_bytes_before={} turn_bytes_after={} turn_bytes_reclaimed={} archives_scanned={} archives_slimmed={} archive_bytes_reclaimed={} ledger_frames_scanned={} ledger_blobs_reclaimed={} ledger_bytes_reclaimed={} total_bytes_reclaimed={} elapsed_ms={} durable_sequence={}",
+                if report.executed { "execute" } else { "plan" },
+                report.conversations_scanned,
+                report.turns_scanned,
+                report.turns_slimmed,
+                report.turn_bytes_before,
+                report.turn_bytes_after,
+                report.turn_bytes_reclaimed,
+                report.archives_scanned,
+                report.archives_slimmed,
+                report.archive_bytes_reclaimed,
+                report.ledger_frames_scanned,
+                report.ledger_blobs_reclaimed,
+                report.ledger_bytes_reclaimed,
+                total_reclaimed,
+                elapsed_ms,
+                report.durable_sequence,
             );
             return Ok(());
         }

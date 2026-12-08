@@ -1373,10 +1373,18 @@ impl DurableStore for StorageV2DurableStore {
             .cloned()
             .unwrap_or_else(|| json!([]));
         let summary = archive.get("summary").and_then(Value::as_str).unwrap_or("");
+        let tokens_before = archive
+            .get("tokensBefore")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let tokens_after = archive
             .get("tokensAfter")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let msgs_before = archive
+            .get("msgsBefore")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| pre_messages.as_array().map_or(0, Vec::len) as u64);
         let msgs_after = post_messages.as_array().map_or(0, Vec::len);
         let receipt = archive.get("receipt").cloned().unwrap_or_else(|| {
             json!({
@@ -1392,6 +1400,8 @@ impl DurableStore for StorageV2DurableStore {
             "archive_scope": "",
             "user_id": self.identity.owner_user_id,
             "messages": pre_messages,
+            "msgs_before": msgs_before,
+            "tokens_before": tokens_before,
             "summary": "",
             "trigger": trigger,
             "task_id": self.identity.task_id,

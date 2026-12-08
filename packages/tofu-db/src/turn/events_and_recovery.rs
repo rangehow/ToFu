@@ -867,15 +867,21 @@ fn event_record_with_projection(
     }
     if request.terminal {
         merge_terminal_client_trace(&mut next_projection, &attempt, stored_task_id)?;
-        replay_patch = crate::turn_projection_patch::build_projection_patch(
+        super::projection_slim::slim_terminal_projection(&mut next_projection);
+        replay_patch = match crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
             &next_projection,
             previous_revision,
             next_revision,
-        )
-        .map_err(|_| {
-            crate::resource_exhaustion::domain_bound("terminal Turn event patch exceeds its bound")
-        })?;
+        ) {
+            Ok(patch) => patch,
+            Err(_) => super::projection_slim::build_top_level_projection_patch(
+                &previous_projection,
+                &next_projection,
+                previous_revision,
+                next_revision,
+            ),
+        };
         attempt.insert("status".to_owned(), Value::String(request.status.clone()));
         if request.status == "superseded" {
             attempt.insert("supersededAt".to_owned(), Value::from(request.now_ms));
@@ -1882,6 +1888,8 @@ pub(crate) fn recover(
             &turn_id,
             loaded_turn.projection_head.as_ref(),
         )?;
+        let mut projection = projection;
+        super::projection_slim::slim_terminal_projection(&mut projection);
         turn.insert("projection".to_owned(), Value::Object(projection.clone()));
         turn.remove("_projectionHead");
         turn.insert("status".to_owned(), Value::String("interrupted".to_owned()));

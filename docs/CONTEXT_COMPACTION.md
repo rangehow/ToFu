@@ -166,6 +166,44 @@ independent compaction workers in `tofu-server/src/execution_host/` and `tofu-co
 (violates Design Principle 4), or porting the ledger to SQLite (SQLite remains
 explicitly native-only declared in `NATIVE_ONLY_OPERATIONS`).
 
+#### Compaction snapshot retirement and Cold-Horizon span reclamation (2026-12-08)
+
+**Problem:** Automatic working-view compaction previously copied the entire
+pre-compaction message array into `COMPACTION_ARCHIVE_MESSAGES_NAMESPACE` even
+though canonical Turns and the context ledger already own full history, and
+retired/superseded compaction archives kept their `post_messages` snapshots
+indefinitely (e.g. 44 archives consuming 62.44 MB on a single long-lived
+Coordinator). Likewise, once old L3 eras slid past the Cold Horizon
+(`FrameMeta::evicted_seq_upto`), their heavy `ToolResult` and `Assistant` raw
+blobs in `SPAN_NAMESPACE` stayed allocated forever even though `SpanMeta`
+already embeds an inline `SpanL1Preview`.
+
+**Decision:**
+- **Auto-compaction omits redundant raw transcript copies:** `engine/context.rs`
+  and `engine/storage_v2/binding.rs` pass an empty `messages: []` array with
+  explicit `msgs_before` and `tokens_before` counts for automatic compaction
+  archives; manual compaction (`manual_compaction.rs`) keeps its explicit
+  pre-compaction snapshot contract.
+- **Automatic retired-checkpoint reclamation:** `compaction_archive::update_summary`
+  reclaims `COMPACTION_ARCHIVE_MESSAGES_NAMESPACE` (to `[]`, `payload_size = 2`)
+  and deletes `COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE` whenever a receipt
+  transitions to `status: "retired"`, while preserving summaries, receipts, and
+  counts verbatim.
+- **Cold-Horizon raw blob reclamation:** `FrameMeta::reclaimed_blob_seq_upto`
+  tracks O(Δ) deletion of `SPAN_NAMESPACE` raw blobs for `ToolResult` and
+  `Assistant` spans with inline `l1_preview` once their `seq_no <= evicted_seq_upto`
+  (preserving `User` prompts, `SubFrameReceipt`, `SpanMeta`, Episodes, and Eras).
+  `turn.ledger.recall_span` transparently falls back to `SpanMeta::to_recalled_l1_span_record`
+  with `"reclaimed_cold_horizon": true` when recalling a reclaimed cold range.
+- **Historical backfill:** `tofu-db slim-storage` (`AuthorityDatabase::slim_conversation_storage`)
+  reclaims legacy archive snapshots and already-evicted cold-horizon span blobs
+  idempotently while keeping the latest active completed archive's `post_messages`.
+
+**Alternatives rejected:** adding a retention-days/max-archive-count knob
+(violates Design Principle 5); deleting compaction summaries or receipts (breaks
+compaction auditability and UI timelines); reclaiming `User` spans (user intent
+remains verbatim across all horizons).
+
 
 **Alternatives rejected:** keep two offload thresholds (cache and diagnostic
 behavior diverge), compile from a moving summary at read time (write/read

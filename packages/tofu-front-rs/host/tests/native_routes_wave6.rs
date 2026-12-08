@@ -28,6 +28,9 @@ use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "support/strict_storage.rs"]
+mod strict_storage;
+
 fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
@@ -110,6 +113,7 @@ impl ApiStoragePort for Wave6MockStore {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_query_operation(operation);
         let owner = payload
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))
@@ -488,6 +492,7 @@ impl ApiStoragePort for Wave6MockStore {
         payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_command_operation(operation);
         let owner = payload
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))

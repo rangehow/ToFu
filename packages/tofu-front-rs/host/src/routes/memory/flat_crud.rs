@@ -1222,6 +1222,10 @@ pub(super) async fn handle_toggle_memory(
     enum ToggleOutcome {
         Ok(Value),
         NotFound,
+        // A package exists on disk but the visibility check rejected its
+        // canonical path. Do not fall back to a same-id storage memory: that
+        // fallback is how a project-path symlink escape used to succeed.
+        PackageNotFound,
         PackageUnavailable,
         Fallback,
         RevisionConflict,
@@ -1265,7 +1269,7 @@ pub(super) async fn handle_toggle_memory(
                         }
                         ToggleOutcome::Ok(updated)
                     }
-                    Err(SkillToggleError::NotFound) => ToggleOutcome::NotFound,
+                    Err(SkillToggleError::NotFound) => ToggleOutcome::PackageNotFound,
                     Err(SkillToggleError::Unavailable) => ToggleOutcome::PackageUnavailable,
                     Err(SkillToggleError::Io(error)) => ToggleOutcome::IoError(error.to_string()),
                 };
@@ -1306,6 +1310,9 @@ pub(super) async fn handle_toggle_memory(
         ToggleOutcome::Ok(val) => {
             mirror_memory_to_storage(routes, owner_user_id, &val).await;
             Some(v4_json_response(method, StatusCode::OK, &val, request_id))
+        }
+        ToggleOutcome::PackageNotFound => {
+            Some(v4_not_found(method, "Memory not found", path, request_id))
         }
         ToggleOutcome::NotFound => {
             if let Some((_, mut storage_mem)) =

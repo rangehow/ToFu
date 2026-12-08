@@ -110,6 +110,31 @@ Consequently:
 - No host-speed-scaled budgets; that encodes the host by another name.
 - Teardown must end from an observed exit, not a fixed sleep.
 
+## Contract wiring gates
+
+Registration is not reachability. These gates close the gap between a published
+endpoint and the behavior a production request actually reaches:
+
+- `native_routes_wave7` and `native_routes_wave8` iterate the generated endpoint
+  index and fail on any unexpected 5xx. Their storage doubles validate every
+  operation name and kind against `contracts/storage_operations_v1.json`; a
+  catch-all success response is no longer accepted. Only the explicit
+  environment-owned refusals (headless browser login, missing Colab OAuth,
+  disconnected extension, optional trading archive) are listed as accepted.
+- `contract_registration` resolves every published HTTP operation through the
+  production `authz::operation_for` matcher, including dynamic path converters
+  and the `HEAD`→`GET` fallback. Static/docs routes are documented as pre-auth.
+- `storage_backed_route::core_read_routes_are_storage_wired_on_a_fresh_authority`
+  sends core reads through the real HTTP server and a real `AuthorityDatabase`
+  and requires `200`. This is the composed storage-wiring proof that a mock
+  route audit cannot provide.
+- `frontend_api_inventory` requires the real source scan's computed URLs to
+  match an explicit allowlist; a new deferred URL must become a typed route or
+  document its non-API owner.
+
+When adding a route, run the nearest audit above in addition to the focused
+handler test. A new storage operation must be added to the contract first.
+
 ## Frontend policy
 
 Frontend tests exercise the Vite/ESM sources and the generated delivery graph.

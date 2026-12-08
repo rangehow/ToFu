@@ -47,6 +47,37 @@ test('browser HTTP calls resolve to published operations in the native route con
   assert.deepEqual(failures, []);
 });
 
+test('real source inventory has no undocumented deferred HTTP calls', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const inventory = scanApiSources(collectApiSources(root));
+  // Deferred entries are URLs the scanner cannot prove are API routes. Keep
+  // this list exact: a new computed URL must either become a typed route or be
+  // added here with its non-API owner. Media/asset URLs and local broker
+  // probes are the only accepted categories today.
+  const allowed = new Set([
+    'frontend/src/api/paper-build.ts|url',
+    'frontend/src/features/settings/client-downloads.ts|url.slice(i)',
+    'frontend/src/features/paper/media-artifact.ts|value',
+    'frontend/src/features/devices/relay.ts|route',
+    'frontend/src/runtime/sections/_prelude.js|url',
+    'frontend/src/runtime/sections/image-gen.js|data.image_url',
+    'frontend/src/runtime/sections/knowledge.js|value',
+    'frontend/src/runtime/sections/main/conversation_turn_store.js|value',
+    'frontend/src/runtime/sections/main/conversation_turn_store.js|url',
+    'frontend/src/runtime/sections/main/conversation_turn_store.js|raw',
+    'frontend/src/runtime/sections/paper-reader.js|uploadData.pdf_url',
+    'frontend/src/runtime/sections/upload.js|url',
+    'frontend/src/runtime/sections/upload.js|v.poster',
+    'static/admin.html|asset',
+  ]);
+  const actual = new Set(inventory.deferred.map(entry => `${entry.file}|${entry.expression}`));
+  assert.deepEqual(
+    [...actual].sort(),
+    [...allowed].sort(),
+    'deferred HTTP calls changed; resolve the new URL through the endpoint registry or document its non-API owner',
+  );
+});
+
 test('typed request aliases, path functions, concatenation and option overrides', () => {
   const inventory = scanApiSources({
     'frontend/src/api/sample.ts': [

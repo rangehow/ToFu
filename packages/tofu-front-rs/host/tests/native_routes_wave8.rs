@@ -5,6 +5,7 @@
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, Method, StatusCode};
+use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -19,6 +20,9 @@ use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "support/strict_storage.rs"]
+mod strict_storage;
+
 #[derive(Default)]
 struct Wave8MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
@@ -29,7 +33,6 @@ struct Wave8MockStore {
     model_routing_doc: Mutex<Option<Value>>,
     artifacts: Mutex<HashMap<(i64, String), Value>>,
     oauth_tokens: Mutex<HashMap<(i64, String), Value>>,
-    paper_library: Mutex<HashMap<(i64, String), Value>>,
 }
 
 impl Wave8MockStore {
@@ -110,6 +113,7 @@ impl ApiStoragePort for Wave8MockStore {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_query_operation(operation);
         let owner = payload
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))
@@ -141,10 +145,7 @@ impl ApiStoragePort for Wave8MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
-                if ns == "myday.goal.v1" {
-                    return Ok(Value::Array(items));
-                }
-                Ok(json!({ "items": items, "next_cursor": null }))
+                Ok(Value::Array(items))
             }
             "paper.library.get" => {
                 let id = payload["id"].as_str().expect("paper library ID");
@@ -274,24 +275,73 @@ impl ApiStoragePort for Wave8MockStore {
                 Ok(Value::Array(list))
             }
             "worker_job.active.list" | "daily_report.list" => Ok(json!([])),
-            "paper.library.get" => {
-                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                Ok(self
-                    .paper_library
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, id.to_owned()))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
-            "tenant_user.list" => Ok(json!({ "users": [] })),
-            "conversation.list" => Ok(json!({ "conversations": [] })),
-            "billing.wallet.get" => {
-                Ok(json!({ "wallet": { "balance_cents": 5000, "currency": "USD" } }))
-            }
-            "billing.ledger.list" => Ok(json!({ "entries": [], "total": 0 })),
-            "billing.payments.list" => Ok(json!({ "payments": [] })),
-            "billing.redeem_codes.list" => Ok(json!({ "codes": [] })),
+            "conversation.list" => Ok(json!({
+                "items": [],
+                "total_count": 0,
+                "has_more": false,
+                "next_before": null,
+                "next_before_id": null
+            })),
+            "billing.wallet.get" => Ok(json!({
+                "user_id": "1",
+                "balance_micro": 5000,
+                "currency": "USD",
+                "low_balance_alert_micro": 0,
+                "updated_at": 0
+            })),
+            "billing.ledger.list" => Ok(json!([])),
+            "billing.payment.list" => Ok(json!([])),
+            "billing.redeem_codes.list" => Ok(json!([])),
+            "system.health" => Ok(json!({ "ready": true })),
+            "system.metrics" => Ok(json!({})),
+            "system.schema_version" => Ok(json!({ "version": 71 })),
+            "tenant_user.list" => Ok(json!([])),
+            "tenant.user.list" => Ok(json!([])),
+            "tenant.user.get" => Ok(Value::Null),
+            "credential.list" => Ok(json!([])),
+            "credential.get" => Ok(Value::Null),
+            "credential.exists" => Ok(json!({ "exists": false })),
+            "provider.list" => Ok(json!([])),
+            "model_routing.secret.list" => Ok(json!([])),
+            "orchestration.definition.list" => Ok(json!([])),
+            "orchestration.run.list" => Ok(json!([])),
+            "research.directions.list" => Ok(json!([])),
+            "scheduler.task.list" => Ok(json!([])),
+            "scheduler.task.get" => Ok(Value::Null),
+            "timer.get" => Ok(Value::Null),
+            "timer.active.count" => Ok(json!(0)),
+            "timer.history" => Ok(json!(false)),
+            "turn.timing_trace.get" => Ok(Value::Null),
+            "swarm.session.get" => Ok(Value::Null),
+            "artifact.library" => Ok(json!([])),
+            "artifact.versions" => Ok(json!([])),
+            "queue.list" => Ok(json!([])),
+            "compaction_archive.list" => Ok(json!([])),
+            "compaction_archive.get" => Ok(Value::Null),
+            "conversation.activity_dates" => Ok(json!([])),
+            "conversation.diagnostic" => Ok(Value::Null),
+            "knowledge.catalog" => Ok(json!([])),
+            "knowledge.enrichment.activity" => Ok(json!([])),
+            "knowledge.asset.get" => Ok(Value::Null),
+            "knowledge.document.content" => Ok(Value::Null),
+            "desktop.egress_agent.get" => Ok(Value::Null),
+            "paper.library.list" => Ok(json!([])),
+            "paper.library.summaries" => Ok(json!([])),
+            "paper.library.reader" => Ok(Value::Null),
+            "project.recent.list" => Ok(json!([])),
+            "turn.sync.snapshot" => Ok(json!({
+                "syncSequence": 0,
+                "authorityEpoch": "0000000000000000",
+                "headDigest": null,
+                "turns": []
+            })),
+            "task_results.cost_experiment_scan" => Ok(json!({
+                "records": [],
+                "scanned": 0,
+                "invalid": 0,
+                "capped": false,
+                "next_query": null
+            })),
             "log_aggregate.query" => Ok(json!({ "rows": [], "total": 0 })),
             "turn.get"
             | "attempt.get"
@@ -301,9 +351,8 @@ impl ApiStoragePort for Wave8MockStore {
             | "orchestration.run.get"
             | "orchestration.definition.get"
             | "paper.document.get"
-            | "daily_report.get"
-            | "conversation.get" => Ok(Value::Null),
-            _ => Ok(json!({})),
+            | "daily_report.get" => Ok(Value::Null),
+            other => Ok(strict_storage::known_query_fallback(other)),
         }
     }
 
@@ -313,6 +362,7 @@ impl ApiStoragePort for Wave8MockStore {
         payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_command_operation(operation);
         let owner = payload
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))
@@ -350,6 +400,11 @@ impl ApiStoragePort for Wave8MockStore {
                     .get("namespace")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if ns == tofu_contracts::desktop_pairing::RECORDS
+                    && payload.contains_key(tofu_contracts::desktop_pairing::DETACH)
+                {
+                    return Ok(json!({ "revoked": false }));
+                }
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 let mut guard = self.records.lock().unwrap();
@@ -357,7 +412,7 @@ impl ApiStoragePort for Wave8MockStore {
                     .get(&(ns.to_owned(), key.to_owned()))
                     .map_or(1, |(_, v)| v + 1);
                 guard.insert((ns.to_owned(), key.to_owned()), (val, next_ver));
-                Ok(json!({ "version": next_ver }))
+                Ok(json!({ "key": key, "version": next_ver }))
             }
             "task_results.checkpoint" => {
                 let tid = payload["key"].as_str().expect("task key").to_owned();
@@ -433,18 +488,6 @@ impl ApiStoragePort for Wave8MockStore {
                     .insert((owner, doc_id), doc.clone());
                 Ok(json!({ "inserted": true, "document": doc }))
             }
-            "paper.library.put" => {
-                let id = payload
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                self.paper_library
-                    .lock()
-                    .unwrap()
-                    .insert((owner, id), Value::Object(payload.clone()));
-                Ok(json!({ "saved": true }))
-            }
             "oauth_token.put" => {
                 let prov = payload
                     .get("provider")
@@ -468,7 +511,22 @@ impl ApiStoragePort for Wave8MockStore {
                     .remove(&(owner, prov.to_owned()));
                 Ok(json!({ "deleted": true }))
             }
-            _ => Ok(json!({ "ok": true })),
+            "system.backup" => Ok(json!({ "ok": true, "path": payload.get("destination_dir") })),
+            "system.reclaim" => Ok(json!({ "ok": true })),
+            "conversation.delete"
+            | "conversation.restore"
+            | "conversation.settings.update"
+            | "turn.queue.cancel"
+            | "turn.branch.delete"
+            | "credential.revoke"
+            | "desktop.egress_agent.set"
+            | "paper.library.delete"
+            | "paper.note.delete"
+            | "project.recent.clear"
+            | "scheduler.task.delete"
+            | "scheduler.task.update"
+            | "scheduler.poll.log" => Ok(json!({ "ok": true })),
+            other => Ok(strict_storage::known_command_fallback(other)),
         }
     }
 }
@@ -887,6 +945,35 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     // deterministic across machines.
     let isolated_project_root = tmp.0.join("project");
     std::fs::create_dir_all(&isolated_project_root).unwrap();
+    // The readiness probe checks the checkout shell, not only the request
+    // router. Give the isolated root a minimal, valid Vite shell so a missing
+    // build is the only thing that can make these endpoints unhealthy.
+    std::fs::write(
+        isolated_project_root.join("index.html"),
+        "<!doctype html><html><head><!-- TOFU_APP_ASSETS --></head><body></body></html>",
+    )
+    .unwrap();
+    let static_vite = isolated_project_root.join("static/vite");
+    std::fs::create_dir_all(static_vite.join("assets")).unwrap();
+    std::fs::write(
+        isolated_project_root.join("static/admin.html"),
+        "<!doctype html><html><head><!-- TOFU_ADMIN_ASSETS --></head><body></body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        static_vite.join("manifest.json"),
+        r#"{
+            "frontend/src/main.ts": {"file": "assets/main.js", "isEntry": true},
+            "frontend/src/admin.ts": {"file": "assets/admin.js", "isEntry": true}
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(static_vite.join("assets/main.js"), "console.log('audit');").unwrap();
+    std::fs::write(
+        static_vite.join("assets/admin.js"),
+        "console.log('audit-admin');",
+    )
+    .unwrap();
     let routes = NativeRoutes::with_store(Wave8MockStore::new())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
@@ -904,12 +991,18 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         AuthMode::MultiUser,
         false,
     ));
+    let index_file = tmp.0.join("index.html");
+    std::fs::write(
+        &index_file,
+        "<!doctype html><html><body><main id=\"tofu-audit-shell\"></main></body></html>",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front = listener.local_addr().unwrap();
     let host = FrontHost::new(Config {
         listen: front,
         static_root: repo_root.clone(),
-        index_file: repo_root.join("index.html"),
+        index_file,
     })
     .unwrap()
     .with_auth(gate)
@@ -930,6 +1023,7 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     let mut missing: Vec<String> = Vec::new();
     let mut response_statuses = BTreeMap::new();
     let mut server_errors = Vec::new();
+    let mut accepted_unavailable = Vec::new();
 
     for ep in endpoints {
         let path = ep["path"].as_str().unwrap();
@@ -1017,7 +1111,19 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
             let status = response.status();
             *response_statuses.entry(status.as_u16()).or_insert(0usize) += 1;
             if status.is_server_error() {
-                server_errors.push(format!("{status} {method_str:6} {path}"));
+                let body = response
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|collected| collected.to_bytes())
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&body).into_owned();
+                let entry = format!("{status} {method_str:6} {path} body={text}");
+                if strict_storage::expected_environment_refusal(status.as_u16(), path) {
+                    accepted_unavailable.push(entry);
+                } else {
+                    server_errors.push(entry);
+                }
             }
             if is_v4 {
                 native_v4 += 1;
@@ -1038,13 +1144,24 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         (native_all as f64 / total_all as f64) * 100.0,
     );
     eprintln!("Mock response statuses: {response_statuses:?}");
+    eprintln!(
+        "Accepted environment-owned refusals ({}):",
+        accepted_unavailable.len()
+    );
+    for endpoint in &accepted_unavailable {
+        eprintln!("  {endpoint}");
+    }
     eprintln!("Mock 5xx responses ({}):", server_errors.len());
-    for endpoint in server_errors {
+    for endpoint in &server_errors {
         eprintln!("  {endpoint}");
     }
     assert!(
         missing.is_empty(),
         "Expected 100.0% coverage (0 missing), still missing: {missing:#?}"
+    );
+    assert!(
+        server_errors.is_empty(),
+        "Endpoint registration must not answer 5xx with the contract fixture: {server_errors:#?}"
     );
     assert_eq!(
         claimed_none, 0,

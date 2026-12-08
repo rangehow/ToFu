@@ -2748,6 +2748,17 @@ impl SearchRuntime {
     }
 
     pub async fn web_search(&self, req: &SearchRequest) -> SearchResponse {
+        self.web_search_with_progress(req, None).await
+    }
+
+    /// Search while emitting each engine's established rows as they arrive.
+    /// A caller racing another content lane can merge rows that were already
+    /// observed before the winner returned; it never has to wait for them.
+    pub async fn web_search_with_progress(
+        &self,
+        req: &SearchRequest,
+        progress: Option<tokio::sync::mpsc::UnboundedSender<Vec<EngineRow>>>,
+    ) -> SearchResponse {
         let plan = plan_query(&req.query, &self.config.language);
         let max_results = req.max_results.clamp(1, 20);
         let deadline = tokio::time::Instant::now()
@@ -2909,6 +2920,18 @@ impl SearchRuntime {
                         got_usable |= rows.iter().any(|row| {
                             self.established_engine_row(row, &req.query, &plan.site_scopes)
                         });
+                        if let Some(progress) = progress.as_ref() {
+                            let established: Vec<EngineRow> = rows
+                                .iter()
+                                .filter(|row| {
+                                    self.established_engine_row(row, &req.query, &plan.site_scopes)
+                                })
+                                .cloned()
+                                .collect();
+                            if !established.is_empty() {
+                                let _ = progress.send(established);
+                            }
+                        }
                     }
                     Ok(Err(_)) => record_engine_failure(&name),
                     // The wave deadline is not evidence that the engine is

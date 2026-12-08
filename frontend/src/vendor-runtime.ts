@@ -49,7 +49,13 @@ export function canEnsureHljsLanguage(lang: string): boolean {
 export function ensureHljsLanguage(lang: string): Promise<boolean> {
   if (hljs.getLanguage(lang)) return Promise.resolve(true);
   if (!lazyHljsLanguageNames.has(lang)) return Promise.resolve(false);
-  lazyHljsChunkPromise ??= import('./hljs-lazy-langs');
+  if (!lazyHljsChunkPromise) {
+    const pending = import('./hljs-lazy-langs').catch((error: unknown) => {
+      if (lazyHljsChunkPromise === pending) lazyHljsChunkPromise = undefined;
+      throw error;
+    });
+    lazyHljsChunkPromise = pending;
+  }
   return lazyHljsChunkPromise.then(({ lazyHljsGrammars }) => {
     const grammar = lazyHljsGrammars[lang as keyof typeof lazyHljsGrammars];
     if (!grammar || hljs.getLanguage(lang)) return Boolean(grammar);
@@ -70,14 +76,28 @@ export function loadKatex(): Promise<KatexModule> {
   // KaTeX's stylesheet travels with its lazy chunk: Vite extracts the CSS and
   // injects it before the chunk evaluates, replacing the legacy eager
   // static/vendor/katex/katex.min.css link on the shell page.
-  katexPromise ??= Promise.all([
-    import('katex'),
-    import('katex/dist/katex.min.css'),
-  ]).then(([module]) => module);
+  if (!katexPromise) {
+    const pending = Promise.all([
+      import('katex'),
+      import('katex/dist/katex.min.css'),
+    ]).then(([module]) => module).catch((error: unknown) => {
+      if (katexPromise === pending) katexPromise = undefined;
+      throw error;
+    });
+    katexPromise = pending;
+  }
   return katexPromise;
 }
 
 export function loadHtml2Canvas(): Promise<Html2Canvas> {
-  html2canvasPromise ??= import('html2canvas').then((module) => module.default);
+  if (!html2canvasPromise) {
+    const pending = import('html2canvas')
+      .then((module) => module.default)
+      .catch((error: unknown) => {
+        if (html2canvasPromise === pending) html2canvasPromise = undefined;
+        throw error;
+      });
+    html2canvasPromise = pending;
+  }
   return html2canvasPromise;
 }

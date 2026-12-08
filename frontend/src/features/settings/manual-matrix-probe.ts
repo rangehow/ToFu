@@ -31,7 +31,16 @@ export function buildManualMatrixProbeCommand(
   options: ProbeOptions = {},
 ): ProbeCellsStartRequest {
   if (!context || !savedJson) throw new ProbeSelectionError('provider_probe_stale_selection');
-  const saved = JSON.parse(savedJson) as ModelRoutingDocument;
+  let saved: ModelRoutingDocument;
+  try {
+    saved = JSON.parse(savedJson) as ModelRoutingDocument;
+  } catch {
+    throw new ProbeSelectionError('provider_probe_stale_selection');
+  }
+  if (!saved || !Array.isArray(saved.provider_accesses)
+      || !Array.isArray(saved.offerings) || !Array.isArray(saved.connections)) {
+    throw new ProbeSelectionError('provider_probe_stale_selection');
+  }
   const accessId = context.access.provider_access_id;
   if (!saved.provider_accesses.some(row => row.provider_access_id === accessId
       && row.provider_id === context.provider.provider_id)) {

@@ -6,7 +6,8 @@ mod stock_media;
 mod t2v_media;
 
 use crate::routes::http_client::{
-    request_bytes, resolve_owner_provider_target, validate_public_fetch_url, OutboundResponse,
+    request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async,
+    OutboundResponse,
 };
 use crate::routes::{llm_live::decode_base64_std, NativeRoutes};
 use serde_json::{json, Value};
@@ -135,7 +136,7 @@ async fn generate(
         decode_base64_std(encoded).ok()?
     } else {
         let url = image["url"].as_str()?;
-        validate_public_fetch_url(url, None).ok()?;
+        validate_public_fetch_url_async(url, None).await.ok()?;
         fetch("GET", url, &[], None, 30, IMAGE_RESPONSE_BYTES)
             .await?
             .body
@@ -210,7 +211,7 @@ async fn generated_video(query: &str) -> Option<ReplacementMedia> {
     })
     .await
     .ok()??;
-    validate_public_fetch_url(&video, None).ok()?;
+    validate_public_fetch_url_async(&video, None).await.ok()?;
     let answer = fetch("GET", &video, &[], None, 120, T2V_CLIP_BYTES).await?;
     let attribution = t2v_media::dispatch(
         "production.t2v_media.validate_download",

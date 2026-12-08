@@ -8,6 +8,7 @@ import { goToWorkspace } from '../application-shell/page-host';
 import { isValidHubSnapshot, projectHubFromDevicesSnapshot, type HubCategory } from './devices/hub-model';
 import type { DevicesSnapshot } from './devices/live';
 import { summarizeFleet } from './devices/model';
+import { publishResourceHubIntent } from './devices/navigation';
 import { getDevicesStore } from './devices/shell';
 
 export function pillStatus(snapshot: DevicesSnapshot): { text: string; tone: 'ok' | 'warn' | 'off' | 'idle' } {
@@ -69,13 +70,9 @@ function collapseMobileSidebar(): void {
 }
 
 function navigateHub(category?: HubCategory, openAdd = false): void {
+  publishResourceHubIntent({ category: category ?? 'all', openAdd });
   goToWorkspace('resources');
   collapseMobileSidebar();
-  window.setTimeout(() => {
-    window.dispatchEvent(new CustomEvent('tofu:resource-hub-intent', {
-      detail: { category: category ?? 'all', openAdd },
-    }));
-  }, 0);
 }
 
 let mounted = false;

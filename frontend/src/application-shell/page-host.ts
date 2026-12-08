@@ -34,7 +34,8 @@ function applyWorkspaceChrome(page: Workspace): void {
     if (element) element.style.display = page === 'chat' || page === 'world' ? '' : 'none';
   }
   document.querySelectorAll<HTMLAnchorElement>('[data-workspace-link]').forEach(link => {
-    if (link.dataset.workspaceLink === page) link.setAttribute('aria-current', 'page');
+    const target = link.dataset.workspaceLink;
+    if (target && workspaceFromPath(target) === page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
 }

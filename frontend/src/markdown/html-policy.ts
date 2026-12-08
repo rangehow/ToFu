@@ -42,20 +42,39 @@ export function projectMarkdownHtml(parsed: string, environment: MarkdownRenderE
 
 export function renderMathFragments(html: string, math: readonly MarkdownMathFragment[],
   environment: MarkdownRenderEnvironment, streaming: boolean, owner: string): string {
-  for (let index = 0; index < math.length; index++) {
-    const { tex, display } = math[index];
-    const marker = `\x02MATH${index}\x03`;
-    let rendered: string;
-    if (!streaming && environment.mathRenderer) {
-      try { rendered = environment.mathRenderer.renderToString(tex, { displayMode: display, throwOnError: false }); }
-      catch { rendered = `<code class="math-error">${escapeHtml(tex)}</code>`; }
-      if (display) html = html.split(`<p>${marker}</p>`).join(rendered);
-    } else {
-      rendered = `<code class="math-pending" data-markdown-math="${owner}" data-math-display="${display}" data-math-streaming="${streaming}">${escapeHtml(tex)}</code>`;
+  if (math.length === 0) return html;
+  const canRender = !streaming && Boolean(environment.mathRenderer);
+  const renderedCache = new Map<number, string>();
+  const renderOne = (index: number): string => {
+    let cached = renderedCache.get(index);
+    if (cached === undefined) {
+      const { tex, display } = math[index];
+      if (canRender && environment.mathRenderer) {
+        try {
+          cached = environment.mathRenderer.renderToString(tex, { displayMode: display, throwOnError: false });
+        } catch {
+          cached = `<code class="math-error">${escapeHtml(tex)}</code>`;
+        }
+      } else {
+        cached = `<code class="math-pending" data-markdown-math="${owner}" data-math-display="${display}" data-math-streaming="${streaming}">${escapeHtml(tex)}</code>`;
+      }
+      renderedCache.set(index, cached);
     }
-    html = html.split(marker).join(rendered);
-  }
-  return html;
+    return cached;
+  };
+  // eslint-disable-next-line no-control-regex
+  return html.replace(/(<p>)?\x02MATH(\d+)\x03(<\/p>)?/g, (
+    match,
+    openP: string | undefined,
+    rawIndex: string,
+    closeP: string | undefined,
+  ) => {
+    const index = Number(rawIndex);
+    if (index < 0 || index >= math.length) return match;
+    const rendered = renderOne(index);
+    if (canRender && math[index].display && openP && closeP) return rendered;
+    return `${openP || ''}${rendered}${closeP || ''}`;
+  });
 }
 
 /** Complete only this renderer's mounted terminal math; current text wins. */

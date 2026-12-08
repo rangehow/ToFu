@@ -47,6 +47,17 @@ export function flicker(t: number, phase: number): number {
   return 0.5 + 0.22 * Math.sin(t * 0.0071 + phase) + 0.16 * Math.sin(t * 0.0193 + phase * 2.3) + 0.12 * Math.sin(t * 0.0517 + phase * 0.7);
 }
 
+const MAX_FONT_CACHE_ENTRIES = 500;
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max = MAX_FONT_CACHE_ENTRIES): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 let measureCtx: CanvasRenderingContext2D | null = null;
 /** Text widths and fitted names per font; only the two fonts in use (Worker and lead tags at the current zoom) are
  * kept, so zooming never grows the cache. */
@@ -68,7 +79,7 @@ function measured(font: string, text: string): number {
     if (!measureCtx) return text.length * 5;
     measureCtx.font = font;
     width = measureCtx.measureText(text).width;
-    widths.set(text, width);
+    setBounded(widths, text, width);
   }
   return width;
 }
@@ -78,7 +89,7 @@ function fitted(font: string, text: string, max: number): string {
   const known = cache(font).fitted.get(text);
   if (known?.max === max) return known.text;
   const value = fitLabel(text, max, candidate => measured(font, candidate));
-  cache(font).fitted.set(text, { max, text: value });
+  setBounded(cache(font).fitted, text, { max, text: value });
   return value;
 }
 

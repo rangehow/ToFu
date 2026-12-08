@@ -540,7 +540,9 @@
     }
    ],
    "runtimeExports": [
-    "ProjectModalPresentation"
+    "ProjectModalPresentation",
+    "_addDropDirAsRoot",
+    "browseDirectory"
    ],
    "runtimeBindings": []
   },

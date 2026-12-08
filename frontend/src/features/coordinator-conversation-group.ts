@@ -138,7 +138,8 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     }
     const open = () => { ports.open(conversation.id); ports.refreshActive?.(); };
     node.addEventListener('click', event => {
-      if ((event.target as Element).closest('.conv-actions')) return;
+      if (!(event.target instanceof Element)) return;
+      if (event.target.closest('.conv-actions')) return;
       open();
     });
     node.addEventListener('keydown', event => {
@@ -186,8 +187,16 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       paint();
       /* A true→true append produces no second callback; re-observe so paging
        * chains until the sentinel is pushed below the prefetch margin. */
+      const target = sentinel;
       const raf = body.ownerDocument.defaultView?.requestAnimationFrame;
-      if (sentinel && raf) raf(() => windowObserver?.observe(sentinel!));
+      if (target && raf) {
+        raf(() => {
+          if (target === sentinel && target.isConnected && windowObserver) {
+            windowObserver.unobserve(target);
+            windowObserver.observe(target);
+          }
+        });
+      }
     }, { root: body, rootMargin: `0px 0px ${pagePrefetchPx}px 0px` });
     windowObserver.observe(sentinel);
   }
@@ -387,12 +396,14 @@ export function createCoordinatorConversationGroups(ports: {
     const row = document.createElement('div');
     row.className = 'coordinator-history-entry';
     row.addEventListener('click', event => {
-      if ((event.target as Element).closest('.conv-actions')) return;
-      if ((event.target as Element).closest('.conv-item')) open(id);
+      if (!(event.target instanceof Element)) return;
+      if (event.target.closest('.conv-actions')) return;
+      if (event.target.closest('.conv-item')) open(id);
     });
     row.addEventListener('keydown', event => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
-      const item = (event.target as Element).closest('.conv-item');
+      if (!(event.target instanceof Element)) return;
+      const item = event.target.closest('.conv-item');
       if (!item || event.target !== item) return;
       event.preventDefault(); open(id);
     });
@@ -456,8 +467,20 @@ export function createCoordinatorConversationGroups(ports: {
               activeConversationId: ports.activeConversationId,
               isRunning: ports.isRunning, status: ports.status,
               pageSize: ports.pageSize, pagePrefetchPx: ports.pagePrefetchPx,
-              readExpanded: key => localStorage.getItem(`tofu.coordinator.conversations.expanded.${key}`) === 'true' ? true : null,
-              writeExpanded: (key, value) => localStorage.setItem(`tofu.coordinator.conversations.expanded.${key}`, String(value)),
+              readExpanded: key => {
+                try {
+                  return localStorage.getItem(`tofu.coordinator.conversations.expanded.${key}`) === 'true' ? true : null;
+                } catch {
+                  return null;
+                }
+              },
+              writeExpanded: (key, value) => {
+                try {
+                  localStorage.setItem(`tofu.coordinator.conversations.expanded.${key}`, String(value));
+                } catch {
+                  /* ignore private-mode / quota storage errors */
+                }
+              },
               refresh: ports.refresh, refreshActive: ports.refreshActive,
             }),
           };

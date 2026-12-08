@@ -10,7 +10,7 @@
 use crate::auth::AuthContext;
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, sse_channel_response, stream_post_lines,
-    validate_public_fetch_url, OutboundError, ResolvedProviderTarget,
+    validate_public_fetch_url_async, OutboundError, ResolvedProviderTarget,
 };
 use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested};
 use crate::routes::{
@@ -1764,8 +1764,11 @@ async fn handle_images_generate(
                 if let Some(u) = candidate_url {
                     let trimmed = u.trim();
                     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                        if let Err(err) =
-                            validate_public_fetch_url(trimmed, Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"))
+                        if let Err(err) = validate_public_fetch_url_async(
+                            trimmed,
+                            Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"),
+                        )
+                        .await
                         {
                             return v4_bad_request(method, &err, path, request_id);
                         }
@@ -1889,8 +1892,11 @@ async fn handle_images_generate(
             Err(e) => return v4_internal_error(method, e, path, request_id),
         }
     } else if let Some(remote_url) = first.and_then(|f| f.get("url")).and_then(Value::as_str) {
-        if let Err(err) =
-            validate_public_fetch_url(remote_url, Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"))
+        if let Err(err) = validate_public_fetch_url_async(
+            remote_url,
+            Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"),
+        )
+        .await
         {
             return v4_status_problem(method, StatusCode::BAD_GATEWAY, &err, path, request_id);
         }

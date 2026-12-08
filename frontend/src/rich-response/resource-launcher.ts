@@ -36,9 +36,17 @@ export function mountResourceLauncher(host:HTMLElement,text:SurfaceText){
         const select=field.control as HTMLSelectElement;const queueField=createField({label:text('rich.surface.queueName','Queue name')},doc);
         const queueInput=queueField.control as HTMLInputElement;queueInput.maxLength=256;
         const open=createButton({label:text('rich.surface.openResources','View resources'),size:'sm'},doc);
-        const selectProvider=()=>{const value=JSON.parse(select.value);queueField.el.hidden=!value.requiresQueue;open.hidden=!value.requiresQueue;
+        const parseSelectedProvider=():{id:string;connection?:string;requiresQueue?:boolean}|null=>{
+          try{
+            const parsed=JSON.parse(select.value) as unknown;
+            if(!parsed||typeof parsed!=='object'||typeof (parsed as {id?:unknown}).id!=='string')return null;
+            return parsed as {id:string;connection?:string;requiresQueue?:boolean};
+          }catch{return null;}
+        };
+        const selectProvider=()=>{const value=parseSelectedProvider();if(!value){queueField.el.hidden=true;open.hidden=true;disposeRichResponse(content);content.replaceChildren();return;}
+          queueField.el.hidden=!value.requiresQueue;open.hidden=!value.requiresQueue;
           disposeRichResponse(content);content.replaceChildren();if(!value.requiresQueue)render(value.id,value.connection);};
-        open.addEventListener('click',()=>{const value=JSON.parse(select.value);if(queueInput.value.trim()){
+        open.addEventListener('click',()=>{const value=parseSelectedProvider();if(value&&queueInput.value.trim()){
           render(value.id,value.connection,queueInput.value.trim());content.tabIndex=-1;
           content.focus({preventScroll:true});content.scrollIntoView({block:'start'});
         }});

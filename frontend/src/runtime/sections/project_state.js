@@ -120,7 +120,18 @@ function _hasProjectComposerDraft() {
 const _conversationProjectController = createConversationProjectController({
   activeId: () => activeConvId,
   exists: id => conversations.some(conv => conv && conv.id === id),
-  apply: data => { projectState = data; _updateProjectUI(); },
+  apply: data => {
+    if (projectState && typeof projectState === 'object'
+        && data && typeof data === 'object' && data !== projectState) {
+      for (const k of Object.keys(projectState)) {
+        if (!Object.prototype.hasOwnProperty.call(data, k)) delete projectState[k];
+      }
+      Object.assign(projectState, data);
+    } else {
+      projectState = data;
+    }
+    _updateProjectUI();
+  },
 });
 function _restoreConvProject(conv, eligible) {
   const restored = _conversationProjectController.restore(conv, eligible);
@@ -171,11 +182,19 @@ let _projectContextView = null;
 async function clearProject() {
   // Detach this conversation locally; do not clear another worker's registry.
   _saveConvProjectPath("");
-  projectState = {
+  const clearedProjectState = {
     active: false, path: "", fileCount: 0, dirCount: 0, totalSize: 0,
     languages: {}, scanning: false, scanProgress: "", scanDetail: "",
     scannedAt: 0, extraRoots: [], readOnly: false,
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(clearedProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, clearedProjectState);
+  } else {
+    projectState = clearedProjectState;
+  }
   _updateProjectUI();
   const projectModalPresentation = runtimeScope.ProjectModalPresentation;
   if (projectModalPresentation
@@ -190,7 +209,7 @@ async function clearProject() {
 function _applyProjectData(data) {
   // Unscoped server/SSE status is enrichment only, not workspace authority.
   if (!projectStatusMatchesWorkspace(data, projectState)) return;
-  projectState = {
+  const nextProjectState = {
     ...projectState,
     active: true,
     path: data.path || projectState.path,
@@ -203,6 +222,14 @@ function _applyProjectData(data) {
     scanDetail: data.scanDetail || "",
     scannedAt: data.scannedAt ?? projectState.scannedAt,
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(nextProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, nextProjectState);
+  } else {
+    projectState = nextProjectState;
+  }
   // Merge in extra roots — backend always sends extraRoots[] in get_state()
   if (Array.isArray(data.extraRoots)) {
     projectState.extraRoots = projectState.extraRoots.map((root, index) => ({

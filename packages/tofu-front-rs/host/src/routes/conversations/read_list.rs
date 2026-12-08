@@ -357,6 +357,29 @@ pub(super) async fn handle_get_conversation(
 
 // ── GET /api/v4/conversations/{conversationId}/turns/rounds ───────────
 
+fn stale_round_directory_response(
+    method: &Method,
+    current_sync_seq: i64,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut body = Map::new();
+    body.insert("currentSyncSeq".to_owned(), Value::from(current_sync_seq));
+    body.insert(
+        "error".to_owned(),
+        Value::String("round_directory_stale".to_owned()),
+    );
+    body.insert("ok".to_owned(), Value::Bool(false));
+    if !request_id.is_empty() {
+        body.insert(
+            "request_id".to_owned(),
+            Value::String(request_id.to_owned()),
+        );
+    }
+    let mut bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    json_bytes_response(method, StatusCode::CONFLICT, bytes, None, &[])
+}
+
 pub(super) async fn handle_turn_round_directory(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -453,7 +476,7 @@ pub(super) async fn handle_turn_round_directory(
     };
 
     let mut sequence = expected_sync_sequence;
-    let mut stored = Value::Null;
+    let mut stored_doc: Option<Value> = None;
     for _ in 0..STREAMING_HEAD_READ_ATTEMPTS {
         let mut payload = Map::new();
         payload.insert(
@@ -488,12 +511,19 @@ pub(super) async fn handle_turn_round_directory(
         }
         let head = answer.get("syncSeq").and_then(Value::as_i64).unwrap_or(0);
         let stale = answer.get("stale").and_then(Value::as_bool) == Some(true);
-        stored = answer;
-        if !stale || head < expected_sync_sequence {
+        if !stale {
+            stored_doc = Some(answer);
             break;
+        }
+        if head < expected_sync_sequence {
+            return stale_round_directory_response(method, head, request_id);
         }
         sequence = head;
     }
+
+    let Some(mut stored) = stored_doc else {
+        return stale_round_directory_response(method, sequence, request_id);
+    };
 
     // Match `lib/api_response.py:api_prevalidated_payload` -> `_passthrough_body`:
     // storage returns the round-directory object without `ok`, and the HTTP

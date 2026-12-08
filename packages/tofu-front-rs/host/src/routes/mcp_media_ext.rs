@@ -1,5 +1,4 @@
-//! Native Rust handlers for remaining MCP lifecycle, Knowledge/Media upload,
-//! and Desktop Build routes:
+//! Native Rust handlers for remaining MCP lifecycle and Knowledge/Media upload routes:
 //! - `POST` `/api/v4/mcp/connect`
 //! - `POST` `/api/v4/mcp/disconnect`
 //! - `POST` `/api/v4/mcp/catalog/install`
@@ -7,7 +6,6 @@
 //! - `POST` `/api/v4/knowledge/documents`
 //! - `POST` `/api/v4/knowledge/documents/{document_id}/reindex`
 //! - `POST` `/api/v4/media/attachments`
-//! - `POST` `/api/v4/desktop/build`
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -47,7 +45,6 @@ enum McpMediaExtRoute {
     KnowledgeUpload,
     KnowledgeReindex(String),
     MediaUpload,
-    DesktopBuild,
 }
 
 fn match_route(method: &Method, path: &str) -> Option<McpMediaExtRoute> {
@@ -61,7 +58,6 @@ fn match_route(method: &Method, path: &str) -> Option<McpMediaExtRoute> {
         "/api/v4/mcp/updates/apply" => Some(McpMediaExtRoute::McpUpdatesApply),
         "/api/v4/knowledge/documents" => Some(McpMediaExtRoute::KnowledgeUpload),
         "/api/v4/media/attachments" => Some(McpMediaExtRoute::MediaUpload),
-        "/api/v4/desktop/build" => Some(McpMediaExtRoute::DesktopBuild),
         _ => {
             let rest = path.strip_prefix("/api/v4/knowledge/documents/")?;
             let raw_id = rest.strip_suffix("/reindex")?;
@@ -332,49 +328,5 @@ pub(crate) async fn handle(
             )
             .await,
         ),
-        McpMediaExtRoute::DesktopBuild => {
-            let parsed = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-            };
-            let os_key = parsed
-                .get("os")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "linux".to_owned());
-            if !matches!(os_key.as_str(), "linux" | "windows") {
-                return Some(v4_bad_request(
-                    method,
-                    "os must be one of: linux, windows",
-                    path,
-                    request_id,
-                ));
-            }
-            if os_key == "windows" {
-                let kind = parsed
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "full".to_owned());
-                if !matches!(kind.as_str(), "full" | "agent") {
-                    return Some(v4_bad_request(
-                        method,
-                        "kind must be one of: full, agent",
-                        path,
-                        request_id,
-                    ));
-                }
-            }
-            Some(v4_problem_with_code(
-                method,
-                StatusCode::CONFLICT,
-                "desktop_build_unavailable",
-                "Building the desktop app needs the desktop builder",
-                path,
-                request_id,
-            ))
-        }
     }
 }

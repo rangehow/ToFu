@@ -87,8 +87,8 @@ async function _callTranslateAPI(text, targetLang, sourceLang) {
 }
 
 function _translationTurn(convId, turnId) {
-  return runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId)
-    ?.getState?.().turnsById?.[turnId] || null;
+  return runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId)
+    ?.turnsById?.[turnId] || null;
 }
 
 function _setTranslationActivity(convId, turnId, activity) {

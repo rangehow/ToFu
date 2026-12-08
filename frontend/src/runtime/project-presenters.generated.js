@@ -800,6 +800,8 @@ async function _runFolderDrop(files, dir) {
 
 // BEGIN GENERATED LAZY RUNTIME PORTS — project-presenters
 runtimeScope.ProjectModalPresentation = ProjectModalPresentation;
+runtimeScope._addDropDirAsRoot = _addDropDirAsRoot;
+runtimeScope.browseDirectory = browseDirectory;
 // END GENERATED LAZY RUNTIME PORTS
 // BEGIN GENERATED LAZY RUNTIME ACTIONS — project-presenters
 runtimeScope.cancelRelinkRecent = cancelRelinkRecent;

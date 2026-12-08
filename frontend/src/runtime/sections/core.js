@@ -120,7 +120,10 @@ let _foldersLoaded = false;  // true after first loadFolders() completes
 
 /* ── (folders.js extracted here) ── */
 
-let activeConvId = sessionStorage.getItem('tofu_activeConvId') || null,
+let activeConvId = (() => {
+    try { return sessionStorage.getItem('tofu_activeConvId') || null; }
+    catch (_) { return null; }
+  })(),
   pendingImages = [],
   pdfProcessing = 0;  // counter: # of in-flight PDF text-parses (see upload.js)
 Object.defineProperties(runtimeScope, {
@@ -187,7 +190,10 @@ function _safeJsonParse(raw, fallback) {
 }
 let serverModel = "aws.claude-opus-4.8";
 let config = _safeJsonParse(
-  localStorage.getItem("claude_client_config"),
+  (() => {
+    try { return localStorage.getItem("claude_client_config"); }
+    catch (_) { return null; }
+  })(),
   {
     temperature: 1,
     maxTokens: 128000,

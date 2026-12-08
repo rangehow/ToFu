@@ -9,6 +9,7 @@ use std::path::Path;
 const SUPERVISOR_TIMEOUT_SECONDS: u64 = 4;
 const SUPERVISOR_RESPONSE_LIMIT: usize = 64 * 1024;
 const SOURCE: &str = "application-restart";
+const SHUTDOWN_SOURCE: &str = "application-shutdown";
 
 pub(super) enum ApprovalError {
     Missing,
@@ -36,10 +37,18 @@ fn update_approval<T>(
     })
 }
 
-pub(super) fn claim(path: &Path, id: &str) -> Result<f64, ApprovalError> {
+fn requested_at_field(action: &str) -> &'static str {
+    if action == "shutdown" {
+        "shutdown_requested_at"
+    } else {
+        "restart_requested_at"
+    }
+}
+
+pub(super) fn claim(path: &Path, id: &str, action: &str) -> Result<f64, ApprovalError> {
     update_approval(path, id, |record| {
         let requested_at = now_seconds();
-        if record["action"] != "restart"
+        if record["action"] != action
             || record["status"] != "approved"
             || record["decided_by"] != "ui"
             || !record["expires_at"]
@@ -50,23 +59,27 @@ pub(super) fn claim(path: &Path, id: &str) -> Result<f64, ApprovalError> {
         }
         record["status"] = json!("consumed");
         record["consumed_at"] = json!(requested_at);
-        record["restart_requested_at"] = json!(requested_at);
+        record[requested_at_field(action)] = json!(requested_at);
         record["previousBootId"] = json!(super::non_v4::boot_id());
         Ok(requested_at)
     })
 }
 
-pub(super) fn release(path: &Path, id: &str, requested_at: f64) -> Result<(), ApprovalError> {
+pub(super) fn release(
+    path: &Path,
+    id: &str,
+    action: &str,
+    requested_at: f64,
+) -> Result<(), ApprovalError> {
+    let ts_field = requested_at_field(action);
     update_approval(path, id, |record| {
-        if record["restart_requested_at"].as_f64() != Some(requested_at)
-            || record["status"] != "consumed"
-        {
+        if record[ts_field].as_f64() != Some(requested_at) || record["status"] != "consumed" {
             return Err(ApprovalError::Missing);
         }
         let record = record.as_object_mut().ok_or(ApprovalError::Unavailable)?;
         record.insert("status".to_owned(), json!("approved"));
         record.remove("consumed_at");
-        record.remove("restart_requested_at");
+        record.remove(ts_field);
         record.remove("previousBootId");
         Ok(())
     })
@@ -107,6 +120,41 @@ pub(super) async fn submit(port: u16, project: &Path, requested_at: f64) -> Subm
                 .as_str()
                 .or_else(|| body["error"].as_str())
                 .unwrap_or("The lifecycle manager refused to schedule the restart.")
+                .to_owned(),
+        )
+    } else {
+        Submission::Unknown
+    }
+}
+
+pub(super) async fn submit_shutdown(port: u16, project: &Path) -> Submission {
+    let url = format!("http://127.0.0.1:{port}/stop");
+    let body = json!({
+        "projectPath": project,
+        "source": SHUTDOWN_SOURCE,
+    });
+    let response = request_bytes(
+        "POST",
+        &url,
+        &[("content-type".to_owned(), "application/json".to_owned())],
+        Some(body.to_string().into_bytes()),
+        SUPERVISOR_TIMEOUT_SECONDS,
+        false,
+        SUPERVISOR_RESPONSE_LIMIT,
+    )
+    .await;
+    let Ok(response) = response else {
+        return Submission::Unknown;
+    };
+    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    if matches!(response.status, 200 | 202) && (body["ok"] == true || body["accepted"] == true) {
+        Submission::Accepted
+    } else if response.status >= 400 {
+        Submission::Refused(
+            body["message"]
+                .as_str()
+                .or_else(|| body["error"].as_str())
+                .unwrap_or("The lifecycle manager refused to stop the server.")
                 .to_owned(),
         )
     } else {

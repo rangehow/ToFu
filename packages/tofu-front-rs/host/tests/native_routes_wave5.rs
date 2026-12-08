@@ -58,6 +58,10 @@ struct Wave5MockStore {
     research_artifacts: Mutex<HashMap<(i64, String, String), Value>>,
     catalog_page_limit: Mutex<Option<usize>>,
     wrap_catalog_page_metadata: Mutex<bool>,
+    model_routing_secrets: Mutex<HashMap<(i64, String, String), Value>>,
+    system_health_ready: Mutex<Option<bool>>,
+    egress_agents: Mutex<HashMap<i64, String>>,
+    round_directory_stale_seq: Mutex<Option<i64>>,
 }
 
 impl Wave5MockStore {
@@ -655,6 +659,71 @@ impl ApiStoragePort for Wave5MockStore {
             }
             "channel.outbox.get" => Ok(Value::Null),
             "credential.exists" => Ok(json!({"exists": true})),
+            "system.health" => {
+                let ready = self.system_health_ready.lock().unwrap().unwrap_or(true);
+                Ok(json!({
+                    "contract": "tofu-db.system-health.v1",
+                    "backend": "tofudb",
+                    "ready": ready,
+                }))
+            }
+            "system.schema_version" => Ok(json!({"schema_version": 1})),
+            "model_routing.secret.list" => {
+                let tenant_id = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let rows: Vec<Value> = self
+                    .model_routing_secrets
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((o, t, _), _)| *o == owner && t == tenant_id)
+                    .map(|((_, _, reference), row)| {
+                        json!({
+                            "secret_reference": reference,
+                            "key_hint": row.get("key_hint").cloned().unwrap_or_else(|| json!("")),
+                            "created_at": row
+                                .get("created_at")
+                                .cloned()
+                                .unwrap_or_else(|| json!(1_700_000_000.0)),
+                            "updated_at": row
+                                .get("updated_at")
+                                .cloned()
+                                .unwrap_or_else(|| json!(1_700_000_000.0)),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(rows))
+            }
+            "desktop.egress_agent.get" => {
+                let pinned = self.egress_agents.lock().unwrap().get(&owner).cloned();
+                Ok(match pinned {
+                    Some(agent_id) => json!({"present": true, "agent_id": agent_id}),
+                    None => json!({"present": false, "agent_id": ""}),
+                })
+            }
+            "turn.sync.round_directory" => {
+                if let Some(seq) = *self.round_directory_stale_seq.lock().unwrap() {
+                    Ok(json!({
+                        "conversationId": payload
+                            .get("conversation_id")
+                            .cloned()
+                            .unwrap_or_else(|| json!("")),
+                        "laneId": payload
+                            .get("lane_id")
+                            .cloned()
+                            .unwrap_or_else(|| json!("main")),
+                        "syncSeq": seq,
+                        "stale": true,
+                        "totalRounds": 1,
+                        "offset": 0,
+                        "entries": [],
+                    }))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
             other => Err(RouteStorageError::new(
                 "unknown_operation",
                 format!("unexpected query: {other}"),
@@ -1022,6 +1091,70 @@ impl ApiStoragePort for Wave5MockStore {
                     "version": 1,
                 }
             })),
+            "model_routing.secret.put" => {
+                let tenant_id = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let reference = payload
+                    .get("secret_reference")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key_hint = payload
+                    .get("key_hint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let updated_at = payload
+                    .get("updated_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1_700_000_000.0);
+                self.model_routing_secrets.lock().unwrap().insert(
+                    (owner, tenant_id, reference.clone()),
+                    Value::Object(payload.clone()),
+                );
+                Ok(json!({
+                    "secret_reference": reference,
+                    "key_hint": key_hint,
+                    "updated_at": updated_at,
+                }))
+            }
+            "model_routing.secret.delete" => {
+                let tenant_id = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let reference = payload
+                    .get("secret_reference")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let deleted = self
+                    .model_routing_secrets
+                    .lock()
+                    .unwrap()
+                    .remove(&(owner, tenant_id, reference.clone()))
+                    .is_some();
+                Ok(json!({
+                    "deleted": deleted,
+                    "secret_reference": reference,
+                }))
+            }
+            "desktop.egress_agent.initialize" | "desktop.egress_agent.set" => {
+                let agent_id = payload
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.egress_agents
+                    .lock()
+                    .unwrap()
+                    .insert(owner, agent_id.clone());
+                Ok(json!({"agent_id": agent_id}))
+            }
             "automation.run.approve" => Ok(json!({
                 "run": {
                     "key": "run_key_1",
@@ -4939,4 +5072,292 @@ async fn project_coordination_conversations_unwraps_sidecar_metadata_envelope_an
     assert_eq!(rows2[1]["conversationId"], "conv_1");
     assert_eq!(rows2[1]["title"], "Worker One");
     assert_eq!(rows2[1]["turnCount"], 1);
+}
+
+#[tokio::test]
+async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rounds() {
+    let store = Wave5MockStore::new();
+    let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
+
+    // 1. GET /api/v4/database/status queries real `system.health` and reflects `ready`.
+    let db_ok = send(server.addr, "GET", "/api/v4/database/status", &[ADMIN]).await;
+    assert_eq!(db_ok.status, 200, "{}", db_ok.text());
+    assert_eq!(db_ok.json()["data"]["engine"]["ready"], true);
+    *store.system_health_ready.lock().unwrap() = Some(false);
+    let db_degraded = send(server.addr, "GET", "/api/v4/database/status", &[ADMIN]).await;
+    assert_eq!(db_degraded.status, 200, "{}", db_degraded.text());
+    assert_eq!(db_degraded.json()["data"]["engine"]["ready"], false);
+    *store.system_health_ready.lock().unwrap() = Some(true);
+
+    // 2. GET /health/quiescence emits both `quiet: true` and `quiescent: true`.
+    let quiescence = send(server.addr, "GET", "/health/quiescence", &[]).await;
+    assert_eq!(quiescence.status, 200, "{}", quiescence.text());
+    assert_eq!(quiescence.json()["quiet"], true);
+    assert_eq!(quiescence.json()["quiescent"], true);
+
+    // 3. OAuth store-token / status / reset-offer consume / logout use `model_routing.secret.*`.
+    let stored = send_body(
+        server.addr,
+        "POST",
+        "/api/oauth/store-token",
+        &[ADMIN, JSON_CT],
+        br#"{"provider":"claude","access_token":"sk-ant-oauth-fixture-123456"}"#,
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    assert_eq!(stored.json()["stored"], true);
+    assert!(store
+        .model_routing_secrets
+        .lock()
+        .unwrap()
+        .contains_key(&(1, String::new(), "oauth_token:claude".to_owned())));
+
+    let status = send(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/status?provider=claude",
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(status.status, 200, "{}", status.text());
+    assert_eq!(status.json()["data"]["authenticated"], true);
+
+    let consumed = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/oauth/reset-offer/consume",
+        &[ADMIN, JSON_CT],
+        br#"{}"#,
+    )
+    .await;
+    assert_eq!(consumed.status, 200, "{}", consumed.text());
+    assert_eq!(consumed.json()["ok"], true);
+    assert_eq!(consumed.json()["consumed"], true);
+
+    let logout = send_body(
+        server.addr,
+        "POST",
+        "/api/oauth/logout",
+        &[ADMIN, JSON_CT],
+        br#"{"provider":"claude"}"#,
+    )
+    .await;
+    assert_eq!(logout.status, 200, "{}", logout.text());
+    assert_eq!(logout.json()["logged_out"], true);
+    assert!(!store
+        .model_routing_secrets
+        .lock()
+        .unwrap()
+        .contains_key(&(1, String::new(), "oauth_token:claude".to_owned())));
+
+    let after_logout = send(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/status?provider=claude",
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(after_logout.status, 200, "{}", after_logout.text());
+    assert_eq!(after_logout.json()["data"]["authenticated"], false);
+
+    // 4. POST /api/v4/oauth/egress-agent validates against registered online egress nodes.
+    let bad_egress = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/oauth/egress-agent",
+        &[AUTH1, JSON_CT],
+        br#"{"agent_id":"node-missing"}"#,
+    )
+    .await;
+    assert_eq!(bad_egress.status, 400, "{}", bad_egress.text());
+
+    store.seed_record(
+        "desktop.node.v1",
+        "1:node-egress",
+        json!({
+            "owner": 1,
+            "nodeId": "node-egress",
+            "status": "paired",
+            "online": true,
+            "capabilities": { "egress": true },
+        }),
+        1,
+    );
+    let ok_egress = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/oauth/egress-agent",
+        &[AUTH1, JSON_CT],
+        br#"{"agent_id":"node-egress"}"#,
+    )
+    .await;
+    assert_eq!(ok_egress.status, 200, "{}", ok_egress.text());
+    assert_eq!(ok_egress.json()["data"]["pinned"], "node-egress");
+
+    let clear_egress = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/oauth/egress-agent",
+        &[AUTH1, JSON_CT],
+        br#"{"agent_id":""}"#,
+    )
+    .await;
+    assert_eq!(clear_egress.status, 200, "{}", clear_egress.text());
+    assert_eq!(clear_egress.json()["data"]["pinned"], "");
+
+    // 5. GET /turns/rounds returns 409 round_directory_stale when head stays stale.
+    *store.round_directory_stale_seq.lock().unwrap() = Some(6);
+    let stale_rounds = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv_stale/turns/rounds?laneId=main&syncSeq=5",
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(stale_rounds.status, 409, "{}", stale_rounds.text());
+    assert_eq!(stale_rounds.json()["ok"], false);
+    assert_eq!(stale_rounds.json()["error"], "round_directory_stale");
+    assert_eq!(stale_rounds.json()["currentSyncSeq"], 6);
+}
+
+#[tokio::test]
+async fn wave5_update_shutdown_forwards_to_attached_supervisor_stop() {
+    let sup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sup_port = sup_listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let captured_task = Arc::clone(&captured);
+    let sup_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = sup_listener.accept().await {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header_end = pos + 4;
+                                let headers_str = String::from_utf8_lossy(&raw[..header_end]);
+                                let content_len = headers_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(header_end + content_len);
+                            }
+                        }
+                        if expected_total.is_some_and(|total| raw.len() >= total) {
+                            break;
+                        }
+                    }
+                }
+            }
+            *captured_task.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tofu-wave5-shutdown-{}",
+        std::process::id()
+    ));
+    let data_dir = base_dir.join("data");
+    std::fs::create_dir_all(data_dir.join("config")).unwrap();
+
+    let mode_provider = Arc::new(|| AuthModeState {
+        mode: AuthMode::Private,
+        since: 0.0,
+        set_by: "env".to_owned(),
+        source: "env",
+    });
+    let auth_gate = Arc::new(AuthGate::with_policy(
+        MockValidator::standard(),
+        AuthMode::Private,
+        false,
+    ));
+    let routes = NativeRoutes::with_store(Wave5MockStore::new())
+        .with_auth_mode_provider(mode_provider)
+        .with_data_dir(&data_dir)
+        .with_project_root(&base_dir)
+        .with_restart_supervisor(sup_port);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: addr,
+        static_root: PathBuf::from("/nonexistent-static"),
+        index_file: PathBuf::from("/nonexistent-index.html"),
+    })
+    .unwrap()
+    .with_auth(auth_gate)
+    .with_native_routes(routes);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let _ = serve(listener, host, rx).await;
+    });
+
+    let ui_headers = [
+        ("Cookie", "tofu_session=tofu_admin_root"),
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let pending = send_body(addr, "POST", "/api/v4/update/shutdown", &ui_headers, b"{}").await;
+    assert_eq!(pending.status, 202, "{}", pending.text());
+    let approval_id = pending.json()["data"]["pendingApproval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let decided = send_body(
+        addr,
+        "POST",
+        &format!("/api/v4/update/lifecycle-approvals/{approval_id}/decide"),
+        &ui_headers,
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(decided.status, 200, "{}", decided.text());
+    assert_eq!(decided.json()["data"]["record"]["status"], "approved");
+
+    let payload = json!({"approvalId": approval_id}).to_string();
+    let executed = send_body(
+        addr,
+        "POST",
+        "/api/v4/update/shutdown",
+        &ui_headers,
+        payload.as_bytes(),
+    )
+    .await;
+    assert_eq!(executed.status, 202, "{}", executed.text());
+    assert_eq!(executed.json()["data"]["shutdownAccepted"], true);
+    assert_eq!(executed.json()["data"]["ok"], true);
+
+    let _ = sup_task.await;
+    let raw_sup_req = captured.lock().unwrap().clone();
+    assert!(
+        raw_sup_req.starts_with("POST /stop "),
+        "unexpected supervisor request: {raw_sup_req}"
+    );
+    assert!(
+        raw_sup_req.contains("application-shutdown"),
+        "missing shutdown source in supervisor request: {raw_sup_req}"
+    );
+
+    let _ = tx.send(());
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

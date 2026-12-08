@@ -238,10 +238,12 @@ if (typeof showToast !== 'function') throw new Error('project-brain runtime depe
     var panel = document.querySelector('.project-brain-panel');
     if (!tabs || !panel) return;
     tabs.addEventListener('click', function (event) {
+      if (!(event.target instanceof Element)) return;
       var button = event.target.closest('[data-pb-tab]');
       if (button) _selectTab(button.getAttribute('data-pb-tab'));
     });
     panel.addEventListener('click', function (event) {
+      if (!(event.target instanceof Element)) return;
       var button = event.target.closest('[data-pb-action]');
       if (!button) return;
       var api = _api();

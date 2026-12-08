@@ -276,6 +276,7 @@ impl ProductionToolPort {
                         cancel,
                         background,
                         expose_reviews,
+                        &self.extra_workspace_roots,
                     );
                     return match (workspace, run) {
                         (Some(address), ToolRun::Finished { output, is_error }) => {

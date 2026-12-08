@@ -88,6 +88,7 @@ fn current_owner() -> Option<(String, String)> {
 }
 
 /// `process_claim_protected(worker_id)`.
+#[cfg(target_os = "linux")]
 fn process_claim_protected(worker_id: &str) -> bool {
     let Some(process) = parse_worker_process(worker_id) else { return false };
     let Some((boot, namespace)) = current_owner() else { return true };
@@ -127,6 +128,11 @@ fn process_claim_protected(worker_id: &str) -> bool {
         }
         Err(_) => true,
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_claim_protected(worker_id: &str) -> bool {
+    parse_worker_process(worker_id).is_some()
 }
 
 fn live_claim(row: &Row, worker_id: &str, fence: i64, epoch: &str, now: i64) -> OpResult<bool> {

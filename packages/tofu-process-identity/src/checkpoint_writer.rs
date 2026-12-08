@@ -83,10 +83,106 @@ pub fn capture_pid(pid: u32) -> Option<Value> {
         Some(json!({"boot_id":boot,"pid_namespace":namespace,
                     "pid":pid,"start_ticks":start}))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_capture_pid(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_boot_id() -> Option<String> {
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut size = std::mem::size_of::<libc::timeval>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut tv as *mut libc::timeval).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || tv.tv_sec <= 0 {
+        return None;
+    }
+    Some(format!("macos-boot-{}-{}", tv.tv_sec, tv.tv_usec))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_start_us(pid: u32) -> Option<u64> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if ret != size {
+        return None;
+    }
+    let start_us = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    (start_us > 0).then_some(start_us)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_capture_pid(pid: u32) -> Option<Value> {
+    let boot = macos_boot_id()?;
+    let start = macos_pid_start_us(pid)?;
+    Some(json!({
+        "boot_id": boot,
+        "pid_namespace": 1u64,
+        "pid": pid,
+        "start_ticks": start,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_quiescent(identity: &Value) -> Result<bool, Error> {
+    let boot = macos_boot_id().ok_or(Error::Storage)?;
+    if identity["boot_id"].as_str() != Some(boot.as_str()) {
+        return Ok(false);
+    }
+    let pid = identity["pid"]
+        .as_u64()
+        .filter(|p| *p > 0 && *p <= i32::MAX as u64)
+        .ok_or(Error::Invalid)?;
+    let start = identity["start_ticks"]
+        .as_u64()
+        .filter(|s| *s > 0)
+        .ok_or(Error::Invalid)?;
+    match macos_pid_start_us(pid as u32) {
+        Some(live_start) => Ok(live_start != start),
+        None => {
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ESRCH) => Ok(true),
+                    Some(libc::EPERM) => Ok(false),
+                    _ => Err(Error::Storage),
+                }
+            } else {
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -201,7 +297,12 @@ fn quiescent_with(identity: &Value, use_pidfd: bool) -> Result<bool, Error> {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = use_pidfd;
+        macos_quiescent(identity)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (identity, use_pidfd);
         Ok(false)

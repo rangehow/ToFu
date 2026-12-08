@@ -41,6 +41,7 @@ pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
 pub mod mcp;
+pub mod os_sandbox;
 pub(crate) mod paper_build;
 #[cfg(unix)]
 pub(crate) mod project_files;
@@ -1188,6 +1189,7 @@ impl ProductionToolPort {
                         cancel,
                         background,
                         self.exposes_resource_reviews(),
+                        &self.extra_workspace_roots,
                     )
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
@@ -1216,29 +1218,35 @@ impl ProductionToolPort {
                     reason: format!("unhandled native tool {other:?}"),
                 },
             },
-            ToolRoute::Web => match call.name.as_str() {
-                "web_fetch" | "fetch_url" => web::tool_web_fetch(
-                    &self.web_config, &args, cancel, self.exposes_resource_reviews(),
-                ),
-                resource_download::NAME => self.download_file(&args, cancel),
-                "web_search" => {
-                    let managed_search = self
-                        .managed_search_host
-                        .as_deref()
-                        .or(self.mcp_client.as_deref())
-                        .filter(|host| host.has_native_network(self.owner_user_id))
-                        .map(|host| (host, self.owner_user_id));
-                    web::tool_web_search(
+            ToolRoute::Web => {
+                let run = match call.name.as_str() {
+                    "web_fetch" | "fetch_url" => web::tool_web_fetch(
                         &self.web_config,
-                        managed_search,
                         &args,
                         cancel,
-                    )
-                }
-                other => ToolRun::RefusedBeforeEntry {
-                    reason: format!("unhandled web tool {other:?}"),
-                },
-            },
+                        self.exposes_resource_reviews(),
+                    ),
+                    resource_download::NAME => self.download_file(&args, cancel),
+                    "web_search" => {
+                        let managed_search = self
+                            .managed_search_host
+                            .as_deref()
+                            .or(self.mcp_client.as_deref())
+                            .filter(|host| host.has_native_network(self.owner_user_id))
+                            .map(|host| (host, self.owner_user_id));
+                        web::tool_web_search(
+                            &self.web_config,
+                            managed_search,
+                            &args,
+                            cancel,
+                        )
+                    }
+                    other => ToolRun::RefusedBeforeEntry {
+                        reason: format!("unhandled web tool {other:?}"),
+                    },
+                };
+                sanitize_external_tool_run(&call.name, run)
+            }
             ToolRoute::Storage => match call.name.as_str() {
                 #[cfg(unix)]
                 file_effect_inspection::NAME => match &self.managed_file_write {
@@ -1513,16 +1521,24 @@ impl ProductionToolPort {
                     reason: format!("unhandled storage tool {other:?}"),
                 },
             },
-            ToolRoute::Mcp => mcp::tool_mcp_call(
-                self.mcp_client.as_ref(),
-                self.owner_user_id,
-                &call.name,
-                &args,
-                cancel,
-            ),
+            ToolRoute::Mcp => {
+                let run = mcp::tool_mcp_call(
+                    self.mcp_client.as_ref(),
+                    self.owner_user_id,
+                    &call.name,
+                    &args,
+                    cancel,
+                );
+                sanitize_external_tool_run(&call.name, run)
+            }
             ToolRoute::Browser => match &self.browser {
-                Some(browser) => browser.run(self.owner_user_id, &call.name, &args, cancel),
-                None => ToolRun::RefusedBeforeEntry { reason: "Browser tools are unavailable for this Turn.".into() },
+                Some(browser) => {
+                    let run = browser.run(self.owner_user_id, &call.name, &args, cancel);
+                    sanitize_external_tool_run(&call.name, run)
+                }
+                None => ToolRun::RefusedBeforeEntry {
+                    reason: "Browser tools are unavailable for this Turn.".into(),
+                },
             },
             ToolRoute::Interactive => self.run_interactive(call, &args, cancel),
             ToolRoute::DomainCli { domain, op } => {
@@ -1565,6 +1581,20 @@ impl ProductionToolPort {
                 reason: format!("tool {:?} is unavailable: {reason}", call.name),
             },
         }
+    }
+}
+
+fn sanitize_external_tool_run(source: &str, run: ToolRun) -> ToolRun {
+    match run {
+        ToolRun::Finished { output, is_error } => {
+            let (sanitized, _findings) =
+                tofu_core_utils::untrusted_fence::sanitize_external_tool_output(source, &output);
+            ToolRun::Finished {
+                output: sanitized,
+                is_error,
+            }
+        }
+        other => other,
     }
 }
 

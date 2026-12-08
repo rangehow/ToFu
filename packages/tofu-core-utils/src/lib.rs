@@ -29,6 +29,7 @@ pub mod telemetry_traj;
 pub mod turn_contracts;
 pub mod turn_projection;
 pub mod turn_timeline;
+pub mod untrusted_fence;
 pub mod vault_api_utils;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

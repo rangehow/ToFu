@@ -459,6 +459,7 @@ fn process_owner() -> Option<(String, String)> {
 }
 
 /// `process_claim_protected`.
+#[cfg(target_os = "linux")]
 fn process_claim_protected(worker_id: &str) -> bool {
     let Some(process) = parse_worker_process(worker_id) else { return false };
     let Some((boot, namespace)) = process_owner() else { return true };
@@ -475,7 +476,7 @@ fn process_claim_protected(worker_id: &str) -> bool {
     unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, process.pid, 0) as i32;
         if fd < 0 {
-            let errno = *libc::__errno_location();
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if errno == libc::ESRCH {
                 return false;
             }
@@ -483,7 +484,7 @@ fn process_claim_protected(worker_id: &str) -> bool {
                 return true;
             }
             if libc::kill(process.pid, 0) != 0 {
-                return *libc::__errno_location() != libc::ESRCH;
+                return std::io::Error::last_os_error().raw_os_error().unwrap_or(0) != libc::ESRCH;
             }
         } else {
             let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -503,4 +504,9 @@ fn process_claim_protected(worker_id: &str) -> bool {
         }
         Err(_) => true,
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_claim_protected(worker_id: &str) -> bool {
+    parse_worker_process(worker_id).is_some()
 }

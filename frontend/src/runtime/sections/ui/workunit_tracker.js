@@ -15,7 +15,7 @@ function _wuScanSoon() {
       regenerate: (id, scene) => Api.motion.regenScene(id, scene),
       resolveUrl: path => resolveWorkUnitResourceUrl(path),
       sceneFileUrl: (id, scene) => Api.motion.sceneFileUrl(id, scene),
-      openSlides: (id, page, total) => openSlidesEditor(id, page, total),
+      openSlides: (id, page, total) => runtimeScope.openSlidesEditor?.(id, page, total),
       prefill: message => _wuFillComposer(message),
       notify: (title, body) => { if (typeof showToast === 'function') showToast('', title, body, 2600); },
     });

@@ -114,7 +114,7 @@ function newChat() {
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.removeItem('tofu_activeConvId');
+  try { sessionStorage.removeItem('tofu_activeConvId'); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
   );
@@ -137,13 +137,18 @@ function newChat() {
   const topbarEl = document.getElementById("topbarTitle");
   const _newChatLabel = _conversationDisplayTitle(
     'New Chat', t('chat.newConversation'));
-  topbarEl.removeAttribute('data-i18n');
-  topbarEl.removeAttribute('data-i18n-once');
-  topbarEl.textContent = _newChatLabel;
+  if (topbarEl) {
+    topbarEl.removeAttribute('data-i18n');
+    topbarEl.removeAttribute('data-i18n-once');
+    topbarEl.textContent = _newChatLabel;
+  }
   renderConversationList();
   runtimeScope.DebugPresentationState?.clear();
-  document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2></div>`;
+  const chatInnerEl = document.getElementById("chatInner");
+  if (chatInnerEl) {
+    chatInnerEl.innerHTML =
+      `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div id="welcomeStudioLaunchpadHost"></div></div>`;
+  }
   runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
@@ -242,7 +247,7 @@ function loadConversation(id, options = {}) {
     _restoreCapturedComposerDraft(draft);
   }
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.setItem('tofu_activeConvId', id);
+  try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
   );
@@ -267,8 +272,11 @@ function loadConversation(id, options = {}) {
    * visit identity; a cold hydration restore reuses it. */
   projectRestoreEligible = _conversationProjectController.begin();
   _restoreConvProject(c, projectRestoreEligible);
-  document.getElementById("topbarTitle").textContent =
-    _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  const topbarTitleEl = document.getElementById("topbarTitle");
+  if (topbarTitleEl) {
+    topbarTitleEl.textContent =
+      _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  }
   /* PERF: Use fast-path O(1) active-class swap instead of O(N) full sidebar rebuild.
    * Full renderConversationList() is only needed when the conv isn't in the DOM yet
    * (e.g. newly created conversation). The fast path just moves the CSS .active class

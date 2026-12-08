@@ -4,8 +4,9 @@ import { SEAT_PITCH, TAG_GAP, TAG_LEAD_PILL, TAG_PILL, tagUnit } from './layout'
 import { packLines, tagBox, tagLabels } from './life';
 
 const span = (left: number, width: number) => ({ left, right: left + width });
+const measureText = vi.fn((text: string) => ({ width: Array.from(text).length * 5 }));
 const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext');
-canvas.mockReturnValue({ measureText: (text: string) => ({ width: Array.from(text).length * 5 }) } as unknown as CanvasRenderingContext2D);
+canvas.mockReturnValue({ measureText } as unknown as CanvasRenderingContext2D);
 afterAll(() => canvas.mockRestore());
 
 describe('tag labels', () => {
@@ -70,5 +71,25 @@ describe('desk tag lines', () => {
     spans.forEach((a, i) => spans.forEach((b, j) => {
       if (i < j && lines[i] === lines[j]) expect(a.right + 4 <= b.left || b.right + 4 <= a.left).toBe(true);
     }));
+  });
+
+  it('caps per-font text measurement caches so long-running sessions evict oldest entries', () => {
+    measureText.mockClear();
+    // Warm with 520 unique short labels under one font
+    const fontFamily = 'bounded-cache-test-sans';
+    tagBox(fontFamily, 'unique-label-0', false, 0, 0, 1);
+    const afterFirst = measureText.mock.calls.length;
+    expect(afterFirst).toBeGreaterThan(0);
+    // Re-measuring immediately hits the cache (no new measureText calls)
+    tagBox(fontFamily, 'unique-label-0', false, 0, 0, 1);
+    expect(measureText.mock.calls.length).toBe(afterFirst);
+
+    for (let i = 1; i <= 520; i += 1) {
+      tagBox(fontFamily, `unique-label-${i}`, false, 0, 0, 1);
+    }
+    const beforeRequery = measureText.mock.calls.length;
+    // Entry 0 must have been evicted once the 500-entry cap was exceeded
+    tagBox(fontFamily, 'unique-label-0', false, 0, 0, 1);
+    expect(measureText.mock.calls.length).toBeGreaterThan(beforeRequery);
   });
 });

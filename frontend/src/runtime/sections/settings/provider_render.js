@@ -757,8 +757,11 @@ function _onV2KeyToggle(providerId, credentialId, enabled) {
   var item = context ? context.credentials.find(function(candidate) {
     return String(candidate.row.credential_id || '') === String(credentialId);
   }) : null;
-  var saved = typeof _stgModelRoutingSavedJson === 'string' && _stgModelRoutingSavedJson
-    ? JSON.parse(_stgModelRoutingSavedJson) : null;
+  var saved = null;
+  if (typeof _stgModelRoutingSavedJson === 'string' && _stgModelRoutingSavedJson) {
+    try { saved = JSON.parse(_stgModelRoutingSavedJson); }
+    catch (_) { saved = null; }
+  }
   var savedCredential = saved && (saved.credentials || []).find(function(row) {
     return row.credential_id === credentialId;
   });

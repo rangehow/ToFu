@@ -78,15 +78,35 @@ pub trait ManagerPort: Send + Sync {
 }
 
 /// The honest default: a separate supervisor owns restart/rollback.
-pub struct ExternalSupervisor;
+#[derive(Clone, Debug, Default)]
+pub struct ExternalSupervisor {
+    supervisor_port: Option<u16>,
+}
+
+impl ExternalSupervisor {
+    pub fn new(supervisor_port: Option<u16>) -> Self {
+        Self {
+            supervisor_port: supervisor_port.filter(|port| *port > 0),
+        }
+    }
+
+    pub fn supervisor_port(&self) -> Option<u16> {
+        self.supervisor_port
+    }
+}
 
 impl ManagerPort for ExternalSupervisor {
     fn status(&self) -> ManagerStatus {
+        let restart_supported = self.supervisor_port.is_some();
         ManagerStatus {
             kind: ManagerKind::ExternalSupervisor,
-            restart_supported: false,
-            reason: "restart, rollback and resident-process replacement remain owned by the \
-                     external tofu-manager supervisor",
+            restart_supported,
+            reason: if restart_supported {
+                "restart is delegated to the external tofu-manager supervisor over loopback"
+            } else {
+                "restart, rollback and resident-process replacement remain owned by the \
+                 external tofu-manager supervisor"
+            },
         }
     }
 
@@ -107,7 +127,7 @@ mod tests {
 
     #[test]
     fn external_supervisor_fails_closed() {
-        let manager = ExternalSupervisor;
+        let manager = ExternalSupervisor::default();
         let status = manager.status();
         assert_eq!(status.kind, ManagerKind::ExternalSupervisor);
         assert!(!status.restart_supported);
@@ -121,5 +141,18 @@ mod tests {
             manager.request_stop().unwrap_err().code(),
             "manager_supervisor_not_composed"
         );
+    }
+
+    #[test]
+    fn external_supervisor_reports_restart_supported_when_port_configured() {
+        let supervised = ExternalSupervisor::new(Some(18420));
+        let status = supervised.status();
+        assert_eq!(status.kind, ManagerKind::ExternalSupervisor);
+        assert!(status.restart_supported);
+        assert_eq!(supervised.supervisor_port(), Some(18420));
+
+        let zero_port = ExternalSupervisor::new(Some(0));
+        assert!(!zero_port.status().restart_supported);
+        assert_eq!(zero_port.supervisor_port(), None);
     }
 }

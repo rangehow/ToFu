@@ -117,13 +117,14 @@ function _wrapSelectionNoTranslate(textarea) {
 const _THEMES = ["dark", "light", "tofu"];
 
 function _getCurrentTheme() {
-  return localStorage.getItem("claude_ui_theme") || "tofu";
+  try { return localStorage.getItem("claude_ui_theme") || "tofu"; }
+  catch (_) { return "tofu"; }
 }
 function applyTheme(theme) {
   if (!_THEMES.includes(theme)) theme = "tofu";
   /* Always set data-theme attribute — no special "no-attribute" default */
   document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("claude_ui_theme", theme);
+  try { localStorage.setItem("claude_ui_theme", theme); } catch (_) {}
   // Update picker in settings modal
   document.querySelectorAll(".theme-option").forEach((el) => {
     el.classList.toggle("active", el.dataset.theme === theme);

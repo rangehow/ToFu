@@ -202,8 +202,16 @@ async fn handle_database_status(
     }
     let backend = active_backend_name();
     let data_dir = routes.data_dir();
-    let status_res = routes.query("system.status", Map::new()).await;
-    let ready = status_res.is_ok();
+    let ready = match routes.query("system.health", Map::new()).await {
+        Ok(val) => val.get("ready").and_then(Value::as_bool).unwrap_or(true),
+        Err(err) if matches!(err.code.as_str(), "unknown_operation" | "unsupported_operation") => {
+            routes
+                .query("system.schema_version", Map::new())
+                .await
+                .is_ok()
+        }
+        Err(_) => false,
+    };
     let tofudb_has_data = data_dir.join("tofudb").is_dir();
     let sqlite_has_data = data_dir.join("tofu.db").is_file();
     let preferences = load_db_preferences(routes);
@@ -677,12 +685,12 @@ async fn handle_update_lifecycle(
         ));
     }
 
-    if action != "restart" {
+    if !matches!(action, "restart" | "shutdown") {
         return Some(v4_problem_with_code(
             method,
             StatusCode::CONFLICT,
             "lifecycle_action_unavailable",
-            "Shutdown is owned by the lifecycle manager CLI",
+            "Unsupported lifecycle action",
             path,
             request_id,
         ));
@@ -697,7 +705,7 @@ async fn handle_update_lifecycle(
             request_id,
         ));
     };
-    if !force {
+    if action == "restart" && !force {
         let query = Map::from_iter([
             ("user_id".to_owned(), json!(owner_id)),
             (
@@ -757,41 +765,55 @@ async fn handle_update_lifecycle(
 
     let claim_path = approvals_path.clone();
     let claim_id = approval_id.clone();
-    let requested_at =
-        match tokio::task::spawn_blocking(move || lifecycle_restart::claim(&claim_path, &claim_id))
-            .await
-        {
-            Ok(Ok(requested_at)) => requested_at,
-            Ok(Err(ApprovalError::Missing)) => {
-                return Some(v4_conflict(
-                    method,
-                    "A current, unused restart approval is required.",
-                    path,
-                    request_id,
-                ))
-            }
-            _ => {
-                return Some(v4_internal_error(
-                    method,
-                    "Could not consume the restart approval",
-                    path,
-                    request_id,
-                ))
-            }
-        };
+    let requested_at = match tokio::task::spawn_blocking(move || {
+        lifecycle_restart::claim(&claim_path, &claim_id, action)
+    })
+    .await
+    {
+        Ok(Ok(requested_at)) => requested_at,
+        Ok(Err(ApprovalError::Missing)) => {
+            return Some(v4_conflict(
+                method,
+                &format!("A current, unused {action} approval is required."),
+                path,
+                request_id,
+            ))
+        }
+        _ => {
+            return Some(v4_internal_error(
+                method,
+                &format!("Could not consume the {action} approval"),
+                path,
+                request_id,
+            ))
+        }
+    };
     let project = routes.project_root();
-    match lifecycle_restart::submit(port, &project, requested_at).await {
-        Submission::Accepted => Some(v4_json_response(
-            method,
-            StatusCode::ACCEPTED,
-            &json!({"restartAccepted": true, "previousBootId": super::non_v4::boot_id()}),
-            request_id,
-        )),
+    let submission = if action == "shutdown" {
+        lifecycle_restart::submit_shutdown(port, &project).await
+    } else {
+        lifecycle_restart::submit(port, &project, requested_at).await
+    };
+    match submission {
+        Submission::Accepted => {
+            let body = if action == "shutdown" {
+                json!({"shutdownAccepted": true, "ok": true, "previousBootId": super::non_v4::boot_id()})
+            } else {
+                json!({"restartAccepted": true, "previousBootId": super::non_v4::boot_id()})
+            };
+            Some(v4_json_response(
+                method,
+                StatusCode::ACCEPTED,
+                &body,
+                request_id,
+            ))
+        }
         Submission::Refused(detail) => {
             if !matches!(
                 tokio::task::spawn_blocking(move || lifecycle_restart::release(
                     &approvals_path,
                     &approval_id,
+                    action,
                     requested_at
                 ))
                 .await,
@@ -799,19 +821,27 @@ async fn handle_update_lifecycle(
             ) {
                 return Some(v4_internal_error(
                     method,
-                    "The manager refused restart and the approval could not be restored.",
+                    &format!("The manager refused {action} and the approval could not be restored."),
                     path,
                     request_id,
                 ));
             }
             Some(v4_conflict(method, &detail, path, request_id))
         }
-        Submission::Unknown => Some(v4_json_response(
-            method,
-            StatusCode::ACCEPTED,
-            &json!({"restartAccepted": false, "acknowledgementUnknown": true,
-                "previousBootId": super::non_v4::boot_id()}),
-            request_id,
-        )),
+        Submission::Unknown => {
+            let body = if action == "shutdown" {
+                json!({"shutdownAccepted": false, "acknowledgementUnknown": true,
+                    "previousBootId": super::non_v4::boot_id()})
+            } else {
+                json!({"restartAccepted": false, "acknowledgementUnknown": true,
+                    "previousBootId": super::non_v4::boot_id()})
+            };
+            Some(v4_json_response(
+                method,
+                StatusCode::ACCEPTED,
+                &body,
+                request_id,
+            ))
+        }
     }
 }

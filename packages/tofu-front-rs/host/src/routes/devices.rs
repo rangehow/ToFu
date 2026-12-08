@@ -243,6 +243,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | DevicesRoute::DesktopNodeReject(_)
             | DevicesRoute::DesktopPairCode
             | DevicesRoute::DesktopToken
+            | DevicesRoute::DesktopBuild
             | DevicesRoute::ClientDiag
             | DevicesRoute::FabricPeerPublicPage
             | DevicesRoute::FabricWorkspaceMove

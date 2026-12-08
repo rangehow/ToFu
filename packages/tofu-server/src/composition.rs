@@ -207,7 +207,11 @@ pub fn compose_with_resident(
         .with_worktree_root(config.data_dir.join("integration/dag-workers")),
     );
     let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
-    let manager: Arc<dyn ManagerPort> = Arc::new(ExternalSupervisor);
+    let supervisor_port = std::env::var("TOFU_SUPERVISOR_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0);
+    let manager: Arc<dyn ManagerPort> = Arc::new(ExternalSupervisor::new(supervisor_port));
     let push_hub = Arc::new(PushHub::new());
 
     let conversation_sse = storage
@@ -248,11 +252,7 @@ pub fn compose_with_resident(
     } else {
         (routes, None)
     };
-    let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .filter(|port| *port > 0)
-    {
+    let routes = match supervisor_port {
         Some(port) => routes.with_restart_supervisor(port),
         None => routes,
     };

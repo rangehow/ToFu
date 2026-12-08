@@ -475,18 +475,44 @@ impl NativeEnginePortsFactory {
             .as_ref()
             .filter(|model| !model.is_empty() && **model != task.model)
         {
-            routes.insert(
-                fallback.clone(),
+            let resolved_fallback = owner_route.and_then(|selection| {
+                let mut fallback_task = task.clone();
+                fallback_task.model = fallback.clone();
+                // Carry only tenant scope when resolving the fallback model so
+                // cross-provider fallbacks are not pinned to the primary
+                // model's provider, creator, or offering.
+                let mut fallback_selection = serde_json::Map::new();
+                if let Some(tenant_id) = selection.get("tenantId") {
+                    fallback_selection.insert("tenantId".to_owned(), tenant_id.clone());
+                }
+                self.owner_wire_targets(&fallback_task, &fallback_selection, &provider)
+                    .ok()
+                    .filter(|targets| !targets.is_empty())
+            });
+            let fallback_targets = resolved_fallback.unwrap_or_else(|| {
+                let (fb_base_url, fb_api_key, fb_protocol, fb_headers) = match routes
+                    .get(&task.model)
+                    .and_then(|targets| targets.first())
+                {
+                    Some(primary) => (
+                        primary.base_url.clone(),
+                        primary.api_key.clone(),
+                        primary.protocol,
+                        primary.extra_headers.clone(),
+                    ),
+                    None => (base_url, api_key, protocol, Vec::new()),
+                };
                 vec![WireEndpointTarget {
                     wire_model_id: fallback.clone(),
-                    base_url,
-                    api_key,
-                    protocol,
-                    extra_headers: Vec::new(),
+                    base_url: fb_base_url,
+                    api_key: fb_api_key,
+                    protocol: fb_protocol,
+                    extra_headers: fb_headers,
                     inference_profile: None,
                     max_tokens,
-                }],
-            );
+                }]
+            });
+            routes.insert(fallback.clone(), fallback_targets);
         }
         let transport =
             Arc::new(

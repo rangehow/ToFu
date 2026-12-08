@@ -65,7 +65,11 @@ fn parse_disposition_attr(header_val: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     for seg in header_val.split(';') {
         let trimmed = seg.trim();
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if trimmed
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
             let raw = trimmed[prefix.len()..].trim();
             let unquoted = raw
                 .strip_prefix('"')
@@ -741,4 +745,19 @@ pub(crate) async fn handle_buffered_video_upload(
         }
     }
     finalize_streamed_video(routes, method, path, headers, owner_id, sink, request_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_disposition_attr_handles_multibyte_chinese_parameters() {
+        let header = r#"form-data; 中文参数="测试"; filename="测试视频.mp4""#;
+        assert_eq!(
+            parse_disposition_attr(header, "filename").as_deref(),
+            Some("测试视频.mp4")
+        );
+        assert_eq!(parse_disposition_attr(header, "name"), None);
+    }
 }

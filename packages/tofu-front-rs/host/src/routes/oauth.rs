@@ -8,9 +8,9 @@
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;
 use crate::routes::{
-    now_seconds, optional_str, parse_json_body, random_hex, require_owner_id, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
-    v4_unauthorized, NativeRoutes,
+    now_seconds, optional_str, parse_json_body, random_hex, require_owner_id, tenant_id_str,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -378,12 +378,17 @@ pub(crate) async fn handle(
             }
         };
 
+        let tenant_id = tenant_id_str(principal);
+        let agents = super::devices::online_adapter_agents(routes, owner_id, &tenant_id)
+            .await
+            .unwrap_or_default();
+
         return Some(v4_conditional_read_response(
             method,
             headers,
             &json!({
                 "pinned": pinned,
-                "agents": [],
+                "agents": agents,
             }),
             request_id,
         ));
@@ -407,17 +412,61 @@ pub(crate) async fn handle(
     };
 
     if !agent_id.is_empty() {
-        return Some(v4_bad_request(
-            method,
-            "agent_id is not an online egress-capable device for this owner",
-            path,
-            request_id,
-        ));
+        let tenant_id = tenant_id_str(principal);
+        let is_live_egress =
+            match super::devices::online_adapter_agents(routes, owner_id, &tenant_id).await {
+                Ok(agents) => agents
+                    .iter()
+                    .any(|a| a.get("agent_id").and_then(Value::as_str) == Some(agent_id.as_str())),
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+            };
+        let is_registered_egress = if is_live_egress {
+            true
+        } else {
+            let mut query = Map::new();
+            query.insert(
+                "namespace".to_owned(),
+                Value::String("desktop.node.v1".to_owned()),
+            );
+            query.insert(
+                "key".to_owned(),
+                Value::String(format!("{owner_id}:{agent_id}")),
+            );
+            query.insert("user_id".to_owned(), Value::from(owner_id));
+            match routes.query("record.get", query).await {
+                Ok(row) => row
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .is_some_and(|val| {
+                        val.get("owner").and_then(Value::as_i64) == Some(owner_id)
+                            && val.get("nodeId").and_then(Value::as_str) == Some(agent_id.as_str())
+                            && val.get("status").and_then(Value::as_str) != Some("revoked")
+                            && val.get("revoked").and_then(Value::as_bool) != Some(true)
+                            && val.get("online").and_then(Value::as_bool) == Some(true)
+                            && val
+                                .get("capabilities")
+                                .and_then(|c| c.get("egress"))
+                                .is_some_and(|e| {
+                                    e == &Value::Bool(true)
+                                        || e.as_u64().is_some_and(|n| n > 0)
+                                })
+                    }),
+                Err(_) => false,
+            }
+        };
+        if !is_registered_egress {
+            return Some(v4_bad_request(
+                method,
+                "agent_id is not an online egress-capable device for this owner",
+                path,
+                request_id,
+            ));
+        }
     }
 
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    payload.insert("agent_id".to_owned(), Value::String(String::new()));
+    payload.insert("agent_id".to_owned(), Value::String(agent_id));
     let suffix = random_hex(16).unwrap_or_else(|_| request_id.to_owned());
     let cmd_id = format!("desktop.egress_agent.set:{owner_id}:{suffix}");
     let res = match routes

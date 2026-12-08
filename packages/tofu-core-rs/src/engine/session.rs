@@ -1971,10 +1971,15 @@ impl Loop<'_> {
     }
 
     fn emit(&mut self, event_type: &str, fields: Value) {
-        let event = self
-            .emitter
-            .emit(event_type, fields)
-            .unwrap_or_else(|refused| panic!("engine built a non-contract event: {refused:?}"));
+        let event = match self.emitter.emit(event_type, fields) {
+            Ok(event) => event,
+            Err(refused) => {
+                eprintln!(
+                    "tofu-core-rs session: skipped non-contract event type={event_type:?}: {refused:?}"
+                );
+                return;
+            }
+        };
         self.trace.events.push(event.clone());
         self.pending_events.push(event);
     }

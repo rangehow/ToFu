@@ -22,6 +22,8 @@ function deferred<T>() {
 class Source extends EventTarget {
   closed = false;
   readyState = 0;
+  lastCloseStatus?: number;
+  lastCloseCode?: string;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
@@ -938,6 +940,67 @@ describe('owned read teardown', () => {
     expect((await settled).every(result => result.status === 'rejected')).toBe(true);
     expect(onProtocolError).not.toHaveBeenCalled();
     expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('terminal 404/410 not-found halt', () => {
+  it.each([404, 410] as const)('halts retries after HTTP %s snapshot and ignores resume/wake/invalidate', async status => {
+    const onTerminalNotFound = vi.fn();
+    const { coordinator, api, sources } = fixture({ onTerminalNotFound });
+    api.snapshot.mockRejectedValueOnce(Object.assign(new Error(`HTTP ${status} Conversation not found`), { status }));
+
+    await expect(coordinator.resume()).rejects.toThrow(`HTTP ${status}`);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onTerminalNotFound).toHaveBeenCalledTimes(1);
+    expect(onTerminalNotFound).toHaveBeenCalledWith('conv');
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: `http-${status}`,
+    });
+
+    // Tab wakes, push invalidations, and sidebar switches must never re-storm /snapshot.
+    await coordinator.resume();
+    await coordinator.wake();
+    coordinator.invalidate('cursor-hint');
+    await expect(coordinator.hydrate()).rejects.toMatchObject({ status, code: 'not_found' });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onTerminalNotFound).toHaveBeenCalledTimes(1);
+  });
+
+  it('halts retries permanently when the stream closes with 404 not_found', async () => {
+    const onTerminalNotFound = vi.fn();
+    const { coordinator, api, sources } = fixture({ onTerminalNotFound });
+    await coordinator.resume();
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(1);
+
+    sources[0].readyState = 2;
+    sources[0].lastCloseStatus = 404;
+    sources[0].lastCloseCode = 'not_found';
+    sources[0].onerror?.();
+
+    expect(coordinator.connected).toBe(false);
+    expect(onTerminalNotFound).toHaveBeenCalledTimes(1);
+    expect(onTerminalNotFound).toHaveBeenCalledWith('conv');
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'not_found',
+    });
+
+    await coordinator.resume();
+    await coordinator.wake();
+    coordinator.invalidate();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

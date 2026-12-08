@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DevicesSnapshot, DevicesStore } from '../../features/devices/live';
 import type { HubSnapshot } from '../../features/devices/hub-model';
+import { consumePendingResourceHubIntent, publishResourceHubIntent } from '../../features/devices/navigation';
 import { mountResourceHubSurface } from './index';
 
 beforeAll(() => {
@@ -16,6 +17,7 @@ beforeAll(() => {
 });
 
 afterEach(() => {
+  consumePendingResourceHubIntent();
   document.body.replaceChildren();
   vi.restoreAllMocks();
 });
@@ -238,6 +240,149 @@ describe('resource-hub surface', () => {
       expect(dialog).not.toBeNull();
       dialog.querySelector<HTMLButtonElement>('[data-blueprint-id="google_colab"]')!.click();
       expect(openColab).toHaveBeenCalledTimes(2);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('applies a pending intent published before mount and does not replay it on remount', () => {
+    publishResourceHubIntent({ category: 'storage', openAdd: true });
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const { store } = fakeStore(sampleHub());
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openWizard: vi.fn(),
+    });
+    try {
+      expect(host.querySelectorAll('article.rh-card')).toHaveLength(1);
+      expect(host.querySelector('article.rh-card')?.getAttribute('data-resource-id')).toBe('custom:gdrive-work');
+      expect(document.querySelector<HTMLDialogElement>('dialog.rh-modal-shell[open]')).not.toBeNull();
+    } finally {
+      ctrl.dispose();
+    }
+
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const ctrl2 = mountResourceHubSurface(host2, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openWizard: vi.fn(),
+    });
+    try {
+      expect(host2.querySelectorAll('article.rh-card')).toHaveLength(4);
+      expect(document.querySelector<HTMLDialogElement>('dialog.rh-modal-shell[open]')).toBeNull();
+    } finally {
+      ctrl2.dispose();
+    }
+  });
+
+  it('clears the pending slot when a live mounted surface handles a published intent', () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const { store } = fakeStore(sampleHub());
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openWizard: vi.fn(),
+    });
+    try {
+      publishResourceHubIntent({ category: 'compute', openAdd: false });
+      expect(host.querySelectorAll('article.rh-card')).toHaveLength(1);
+      expect(host.querySelector('article.rh-card')?.getAttribute('data-resource-id')).toBe('colab:managed');
+      expect(consumePendingResourceHubIntent()).toBeNull();
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('preserves user form inputs and re-enables submit when add-modal submission fails', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const hub = sampleHub();
+    const { store, client } = fakeStore(hub);
+    client.createHubItem
+      .mockRejectedValueOnce(new Error('Endpoint URL is unreachable'))
+      .mockResolvedValueOnce({ item: hub.items[2] });
+
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openWizard: vi.fn(),
+    });
+
+    try {
+      ctrl.openConnectModal();
+      const dialog = document.querySelector<HTMLDialogElement>('dialog.rh-modal-shell[open]')!;
+      expect(dialog).not.toBeNull();
+      dialog.querySelector<HTMLButtonElement>('[data-blueprint-id="webdav"]')!.click();
+
+      const form = dialog.querySelector<HTMLFormElement>('form.rh-form')!;
+      const inputs = [...form.querySelectorAll<HTMLInputElement>('input.rh-form__input')];
+      const selects = [...form.querySelectorAll<HTMLSelectElement>('select.rh-form__select')];
+      const notes = form.querySelector<HTMLTextAreaElement>('textarea.rh-form__textarea')!;
+      const probeCheck = form.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+
+      // name, provider, endpoint, mount_path, subscription, secret
+      const [nameInput, providerInput, endpointInput, mountInput, subInput, secretInput] = inputs;
+      const [categorySelect, accessSelect] = selects;
+
+      nameInput.value = 'Lab WebDAV Vault';
+      providerInput.value = 'Nextcloud Lab';
+      categorySelect.value = 'storage';
+      accessSelect.value = 'read_only';
+      endpointInput.value = 'https://bad-dav.example.invalid/dav';
+      mountInput.value = '/mnt/lab-dav';
+      subInput.value = 'Team Plan';
+      secretInput.value = 's3cr3t-token';
+      notes.value = 'Dataset mirror for experiments';
+      probeCheck.checked = false;
+
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+
+      await vi.waitFor(() => {
+        const banner = dialog.querySelector<HTMLElement>('.rh-modal-error');
+        expect(banner).not.toBeNull();
+        expect(banner!.textContent).toContain('Endpoint URL is unreachable');
+      });
+
+      // Exact same form node and every typed value must be preserved after error
+      expect(dialog.querySelector('form.rh-form')).toBe(form);
+      expect(submitBtn.disabled).toBe(false);
+      expect(nameInput.value).toBe('Lab WebDAV Vault');
+      expect(providerInput.value).toBe('Nextcloud Lab');
+      expect(categorySelect.value).toBe('storage');
+      expect(accessSelect.value).toBe('read_only');
+      expect(endpointInput.value).toBe('https://bad-dav.example.invalid/dav');
+      expect(mountInput.value).toBe('/mnt/lab-dav');
+      expect(subInput.value).toBe('Team Plan');
+      expect(secretInput.value).toBe('s3cr3t-token');
+      expect(notes.value).toBe('Dataset mirror for experiments');
+      expect(probeCheck.checked).toBe(false);
+
+      // Fix only the endpoint and resubmit cleanly
+      endpointInput.value = 'https://dav.example.com/dav';
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+
+      await vi.waitFor(() => expect(client.createHubItem).toHaveBeenCalledTimes(2));
+      expect(client.createHubItem).toHaveBeenLastCalledWith(expect.objectContaining({
+        name: 'Lab WebDAV Vault',
+        provider: 'Nextcloud Lab',
+        endpoint: 'https://dav.example.com/dav',
+        mount_path: '/mnt/lab-dav',
+        access_mode: 'read_only',
+        linked_subscription: 'Team Plan',
+        notes: 'Dataset mirror for experiments',
+        secret: 's3cr3t-token',
+      }));
+      await vi.waitFor(() => expect(dialog.open).toBe(false));
     } finally {
       ctrl.dispose();
     }

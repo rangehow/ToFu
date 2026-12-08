@@ -39,7 +39,8 @@ use crate::routes::uploads::{register_vlm_task, VlmParseTask};
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, now_millis, now_seconds, parse_json_body,
     percent_decode_segment, percent_encode_component, query_param, random_hex, raw_json_response,
-    require_owner_id, serve_conditional_file, sha256_hex, update_json_file_atomic, NativeRoutes,
+    require_owner_id, serve_conditional_file, sha256_hex, tenant_id_str, update_json_file_atomic,
+    NativeRoutes,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -65,36 +66,46 @@ pub(super) fn boot_id() -> &'static str {
         .get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", std::process::id())))
 }
 
+static EXECUTABLE_DIGEST: OnceLock<Option<String>> = OnceLock::new();
+
+fn compute_executable_digest() -> Option<String> {
+    // On Linux this opens the running inode even after the deployment
+    // path has been atomically replaced by a newer executable.
+    #[cfg(target_os = "linux")]
+    let file = std::fs::File::open("/proc/self/exe").ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+    let mut source = BufReader::new(file);
+    let mut digest = Context::new(&SHA256);
+    loop {
+        let bytes = source.fill_buf().ok()?;
+        if bytes.is_empty() {
+            break;
+        }
+        digest.update(bytes);
+        let consumed = bytes.len();
+        source.consume(consumed);
+    }
+    Some(hex::encode(digest.finish().as_ref()))
+}
+
+#[allow(dead_code)]
+pub(crate) fn warm_executable_digest() {
+    let _ = EXECUTABLE_DIGEST.get_or_init(compute_executable_digest);
+}
+
 async fn executable_digest() -> Option<&'static str> {
-    static DIGEST: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
-    DIGEST
-        .get_or_init(|| async {
-            tokio::task::spawn_blocking(|| {
-                // On Linux this opens the running inode even after the deployment
-                // path has been atomically replaced by a newer executable.
-                #[cfg(target_os = "linux")]
-                let file = std::fs::File::open("/proc/self/exe").ok()?;
-                #[cfg(not(target_os = "linux"))]
-                let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
-                let mut source = BufReader::new(file);
-                let mut digest = Context::new(&SHA256);
-                loop {
-                    let bytes = source.fill_buf().ok()?;
-                    if bytes.is_empty() {
-                        break;
-                    }
-                    digest.update(bytes);
-                    let consumed = bytes.len();
-                    source.consume(consumed);
-                }
-                Some(hex::encode(digest.finish().as_ref()))
-            })
-            .await
-            .ok()
-            .flatten()
-        })
-        .await
-        .as_deref()
+    if let Some(cached) = EXECUTABLE_DIGEST.get() {
+        return cached.as_deref();
+    }
+    tokio::task::spawn_blocking(|| {
+        EXECUTABLE_DIGEST
+            .get_or_init(compute_executable_digest)
+            .as_deref()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Clone, Debug)]
@@ -939,6 +950,7 @@ pub(crate) async fn handle(
                 StatusCode::OK,
                 &json!({
                     "ok": true,
+                    "quiet": true,
                     "quiescent": true,
                     "in_flight": 0,
                     "ts": now_millis(),
@@ -1938,10 +1950,26 @@ pub(crate) async fn handle(
                     &json!({"ok":true,"provider":provider,"logged_out":true}),
                 ));
             }
-            let mut del = Map::new();
-            del.insert("owner_user_id".to_owned(), Value::from(owner_id));
-            del.insert("provider".to_owned(), Value::String(provider.clone()));
-            let _ = routes.command("oauth_token.delete", del, None).await;
+            let tenant_id = tenant_id_str(principal);
+            let secret_ref = super::oauth_ext::oauth_token_secret_reference(&provider);
+            let mut del = super::model_routing::model_routing_boundary(owner_id, &tenant_id);
+            del.insert("secret_reference".to_owned(), Value::String(secret_ref));
+            let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
+            if let Err(err) = routes
+                .command(
+                    "model_routing.secret.delete",
+                    del,
+                    Some(format!("oauth.token.delete:{owner_id}:{provider}:{suffix}")),
+                )
+                .await
+            {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &err.message,
+                ));
+            }
+            super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner_id);
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
@@ -1985,17 +2013,57 @@ pub(crate) async fn handle(
                     "access_token is required",
                 ));
             }
-            let mut put = Map::new();
-            put.insert("owner_user_id".to_owned(), Value::from(owner_id));
-            put.insert("provider".to_owned(), Value::String(provider.to_owned()));
-            put.insert(
-                "access_token".to_owned(),
-                Value::String(access_token.to_owned()),
-            );
+            let tenant_id = tenant_id_str(principal);
+            let secret_ref = super::oauth_ext::oauth_token_secret_reference(provider);
+            let mut secret_doc = json!({
+                "provider": provider,
+                "access_token": access_token,
+            });
             if let Some(rt) = obj.get("refresh_token").and_then(Value::as_str) {
-                put.insert("refresh_token".to_owned(), Value::String(rt.to_owned()));
+                secret_doc["refresh_token"] = Value::String(rt.to_owned());
             }
-            let _ = routes.command("oauth_token.put", put, None).await;
+            let payload_text = secret_doc.to_string();
+            let key_hint = super::fernet::secret_hint(access_token);
+            let config_dir = routes.config_dir();
+            let seal_ref = secret_ref.clone();
+            let Ok(Ok(ciphertext)) = tokio::task::spawn_blocking(move || {
+                super::fernet::seal_bound_secret(
+                    &config_dir,
+                    &payload_text,
+                    super::providers::MODEL_ROUTING_SECRET_PURPOSE,
+                    owner_id,
+                    &seal_ref,
+                )
+            })
+            .await
+            else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not encrypt OAuth token",
+                ));
+            };
+            let mut put = super::model_routing::model_routing_boundary(owner_id, &tenant_id);
+            put.insert("secret_reference".to_owned(), Value::String(secret_ref));
+            put.insert("ciphertext".to_owned(), Value::String(ciphertext));
+            put.insert("key_hint".to_owned(), Value::String(key_hint));
+            put.insert("updated_at".to_owned(), Value::from(now_seconds()));
+            let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
+            if let Err(err) = routes
+                .command(
+                    "model_routing.secret.put",
+                    put,
+                    Some(format!("oauth.token.put:{owner_id}:{provider}:{suffix}")),
+                )
+                .await
+            {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &err.message,
+                ));
+            }
+            super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner_id);
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,

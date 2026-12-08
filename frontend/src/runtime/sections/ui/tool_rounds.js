@@ -1459,6 +1459,7 @@ document.addEventListener("keydown", function (e) {
  * shared convFullIdById seam; an unresolved id (conversation not in the loaded
  * sidebar list) gets a toast instead of a silent no-op. */
 document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
   const bubble = e.target.closest(".sw-peer-from-bubble[data-conv-jump]");
   if (!bubble) return;
   e.preventDefault();
@@ -1481,6 +1482,7 @@ document.addEventListener("click", function (e) {
 //   document level so it survives re-renders; the header's toggle handler
 //   explicitly ignores clicks on `.timer-id-chip` so this fires cleanly.
 document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
   const chip = e.target.closest(".timer-id-chip");
   if (!chip) return;
   e.stopPropagation();

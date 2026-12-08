@@ -997,7 +997,7 @@ function _oauthCopyDeviceCode(button) {
     view.scope.timeout(function() { button.textContent = t('settings.oauthCopyCode'); }, 1500);
   }
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(codeEl.textContent).then(_copied, function() {});
+    navigator.clipboard.writeText(codeEl.textContent).then(_copied).catch(function() {});
   } else {
     var tmp = document.createElement('textarea');
     tmp.value = codeEl.textContent;

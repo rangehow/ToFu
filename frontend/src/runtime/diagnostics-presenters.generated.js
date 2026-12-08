@@ -1057,7 +1057,8 @@ const _riSession = createInspectorSession({
   load: (convId) => _riFeed.load(convId, true),
   fingerprint: (convId) => _riStoreFingerprint(convId),
   subscribe: (convId, changed) => {
-    const store = convId && runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId);
+    if (!convId || !runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId)) return null;
+    const store = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId);
     return store && typeof store.subscribe === 'function' ? store.subscribe(changed) : null;
   },
   failed: (error) => debugLog('[ri] refresh failed: ' + String(error), 'warn'),

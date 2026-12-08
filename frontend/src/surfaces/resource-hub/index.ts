@@ -16,6 +16,9 @@ import {
   type HubCategory, type HubResourceItem,
 } from '../../features/devices/hub-model';
 import { clockTime } from '../../features/devices/dom';
+import {
+  consumePendingResourceHubIntent, RESOURCE_HUB_INTENT_EVENT, type ResourceHubIntent,
+} from '../../features/devices/navigation';
 import type { ResourceCatalogSelection } from '../../features/devices/resource_catalog';
 import { openResourceConnectModal } from './add-modal';
 import { openResourceInspector } from './inspector';
@@ -251,19 +254,27 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     repaint();
   });
 
-  const onIntent = (event: Event) => {
-    const detail = (event as CustomEvent<{ category?: HubFilterCategory; openAdd?: boolean }>).detail;
-    if (!detail) return;
+  const applyIntent = (detail: ResourceHubIntent) => {
     if (detail.category) {
       internal.category = detail.category;
       repaint();
     }
     if (detail.openAdd) openConnectModal();
   };
+
+  const onIntent = (event: Event) => {
+    const detail = (event as CustomEvent<ResourceHubIntent>).detail;
+    if (!detail) return;
+    consumePendingResourceHubIntent();
+    applyIntent(detail);
+  };
   const onLangChange = () => repaint();
 
-  window.addEventListener('tofu:resource-hub-intent', onIntent);
+  window.addEventListener(RESOURCE_HUB_INTENT_EVENT, onIntent);
   window.addEventListener('tofu:language-change', onLangChange);
+
+  const pendingIntent = consumePendingResourceHubIntent();
+  if (pendingIntent) applyIntent(pendingIntent);
 
   return {
     root: host,
@@ -283,7 +294,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       closeInspector?.();
       closeInspector = null;
       unsubscribe();
-      window.removeEventListener('tofu:resource-hub-intent', onIntent);
+      window.removeEventListener(RESOURCE_HUB_INTENT_EVENT, onIntent);
       window.removeEventListener('tofu:language-change', onLangChange);
       handle?.dispose();
       handle = null;

@@ -307,47 +307,78 @@ impl ExecutionHostPort for NativeExecutionHost {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(HostError::ShuttingDown);
         }
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.inner.shutting_down.load(Ordering::SeqCst) {
-            return Err(HostError::ShuttingDown);
-        }
         let key = request.identity.task_id.clone();
         let attempt_id = request.identity.attempt_id.clone();
         let owner_user_id = request.identity.owner_user_id;
 
-        let stale_join = {
-            let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            match active.get(&key) {
-                Some(entry) if entry.owner_user_id != owner_user_id => {
-                    return Err(HostError::TaskNotFound {
-                        task_id: key.clone(),
-                    });
-                }
-                Some(entry) if entry.attempt_id == attempt_id => {
-                    return Ok(StartReceipt {
-                        task_id: key,
-                        attempt_id,
-                        accepted: true,
-                        duplicate: true,
-                    });
-                }
-                Some(entry) if !entry.control.status().is_terminal() => {
-                    return Err(HostError::TaskAlreadyRunning {
-                        task_id: key,
-                        running_attempt_id: entry.attempt_id.clone(),
-                    });
-                }
-                Some(_) => active.remove(&key).and_then(|entry| entry.join),
-                None => None,
+        let mut joined_attempt: Option<String> = None;
+        let _admission = loop {
+            let admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.inner.shutting_down.load(Ordering::SeqCst) {
+                return Err(HostError::ShuttingDown);
             }
+
+            let stale_join = {
+                let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+                let mut remove_orphan = false;
+                let stale = match active.get_mut(&key) {
+                    Some(entry) if entry.owner_user_id != owner_user_id => {
+                        return Err(HostError::TaskNotFound {
+                            task_id: key.clone(),
+                        });
+                    }
+                    Some(entry) if entry.attempt_id == attempt_id => {
+                        return Ok(StartReceipt {
+                            task_id: key,
+                            attempt_id,
+                            accepted: true,
+                            duplicate: true,
+                        });
+                    }
+                    Some(entry) if !entry.control.status().is_terminal() => {
+                        return Err(HostError::TaskAlreadyRunning {
+                            task_id: key,
+                            running_attempt_id: entry.attempt_id.clone(),
+                        });
+                    }
+                    Some(entry) => {
+                        if let Some(join) = entry.join.take() {
+                            Some((entry.attempt_id.clone(), join))
+                        } else if joined_attempt.as_deref() == Some(entry.attempt_id.as_str()) {
+                            remove_orphan = true;
+                            None
+                        } else {
+                            return Err(HostError::TaskAlreadyRunning {
+                                task_id: key,
+                                running_attempt_id: entry.attempt_id.clone(),
+                            });
+                        }
+                    }
+                    None => None,
+                };
+                if remove_orphan {
+                    // The stale worker thread we already joined exited without
+                    // removing its active row (for example if a settlement
+                    // observer panicked); clean it up now.
+                    active.remove(&key);
+                }
+                stale
+            };
+            if let Some((stale_attempt, join)) = stale_join {
+                // Release `admission` before joining the exiting OS thread so
+                // one slow-settling task never stalls admission for other
+                // conversations, then re-verify state under the lock.
+                drop(admission);
+                let _ = join.join();
+                joined_attempt = Some(stale_attempt);
+                continue;
+            }
+            break admission;
         };
-        if let Some(join) = stale_join {
-            let _ = join.join();
-        }
 
         {
             let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
@@ -804,5 +835,80 @@ mod conversation_abort_tests {
             .expect("settled task stays addressable");
         assert!(settled.already_cancelled || !settled.accepted);
         let _ = TaskStatus::Aborted;
+    }
+
+    #[test]
+    fn joining_a_slow_settling_task_does_not_stall_other_conversations() {
+        struct InstantLauncher;
+
+        impl SessionLauncher for InstantLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: String::new(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 0,
+                    tools: Vec::new(),
+                    published_events: 0,
+                })
+            }
+        }
+
+        let observer_entered = Arc::new(std::sync::Barrier::new(2));
+        let observer_release = Arc::new(std::sync::Barrier::new(2));
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(InstantLauncher),
+            Arc::new(NullEventSink),
+        ));
+        let entered_clone = Arc::clone(&observer_entered);
+        let release_clone = Arc::clone(&observer_release);
+        host.observe_settlements(Arc::new(move |task, _report| {
+            if task.identity.task_id == "dag-conv-slow" && task.identity.attempt_id == "attempt-1" {
+                entered_clone.wait();
+                release_clone.wait();
+            }
+        }));
+
+        host.start(request("conv-slow")).expect("start first attempt");
+        // Worker is now terminal in `active` but still blocked inside settlement observer.
+        observer_entered.wait();
+
+        let retry_host = Arc::clone(&host);
+        let retry_handle = std::thread::spawn(move || {
+            let mut next = request("conv-slow");
+            next.identity.attempt_id = "attempt-2".to_owned();
+            retry_host.start(next)
+        });
+
+        // Give the retry thread time to take the stale join handle and wait on it.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // An unrelated conversation must be admitted immediately without waiting
+        // for `conv-slow`'s exiting thread.
+        let other = host
+            .start(request("conv-other"))
+            .expect("unrelated conversation starts while stale task joins");
+        assert!(other.accepted);
+        assert!(!other.duplicate);
+
+        observer_release.wait();
+        let retry_receipt = retry_handle
+            .join()
+            .expect("retry thread exited cleanly")
+            .expect("second attempt starts after stale join");
+        assert!(retry_receipt.accepted);
+        assert!(!retry_receipt.duplicate);
+        assert_eq!(retry_receipt.attempt_id, "attempt-2");
     }
 }

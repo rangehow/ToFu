@@ -15,8 +15,9 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 enum WebhookRoute {
     List,
@@ -117,7 +118,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn validate_public_webhook_url(raw_url: &str) -> Result<(), String> {
+async fn validate_public_webhook_url(raw_url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(raw_url).map_err(|_| "Invalid URL".to_owned())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -156,7 +157,12 @@ fn validate_public_webhook_url(raw_url: &str) -> Result<(), String> {
         return Ok(());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
         for addr in addrs {
             if is_forbidden_ip(addr.ip()) {
                 return Err(format!("Refusing host resolving to private IP: {host}"));
@@ -276,19 +282,8 @@ pub(crate) async fn handle(
                 Ok(v) => v,
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
-            let url_check = url.clone();
-            match tokio::task::spawn_blocking(move || validate_public_webhook_url(&url_check)).await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(detail)) => return Some(v4_bad_request(method, &detail, path, request_id)),
-                Err(_) => {
-                    return Some(v4_internal_error(
-                        method,
-                        "Failed to validate webhook URL",
-                        path,
-                        request_id,
-                    ));
-                }
+            if let Err(detail) = validate_public_webhook_url(&url).await {
+                return Some(v4_bad_request(method, &detail, path, request_id));
             }
             let sub_id = match random_hex(16) {
                 Ok(h) => format!("wh_{h}"),

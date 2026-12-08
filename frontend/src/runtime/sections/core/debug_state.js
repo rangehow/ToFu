@@ -17,7 +17,7 @@ const _debugRuntimeOwner = createDebugRuntimeOwner({
     return () => window.removeEventListener('unhandledrejection', listener);
   },
   resolveClipboardWrite: () => {
-    const clipboard = navigator.clipboard;
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
     return clipboard?.writeText ? (text) => clipboard.writeText(text) : null;
   },
   createClipboardTextarea: () => document.createElement('textarea'),

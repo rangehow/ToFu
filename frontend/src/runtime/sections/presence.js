@@ -101,7 +101,7 @@
               // Coordinator settings open the workspace from the sidebar, where no conversation of
               // this project may be open: there is then no human Turn to cite, and the store refuses no id.
               if (!conv?.id) return [];
-              var state = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)?.getState?.();
+              var state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(conv.id);
               return entityRecordValues(state?.turnsById || {}).filter(function (turn) {
                 return turn?.actor === 'human' && turn.projectionRevision > 0;
               }).map(function (turn) {

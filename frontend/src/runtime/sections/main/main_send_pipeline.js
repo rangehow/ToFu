@@ -497,7 +497,7 @@ async function _submitComposerDraft() {
     // The minted conversation now owns this submission; a slow ACK must not
     // block sending from the next empty new-chat composer.
     _composerSubmissionGate.rekey(_NEW_CONVERSATION_SUBMISSION_LANE, conv.id);
-    sessionStorage.setItem('tofu_activeConvId', conv.id);
+    try { sessionStorage.setItem('tofu_activeConvId', conv.id); } catch (_) {}
     captureActiveConversationSettings();
     renderConversationList();
   }
@@ -957,9 +957,8 @@ if (typeof window !== 'undefined') runtimeScope._dispatchableQueueCount = _dispa
 /** Read the queue from the same immutable store that projects the transcript. */
 function _queueItemsForConversation(convId) {
   if (!convId || !runtimeScope.ConversationTurnStore) return [];
-  const state = runtimeScope.ConversationTurnStore
-    .ensureRuntimeStore(convId).getState();
-  return Array.isArray(state.queueItems) ? state.queueItems : [];
+  const state = runtimeScope.ConversationTurnStore.readRuntimeState?.(convId);
+  return Array.isArray(state?.queueItems) ? state.queueItems : [];
 }
 
 async function _waitForVlmParsing(userMsg, convId, signal) {

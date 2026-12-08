@@ -42,9 +42,15 @@ function replyQuote(interaction: ChoiceInteraction): string {
 /** A chat message is read by people: batch answers become numbered lines. */
 function replyText(interaction: ChoiceInteraction, response: string): string {
   if (interaction.mode !== 'batch') return response;
-  const answers = JSON.parse(response) as Array<{ index: number; answer: string }>;
-  return [...answers].sort((left, right) => left.index - right.index)
-    .map(({ index, answer }) => `${index + 1}. ${answer}`).join('\n');
+  try {
+    const answers = JSON.parse(response) as unknown;
+    if (!Array.isArray(answers)) return response;
+    return [...(answers as Array<{ index: number; answer: string }>)]
+      .sort((left, right) => left.index - right.index)
+      .map(({ index, answer }) => `${index + 1}. ${answer}`).join('\n');
+  } catch {
+    return response;
+  }
 }
 
 export function createChoiceInteractionPorts(dependencies: ChoiceInteractionDependencies): ChoicePorts {

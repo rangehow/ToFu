@@ -217,8 +217,12 @@ function ldCopy(text: string, btn: HTMLElement): void {
     btn.textContent = t('settings.localRecCopied');
     setTimeout(() => { btn.textContent = prev; }, 1500);
   }
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    void navigator.clipboard.writeText(text).then(done, () => {});
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      void navigator.clipboard.writeText(text).then(done).catch(() => {});
+    } catch {
+      /* ignore non-HTTPS / unfocused clipboard errors */
+    }
   }
 }
 

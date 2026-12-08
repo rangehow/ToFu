@@ -21,9 +21,15 @@ import {
   type TurnEvent, type TurnState, type TurnStateUpdate, type TurnStore,
 } from './turn-state';
 import type {
-  RuntimeConversation, TurnRuntime, TurnRuntimeOptions, TurnConnectionHooks, UnknownRecord,
+  RuntimeConversation, TurnRuntime, TurnRuntimeOptions as BaseTurnRuntimeOptions, TurnConnectionHooks, UnknownRecord,
 } from './turn-runtime-contracts';
-export type { RuntimeConversation, TurnRuntime, TurnRuntimeOptions } from './turn-runtime-contracts';
+export type TurnRuntimeOptions = BaseTurnRuntimeOptions & {
+  /** Maximum number of idle (non-active, non-running) hydrated conversations retained in memory. */
+  maxIdleConversations?: number;
+};
+export type { RuntimeConversation, TurnRuntime } from './turn-runtime-contracts';
+
+export const MAX_IDLE_HYDRATED_CONVERSATIONS = 10;
 
 function record(value: unknown): UnknownRecord {
   return value && typeof value === 'object' ? value as UnknownRecord : {};
@@ -41,9 +47,17 @@ function stringValue(value: unknown): string {
 export function createConversationTurnRuntime(
   options: TurnRuntimeOptions,
 ): TurnRuntime {
+  const maxIdleConversations = options.maxIdleConversations !== undefined
+    && Number.isFinite(options.maxIdleConversations)
+    && options.maxIdleConversations >= 0
+    ? Math.floor(options.maxIdleConversations)
+    : MAX_IDLE_HYDRATED_CONVERSATIONS;
   const terminal = new Set(['completed', 'interrupted', 'truncated', 'failed']);
   const shellProjection = createTurnProjectionReconciler();
   const runtimeStores = new Map<string, TurnStore>();
+  // Insertion-ordered LRU access tracker for hydrated conversation stores.
+  const conversationTouchOrder = new Set<string>();
+  const inFlightCommandsByConversation = new Map<string, number>();
   // Weak membership distinguishes a retired runtime store from a caller-owned
   // standalone store accepted by the low-level submit/runOperation API.
   const ownedStores = new WeakSet<TurnStore>();
@@ -85,6 +99,45 @@ export function createConversationTurnRuntime(
     readHealth: conversationId => conversationConnectionHealth.get(conversationId),
     terminalStatuses: terminal,
   });
+
+  const touchConversation = (conversationId: string): void => {
+    if (!conversationId || !runtimeStores.has(conversationId)) return;
+    conversationTouchOrder.delete(conversationId);
+    conversationTouchOrder.add(conversationId);
+  };
+
+  const trackCommand = <T>(conversationId: string | undefined, promise: Promise<T>): Promise<T> => {
+    if (!conversationId) return promise;
+    inFlightCommandsByConversation.set(
+      conversationId,
+      (inFlightCommandsByConversation.get(conversationId) ?? 0) + 1,
+    );
+    return promise.finally(() => {
+      const remaining = (inFlightCommandsByConversation.get(conversationId) ?? 0) - 1;
+      if (remaining > 0) inFlightCommandsByConversation.set(conversationId, remaining);
+      else inFlightCommandsByConversation.delete(conversationId);
+    });
+  };
+
+  const isLiveStatus = (status: unknown): boolean =>
+    status === 'pending' || status === 'running' || status === 'streaming';
+
+  const hasActiveOrPendingState = (state: TurnState): boolean => {
+    if (state.queueItems.length > 0) return true;
+    for (const turn of entityRecordValues(state.turnsById)) {
+      if (turn && isLiveStatus(turn.status)) return true;
+    }
+    for (const attempt of entityRecordValues(state.attemptsById)) {
+      if (attempt && isLiveStatus(attempt.status)) return true;
+    }
+    for (const pending of Object.values(state.commandPending)) {
+      if (pending) return true;
+    }
+    for (const events of Object.values(state.pendingEventsByTurn)) {
+      if (events && events.length > 0) return true;
+    }
+    return false;
+  };
 
   const reconcileConversationConnection = (
     conversation: RuntimeConversation,
@@ -387,6 +440,7 @@ export function createConversationTurnRuntime(
     store._snapshotLoaded = false;
     ownedStores.add(store);
     runtimeStores.set(conversationId, store);
+    touchConversation(conversationId);
     coordinators.set(conversationId, coordinator);
     coordinator.setSuspended(transportSuspended);
     coordinator.announceInitialHealth();
@@ -414,6 +468,7 @@ export function createConversationTurnRuntime(
     store: TurnStore,
   ): void => {
     hydration.claimBoundConversation(conversation);
+    touchConversation(conversation.id);
     const previous = boundConversations.get(conversation.id);
     if (previous?.conversation === conversation && previous.store === store) return;
     unbindConversation(conversation.id);
@@ -475,6 +530,7 @@ export function createConversationTurnRuntime(
   ): Promise<TurnStore> => {
     if (!conversation?.id) throw new Error('Conversation is required.');
     const store = ensureRuntimeStore(conversation.id);
+    touchConversation(conversation.id);
     // A local-only draft has no server row yet: hydrating it 404s and the
     // reconcile loop retries it forever. The in-memory store is authoritative
     // until the first submit persists the conversation.
@@ -551,12 +607,112 @@ export function createConversationTurnRuntime(
     },
   });
 
-  return Object.freeze({
+  const disposeConversation = (conversationId: string): void => {
+    if (disposingConversations.has(conversationId)) return;
+    const store = runtimeStores.get(conversationId);
+    disposingConversations.add(conversationId);
+    hydration.disposeConversation(conversationId);
+    if (store) {
+      const scheduledRead = retainedHistoryReads.get(store);
+      if (scheduledRead !== undefined && typeof scheduledRead !== 'string') {
+        clearTimeout(scheduledRead);
+      }
+      retainedHistoryReads.delete(store);
+    }
+    unbindConversation(conversationId);
+    renderObservations.clearRenderedConversation(conversationId);
+    try {
+      // Preserve the final health notification before host cleanup withdraws
+      // any rendering demand it schedules. Reads retain the last Turn state.
+      coordinators.get(conversationId)?.close();
+      // The host still needs the last Turn state to clear per-Turn UI. It
+      // cannot keep subscriptions or skip resource release by throwing.
+      options.disposeRenderedState?.(conversationId);
+    } finally {
+      try {
+        renderObservations.disposeConversation(conversationId);
+      } finally {
+        try {
+          if (store) attemptLifecycles.get(store)?.dispose();
+        } finally {
+          if (store) attemptLifecycles.delete(store);
+          coordinators.delete(conversationId);
+          runtimeStores.delete(conversationId);
+          conversationTouchOrder.delete(conversationId);
+          inFlightCommandsByConversation.delete(conversationId);
+          disposingConversations.delete(conversationId);
+        }
+      }
+    }
+  };
+
+  const isConversationIdleEvictable = (conversationId: string): boolean => {
+    if (!conversationId || disposingConversations.has(conversationId)) return false;
+    const store = runtimeStores.get(conversationId);
+    if (!store) return false;
+    if (hydration.requestedConversation(conversationId)) return false;
+    if ((inFlightCommandsByConversation.get(conversationId) ?? 0) > 0) return false;
+    if (retainedHistoryReads.has(store)) return false;
+    const conversation = boundConversations.get(conversationId)?.conversation
+      ?? options.findConversation?.(conversationId);
+    if (conversation && options.isActive?.(conversation)) return false;
+    if (conversation?._localOnly) return false;
+    if (conversation && stopFeedback.state(conversation) !== null) return false;
+    const coordinator = coordinators.get(conversationId);
+    if (coordinator?.hasInFlightWork || coordinator?.hasActiveSubscription) return false;
+    if (hasActiveOrPendingState(store.getState())) return false;
+    return true;
+  };
+
+  let evictingIdle = false;
+  const evictIdleConversations = (): void => {
+    if (evictingIdle) return;
+    evictingIdle = true;
+    try {
+      const idleIds: string[] = [];
+      for (const id of [...conversationTouchOrder]) {
+        if (!runtimeStores.has(id)) {
+          conversationTouchOrder.delete(id);
+          continue;
+        }
+        if (isConversationIdleEvictable(id)) idleIds.push(id);
+      }
+      const overflow = idleIds.length - maxIdleConversations;
+      if (overflow <= 0) return;
+      for (let index = 0; index < overflow; index++) {
+        const id = idleIds[index];
+        // Re-check after each disposal in case a host callback changed activity.
+        if (!isConversationIdleEvictable(id)) continue;
+        const conversation = boundConversations.get(id)?.conversation
+          ?? options.findConversation?.(id);
+        if (conversation && !conversation._localOnly) {
+          conversation._turnSnapshotRequired = true;
+          conversation._turnProjectionFingerprint = undefined;
+          conversation._turnLifecycleFingerprint = undefined;
+        }
+        disposeConversation(id);
+      }
+    } finally {
+      evictingIdle = false;
+    }
+  };
+
+  const runtime: TurnRuntime = {
     emptyState: createTurnState,
     reducer: reduceTurnState,
     createStore: createTurnStore,
-    submit: commands.submit,
-    runOperation: commands.runOperation,
+    submit(store, inputTurn, config, extra, requestOptions) {
+      return trackCommand(
+        store?.getState?.().conversationId,
+        commands.submit(store, inputTurn, config, extra, requestOptions),
+      );
+    },
+    runOperation(store, turnId, operation, config, operationOptions) {
+      return trackCommand(
+        store?.getState?.().conversationId,
+        commands.runOperation(store, turnId, operation, config, operationOptions),
+      );
+    },
     connect,
     renderInto: renderTurnStateInto,
     finishPresentation: presentTurnFinish,
@@ -599,20 +755,47 @@ export function createConversationTurnRuntime(
       }
     },
     loadConversationTurnPage,
-    submitConversation: commands.submitConversation,
-    appendSettledConversationTurn: commands.appendSettledConversationTurn,
-    submitBranch: commands.submitBranch,
-    operateConversation: commands.operateConversation,
-    executeConversationPlan: commands.executeConversationPlan,
-    updateConversationTurn: commands.updateConversationTurn,
-    mutateConversationFileChanges: commands.mutateConversationFileChanges,
-    createBranchLane: commands.createBranchLane,
-    deleteBranchLane: commands.deleteBranchLane,
-    deleteConversationTurns: commands.deleteConversationTurns,
-    cancelQueuedTurn: commands.cancelQueuedTurn,
+    submitConversation(conversation, message, config, extra) {
+      return trackCommand(conversation?.id, commands.submitConversation(conversation, message, config, extra));
+    },
+    appendSettledConversationTurn(conversation, actor, projection, extra) {
+      return trackCommand(conversation?.id, commands.appendSettledConversationTurn(conversation, actor, projection, extra));
+    },
+    submitBranch(conversation, branch, parentTurnId, message, config, extra) {
+      return trackCommand(conversation?.id, commands.submitBranch(conversation, branch, parentTurnId, message, config, extra));
+    },
+    operateConversation(conversation, turnId, operation, config, operationOptions) {
+      return trackCommand(conversation?.id, commands.operateConversation(conversation, turnId, operation, config, operationOptions));
+    },
+    executeConversationPlan(conversation, sourceTurnId, expectedPlanId, expectedProjectionRevision, contextMode, config) {
+      return trackCommand(
+        conversation?.id,
+        commands.executeConversationPlan(conversation, sourceTurnId, expectedPlanId, expectedProjectionRevision, contextMode, config),
+      );
+    },
+    updateConversationTurn(conversation, turnId, projection) {
+      return trackCommand(conversation?.id, commands.updateConversationTurn(conversation, turnId, projection));
+    },
+    mutateConversationFileChanges(conversation, turnId, operation, resumeRequest) {
+      return trackCommand(conversation?.id, commands.mutateConversationFileChanges(conversation, turnId, operation, resumeRequest));
+    },
+    createBranchLane(conversation, parentTurnId, descriptor) {
+      return trackCommand(conversation?.id, commands.createBranchLane(conversation, parentTurnId, descriptor));
+    },
+    deleteBranchLane(conversation, parentTurnId, laneId) {
+      return trackCommand(conversation?.id, commands.deleteBranchLane(conversation, parentTurnId, laneId));
+    },
+    deleteConversationTurns(conversation, turnIds) {
+      return trackCommand(conversation?.id, commands.deleteConversationTurns(conversation, turnIds));
+    },
+    cancelQueuedTurn(conversation, queueId) {
+      return trackCommand(conversation?.id, commands.cancelQueuedTurn(conversation, queueId));
+    },
     markCommandPending: commands.markCommandPending,
     markCommandFailed: commands.markCommandFailed,
-    abortConversation: commands.abortConversation,
+    abortConversation(conversation) {
+      return trackCommand(conversation?.id, commands.abortConversation(conversation));
+    },
     abortAttempt: commands.abortAttempt,
     stopActiveAttempts: stopFeedback.request,
     attemptStopState: stopFeedback.state,
@@ -637,15 +820,21 @@ export function createConversationTurnRuntime(
         const conversation = boundConversations.get(conversationId)?.conversation;
         const store = runtimeStores.get(conversationId);
         if (conversation && store) {
-
           if (!options.isActive?.(conversation)) {
             renderObservations.invalidateConversation(conversationId);
           } else {
+            touchConversation(conversationId);
             projectConversation(conversation, store.getState());
           }
           reconcileConversationConnection(conversation, store.getState());
+        } else if (store) {
+          const found = options.findConversation?.(conversationId);
+          if (found && options.isActive?.(found)) {
+            touchConversation(conversationId);
+          }
         }
       }
+      evictIdleConversations();
     },
     ensureRuntimeStore,
     setTransportSuspended(suspended: boolean) {
@@ -664,42 +853,7 @@ export function createConversationTurnRuntime(
        * tool/phase event. */
       coordinators.get(conversationId)?.invalidate(cursorHint);
     },
-    disposeConversation(conversationId: string) {
-      if (disposingConversations.has(conversationId)) return;
-      const store = runtimeStores.get(conversationId);
-      disposingConversations.add(conversationId);
-      hydration.disposeConversation(conversationId);
-      if (store) {
-        const scheduledRead = retainedHistoryReads.get(store);
-        if (scheduledRead !== undefined && typeof scheduledRead !== 'string') {
-          clearTimeout(scheduledRead);
-        }
-        retainedHistoryReads.delete(store);
-      }
-      unbindConversation(conversationId);
-      renderObservations.clearRenderedConversation(conversationId);
-      try {
-        // Preserve the final health notification before host cleanup withdraws
-        // any rendering demand it schedules. Reads retain the last Turn state.
-        coordinators.get(conversationId)?.close();
-        // The host still needs the last Turn state to clear per-Turn UI. It
-        // cannot keep subscriptions or skip resource release by throwing.
-        options.disposeRenderedState?.(conversationId);
-      } finally {
-        try {
-          renderObservations.disposeConversation(conversationId);
-        } finally {
-          try {
-            if (store) attemptLifecycles.get(store)?.dispose();
-          } finally {
-            if (store) attemptLifecycles.delete(store);
-            coordinators.delete(conversationId);
-            runtimeStores.delete(conversationId);
-            disposingConversations.delete(conversationId);
-          }
-        }
-      }
-    },
+    disposeConversation,
     hasLiveConnection(conversationId: string) {
       return coordinators.get(conversationId)?.connected ?? false;
     },
@@ -707,5 +861,6 @@ export function createConversationTurnRuntime(
       return options.findConversation?.(conversationId) ?? null;
     },
     TERMINAL: terminal,
-  });
+  };
+  return Object.freeze(runtime);
 }

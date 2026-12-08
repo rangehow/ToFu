@@ -114,7 +114,7 @@ function buildTurnNav(conv) {
     }) : null;
   }
   const state = conversationId
-    ? runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conversationId)?.getState?.()
+    ? runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId)
     : null;
   _turnNavigation?.update(conversationId, state || null);
 }

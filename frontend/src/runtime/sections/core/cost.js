@@ -58,7 +58,11 @@ if (config.imageMaxWidth === 1024) config.imageMaxWidth = 0;
 // lib.conv_config.AUTO_TRANSLATE_DEFAULT so the toolbar toggle display and
 // every trigger path agree (the historical three-way default split).
 let autoTranslate = _safeJsonParse(
-  localStorage.getItem("claude_auto_translate"), false,
+  (() => {
+    try { return localStorage.getItem("claude_auto_translate"); }
+    catch (_) { return null; }
+  })(),
+  false,
 );
 
 let projectState = {

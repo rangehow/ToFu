@@ -261,7 +261,11 @@ export class PaperPreviewPanel {
     this.setNotice(this.failure);
     if (debug) {
       const copy = this.button(this.tr('preview.copyDebug'), this.tr('preview.copyDebug'), () => {
-        void navigator.clipboard?.writeText(debug).then(() => { copy.textContent = this.tr('preview.copied'); });
+        try {
+          void navigator.clipboard?.writeText(debug)
+            .then(() => { copy.textContent = this.tr('preview.copied'); })
+            .catch(() => {});
+        } catch { /* ignore clipboard errors in non-HTTPS / unfocused contexts */ }
       });
       copy.classList.add('paper-preview-copy-debug');
       this.notice.append(' ', copy);

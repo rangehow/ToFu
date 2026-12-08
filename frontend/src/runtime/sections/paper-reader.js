@@ -606,7 +606,10 @@ async function _ensurePaperText() {
   var fname = _paperPdfFilename;
   if (!fname && _paperPdfUrl) {
     var m = /\/api\/paper\/pdf\/([^?#]+)/.exec(_paperPdfUrl);
-    if (m) fname = decodeURIComponent(m[1]);
+    if (m) {
+      try { fname = decodeURIComponent(m[1]); }
+      catch (_) { fname = m[1]; }
+    }
   }
   if (!fname) return false;
   try {

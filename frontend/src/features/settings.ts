@@ -151,7 +151,12 @@ setRuntimeService('_openSubscriptionFromProvider', (subscriptionId: string) => {
 let modelCatalogPanel: Promise<typeof import('./model-catalog/panel')> | null = null;
 
 function ensureModelCatalogPanel() {
-  if (!modelCatalogPanel) modelCatalogPanel = import('./model-catalog/panel');
+  if (!modelCatalogPanel) {
+    modelCatalogPanel = import('./model-catalog/panel').catch((err) => {
+      modelCatalogPanel = null;
+      throw err;
+    });
+  }
   return modelCatalogPanel;
 }
 
@@ -159,16 +164,18 @@ function renderModelCatalogPanel(documentValue: unknown,
   stageReasoning?: Parameters<typeof import('./model-catalog/panel').renderModelCatalogPanel>[1]): void {
   void ensureModelCatalogPanel().then((owner) => {
     owner.renderModelCatalogPanel(documentValue as Parameters<typeof owner.renderModelCatalogPanel>[0], stageReasoning);
+  }).catch((err) => {
+    console.warn('[Settings] failed to load model catalog panel', err);
   });
 }
 
 function setModelCatalogSearch(value: unknown): void {
-  void ensureModelCatalogPanel().then((owner) => owner.setModelCatalogSearch(value));
+  void ensureModelCatalogPanel().then((owner) => owner.setModelCatalogSearch(value)).catch(() => {});
 }
 
 function destroyModelCatalogPanel(): void {
   if (!modelCatalogPanel) return;
-  void modelCatalogPanel.then((owner) => owner.destroyModelCatalogPanel());
+  void modelCatalogPanel.then((owner) => owner.destroyModelCatalogPanel()).catch(() => {});
 }
 
 /* Live-sync hook: drop the panel's cached AA block so the repaint after a
@@ -176,7 +183,7 @@ function destroyModelCatalogPanel(): void {
  * chunk has loaded. */
 function invalidateModelCatalogAaScores(): void {
   if (!modelCatalogPanel) return;
-  void modelCatalogPanel.then((owner) => owner.invalidateModelCatalogAaScores());
+  void modelCatalogPanel.then((owner) => owner.invalidateModelCatalogAaScores()).catch(() => {});
 }
 
 setRuntimeService('_renderModelCatalogPanel', renderModelCatalogPanel);
@@ -203,7 +210,7 @@ window.addEventListener('tofu:language-change', () => {
     }
   }
   if (modelCatalogPanel) {
-    void modelCatalogPanel.then((owner) => owner.repaintModelCatalogPanel());
+    void modelCatalogPanel.then((owner) => owner.repaintModelCatalogPanel()).catch(() => {});
   }
 });
 

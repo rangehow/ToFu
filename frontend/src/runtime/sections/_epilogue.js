@@ -19,7 +19,16 @@ const _orchestrationFlowCatalog = createOrchestrationFlowCatalog({
 });
 
 function _commitFeatureFlags(nextFlags) {
-  _featureFlags = nextFlags;
+  if (_featureFlags && typeof _featureFlags === 'object'
+      && nextFlags && typeof nextFlags === 'object'
+      && nextFlags !== _featureFlags) {
+    for (const k of Object.keys(_featureFlags)) {
+      if (!Object.prototype.hasOwnProperty.call(nextFlags, k)) delete _featureFlags[k];
+    }
+    Object.assign(_featureFlags, nextFlags);
+  } else {
+    _featureFlags = nextFlags;
+  }
   const badge = document.getElementById('optimizerBadge');
   if (badge) badge.style.display = _featureFlags.optimizer_enabled === false ? 'none' : 'inline-flex';
   runtimeScope._applyDebugModeVisibility?.();
@@ -168,7 +177,16 @@ const ProjectPresentationShellState = Object.freeze({
   get conversations() { return conversations; },
   get projectState() { return projectState; },
   set projectState(value) {
-    if (value && typeof value === 'object') projectState = value;
+    if (value && typeof value === 'object') {
+      if (projectState && typeof projectState === 'object' && value !== projectState) {
+        for (const k of Object.keys(projectState)) {
+          if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+        }
+        Object.assign(projectState, value);
+      } else {
+        projectState = value;
+      }
+    }
   },
   get sessionStorage() {
     try { return globalThis.sessionStorage || null; }
@@ -331,7 +349,16 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => _featureFlags,
     set: (value) => {
-      if (value && typeof value === 'object') _featureFlags = value;
+      if (value && typeof value === 'object') {
+        if (_featureFlags && typeof _featureFlags === 'object' && value !== _featureFlags) {
+          for (const k of Object.keys(_featureFlags)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete _featureFlags[k];
+          }
+          Object.assign(_featureFlags, value);
+        } else {
+          _featureFlags = value;
+        }
+      }
     },
   },
   _hiddenIgModels: {
@@ -360,7 +387,16 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => projectState,
     set: (value) => {
-      if (value && typeof value === 'object') projectState = value;
+      if (value && typeof value === 'object') {
+        if (projectState && typeof projectState === 'object' && value !== projectState) {
+          for (const k of Object.keys(projectState)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+          }
+          Object.assign(projectState, value);
+        } else {
+          projectState = value;
+        }
+      }
     },
   },
 });

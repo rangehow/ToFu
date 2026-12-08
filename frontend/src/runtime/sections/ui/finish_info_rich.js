@@ -351,6 +351,7 @@ function _hideCostPopover() {
 }
 
 function _costPopoverOutside(e) {
+  if (!(e.target instanceof Element)) return;
   if (_costPopoverEl && !_costPopoverEl.contains(e.target) && !e.target.closest('.cost-tag-detail')) {
     _hideCostPopover();
   }
@@ -361,7 +362,7 @@ function _costPopoverOutside(e) {
 // .cp-rounds / body overflow) must NOT close it, else the panel can never
 // be scrolled. Ignore scrolls whose target is within the popover.
 function _costPopoverScroll(e) {
-  if (_costPopoverEl && _costPopoverEl.contains(e.target)) return;
+  if (_costPopoverEl && e.target instanceof Node && _costPopoverEl.contains(e.target)) return;
   _hideCostPopover();
 }
 

@@ -67,8 +67,15 @@ function confirmEditorDiscard(container: HTMLElement, ctx: SourceViewContext): b
 async function fetchManifest(ctx: SourceViewContext, signal: AbortSignal): Promise<string[]> {
   const url = paperBuildArtifactPath(ctx.documentId, ctx.buildId, 'sources.json');
   const buffer = await ctx.api.bytes(url, signal);
-  const rows = JSON.parse(new TextDecoder().decode(buffer)) as Array<{ path?: unknown }>;
-  return rows.map(row => (typeof row?.path === 'string' ? row.path : ''))
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(buffer));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map(row => (typeof (row as { path?: unknown } | null)?.path === 'string'
+    ? (row as { path: string }).path : ''))
     .filter(Boolean).sort();
 }
 

@@ -1475,8 +1475,13 @@ function _restartMarkAccepted(reason) {
   // Probe almost immediately: bootId identity makes an early answer from the
   // OLD process harmless (it just keeps the drain band on screen), and the
   // first FAILED probe is what starts the truthful boot-phase timeline.
+  if (_restartPollStartTimer) {
+    clearTimeout(_restartPollStartTimer);
+    _restartPollStartTimer = null;
+  }
   _restartPollStartTimer = setTimeout(function () {
     _restartPollStartTimer = null;
+    if (_restartPoll) clearInterval(_restartPoll);
     _restartPoll = setInterval(_restartCheckHealth, _RESTART_HEALTH_POLL_MS);
     _restartCheckHealth();
   }, _RESTART_FIRST_PROBE_DELAY_MS);

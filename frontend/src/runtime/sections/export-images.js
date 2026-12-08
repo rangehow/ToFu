@@ -5,7 +5,7 @@ const ExportImages = (() => {
     return {
       getActiveConv: () => (typeof getActiveConv === 'function' ? getActiveConv() : null),
       getTurn: (convId, turnId) => runtimeScope.ConversationTurnStore
-        ?.ensureRuntimeStore?.(convId)?.getState?.().turnsById?.[turnId],
+        ?.readRuntimeState?.(convId)?.turnsById?.[turnId],
       icon: (name, size) => (typeof Icon === 'function' ? Icon(name, size) : ''),
       showToast: (iconOrMsg, title, detail) => {
         if (typeof showToast === 'function') showToast(iconOrMsg, title, detail);

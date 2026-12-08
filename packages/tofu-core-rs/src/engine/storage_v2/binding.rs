@@ -1191,7 +1191,9 @@ impl StorageV2DurableStore {
                 }
                 let mut last = None;
                 for entry in &entries {
-                    let sequence = entry["task_event"]["sequence"].as_u64().unwrap();
+                    let sequence = entry["task_event"]["sequence"].as_u64().ok_or_else(|| {
+                        refused("Task log entry is missing an integer sequence")
+                    })?;
                     if last.is_some_and(|previous| sequence <= previous) {
                         return Err(refused("Task log sequences must ascend inside a batch"));
                     }

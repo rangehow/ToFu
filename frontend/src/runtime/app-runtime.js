@@ -1189,8 +1189,7 @@ const swarmPushRuntime = createSwarmPushRuntime({
     conversations.find((item) => item?.id === conversationId) || null
   ),
   readTurnState: (conversationId) => (
-    runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conversationId)?.getState?.() || null
+    runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId) || null
   ),
   readOverlay: (conversationId, turnId) => (
     runtimeScope.ConversationTransientTurns?.get?.(
@@ -1505,7 +1504,10 @@ let _foldersLoaded = false;  // true after first loadFolders() completes
 
 /* ── (folders.js extracted here) ── */
 
-let activeConvId = sessionStorage.getItem('tofu_activeConvId') || null,
+let activeConvId = (() => {
+    try { return sessionStorage.getItem('tofu_activeConvId') || null; }
+    catch (_) { return null; }
+  })(),
   pendingImages = [],
   pdfProcessing = 0;  // counter: # of in-flight PDF text-parses (see upload.js)
 Object.defineProperties(runtimeScope, {
@@ -1572,7 +1574,10 @@ function _safeJsonParse(raw, fallback) {
 }
 let serverModel = "aws.claude-opus-4.8";
 let config = _safeJsonParse(
-  localStorage.getItem("claude_client_config"),
+  (() => {
+    try { return localStorage.getItem("claude_client_config"); }
+    catch (_) { return null; }
+  })(),
   {
     temperature: 1,
     maxTokens: 128000,
@@ -2331,7 +2336,11 @@ if (config.imageMaxWidth === 1024) config.imageMaxWidth = 0;
 // lib.conv_config.AUTO_TRANSLATE_DEFAULT so the toolbar toggle display and
 // every trigger path agree (the historical three-way default split).
 let autoTranslate = _safeJsonParse(
-  localStorage.getItem("claude_auto_translate"), false,
+  (() => {
+    try { return localStorage.getItem("claude_auto_translate"); }
+    catch (_) { return null; }
+  })(),
+  false,
 );
 
 let projectState = {
@@ -2532,7 +2541,7 @@ const _debugRuntimeOwner = createDebugRuntimeOwner({
     return () => window.removeEventListener('unhandledrejection', listener);
   },
   resolveClipboardWrite: () => {
-    const clipboard = navigator.clipboard;
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
     return clipboard?.writeText ? (text) => clipboard.writeText(text) : null;
   },
   createClipboardTextarea: () => document.createElement('textarea'),
@@ -4237,7 +4246,7 @@ const ExportImages = (() => {
     return {
       getActiveConv: () => (typeof getActiveConv === 'function' ? getActiveConv() : null),
       getTurn: (convId, turnId) => runtimeScope.ConversationTurnStore
-        ?.ensureRuntimeStore?.(convId)?.getState?.().turnsById?.[turnId],
+        ?.readRuntimeState?.(convId)?.turnsById?.[turnId],
       icon: (name, size) => (typeof Icon === 'function' ? Icon(name, size) : ''),
       showToast: (iconOrMsg, title, detail) => {
         if (typeof showToast === 'function') showToast(iconOrMsg, title, detail);
@@ -4505,7 +4514,7 @@ window.addEventListener('tofu:language-change', function () {
   _lastFolderTabsContentHash = '';
   _lastFolderTabsStructHash = '';
   if (typeof renderConversationList === 'function') renderConversationList();
-  if (typeof paperMode === 'undefined' || !paperMode) {
+  if (!runtimeScope.paperMode) {
     const active = conversations.find(item => item.id === activeConvId);
     const topbar = document.getElementById('topbarTitle');
     const shown = active ? _conversationDisplayTitle(active.title, t('chat.newConversation')) : '';
@@ -8278,6 +8287,7 @@ document.addEventListener("keydown", function (e) {
  * shared convFullIdById seam; an unresolved id (conversation not in the loaded
  * sidebar list) gets a toast instead of a silent no-op. */
 document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
   const bubble = e.target.closest(".sw-peer-from-bubble[data-conv-jump]");
   if (!bubble) return;
   e.preventDefault();
@@ -8300,6 +8310,7 @@ document.addEventListener("click", function (e) {
 //   document level so it survives re-renders; the header's toggle handler
 //   explicitly ignores clicks on `.timer-id-chip` so this fires cleanly.
 document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
   const chip = e.target.closest(".timer-id-chip");
   if (!chip) return;
   e.stopPropagation();
@@ -8472,7 +8483,7 @@ function _wuScanSoon() {
       regenerate: (id, scene) => Api.motion.regenScene(id, scene),
       resolveUrl: path => resolveWorkUnitResourceUrl(path),
       sceneFileUrl: (id, scene) => Api.motion.sceneFileUrl(id, scene),
-      openSlides: (id, page, total) => openSlidesEditor(id, page, total),
+      openSlides: (id, page, total) => runtimeScope.openSlidesEditor?.(id, page, total),
       prefill: message => _wuFillComposer(message),
       notify: (title, body) => { if (typeof showToast === 'function') showToast('', title, body, 2600); },
     });
@@ -8600,7 +8611,7 @@ function buildTurnNav(conv) {
     }) : null;
   }
   const state = conversationId
-    ? runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conversationId)?.getState?.()
+    ? runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId)
     : null;
   _turnNavigation?.update(conversationId, state || null);
 }
@@ -9601,8 +9612,20 @@ async function previewPendingPdfText(i) {
   // An archive chip has no extracted-text body to preview — its value is the
   // on-disk tree. Open the project browser at the extracted folder instead.
   if (pdf._archive) {
-    if (pdf._path && typeof browseDirectory === 'function') {
-      try { browseDirectory(pdf._path); } catch (_e) { /* best-effort */ }
+    if (pdf._path) {
+      try {
+        if (typeof runtimeScope.browseDirectory !== 'function'
+            && typeof window !== 'undefined'
+            && typeof window.TofuModules?.prepareFeature === 'function') {
+          await window.TofuModules.prepareFeature('openProjectModal');
+        }
+        if (typeof runtimeScope.openProjectModal === 'function') {
+          runtimeScope.openProjectModal();
+        }
+        if (typeof runtimeScope.browseDirectory === 'function') {
+          runtimeScope.browseDirectory(pdf._path);
+        }
+      } catch (_e) { /* best-effort */ }
     }
     return;
   }
@@ -9742,6 +9765,7 @@ function closePreview() {
 
 // Event delegation for ptool-truncated "show all" bars (static render path)
 document.addEventListener('click', function(e) {
+  if (!(e.target instanceof Element)) return;
   const trunc = e.target.closest('.ptool-truncated');
   if (!trunc) return;
   const body = trunc.closest('.ptool-panel-body');
@@ -9751,7 +9775,7 @@ document.addEventListener('click', function(e) {
   if (turnEl) {
     const conv = getActiveConv();
     const state = conv && runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conv.id)?.getState?.();
+      ?.readRuntimeState?.(conv.id);
     const turn = state?.turnsById?.[turnEl.dataset.turnId];
     if (turn) {
       const allRounds = turn.projection?.toolRounds || [];
@@ -9908,7 +9932,18 @@ function _hasProjectComposerDraft() {
 const _conversationProjectController = createConversationProjectController({
   activeId: () => activeConvId,
   exists: id => conversations.some(conv => conv && conv.id === id),
-  apply: data => { projectState = data; _updateProjectUI(); },
+  apply: data => {
+    if (projectState && typeof projectState === 'object'
+        && data && typeof data === 'object' && data !== projectState) {
+      for (const k of Object.keys(projectState)) {
+        if (!Object.prototype.hasOwnProperty.call(data, k)) delete projectState[k];
+      }
+      Object.assign(projectState, data);
+    } else {
+      projectState = data;
+    }
+    _updateProjectUI();
+  },
 });
 function _restoreConvProject(conv, eligible) {
   const restored = _conversationProjectController.restore(conv, eligible);
@@ -9959,11 +9994,19 @@ let _projectContextView = null;
 async function clearProject() {
   // Detach this conversation locally; do not clear another worker's registry.
   _saveConvProjectPath("");
-  projectState = {
+  const clearedProjectState = {
     active: false, path: "", fileCount: 0, dirCount: 0, totalSize: 0,
     languages: {}, scanning: false, scanProgress: "", scanDetail: "",
     scannedAt: 0, extraRoots: [], readOnly: false,
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(clearedProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, clearedProjectState);
+  } else {
+    projectState = clearedProjectState;
+  }
   _updateProjectUI();
   const projectModalPresentation = runtimeScope.ProjectModalPresentation;
   if (projectModalPresentation
@@ -9978,7 +10021,7 @@ async function clearProject() {
 function _applyProjectData(data) {
   // Unscoped server/SSE status is enrichment only, not workspace authority.
   if (!projectStatusMatchesWorkspace(data, projectState)) return;
-  projectState = {
+  const nextProjectState = {
     ...projectState,
     active: true,
     path: data.path || projectState.path,
@@ -9991,6 +10034,14 @@ function _applyProjectData(data) {
     scanDetail: data.scanDetail || "",
     scannedAt: data.scannedAt ?? projectState.scannedAt,
   };
+  if (projectState && typeof projectState === 'object') {
+    for (const k of Object.keys(projectState)) {
+      if (!Object.prototype.hasOwnProperty.call(nextProjectState, k)) delete projectState[k];
+    }
+    Object.assign(projectState, nextProjectState);
+  } else {
+    projectState = nextProjectState;
+  }
   // Merge in extra roots — backend always sends extraRoots[] in get_state()
   if (Array.isArray(data.extraRoots)) {
     projectState.extraRoots = projectState.extraRoots.map((root, index) => ({
@@ -12365,7 +12416,7 @@ function newChat() {
   composerTranslationStatus.refresh();
   renderComposerModelNotice(document.getElementById('composerModelNotice'), null);
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.removeItem('tofu_activeConvId');
+  try { sessionStorage.removeItem('tofu_activeConvId'); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id,
   );
@@ -12388,13 +12439,18 @@ function newChat() {
   const topbarEl = document.getElementById("topbarTitle");
   const _newChatLabel = _conversationDisplayTitle(
     'New Chat', t('chat.newConversation'));
-  topbarEl.removeAttribute('data-i18n');
-  topbarEl.removeAttribute('data-i18n-once');
-  topbarEl.textContent = _newChatLabel;
+  if (topbarEl) {
+    topbarEl.removeAttribute('data-i18n');
+    topbarEl.removeAttribute('data-i18n-once');
+    topbarEl.textContent = _newChatLabel;
+  }
   renderConversationList();
   runtimeScope.DebugPresentationState?.clear();
-  document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2></div>`;
+  const chatInnerEl = document.getElementById("chatInner");
+  if (chatInnerEl) {
+    chatInnerEl.innerHTML =
+      `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div id="welcomeStudioLaunchpadHost"></div></div>`;
+  }
   runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
@@ -12493,7 +12549,7 @@ function loadConversation(id, options = {}) {
     _restoreCapturedComposerDraft(draft);
   }
   runtimeScope.updateBackgroundActivity?.({ refresh: false });
-  sessionStorage.setItem('tofu_activeConvId', id);
+  try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
   runtimeScope.ConversationTurnStore?.reconcileConversationActivity?.(
     prevConv?.id, id,
   );
@@ -12518,8 +12574,11 @@ function loadConversation(id, options = {}) {
    * visit identity; a cold hydration restore reuses it. */
   projectRestoreEligible = _conversationProjectController.begin();
   _restoreConvProject(c, projectRestoreEligible);
-  document.getElementById("topbarTitle").textContent =
-    _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  const topbarTitleEl = document.getElementById("topbarTitle");
+  if (topbarTitleEl) {
+    topbarTitleEl.textContent =
+      _conversationDisplayTitle(c.title, t('chat.newConversation'));
+  }
   /* PERF: Use fast-path O(1) active-class swap instead of O(N) full sidebar rebuild.
    * Full renderConversationList() is only needed when the conv isn't in the DOM yet
    * (e.g. newly created conversation). The fast path just moves the CSS .active class
@@ -13653,7 +13712,7 @@ async function _submitComposerDraft() {
     // The minted conversation now owns this submission; a slow ACK must not
     // block sending from the next empty new-chat composer.
     _composerSubmissionGate.rekey(_NEW_CONVERSATION_SUBMISSION_LANE, conv.id);
-    sessionStorage.setItem('tofu_activeConvId', conv.id);
+    try { sessionStorage.setItem('tofu_activeConvId', conv.id); } catch (_) {}
     captureActiveConversationSettings();
     renderConversationList();
   }
@@ -14113,9 +14172,8 @@ if (typeof window !== 'undefined') runtimeScope._dispatchableQueueCount = _dispa
 /** Read the queue from the same immutable store that projects the transcript. */
 function _queueItemsForConversation(convId) {
   if (!convId || !runtimeScope.ConversationTurnStore) return [];
-  const state = runtimeScope.ConversationTurnStore
-    .ensureRuntimeStore(convId).getState();
-  return Array.isArray(state.queueItems) ? state.queueItems : [];
+  const state = runtimeScope.ConversationTurnStore.readRuntimeState?.(convId);
+  return Array.isArray(state?.queueItems) ? state.queueItems : [];
 }
 
 async function _waitForVlmParsing(userMsg, convId, signal) {
@@ -14876,15 +14934,17 @@ function toggleAutoTranslate() {
   captureActiveConversationSettings();
   toolCardPresentation.refresh();
   debugLog(`Auto-Translate: ${autoTranslate ? "ON" : "OFF"}`, "success");
-  if (autoTranslate && !localStorage.getItem("claude_translate_hint_shown")) {
-    localStorage.setItem("claude_translate_hint_shown", "1");
+  let translateHintShown = null;
+  try { translateHintShown = localStorage.getItem("claude_translate_hint_shown"); } catch (_) {}
+  if (autoTranslate && !translateHintShown) {
+    try { localStorage.setItem("claude_translate_hint_shown", "1"); } catch (_) {}
     showToast("", "Translation Tip", "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.", 8000);
   }
 }
 function _applyAutoTranslateUI(enabled) {
   if (enabled !== undefined) {
     autoTranslate = !!enabled;
-    localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
+    try { localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate)); } catch (_) {}
   }
   document.getElementById("translateToggle")?.classList.toggle("active", autoTranslate);
   const badge = document.getElementById("translateBadge");
@@ -14909,7 +14969,10 @@ function toggleSubmenu(id) {
     if (tr) { tr.classList.add("open"); tr.setAttribute('aria-expanded', 'true'); }
   }
 }
-document.addEventListener("click", e => { if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus(); });
+document.addEventListener("click", e => {
+  if (!(e.target instanceof Element)) return;
+  if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus();
+});
 
 function updateSubmenuCounts() {
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
@@ -15355,6 +15418,7 @@ function _showFolderPicker(convId, anchorEl) {
   // Handle clicks
   picker.addEventListener('click', async (ev) => {
     ev.stopPropagation();
+    if (!(ev.target instanceof Element)) return;
     const item = ev.target.closest('.folder-picker-item');
     if (!item) return;
 
@@ -15512,6 +15576,7 @@ function _initFolderTabs() {
     if (!event.persisted) disposeConfigInteractions();
   });
   tabsEl.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
     const collapseBtn = e.target.closest('.project-rail-collapse');
     if (collapseBtn) { e.stopPropagation(); _toggleProjectRail(); return; }
     const settingsBtn = e.target.closest('.folder-tab-settings');
@@ -15533,6 +15598,7 @@ function _initFolderTabs() {
 
   // Right-click / context menu on folder tabs (rename/delete)
   tabsEl.addEventListener('contextmenu', (e) => {
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add') || !tab.dataset.folderId) return;
     e.preventDefault();
@@ -15550,6 +15616,7 @@ function _initFolderTabs() {
     const _lpCancel = () => { if (_lpTimer) { clearTimeout(_lpTimer); _lpTimer = null; } };
     tabsEl.addEventListener('touchstart', (e) => {
       _lpFired = false;
+      if (!(e.target instanceof Element)) return;
       const touch = e.touches[0];
       const tab = touch && e.target.closest('.folder-tab');
       if (!tab || tab.classList.contains('folder-tab-add') || !tab.dataset.folderId) return;
@@ -15576,6 +15643,7 @@ function _initFolderTabs() {
   // Drag-and-drop: allow dragging conversations onto folder tabs
   tabsEl.addEventListener('dragover', (e) => {
     if (!_dragConvId) return;
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add')) return;
     e.preventDefault();
@@ -15585,6 +15653,7 @@ function _initFolderTabs() {
   });
 
   tabsEl.addEventListener('dragleave', (e) => {
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (tab) tab.classList.remove('folder-tab-drop');
   });
@@ -15593,6 +15662,7 @@ function _initFolderTabs() {
     e.preventDefault();
     const convId = _dragConvId || e.dataTransfer.getData('text/plain');
     if (!convId) return;
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add')) return;
     const folderId = tab.dataset.folderId || null;
@@ -15639,6 +15709,7 @@ function _showFolderTabMenu(folderId, x, y) {
   makeFolderContextMenuAccessible(menu);
 
   menu.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
     const item = e.target.closest('.folder-tab-menu-item');
     if (!item) return;
     menu.remove();
@@ -15662,6 +15733,7 @@ function _initFolderDragDrop() {
   if (!convList) return;
 
   function _onDragStart(e) {
+    if (!(e.target instanceof Element)) return;
     const item = e.target.closest('.conv-item');
     if (!item || !item.dataset.convId) return;
     _dragConvId = item.dataset.convId;
@@ -15966,6 +16038,7 @@ window.addEventListener('resize', (function() {
   // After the page loads, intercept conversation clicks
   document.addEventListener("click", function(e) {
     if (!isDrawerViewport()) return;
+    if (!(e.target instanceof Element)) return;
     const convItem = e.target.closest(".conv-item");
     if (convItem) {
       // Let the real click handler fire first, then close sidebar
@@ -16181,13 +16254,14 @@ function _wrapSelectionNoTranslate(textarea) {
 const _THEMES = ["dark", "light", "tofu"];
 
 function _getCurrentTheme() {
-  return localStorage.getItem("claude_ui_theme") || "tofu";
+  try { return localStorage.getItem("claude_ui_theme") || "tofu"; }
+  catch (_) { return "tofu"; }
 }
 function applyTheme(theme) {
   if (!_THEMES.includes(theme)) theme = "tofu";
   /* Always set data-theme attribute — no special "no-attribute" default */
   document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("claude_ui_theme", theme);
+  try { localStorage.setItem("claude_ui_theme", theme); } catch (_) {}
   // Update picker in settings modal
   document.querySelectorAll(".theme-option").forEach((el) => {
     el.classList.toggle("active", el.dataset.theme === theme);
@@ -17022,7 +17096,7 @@ function _applyMemoryUI(enabled) {
   /* memory.js is DEFERRED (Epic-E sub-9): the modal button painter is
    * absent until the lazy ESM domain lands — gate, or the composer-settings
    * application path throws ReferenceError. */
-  if (typeof _updateMemoryModalBtn === 'function') _updateMemoryModalBtn();
+  runtimeScope._updateMemoryModalBtn?.();
 }
 function _applyImageGenToolUI(enabled) {
   imageGenEnabled = !!enabled;
@@ -17370,7 +17444,7 @@ function _resetToolsToDefaults() {
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  if (typeof paperMode !== 'undefined' && paperMode && typeof exitPaperMode === 'function') exitPaperMode();
+  if (runtimeScope.paperMode && typeof runtimeScope.exitPaperMode === 'function') runtimeScope.exitPaperMode();
   _applyAutoTranslateUI(convAutoTranslate(null));
   /* Reset image gen creative mode settings to defaults */
   _igSelectedAspect = '1:1';
@@ -17521,7 +17595,7 @@ function _startBuildWatch() {
       toggleSidebar: () => toggleSidebar(),
       closeApply: closeApplyModal, closePreview,
       closeMemory: () => runtimeScope.closeMemoryModal?.(),
-      closeUpdate: () => runtimeScope.closeUpdateDialog?.(),
+      closeUpdate: () => runtimeScope.closeUpdateModal?.(),
       closeSysPrompt: () => runtimeScope.closeSysPromptModal?.(),
       closeProjectBrain: () => runtimeScope.closeProjectBrain?.(),
       closeSettings: () => runtimeScope.closeSettings(), closeProject: () => runtimeScope.closeProjectModal(),
@@ -18974,7 +19048,7 @@ let backgroundConversationActivity = new Map();
               // Coordinator settings open the workspace from the sidebar, where no conversation of
               // this project may be open: there is then no human Turn to cite, and the store refuses no id.
               if (!conv?.id) return [];
-              var state = runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(conv.id)?.getState?.();
+              var state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(conv.id);
               return entityRecordValues(state?.turnsById || {}).filter(function (turn) {
                 return turn?.actor === 'human' && turn.projectionRevision > 0;
               }).map(function (turn) {
@@ -22107,17 +22181,19 @@ async function submitStdinEof(stdinId) {
 let _applyPendingCode = "";
 
 function openApplyModal(btn) {
-  if (!projectState.active) {
+  if (!projectState?.active) {
     debugLog("No project set — cannot apply code", "warn");
     return;
   }
-  var pre = btn.closest("pre");
+  var pre = btn && typeof btn.closest === "function" ? btn.closest("pre") : null;
+  if (!pre) return;
   var code = pre.querySelector("code");
   if (!code) return;
-  _applyPendingCode = code.textContent;
+  _applyPendingCode = code.textContent || "";
 
   var detectedPath = _detectFilePath(pre, code);
-  document.getElementById("applyFilePath").value = detectedPath || "";
+  var pathInput = document.getElementById("applyFilePath");
+  if (pathInput) pathInput.value = detectedPath || "";
 
   var lines = _applyPendingCode.split("\n");
   var preview =
@@ -22128,27 +22204,35 @@ function openApplyModal(btn) {
         " more lines) …\n" +
         lines.slice(-10).join("\n")
       : _applyPendingCode;
-  document.getElementById("applyPreview").innerHTML =
-    '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">' +
-    lines.length +
-    " lines · " +
-    _applyPendingCode.length.toLocaleString() +
-    " chars</div>" +
-    '<pre style="max-height:300px;overflow:auto;font-size:12px;padding:8px;background:var(--bg-primary);border-radius:6px;margin:0"><code>' +
-    escapeHtml(preview) +
-    "</code></pre>";
+  var previewEl = document.getElementById("applyPreview");
+  if (previewEl) {
+    previewEl.innerHTML =
+      '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">' +
+      lines.length +
+      " lines · " +
+      _applyPendingCode.length.toLocaleString() +
+      " chars</div>" +
+      '<pre style="max-height:300px;overflow:auto;font-size:12px;padding:8px;background:var(--bg-primary);border-radius:6px;margin:0"><code>' +
+      escapeHtml(preview) +
+      "</code></pre>";
+  }
 
-  document.getElementById("applyStatus").innerHTML = "";
-  document.getElementById("applyConfirmBtn").disabled = false;
-  document.getElementById("applyConfirmBtn").textContent = "Write File";
-  document.getElementById("applyModal").classList.add("open");
+  var statusEl = document.getElementById("applyStatus");
+  if (statusEl) statusEl.innerHTML = "";
+  var confirmBtn = document.getElementById("applyConfirmBtn");
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = "Write File";
+  }
+  var modalEl = document.getElementById("applyModal");
+  if (modalEl) modalEl.classList.add("open");
   setTimeout(function () {
-    document.getElementById("applyFilePath").focus();
+    document.getElementById("applyFilePath")?.focus();
   }, 100);
 }
 
 function closeApplyModal() {
-  document.getElementById("applyModal").classList.remove("open");
+  document.getElementById("applyModal")?.classList.remove("open");
   _applyPendingCode = "";
 }
 
@@ -22178,31 +22262,39 @@ function _detectFilePath(preEl, codeEl) {
 }
 
 async function confirmApplyCode() {
-  var path = document.getElementById("applyFilePath").value.trim();
+  var pathEl = document.getElementById("applyFilePath");
+  var statusEl = document.getElementById("applyStatus");
+  var path = (pathEl && pathEl.value ? pathEl.value : "").trim();
   if (!path) {
-    document.getElementById("applyStatus").innerHTML =
-      '<div style="color:var(--error-text);font-size:12px;margin-top:8px">Please enter a file path</div>';
+    if (statusEl) {
+      statusEl.innerHTML =
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">Please enter a file path</div>';
+    }
     return;
   }
   if (!_applyPendingCode) return;
 
   var btn = document.getElementById("applyConfirmBtn");
-  btn.disabled = true;
-  btn.textContent = "Writing…";
-  document.getElementById("applyStatus").innerHTML = "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Writing…";
+  }
+  if (statusEl) statusEl.innerHTML = "";
 
   try {
     var data = await Api.project.write(path, _applyPendingCode);
     if (data && data.ok) {
       var action = data.created ? "Created" : "Updated";
-      document.getElementById("applyStatus").innerHTML =
-        '<div style="color:#34d399;font-size:12px;margin-top:8px">' +
-        action +
-        ": " +
-        escapeHtml(data.path) +
-        " (" +
-        data.lines +
-        " lines)</div>";
+      if (statusEl) {
+        statusEl.innerHTML =
+          '<div style="color:#34d399;font-size:12px;margin-top:8px">' +
+          action +
+          ": " +
+          escapeHtml(data.path) +
+          " (" +
+          data.lines +
+          " lines)</div>";
+      }
       debugLog(
         "Applied code to " +
           data.path +
@@ -22217,15 +22309,19 @@ async function confirmApplyCode() {
         closeApplyModal();
       }, 1200);
     } else {
-      throw new Error(data.error || "Write failed");
+      throw new Error((data && data.error) || "Write failed");
     }
   } catch (e) {
-    document.getElementById("applyStatus").innerHTML =
-      '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' +
-      escapeHtml(e.message) +
-      "</div>";
-    btn.disabled = false;
-    btn.textContent = "Write File";
+    if (statusEl) {
+      statusEl.innerHTML =
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' +
+        escapeHtml(e.message) +
+        "</div>";
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Write File";
+    }
   }
 }
 // Install the generated typed endpoint catalogue only after the retained Api
@@ -22249,7 +22345,16 @@ const _orchestrationFlowCatalog = createOrchestrationFlowCatalog({
 });
 
 function _commitFeatureFlags(nextFlags) {
-  _featureFlags = nextFlags;
+  if (_featureFlags && typeof _featureFlags === 'object'
+      && nextFlags && typeof nextFlags === 'object'
+      && nextFlags !== _featureFlags) {
+    for (const k of Object.keys(_featureFlags)) {
+      if (!Object.prototype.hasOwnProperty.call(nextFlags, k)) delete _featureFlags[k];
+    }
+    Object.assign(_featureFlags, nextFlags);
+  } else {
+    _featureFlags = nextFlags;
+  }
   const badge = document.getElementById('optimizerBadge');
   if (badge) badge.style.display = _featureFlags.optimizer_enabled === false ? 'none' : 'inline-flex';
   runtimeScope._applyDebugModeVisibility?.();
@@ -22398,7 +22503,16 @@ const ProjectPresentationShellState = Object.freeze({
   get conversations() { return conversations; },
   get projectState() { return projectState; },
   set projectState(value) {
-    if (value && typeof value === 'object') projectState = value;
+    if (value && typeof value === 'object') {
+      if (projectState && typeof projectState === 'object' && value !== projectState) {
+        for (const k of Object.keys(projectState)) {
+          if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+        }
+        Object.assign(projectState, value);
+      } else {
+        projectState = value;
+      }
+    }
   },
   get sessionStorage() {
     try { return globalThis.sessionStorage || null; }
@@ -22561,7 +22675,16 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => _featureFlags,
     set: (value) => {
-      if (value && typeof value === 'object') _featureFlags = value;
+      if (value && typeof value === 'object') {
+        if (_featureFlags && typeof _featureFlags === 'object' && value !== _featureFlags) {
+          for (const k of Object.keys(_featureFlags)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete _featureFlags[k];
+          }
+          Object.assign(_featureFlags, value);
+        } else {
+          _featureFlags = value;
+        }
+      }
     },
   },
   _hiddenIgModels: {
@@ -22590,7 +22713,16 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => projectState,
     set: (value) => {
-      if (value && typeof value === 'object') projectState = value;
+      if (value && typeof value === 'object') {
+        if (projectState && typeof projectState === 'object' && value !== projectState) {
+          for (const k of Object.keys(projectState)) {
+            if (!Object.prototype.hasOwnProperty.call(value, k)) delete projectState[k];
+          }
+          Object.assign(projectState, value);
+        } else {
+          projectState = value;
+        }
+      }
     },
   },
 });

@@ -23,8 +23,8 @@ use crate::routes::providers_ext::{
 use crate::routes::{
     is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, random_hex,
     require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_forbidden, v4_json_response, v4_native_route_unavailable, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -42,6 +42,24 @@ mod kimi_plan_key;
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
 const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
+pub(super) const OAUTH_TOKEN_SECRET_PREFIX: &str = "oauth_token:";
+const RESET_OFFER_NAMESPACE: &str = "oauth.reset_offer.v1";
+
+pub(super) fn oauth_token_secret_reference(provider: &str) -> String {
+    format!("{OAUTH_TOKEN_SECRET_PREFIX}{provider}")
+}
+
+fn oauth_token_secret_provider(row: &Map<String, Value>) -> Option<&str> {
+    row.get("secret_reference")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.strip_prefix(OAUTH_TOKEN_SECRET_PREFIX))
+        .filter(|provider| OAUTH_PROVIDERS.contains(provider))
+        .or_else(|| {
+            row.get("provider")
+                .and_then(Value::as_str)
+                .filter(|provider| OAUTH_PROVIDERS.contains(provider))
+        })
+}
 
 mod tier;
 
@@ -212,24 +230,38 @@ fn is_valid_account_id(s: &str) -> bool {
     s.strip_prefix("oa_").is_some_and(is_hex_32)
 }
 
+async fn list_stored_oauth_tokens(
+    routes: &NativeRoutes,
+    owner: i64,
+    ctx: &AuthContext,
+) -> Result<Vec<Map<String, Value>>, super::RouteStorageError> {
+    let tenant_id = tenant_id_str(Some(ctx));
+    let payload = super::model_routing::model_routing_boundary(owner, &tenant_id);
+    let value = routes.query("model_routing.secret.list", payload).await?;
+    let items = match value {
+        Value::Array(arr) => arr,
+        Value::Object(obj) => obj
+            .get("items")
+            .or_else(|| obj.get("secrets"))
+            .or_else(|| obj.get("tokens"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|v| v.as_object().cloned())
+        .filter(|row| oauth_token_secret_provider(row).is_some())
+        .collect())
+}
+
 async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContext) -> Option<bool> {
     if super::oauth::can_use_host_oauth_files(routes, ctx) && has_any_local_token(routes) {
         return Some(true);
     }
-    let mut payload = Map::new();
-    payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    match routes.query("oauth_token.list", payload).await {
-        Ok(Value::Array(arr)) => Some(!arr.is_empty()),
-        Ok(Value::Object(obj)) => {
-            let empty = obj
-                .get("items")
-                .or_else(|| obj.get("tokens"))
-                .and_then(Value::as_array)
-                .map_or(obj.is_empty(), Vec::is_empty);
-            Some(!empty)
-        }
-        Ok(Value::Null) => Some(false),
-        Ok(_) => Some(true),
+    match list_stored_oauth_tokens(routes, owner, ctx).await {
+        Ok(rows) => Some(!rows.is_empty()),
         Err(_) if super::oauth::can_use_host_oauth_files(routes, ctx) => {
             // Fallback to checking legacy token file in data_dir/oauth_tokens.json.
             let p = routes.data_dir().join("oauth_tokens.json");
@@ -397,28 +429,10 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx)
-                .await
-                .unwrap_or(false);
-            let mut payload = Map::new();
-            payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            let stored_rows: Vec<Map<String, Value>> = if has_tokens {
-                match routes.query("oauth_token.list", payload).await {
-                    Ok(Value::Array(arr)) => arr
-                        .into_iter()
-                        .filter_map(|v| v.as_object().cloned())
-                        .collect(),
-                    Ok(Value::Object(obj)) => obj
-                        .get("items")
-                        .or_else(|| obj.get("tokens"))
-                        .and_then(Value::as_array)
-                        .map(|arr| arr.iter().filter_map(|v| v.as_object().cloned()).collect())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
+            let stored_rows: Vec<Map<String, Value>> =
+                list_stored_oauth_tokens(routes, owner, auth_ctx)
+                    .await
+                    .unwrap_or_default();
             let local_codex = if (provider.is_empty() || provider == "codex")
                 && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
             {
@@ -447,7 +461,7 @@ pub(crate) async fn handle(
             let status_for = |p: &str| -> Value {
                 if let Some(row) = stored_rows
                     .iter()
-                    .find(|r| r.get("provider").and_then(Value::as_str) == Some(p))
+                    .find(|r| oauth_token_secret_provider(r) == Some(p))
                 {
                     let mut st = unauthenticated_provider_status(p);
                     if let Some(obj) = st.as_object_mut() {
@@ -646,11 +660,62 @@ pub(crate) async fn handle(
                     &[],
                 ));
             }
-            Some(v4_native_route_unavailable(
+            let record_key = format!("{owner}:codex");
+            let mut get_payload = Map::new();
+            get_payload.insert(
+                "namespace".to_owned(),
+                Value::String(RESET_OFFER_NAMESPACE.to_owned()),
+            );
+            get_payload.insert("key".to_owned(), Value::String(record_key.clone()));
+            get_payload.insert("user_id".to_owned(), Value::from(owner));
+            let expected_version = match routes.query("record.get", get_payload).await {
+                Ok(row) => row.get("version").and_then(Value::as_u64).unwrap_or(0),
+                Err(err) => {
+                    return Some(v4_storage_problem(method, &err, path, request_id, false));
+                }
+            };
+            let consumed_at = now_seconds();
+            let suffix = random_hex(12).unwrap_or_else(|_| "0".to_owned());
+            let mut put_payload = Map::new();
+            put_payload.insert(
+                "namespace".to_owned(),
+                Value::String(RESET_OFFER_NAMESPACE.to_owned()),
+            );
+            put_payload.insert("key".to_owned(), Value::String(record_key));
+            put_payload.insert("user_id".to_owned(), Value::from(owner));
+            put_payload.insert(
+                "expected_version".to_owned(),
+                Value::from(expected_version),
+            );
+            put_payload.insert(
+                "value".to_owned(),
+                json!({
+                    "consumed": true,
+                    "consumed_at": consumed_at,
+                }),
+            );
+            if let Err(err) = routes
+                .command(
+                    "record.put",
+                    put_payload,
+                    Some(format!("oauth.reset_offer.consume:{owner}:{suffix}")),
+                )
+                .await
+            {
+                return Some(v4_storage_problem(method, &err, path, request_id, false));
+            }
+            let bytes = serde_json::to_vec(&json!({
+                "ok": true,
+                "consumed": true,
+                "consumed_at": consumed_at,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            Some(json_bytes_response(
                 method,
-                "OAuth reset-offer consumption is not implemented in the native host.",
-                path,
-                request_id,
+                StatusCode::OK,
+                bytes,
+                Some("no-store"),
+                &[],
             ))
         }
         OAuthExtRoute::AntigravityPrompt => {

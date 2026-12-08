@@ -175,7 +175,7 @@ window.addEventListener('tofu:language-change', function () {
   _lastFolderTabsContentHash = '';
   _lastFolderTabsStructHash = '';
   if (typeof renderConversationList === 'function') renderConversationList();
-  if (typeof paperMode === 'undefined' || !paperMode) {
+  if (!runtimeScope.paperMode) {
     const active = conversations.find(item => item.id === activeConvId);
     const topbar = document.getElementById('topbarTitle');
     const shown = active ? _conversationDisplayTitle(active.title, t('chat.newConversation')) : '';

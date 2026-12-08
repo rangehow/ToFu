@@ -580,15 +580,17 @@ function toggleAutoTranslate() {
   captureActiveConversationSettings();
   toolCardPresentation.refresh();
   debugLog(`Auto-Translate: ${autoTranslate ? "ON" : "OFF"}`, "success");
-  if (autoTranslate && !localStorage.getItem("claude_translate_hint_shown")) {
-    localStorage.setItem("claude_translate_hint_shown", "1");
+  let translateHintShown = null;
+  try { translateHintShown = localStorage.getItem("claude_translate_hint_shown"); } catch (_) {}
+  if (autoTranslate && !translateHintShown) {
+    try { localStorage.setItem("claude_translate_hint_shown", "1"); } catch (_) {}
     showToast("", "Translation Tip", "Select text and press Ctrl+J to wrap it in &lt;notranslate&gt; — that part won't be translated.", 8000);
   }
 }
 function _applyAutoTranslateUI(enabled) {
   if (enabled !== undefined) {
     autoTranslate = !!enabled;
-    localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate));
+    try { localStorage.setItem("claude_auto_translate", JSON.stringify(autoTranslate)); } catch (_) {}
   }
   document.getElementById("translateToggle")?.classList.toggle("active", autoTranslate);
   const badge = document.getElementById("translateBadge");
@@ -613,7 +615,10 @@ function toggleSubmenu(id) {
     if (tr) { tr.classList.add("open"); tr.setAttribute('aria-expanded', 'true'); }
   }
 }
-document.addEventListener("click", e => { if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus(); });
+document.addEventListener("click", e => {
+  if (!(e.target instanceof Element)) return;
+  if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus();
+});
 
 function updateSubmenuCounts() {
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔

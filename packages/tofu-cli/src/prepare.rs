@@ -549,6 +549,13 @@ pub fn prepare_native_engine_artifact(
     uncertified_override: Option<&Value>,
 ) -> Result<(), String> {
     let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let source_root = environment
+        .get(tofu_manager::native_engine::ENGINE_SOURCE_ROOT_ENV)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|path| fs::canonicalize(&path).unwrap_or(path))
+        .unwrap_or_else(|| root.clone());
     let backend = tofu_manager::resource_policy::deployment_storage_backend(&root, environment)
         .map_err(|error| format!("{error}\nStorage engine preparation failed; the running service has not been stopped."))?;
     if backend != "tofudb" {
@@ -556,9 +563,10 @@ pub fn prepare_native_engine_artifact(
     }
     let decision = tofu_manager::native_engine::prepare_managed_engine(
         &root,
+        &source_root,
         environment,
         uncertified_override,
-        || build_native_engine_candidate(&root, environment),
+        || build_native_engine_candidate(&root, &source_root, environment),
     )?;
     let prefix = tofu_manager::preparation::DECISION_PREFIX;
     if decision["decision"] == "refused" {
@@ -569,7 +577,11 @@ pub fn prepare_native_engine_artifact(
     Ok(())
 }
 
-fn build_native_engine_candidate(project: &Path, environment: &Env) -> Result<PathBuf, String> {
+fn build_native_engine_candidate(
+    project: &Path,
+    source_root: &Path,
+    environment: &Env,
+) -> Result<PathBuf, String> {
     let staging = project.join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET);
     let argv: Vec<String> = vec![
         "cargo".into(),
@@ -598,7 +610,7 @@ fn build_native_engine_candidate(project: &Path, environment: &Env) -> Result<Pa
     }
     let output = run_bounded(
         &argv,
-        project,
+        source_root,
         &build_environment,
         NATIVE_CHILD_SECONDS,
         30.0,

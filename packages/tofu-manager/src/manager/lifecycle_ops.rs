@@ -12,7 +12,6 @@ use crate::lockstatus::port_accepts;
 use crate::mlog;
 use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
-use crate::server_binary;
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -602,15 +601,14 @@ impl LifecycleManager {
                 Object::new(),
             );
         }
-        let mut preparation_environment = composition.environment.clone();
         let operation = format!("manager {source} before shutdown");
         let preparation_started = Instant::now();
-        let server = match server_binary::prepare_restart(
+        let runtime = match crate::runtime_binaries::prepare(
             &self.project,
             &self.source_root,
-            &preparation_environment,
+            &composition.environment,
         ) {
-            Ok(server) => server,
+            Ok(runtime) => runtime,
             Err(error) => {
                 return self.refuse_restart(
                     &mut self.lock(),
@@ -620,6 +618,8 @@ impl LifecycleManager {
                 );
             }
         };
+        let mut preparation_environment = runtime.apply(&composition.environment);
+        let server = runtime.server.clone();
         let server_prepared = Instant::now();
         let mut retention_reason = String::new();
         let engine = preparation::run_frontend_preflight(
@@ -696,6 +696,7 @@ impl LifecycleManager {
             &preparation_environment,
             composition.execution_enabled,
             !retention_reason.is_empty(),
+            Some(&runtime),
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -710,6 +711,26 @@ impl LifecycleManager {
         };
         let resident_prepared = Instant::now();
         prepared.server = Some(server.clone());
+        prepared.runtime = Some(runtime.clone());
+        mlog!(
+            Info,
+            "runtime generation {} selected (source={}, server={}, engine={}, sqlAuthority={}, storageEngine={})",
+            runtime.generation,
+            runtime.source_revision.as_deref().unwrap_or("pinned"),
+            server.sha256,
+            runtime.engine.sha256,
+            runtime
+                .sql_authority
+                .as_ref()
+                .map(|sql| sql.sha256.as_str())
+                .unwrap_or("none"),
+            prepared
+                .storage_plan
+                .as_ref()
+                .and_then(|plan| plan.get("binarySha256"))
+                .and_then(Value::as_str)
+                .unwrap_or("retained"),
+        );
         if retention_reason.is_empty() {
             if let Err(error) = self
                 .storage
@@ -741,6 +762,9 @@ impl LifecycleManager {
         }
         if !refusal.is_empty() {
             return self.refuse_restart(&mut s, "admission", &refusal, Object::new());
+        }
+        if let Err(error) = runtime.verify() {
+            return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
         }
         if let Err(error) = server.verify() {
             return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
@@ -784,6 +808,23 @@ impl LifecycleManager {
         if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
             record.insert("serverBinarySha256".into(), json!(server.sha256));
             record.insert("serverSourceRevision".into(), json!(server.source_revision));
+            record.insert("runtimeGeneration".into(), json!(runtime.generation));
+            record.insert("engineBinarySha256".into(), json!(runtime.engine.sha256));
+            record.insert(
+                "sqlAuthorityBinarySha256".into(),
+                json!(runtime
+                    .sql_authority
+                    .as_ref()
+                    .map(|sql| sql.sha256.as_str())),
+            );
+            record.insert(
+                "storageBinarySha256".into(),
+                json!(prepared
+                    .storage_plan
+                    .as_ref()
+                    .and_then(|plan| plan.get("binarySha256"))
+                    .and_then(Value::as_str)),
+            );
             if !retention_reason.is_empty() {
                 record.insert("storageRetained".into(), json!(retention_reason));
             }

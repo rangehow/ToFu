@@ -23,6 +23,12 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   resident host children (`src/resident.rs`), and the optional front-door child
   (`src/front_door.rs`, activated only when `TOFU_FRONT_LISTEN` is explicitly
   set; zero new env knobs) remain subprocess boundaries.
+- `runtime_binaries.rs` prepares one committed runtime generation for every
+  long-lived native process (`tofu-server`, `tofu-engine`, `tofu-sql-authority`)
+  and hands its exact paths/digests to the resident plans. A published release
+  is reused only when its manifest names the committed revision; otherwise a
+  source restart rebuilds all components from that revision. Never restore a
+  server-only build path.
 - `resident.rs` starts native storage and independent execution children.
   It preserves the selected storage connection and recognizes old process
   records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.

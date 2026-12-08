@@ -66,6 +66,25 @@ impl LifecycleManager {
         let _ = std::fs::create_dir_all(&self.data_dir);
         self.disable_legacy_guard();
         let retain_storage = prepared.is_none() && self.storage_retention_active(s);
+        let mut runtime = prepared
+            .as_ref()
+            .and_then(|prepared| prepared.runtime.clone());
+        if prepared.is_none() {
+            match crate::runtime_binaries::prepare(&self.project, &self.source_root, &env) {
+                Ok(selected) => {
+                    env = selected.apply(&env);
+                    runtime = Some(selected);
+                }
+                Err(error) => {
+                    let message =
+                        format!("worker spawn refused during runtime preparation: {error}");
+                    Self::set_observed(s, "crashloop", &message);
+                    self.save_logged(s);
+                    mlog!(Error, "{message}");
+                    return obj(json!({"ok": false, "message": message}));
+                }
+            }
+        }
         if prepared.is_none() {
             let parts = if prepare_engine && !retain_storage {
                 Parts::All
@@ -98,6 +117,7 @@ impl LifecycleManager {
                 &env,
                 composition.execution_enabled,
                 retain_storage,
+                runtime.as_ref(),
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {

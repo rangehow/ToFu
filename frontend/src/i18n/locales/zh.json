@@ -791,6 +791,7 @@
   "conn.backendRestored": "连接已恢复",
   "conn.backendRestoredDesc": "正在重新连接并同步进行中的对话…",
   "conn.backendRetryNow": "立即重试",
+  "conn.reloadPage": "刷新页面",
   "conn.backendSnooze": "暂时隐藏",
   "conn.bootReconnect": "离线，显示缓存的对话，正在重连…",
   "conn.dismiss": "关闭",

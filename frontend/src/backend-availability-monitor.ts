@@ -28,6 +28,7 @@ export interface BackendAvailabilityCopy {
   networkOfflineDescription(): string;
   offlineElapsed(duration: string): string;
   retryNow(): string;
+  reloadPage(): string;
   snooze(): string;
   restoredTitle(): string;
   restoredDescription(): string;
@@ -102,6 +103,7 @@ const COPY_KEYS = Object.freeze({
   networkOfflineDescription: 'conn.networkOfflineDesc',
   offlineElapsed: 'conn.backendOfflineElapsed',
   retryNow: 'conn.backendRetryNow',
+  reloadPage: 'conn.reloadPage',
   snooze: 'conn.backendSnooze',
   restoredTitle: 'conn.backendRestored',
   restoredDescription: 'conn.backendRestoredDesc',
@@ -114,6 +116,7 @@ const FALLBACK_COPY = Object.freeze({
   networkOfflineTitle: '本机网络已断开',
   networkOfflineDescription: '浏览器报告网络已断开。检查网络连接；恢复后页面会自动重连。',
   retryNow: '立即重试',
+  reloadPage: '刷新页面',
   snooze: '暂时隐藏',
   restoredTitle: '连接已恢复',
   restoredDescription: '正在重新连接并同步进行中的对话…',
@@ -320,6 +323,20 @@ export function createBackendAvailabilityMonitor(
     actions.append(
       createActionButton(
         copyOrFallback(
+          ports.copy.reloadPage,
+          COPY_KEYS.reloadPage,
+          FALLBACK_COPY.reloadPage,
+        ),
+        () => {
+          try {
+            browserDocument.defaultView?.location.reload();
+          } catch (error: unknown) {
+            ports.log.warn('[BackendAvailability] page reload failed', error);
+          }
+        },
+      ),
+      createActionButton(
+        copyOrFallback(
           ports.copy.retryNow,
           COPY_KEYS.retryNow,
           FALLBACK_COPY.retryNow,
@@ -511,10 +528,19 @@ export function createBackendAvailabilityMonitor(
     state.probing = true;
     let alive = false;
     let verdictReason = reason;
+    let deadline: number | null = null;
     try {
-      const response = await ports.probeHealth(
-        BACKEND_AVAILABILITY_POLICY.probeTimeoutMs,
-      );
+      const deadlinePromise = new Promise<null>(resolve => {
+        deadline = ports.schedule.setTimeout(
+          () => resolve(null),
+          BACKEND_AVAILABILITY_POLICY.probeTimeoutMs,
+        );
+      });
+      const response = await Promise.race([
+        ports.probeHealth(BACKEND_AVAILABILITY_POLICY.probeTimeoutMs)
+          .catch(() => null),
+        deadlinePromise,
+      ]);
       const status = Number(response?.status) || 0;
       if (status === 401 || status === 403) {
         alive = true;
@@ -532,6 +558,10 @@ export function createBackendAvailabilityMonitor(
         error,
       );
     } finally {
+      if (deadline !== null) {
+        ports.schedule.clearTimeout(deadline);
+        deadline = null;
+      }
       if (generation === state.generation) state.probing = false;
     }
     if (!state.started || generation !== state.generation) return;
@@ -691,6 +721,9 @@ export function createBackendAvailabilityMonitor(
     });
     addListener(browserDocument, 'visibilitychange', () => {
       if (ports.isVisible() && state.phase !== 'online') void probe('visible');
+    });
+    addListener(ports.browserEvents, 'pageshow', () => {
+      if (state.phase !== 'online') void probe('pageshow');
     });
   };
 

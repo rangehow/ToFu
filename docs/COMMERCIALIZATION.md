@@ -204,7 +204,7 @@ live exclusively in Rust with schema authority at
 ## Verification
 
 - Rust authority, `LicenseStore` O(1) cache & Ed25519 signing/verification/grace/tamper tests:
-  `cargo test --offline -p tofu-licensing`
+  `cargo test --offline -p tofu-front-host licensing`
 - Pure-Rust `tofu-front-host` `/api/v4/licensing/*` route tests (401 fail-closed, ETag/304, activate/deactivate, cross-owner isolation):
   `cargo test --manifest-path packages/tofu-front-rs/host/Cargo.toml --offline routes::licensing`
 - Settings Edition & License panel, Setting-Jump, Studio Launchpad, Vendor lazy grammar, and Office World unit tests:

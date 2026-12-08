@@ -2,7 +2,7 @@
 //! The resident-execution owner's implementation of the DAG effect port.
 //!
 //! Responsibility: turn a committed dispatch transition's spawn/abort commands
-//! into real L2 sessions in `tofu-execution-host`. Spawns are idempotent on the
+//! into real L2 sessions in `execution_host`. Spawns are idempotent on the
 //! transition's `spawn_idempotency_key` (the task id and attempt id are derived
 //! from it, and the host dedupes that pair); aborts resolve the worker by its
 //! conversation id so the DAG's stored identity is enough.

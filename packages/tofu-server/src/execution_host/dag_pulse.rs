@@ -235,7 +235,7 @@ fn drain_pulses(
             Some(last),
             now_ms(),
         ) {
-            eprintln!("tofu-execution-host: DAG lease pulse failed: {error}");
+            eprintln!("tofu-server execution_host: DAG lease pulse failed: {error}");
         }
     }
 }

@@ -5,7 +5,7 @@
 One process that mounts the existing Rust owners without a Python backend:
 HTTP transport/auth/native routes/SSE from `tofu-front-host`, one loopback
 storage.v2 client from `tofu-storage-client`, the in-process push wake hub from
-`tofu-front-push`, monotonic process lifecycle, and explicit manager/engine/
+the front host push module, monotonic process lifecycle, and explicit manager/engine/
 execution ports. Entry points: `compose` (`src/composition.rs`),
 `run_serve`/`run_check` (`src/server.rs`). The binary is
 `src/bin/tofu_server.rs`.

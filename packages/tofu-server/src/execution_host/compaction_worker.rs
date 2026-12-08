@@ -1,7 +1,7 @@
 //! Resident background compaction and storage-backed context ledger port.
 //!
 //! Single-authority re-export of [`tofu_core_rs::engine::ledger_runtime`] so
-//! `tofu-execution-host` and `tofu-engine serve` share one implementation,
+//! `execution_host` and `tofu-engine serve` share one implementation,
 //! one process-wide compaction pool, and one executable test specification.
 
 pub use tofu_core_rs::engine::ledger_runtime::{

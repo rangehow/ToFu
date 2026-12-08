@@ -16,6 +16,9 @@
   `docs/crate_guides_baseline.json` is empty.
 - **Automated structural gates**:
   - `make check-rust-locks` fails if any per-crate `Cargo.lock` reappears.
+  - `make architecture-check` rejects normal-dependency cycles, a normal
+    `tofu-db` client edge, and first-party dependencies out of the contract or
+    tooling leaf layers.
   - `make package-map-check` fails on a stale `docs/PACKAGE_MAP.md`, a new crate
     without an owner guide, or a `pub mod` in a remaining mixed-tail crate that
     is not named in its `AGENTS.md`.

@@ -280,7 +280,7 @@ its commit before submission and records the exact gates that ran.
 
 ```sh
 make test-project
-cargo test --locked --offline --manifest-path packages/tofu-workspace/Cargo.toml
+cargo test --locked --offline -p tofu-project
 make test-server
 make contracts-check
 ```

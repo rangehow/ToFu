@@ -1,6 +1,6 @@
 //! Agent-round engine port.
 //!
-//! The resident multi-round loop is owned by `tofu-execution-host`
+//! The resident multi-round loop is owned by `execution_host`
 //! ([`crate::native_execution`]), which drives `tofu-core-rs::engine::session`
 //! directly. This narrower port is the composition's single-round engine
 //! boundary and is intentionally **not** composed: there is no separate
@@ -68,7 +68,7 @@ impl std::fmt::Display for EngineError {
             Self::EvidencePrototypeOnly => write!(
                 formatter,
                 "the composition has no single-round engine owner; resident multi-round execution \
-                 is composed separately through tofu-execution-host"
+                 is composed separately through execution_host"
             ),
         }
     }
@@ -88,7 +88,7 @@ pub struct UnavailableEngine;
 
 pub const ENGINE_REASON: &str =
     "the composition has no single-round engine owner; resident multi-round execution is \
-     composed separately through tofu-execution-host";
+     composed separately through execution_host";
 
 impl EnginePort for UnavailableEngine {
     fn capability(&self) -> EngineCapability {
@@ -114,7 +114,7 @@ mod tests {
         let capability = engine.capability();
         assert!(!capability.available);
         assert_eq!(capability.owner, EngineOwner::TofuCoreRsPrototype);
-        assert!(capability.reason.contains("tofu-execution-host"));
+        assert!(capability.reason.contains("execution_host"));
         let error = engine
             .run_round(EngineRoundRequest {
                 conversation_id: "c1".to_owned(),

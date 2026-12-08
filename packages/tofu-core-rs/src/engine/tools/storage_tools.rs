@@ -16,14 +16,22 @@
 //!   operations, plus shared owner/conversation artifacts in `subagent_artifact_v1`.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_harness_index::{
+    tokenize as index_tokenize, HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv,
+};
 use tofu_storage_client::{StorageError, StorageV2Client};
 
 use crate::engine::cancel::CancelToken;
+use crate::engine::memory_index::{
+    consolidate_memory_write, fetch_embedding_if_configured, load_and_sync_owner_memories,
+    search_memories_hybrid, MemoryWriteInput,
+};
 use crate::engine::types::ToolRun;
 
 /// Owner-scoped `record.*` namespace for durable agent memories.
@@ -156,68 +164,24 @@ fn extract_string_list(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn tokenize_lower(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(|tok| tok.to_ascii_lowercase())
-        .filter(|tok| !tok.is_empty())
-        .collect()
-}
-
 // ── Memory tools (`record.*` in `owner_memory_v1`) ───────────────────────────
 
 fn memory_record_matches_owner(val: &Value, owner_user_id: u64) -> bool {
     val.get("owner_user_id").and_then(Value::as_u64) == Some(owner_user_id)
 }
 
-fn score_memory_match(query_tokens: &[String], raw_query_lower: &str, record: &Value) -> f64 {
-    let name = record.get("name").and_then(Value::as_str).unwrap_or("");
-    let desc = record
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let body = record.get("body").and_then(Value::as_str).unwrap_or("");
-    let tags = extract_string_list(record.get("tags")).join(" ");
-
-    if raw_query_lower.is_empty() {
-        return 1.0;
-    }
-    let name_l = name.to_ascii_lowercase();
-    let desc_l = desc.to_ascii_lowercase();
-    let body_l = body.to_ascii_lowercase();
-    let tags_l = tags.to_ascii_lowercase();
-
-    let mut score = 0.0;
-    if name_l.contains(raw_query_lower) {
-        score += 5.0;
-    }
-    if tags_l.contains(raw_query_lower) {
-        score += 4.0;
-    }
-    if desc_l.contains(raw_query_lower) {
-        score += 3.0;
-    }
-    if body_l.contains(raw_query_lower) {
-        score += 2.0;
-    }
-    for tok in query_tokens {
-        if name_l.contains(tok.as_str()) {
-            score += 2.5;
-        }
-        if tags_l.contains(tok.as_str()) {
-            score += 2.0;
-        }
-        if desc_l.contains(tok.as_str()) {
-            score += 1.5;
-        }
-        if body_l.contains(tok.as_str()) {
-            score += 1.0;
-        }
-    }
-    score
-}
-
 pub fn tool_search_memories(
     ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    tool_search_memories_with_roots(ctx, None, None, args, cancel)
+}
+
+pub fn tool_search_memories_with_roots(
+    ctx: &StorageToolContext<'_>,
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -288,79 +252,49 @@ pub fn tool_search_memories(
         .map(|n| (n as usize).clamp(1, 100))
         .unwrap_or(10);
 
-    let list_payload = json!({
-        "namespace": MEMORY_NAMESPACE,
-        "include_value": true,
-        "limit": 500,
-    });
-    let listed = match ctx
-        .client
-        .query("record.list", list_payload.as_object(), None, None)
-    {
-        Ok(v) => v,
-        Err(err) => return storage_err_run("search_memories", err),
+    let records =
+        match load_and_sync_owner_memories(ctx.client, data_root, workspace, ctx.owner_user_id) {
+            Ok(rows) => rows,
+            Err(detail) => {
+                return ToolRun::Finished {
+                    output: format!("Error (search_memories): {detail}"),
+                    is_error: true,
+                };
+            }
+        };
+
+    let query_emb = if query.is_empty() {
+        None
+    } else {
+        fetch_embedding_if_configured(data_root, query)
     };
-    let rows = listed
-        .as_array()
-        .or_else(|| listed.get("items").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
-
-    let query_lower = query.to_ascii_lowercase();
-    let query_tokens = tokenize_lower(query);
-
-    let mut scored: Vec<(f64, Value)> = Vec::new();
-    for row in rows {
-        let val = row.get("value").cloned().unwrap_or(Value::Null);
-        if !memory_record_matches_owner(&val, ctx.owner_user_id) {
-            continue;
-        }
-        if val.get("enabled").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        if let Some(want_scope) = scope_filter {
-            if val.get("scope").and_then(Value::as_str) != Some(want_scope) {
-                continue;
+    let hits = search_memories_hybrid(
+        ctx.owner_user_id,
+        &records,
+        query,
+        query_emb,
+        scope_filter,
+        tag_filter,
+        top_k,
+        now_unix_ms(),
+    );
+    let has_vector = hits.iter().any(|h| h.vector_score.is_some());
+    let matches: Vec<Value> = hits
+        .into_iter()
+        .map(|mut h| {
+            if let Some(obj) = h.memory.as_object_mut() {
+                obj.insert("score".into(), json!(h.score));
+                if !h.matched_terms.is_empty() {
+                    obj.insert("matched_terms".into(), json!(h.matched_terms));
+                }
             }
-        }
-        if let Some(want_tag) = tag_filter {
-            let tags = extract_string_list(val.get("tags"));
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(want_tag)) {
-                continue;
-            }
-        }
-        let score = score_memory_match(&query_tokens, &query_lower, &val);
-        if score > 0.0 {
-            let mut item = val;
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert(
-                    "version".into(),
-                    json!(row.get("version").and_then(Value::as_u64).unwrap_or(1)),
-                );
-            }
-            scored.push((score, item));
-        }
-    }
-
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                let ta =
-                    a.1.get("updated_at_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                let tb =
-                    b.1.get("updated_at_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                tb.cmp(&ta)
-            })
-    });
-    let matches: Vec<Value> = scored.into_iter().take(top_k).map(|(_, v)| v).collect();
+            h.memory
+        })
+        .collect();
     ToolRun::Finished {
         output: json!({
             "query": query,
+            "mode": if has_vector { "hybrid_bm25_hnsw_rrf" } else { "bm25_temporal" },
             "count": matches.len(),
             "memories": matches,
         })
@@ -371,6 +305,16 @@ pub fn tool_search_memories(
 
 pub fn tool_create_memory(
     ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    tool_create_memory_with_roots(ctx, None, None, args, cancel)
+}
+
+pub fn tool_create_memory_with_roots(
+    ctx: &StorageToolContext<'_>,
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -416,60 +360,368 @@ pub fn tool_create_memory(
         .filter(|s| matches!(*s, "global" | "project"))
         .unwrap_or("global");
     let tags = extract_string_list(args.get("tags"));
-    let now = now_unix_ms();
-
-    let memory_id = args
+    let supersedes_id = args
+        .get("supersedes_id")
+        .or_else(|| args.get("supersedes"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_id = args
         .get("memory_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let slug = slugify(&effective_name);
-            let suffix = short_hash_id(
-                "m",
-                &format!(
-                    "{}:{}:{}:{}",
-                    ctx.owner_user_id, ctx.task_id, ctx.call_id, effective_name
-                ),
-            );
-            format!("{slug}-{suffix}")
-        });
+        .filter(|s| !s.is_empty() && s.len() <= 128);
+    let now = now_unix_ms();
 
-    let record = json!({
-        "id": memory_id,
-        "owner_user_id": ctx.owner_user_id,
-        "name": effective_name,
-        "description": description,
-        "body": body,
-        "tags": tags,
-        "scope": scope,
-        "enabled": true,
-        "created_at_ms": now,
-        "updated_at_ms": now,
-    });
+    let generated_id = {
+        let slug = slugify(&effective_name);
+        let suffix = short_hash_id(
+            "m",
+            &format!(
+                "{}:{}:{}:{}",
+                ctx.owner_user_id, ctx.task_id, ctx.call_id, effective_name
+            ),
+        );
+        format!("{slug}-{suffix}")
+    };
+
+    let existing =
+        load_and_sync_owner_memories(ctx.client, data_root, workspace, ctx.owner_user_id)
+            .unwrap_or_default();
+    let embed_text = format!("{effective_name}\n{description}\n{body}");
+    let embedding = fetch_embedding_if_configured(data_root, &embed_text);
+
+    let plan = consolidate_memory_write(
+        &existing,
+        MemoryWriteInput {
+            owner_user_id: ctx.owner_user_id,
+            requested_id,
+            generated_id: &generated_id,
+            name: &effective_name,
+            description,
+            body,
+            tags,
+            scope,
+            supersedes_id,
+            embedding,
+            now_ms: now,
+        },
+    );
+
+    if let Some((old_id, old_ver, old_val)) = plan.superseded_update {
+        let supersede_payload = json!({
+            "namespace": MEMORY_NAMESPACE,
+            "key": old_id,
+            "value": old_val,
+            "expected_version": old_ver,
+        });
+        let sup_cmd_id = ctx.cmd_id("tool-mem-supersede");
+        if let Err(err) = ctx.client.command(
+            "record.put",
+            supersede_payload.as_object(),
+            Some(&sup_cmd_id),
+            None,
+        ) {
+            return storage_err_run("create_memory.supersede", err);
+        }
+    }
+
     let payload = json!({
         "namespace": MEMORY_NAMESPACE,
-        "key": memory_id,
-        "value": record,
-        "expected_version": 0,
+        "key": plan.memory_id,
+        "value": plan.record,
+        "expected_version": plan.expected_version,
     });
-    let cmd_id = ctx.cmd_id("tool-mem-create");
+    let cmd_id = ctx.cmd_id(if plan.merged_from_existing {
+        "tool-mem-merge-dedup"
+    } else {
+        "tool-mem-create"
+    });
     match ctx
         .client
         .command("record.put", payload.as_object(), Some(&cmd_id), None)
     {
-        Ok(res) => ToolRun::Finished {
-            output: json!({
+        Ok(res) => {
+            let mut out = json!({
                 "ok": true,
-                "memory_id": memory_id,
-                "version": res.get("version").and_then(Value::as_u64).unwrap_or(1),
-                "memory": record,
-            })
-            .to_string(),
+                "action": plan.action,
+                "memory_id": plan.memory_id,
+                "version": res
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(plan.expected_version + 1),
+                "recurrence_count": plan.recurrence_count,
+                "memory": plan.record,
+            });
+            if let Some(proposal) = plan.graduation_proposal {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("graduation_proposal".into(), json!(proposal));
+                }
+            }
+            ToolRun::Finished {
+                output: out.to_string(),
+                is_error: false,
+            }
+        }
+        Err(err) => storage_err_run("create_memory", err),
+    }
+}
+
+// ── Knowledge Library tools (`knowledge.search.candidates` / `knowledge.document.content` / `knowledge.catalog`) ──
+
+pub fn tool_search_knowledge(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+
+    let query = args
+        .get("query")
+        .or_else(|| args.get("q"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if query.is_empty() {
+        return ToolRun::Finished {
+            output: "Error: knowledge_search requires a non-empty query".into(),
+            is_error: true,
+        };
+    }
+    let limit = args
+        .get("limit")
+        .or_else(|| args.get("top_k"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 30))
+        .unwrap_or(8);
+
+    let mut seen = HashSet::new();
+    let mut tokens: Vec<String> = Vec::new();
+    for tok in index_tokenize(query) {
+        if seen.insert(tok.clone()) {
+            tokens.push(tok);
+            if tokens.len() >= 32 {
+                break;
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return ToolRun::Finished {
+            output: json!({ "query": query, "count": 0, "results": [] }).to_string(),
+            is_error: false,
+        };
+    }
+
+    let payload = json!({
+        "user_id": ctx.owner_user_id,
+        "tokens": tokens,
+        "limit": 120,
+    });
+    let raw = match ctx.client.query(
+        "knowledge.search.candidates",
+        payload.as_object(),
+        None,
+        None,
+    ) {
+        Ok(v) => v,
+        Err(err) => return storage_err_run("knowledge_search", err),
+    };
+    let rows: Vec<Map<String, Value>> = raw
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_object).cloned().collect())
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return ToolRun::Finished {
+            output: json!({ "query": query, "count": 0, "results": [] }).to_string(),
+            is_error: false,
+        };
+    }
+
+    let scope = IndexScope::for_owner("default", &ctx.owner_user_id.to_string(), "knowledge")
+        .unwrap_or_else(|_| IndexScope::from_prefix(b"knowledge").expect("static prefix"));
+    let index = HybridIndex::cosine(scope);
+    let mut kv = MemKv::new();
+    let mut by_id: std::collections::HashMap<String, Map<String, Value>> =
+        std::collections::HashMap::new();
+    for (idx, row) in rows.into_iter().enumerate() {
+        let key = format!("chunk-{idx}");
+        let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+        let section = row.get("section").and_then(Value::as_str).unwrap_or("");
+        let text = row
+            .get("text")
+            .or_else(|| row.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let prev = row.get("prev_text").and_then(Value::as_str).unwrap_or("");
+        let next = row.get("next_text").and_then(Value::as_str).unwrap_or("");
+        let composite = format!("{name}\n{section}\n{prev}\n{text}\n{next}");
+        let _ = index.upsert(
+            &mut kv,
+            HybridDoc {
+                id: key.clone(),
+                text: composite,
+                embedding: None,
+                namespace: row
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("doc")
+                    .to_owned(),
+                metadata: Value::Null,
+                created_at_ms: 0,
+            },
+        );
+        by_id.insert(key, row);
+    }
+
+    let hits = index
+        .search(&kv, &HybridQuery::text(query, limit))
+        .unwrap_or_default();
+    let mut results = Vec::new();
+    for hit in hits {
+        let Some(row) = by_id.remove(&hit.doc_id) else {
+            continue;
+        };
+        let excerpt = row
+            .get("text")
+            .or_else(|| row.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let trimmed: String = excerpt.chars().take(1_200).collect();
+        results.push(json!({
+            "document_id": row.get("document_id").cloned().unwrap_or(Value::Null),
+            "name": row.get("name").cloned().unwrap_or(Value::Null),
+            "section": row.get("section").cloned().unwrap_or(Value::Null),
+            "ordinal": row.get("ordinal").cloned().unwrap_or(Value::Null),
+            "score": hit.score,
+            "matched_terms": hit.matched_terms,
+            "excerpt": trimmed,
+        }));
+    }
+
+    ToolRun::Finished {
+        output: json!({
+            "query": query,
+            "count": results.len(),
+            "results": results,
+        })
+        .to_string(),
+        is_error: false,
+    }
+}
+
+pub fn tool_knowledge_get(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let Some(document_id) = args
+        .get("document_id")
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ToolRun::Finished {
+            output: "Error: knowledge_get requires document_id".into(),
+            is_error: true,
+        };
+    };
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(60)
+        .clamp(1, 200);
+    let payload = json!({
+        "user_id": ctx.owner_user_id,
+        "document_id": document_id,
+        "offset": offset,
+        "limit": limit,
+    });
+    match ctx.client.query(
+        "knowledge.document.content",
+        payload.as_object(),
+        None,
+        None,
+    ) {
+        Ok(val) if val.is_null() => ToolRun::Finished {
+            output: format!("Knowledge document {document_id:?} not found."),
+            is_error: true,
+        },
+        Ok(val) => ToolRun::Finished {
+            output: val.to_string(),
             is_error: false,
         },
-        Err(err) => storage_err_run("create_memory", err),
+        Err(err) => storage_err_run("knowledge_get", err),
+    }
+}
+
+pub fn tool_knowledge_list(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let page_size = args
+        .get("page_size")
+        .or_else(|| args.get("limit"))
+        .and_then(Value::as_i64)
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let category = args
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let sort = args
+        .get("sort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("updated");
+    let payload = json!({
+        "user_id": ctx.owner_user_id,
+        "page": page,
+        "page_size": page_size,
+        "query": query,
+        "category": category,
+        "sort": sort,
+    });
+    match ctx
+        .client
+        .query("knowledge.catalog", payload.as_object(), None, None)
+    {
+        Ok(val) => ToolRun::Finished {
+            output: val.to_string(),
+            is_error: false,
+        },
+        Err(err) => storage_err_run("knowledge_list", err),
     }
 }
 

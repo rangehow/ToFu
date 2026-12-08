@@ -133,6 +133,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "todo_list"
         // Knowledge, skills, paper, research, channels, router, orchestration read-only
         | "knowledge_search"
+        | "search_knowledge"
         | "knowledge_get"
         | "knowledge_list"
         | "skills_list"
@@ -330,19 +331,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "router.memo.rework",
         }),
 
-        // ── Knowledge, translate, skills (`tofu-knowledge-studio-cli`) ────────
-        "knowledge_search" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::KnowledgeStudio,
-            op: "knowledge_search",
-        }),
-        "knowledge_get" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::KnowledgeStudio,
-            op: "knowledge_get",
-        }),
-        "knowledge_list" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::KnowledgeStudio,
-            op: "knowledge_list",
-        }),
+        // ── Knowledge, translate, skills ─────────────────────────────────────
+        "knowledge_search" | "search_knowledge" | "knowledge_get" | "knowledge_list" => {
+            Some(ToolRoute::Native)
+        }
         "knowledge_upsert" | "knowledge_write" => Some(ToolRoute::DomainCli {
             domain: DomainKind::KnowledgeStudio,
             op: "knowledge_upsert",
@@ -810,13 +802,9 @@ mod tests {
                 op: "paper_search"
             })
         );
-        assert_eq!(
-            route_for_tool("knowledge_search"),
-            Some(ToolRoute::DomainCli {
-                domain: DomainKind::KnowledgeStudio,
-                op: "knowledge_search"
-            })
-        );
+        assert_eq!(route_for_tool("knowledge_search"), Some(ToolRoute::Native));
+        assert_eq!(route_for_tool("search_knowledge"), Some(ToolRoute::Native));
+        assert_eq!(route_for_tool("knowledge_get"), Some(ToolRoute::Native));
         assert_eq!(
             route_for_tool("admit_dag"),
             Some(ToolRoute::DomainCli {

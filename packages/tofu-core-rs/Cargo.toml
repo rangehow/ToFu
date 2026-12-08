@@ -45,6 +45,7 @@ tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-scheduler = { path = "../tofu-scheduler" }
 tofu-tasks = { path = "../tofu-tasks" }
 tofu-memory = { path = "../tofu-memory" }
+tofu-harness-index = { path = "../tofu-harness-index" }
 tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-search-native = { path = "../tofu-search/rust", default-features = false }

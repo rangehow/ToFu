@@ -1443,6 +1443,7 @@ fn execute_conversation_attempt(
             worker_claim: claim.to_json(),
         });
     }
+    let colab_execution_available = colab_host.is_some();
     if resource_tools_allowed {
         tools = tools.with_resource_tools();
         if ctx.research_harvest_available {
@@ -1846,6 +1847,26 @@ fn execute_conversation_attempt(
                                 .take_while(|message| message.role == Role::System)
                                 .count();
                             messages.insert(end, material);
+                        }
+                        if resource_tools_allowed
+                            && !planner
+                            && !restricted_project
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                            && !staged_automation_agent
+                        {
+                            if let Some(res_ctx) = super::resource_context::build_system_context(
+                                &ctx.client,
+                                &ctx.data_root,
+                                ctx.owner_user_id,
+                                colab_execution_available,
+                            ) {
+                                let end = messages
+                                    .iter()
+                                    .take_while(|message| message.role == Role::System)
+                                    .count();
+                                messages.insert(end, Message::text(Role::System, res_ctx));
+                            }
                         }
                         let planner_turn =
                             planner && turn["actor"] == "planner" && turn["kind"] == "plan";

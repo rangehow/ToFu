@@ -2,23 +2,30 @@
 
 use super::fernet::{open_bound_secret, seal_bound_secret};
 use super::{
-    now_millis, parse_query_pairs, random_hex, require_owner_id, sha256_hex, v4_forbidden,
-    v4_json_response_with_headers, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    now_millis, parse_query_pairs, random_hex, require_owner_id, sha256_hex, v4_bad_request,
+    v4_forbidden, v4_json_response_with_headers, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::auth::AuthContext;
 use crate::BoxBody;
-use http::{header, HeaderValue, Method, Response, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use std::{future::Future, io, pin::Pin};
+use tofu_resource_fabric::changes::{
+    change_key, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement,
+    NAMESPACE as CHANGES_NAMESPACE,
+};
 use tofu_resource_fabric::colab::{
-    self, Authorization, Grant, GrantTokens, OAuthClient, Pending, Tokens,
-    AUTHORIZATION_NAMESPACE as NAMESPACE, CALLBACK_PATH, SECRET_PURPOSE,
+    self, Authorization, Grant, GrantTokens, OAuthClient, OAuthClientConfig, Operation, Pending,
+    Runtime, RuntimeRequirement, Tokens, AUTHORIZATION_NAMESPACE as NAMESPACE, CALLBACK_PATH,
+    SECRET_PURPOSE,
 };
 
 pub use tofu_resource_fabric::colab::{Body as ColabBody, Request as ColabRequest};
 
 const COLLECTION: &str = "/api/v4/resources/colab";
+const CONFIG_PATH: &str = "/api/v4/resources/colab/config";
+const ALLOCATE_PATH: &str = "/api/v4/resources/colab/allocate";
 const AUTHORIZE: &str = "/api/v4/resources/colab/oauth/authorize";
 /// OAuth state may be returned only while this interaction is current.
 const OAUTH_FLOW_TTL_SECONDS: i64 = 600;
@@ -178,15 +185,19 @@ fn redirect(method: &Method, request_id: &str, target: &str) -> Response<BoxBody
 }
 
 pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
-    (method == Method::POST && path == AUTHORIZE)
+    (method == Method::POST && matches!(path, AUTHORIZE | ALLOCATE_PATH))
+        || (method == Method::PUT && path == CONFIG_PATH)
         || (method == Method::DELETE && path == COLLECTION)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -196,29 +207,176 @@ pub(super) async fn handle(
     {
         return None;
     }
-    let response = serve(routes, method, path, query, principal, request_id).await;
+    let response = serve(routes, method, path, query, headers, body, principal, request_id).await;
     Some(response)
 }
 
+fn suggested_redirect_uri(headers: &HeaderMap) -> String {
+    let valid_origin = |raw: &str| -> Option<String> {
+        let parsed = url::Url::parse(raw.trim()).ok()?;
+        let host = parsed.host_str()?;
+        let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        if parsed.scheme() == "https" || (loopback && parsed.scheme() == "http") {
+            Some(parsed.origin().ascii_serialization())
+        } else {
+            None
+        }
+    };
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(valid_origin)
+    {
+        return format!("{origin}{CALLBACK_PATH}");
+    }
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"));
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('@'));
+    if let Some(host) = host {
+        let host_name = host.split(':').next().unwrap_or(host);
+        let loopback = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
+        let scheme = forwarded_proto.unwrap_or(if loopback { "http" } else { "https" });
+        let candidate = format!("{scheme}://{host}");
+        if let Some(origin) = valid_origin(&candidate) {
+            return format!("{origin}{CALLBACK_PATH}");
+        }
+    }
+    format!("http://localhost:8000{CALLBACK_PATH}")
+}
+
+async fn write_oauth_config_file(
+    routes: &NativeRoutes,
+    config: &OAuthClientConfig,
+) -> Result<(), &'static str> {
+    let dir = routes.config_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| "Could not create Tofu config directory for Colab OAuth.")?;
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|_| "Could not serialize Colab OAuth configuration.")?;
+    let suffix = random_hex(8).map_err(|_| "Could not generate temp filename.")?;
+    let tmp = dir.join(format!("colab-oauth.{suffix}.tmp"));
+    let target = dir.join("colab-oauth.json");
+    tokio::fs::write(&tmp, &bytes)
+        .await
+        .map_err(|_| "Could not write Colab OAuth configuration file.")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+    }
+    if tokio::fs::rename(&tmp, &target).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err("Could not save Colab OAuth configuration file.");
+    }
+    Ok(())
+}
+
+async fn list_ready_allocations(
+    routes: &NativeRoutes,
+    owner: i64,
+    grant_id: &str,
+) -> Vec<Value> {
+    let prefix = format!("{owner}:");
+    let request = json!({
+        "namespace": CHANGES_NAMESPACE,
+        "prefix": prefix,
+        "after_key": "",
+        "limit": 200,
+    });
+    let Ok(rows) = routes
+        .query("record.list", request.as_object().unwrap().clone())
+        .await
+    else {
+        return Vec::new();
+    };
+    let Some(arr) = rows.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in arr {
+        let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone()) else {
+            continue;
+        };
+        if record.owner != owner as u64 {
+            continue;
+        }
+        if let Settlement::Colab {
+            allocation:
+                ColabAllocation::Ready {
+                    grant_id: ref gid,
+                    ref runtime,
+                    outcome,
+                    ..
+                },
+        } = record.settlement
+        {
+            if gid == grant_id {
+                out.push(json!({
+                    "id": record.id,
+                    "runtime": runtime,
+                    "outcome": outcome,
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn direct_request_id() -> Result<String, &'static str> {
+    let mut bytes = random_hex(16)
+        .map_err(|_| "Could not allocate a Colab request identifier.")?
+        .into_bytes();
+    bytes[12] = b'4';
+    bytes[16] = match bytes[16] {
+        b'0' | b'4' | b'8' | b'c' => b'8',
+        b'1' | b'5' | b'9' | b'd' => b'9',
+        b'2' | b'6' | b'a' | b'e' => b'a',
+        _ => b'b',
+    };
+    let hex = String::from_utf8(bytes).map_err(|_| "Invalid Colab request identifier.")?;
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    if !principal.is_some_and(|principal| principal.has_scope("admin")) {
+    let Some(principal) = principal.filter(|p| p.has_scope("admin")) else {
         return v4_forbidden(
             method,
             "Colab account access requires an administrator.",
             path,
             request_id,
         );
-    }
+    };
     let ok = |value: Value| {
         v4_json_response_with_headers(
             method,
@@ -235,6 +393,38 @@ async fn serve(
     if method == Method::HEAD {
         return ok(json!({}));
     }
+    let suggested = suggested_redirect_uri(headers);
+    if method == Method::PUT && path == CONFIG_PATH {
+        let parsed: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    "Invalid JSON body for Colab OAuth configuration.",
+                    path,
+                    request_id,
+                )
+            }
+        };
+        let cfg = match OAuthClientConfig::from_input_value(&parsed, Some(&suggested)) {
+            Ok(cfg) => cfg,
+            Err(detail) => return v4_bad_request(method, detail, path, request_id),
+        };
+        if let Err(detail) = write_oauth_config_file(routes, &cfg).await {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "colab_configuration_save_failed",
+                detail,
+            );
+        }
+        let client = OAuthClient::from_json(&serde_json::to_vec(&cfg).unwrap_or_default()).ok();
+        routes.notify_devices_changed(owner);
+        return ok(json!({
+            "configured": true,
+            "redirect_uri": cfg.redirect_uri,
+            "client_id_preview": client.map(|c| c.client_id_preview()).unwrap_or_default(),
+        }));
+    }
     let (mut authorization, revision) = match load(routes, owner).await {
         Ok(record) => record,
         Err(error) => return storage(error),
@@ -244,13 +434,18 @@ async fn serve(
             if let Err(error) = save(routes, owner, revision, &Authorization::default()).await {
                 return storage(error);
             }
+            routes.notify_devices_changed(owner);
         }
         return ok(json!({"connected": false}));
     }
     let client = match configured_client(routes).await {
         Ok(Some(client)) => client,
         Ok(None) if path == COLLECTION => {
-            return ok(json!({"configured": false, "connected": false}))
+            return ok(json!({
+                "configured": false,
+                "connected": false,
+                "suggested_redirect_uri": suggested,
+            }))
         }
         Err(detail) if path != CALLBACK_PATH => {
             return fail(
@@ -270,6 +465,8 @@ async fn serve(
             )
         }
     };
+    let client_id_preview = client.client_id_preview();
+    let redirect_uri = client.redirect_uri().to_owned();
     let Some(transport) = &routes.colab_transport else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -277,6 +474,249 @@ async fn serve(
             "Colab network access is unavailable.",
         );
     };
+    if method == Method::POST && path == ALLOCATE_PATH {
+        let requirements = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            RuntimeRequirement::default()
+        } else {
+            let parsed: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return v4_bad_request(
+                        method,
+                        "Invalid JSON body for Colab allocation.",
+                        path,
+                        request_id,
+                    )
+                }
+            };
+            let req_val = parsed
+                .get("requirements")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match serde_json::from_value::<RuntimeRequirement>(req_val) {
+                Ok(req) => match req.validate() {
+                    Ok(()) => req,
+                    Err(detail) => return v4_bad_request(method, detail, path, request_id),
+                },
+                Err(_) => {
+                    return v4_bad_request(
+                        method,
+                        "Invalid Colab hardware requirements.",
+                        path,
+                        request_id,
+                    )
+                }
+            }
+        };
+        let conn = match renew(
+            routes,
+            owner,
+            &client,
+            transport.as_ref(),
+            authorization,
+            revision,
+            None,
+        )
+        .await
+        {
+            Ok(conn) => conn,
+            Err(error) => return error.response(method, path, request_id),
+        };
+        let approver = if principal.name.is_empty() {
+            format!("owner:{owner}")
+        } else {
+            principal.name.clone()
+        };
+        let runtimes = match conn.runtimes().await {
+            Ok(r) => r,
+            Err(error) => return error.response(method, path, request_id),
+        };
+        let allocation = if let Some(runtime) = requirements.reusable(&runtimes) {
+            ColabAllocation::Ready {
+                grant_id: conn.grant_id.clone(),
+                runtime: runtime.clone(),
+                outcome: ColabOutcome::Reused,
+                approver: Some(approver.clone()),
+            }
+        } else {
+            let specs = match conn.specs().await {
+                Ok(s) => s,
+                Err(error) => return error.response(method, path, request_id),
+            };
+            // Prefer GPU when user clicks 1-click allocate without restricting variant.
+            let chosen_spec = if requirements.variant.is_none() && requirements.accelerator.is_none()
+            {
+                let gpu_pref = RuntimeRequirement {
+                    variant: Some("VARIANT_GPU".to_owned()),
+                    accelerator: None,
+                    shape: requirements.shape.clone(),
+                };
+                gpu_pref
+                    .eligible(&specs)
+                    .or_else(|| requirements.eligible(&specs))
+                    .cloned()
+            } else {
+                requirements.eligible(&specs).cloned()
+            };
+            let Some(spec) = chosen_spec else {
+                return fail(
+                    StatusCode::CONFLICT,
+                    "colab_no_eligible_spec",
+                    "This Google account has no matching Colab runtime or eligible hardware specification.",
+                );
+            };
+            let provider_req_id = match direct_request_id() {
+                Ok(id) => id,
+                Err(detail) => {
+                    return fail(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "colab_allocation_unavailable",
+                        detail,
+                    )
+                }
+            };
+            let runtime_id = colab::allocation_runtime_id(&conn.grant_id, &spec);
+            let runtime_name = format!("runtimes/{runtime_id}");
+            let existing = match conn
+                .send(colab::get_runtime(&runtime_name).expect("valid deterministic runtime name"))
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) => return error.response(method, path, request_id),
+            };
+            if existing.status.is_success() {
+                let Ok(runtime): Result<Runtime, _> = colab::parse_runtime(existing.body) else {
+                    return fail(
+                        StatusCode::BAD_GATEWAY,
+                        "colab_creation_unconfirmed",
+                        "Google returned an invalid Colab runtime.",
+                    );
+                };
+                ColabAllocation::Ready {
+                    grant_id: conn.grant_id.clone(),
+                    runtime,
+                    outcome: ColabOutcome::Reused,
+                    approver: Some(approver.clone()),
+                }
+            } else {
+                let created = match conn
+                    .send(colab::create_runtime(&runtime_id, &provider_req_id, &spec))
+                    .await
+                {
+                    Ok(reply) => reply,
+                    Err(error) => return error.response(method, path, request_id),
+                };
+                if !created.status.is_success() {
+                    return fail(
+                        StatusCode::BAD_GATEWAY,
+                        "colab_creation_unconfirmed",
+                        "Google could not start the Colab runtime.",
+                    );
+                }
+                match colab::parse_operation(created.body) {
+                    Ok(Operation::Succeeded(runtime)) => ColabAllocation::Ready {
+                        grant_id: conn.grant_id.clone(),
+                        runtime,
+                        outcome: ColabOutcome::Created,
+                        approver: Some(approver.clone()),
+                    },
+                    Ok(Operation::Pending(op_name)) => ColabAllocation::Creating {
+                        grant_id: conn.grant_id.clone(),
+                        spec: spec.clone(),
+                        approver: approver.clone(),
+                        request_id: provider_req_id,
+                        runtime_id,
+                        operation: Some(op_name),
+                    },
+                    Ok(Operation::Failed(provider_code)) => ColabAllocation::Failed {
+                        approver: approver.clone(),
+                        spec: spec.clone(),
+                        provider_code,
+                    },
+                    Err(_) => {
+                        return fail(
+                            StatusCode::BAD_GATEWAY,
+                            "colab_creation_unconfirmed",
+                            "Google returned an unexpected Colab creation operation.",
+                        )
+                    }
+                }
+            }
+        };
+        let Ok(hex) = random_hex(16) else {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "colab_allocation_unavailable",
+                "Could not generate Colab allocation identifier.",
+            );
+        };
+        let allocation_id = format!("rch-{hex}");
+        let record = ChangeRecord {
+            owner: owner as u64,
+            id: allocation_id.clone(),
+            base_revision: 0,
+            conversation_id: None,
+            intent: ChangeIntent::PrepareColab { requirements },
+            workspace_move_review: None,
+            paired_workspace_review: None,
+            workspace_execution_review: None,
+            named_service_request: None,
+            settlement: Settlement::Colab {
+                allocation: allocation.clone(),
+            },
+        };
+        let put_req = json!({
+            "namespace": CHANGES_NAMESPACE,
+            "key": change_key(owner as u64, &allocation_id),
+            "user_id": owner,
+            "expected_version": 0,
+            "value": record,
+        });
+        if let Err(error) = routes
+            .command(
+                "record.put",
+                put_req.as_object().unwrap().clone(),
+                Some(format!("colab-direct-allocate:{hex}")),
+            )
+            .await
+        {
+            return storage(error);
+        }
+        routes.notify_devices_changed(owner);
+        return match allocation {
+            ColabAllocation::Ready {
+                runtime, outcome, ..
+            } => ok(json!({
+                "allocation_id": allocation_id,
+                "state": "ready",
+                "outcome": outcome,
+                "runtime": runtime,
+            })),
+            ColabAllocation::Creating {
+                spec, operation, ..
+            } => ok(json!({
+                "allocation_id": allocation_id,
+                "state": "creating",
+                "spec": spec,
+                "operation": operation,
+            })),
+            ColabAllocation::Failed {
+                spec,
+                provider_code,
+                ..
+            } => ok(json!({
+                "allocation_id": allocation_id,
+                "state": "failed",
+                "spec": spec,
+                "provider_code": provider_code,
+            })),
+            ColabAllocation::Offered { spec, .. } => ok(json!({
+                "allocation_id": allocation_id,
+                "state": "offered",
+                "spec": spec,
+            })),
+        };
+    }
     if path == AUTHORIZE {
         let generated =
             random_hex(32).and_then(|state| random_hex(32).map(|verifier| (state, verifier)));
@@ -407,20 +847,51 @@ async fn serve(
     .await
     {
         Ok(access) => access,
-        Err(AccessError::NotConnected) => return ok(json!({"configured":true, "connected":false})),
+        Err(AccessError::NotConnected) => {
+            return ok(json!({
+                "configured": true,
+                "connected": false,
+                "client_id_preview": client_id_preview,
+                "redirect_uri": redirect_uri,
+                "suggested_redirect_uri": suggested,
+            }))
+        }
         Err(AccessError::Reconnect) => {
-            return ok(json!({"configured":true, "connected":false, "reconnect":true}))
+            return ok(json!({
+                "configured": true,
+                "connected": false,
+                "reconnect": true,
+                "client_id_preview": client_id_preview,
+                "redirect_uri": redirect_uri,
+                "suggested_redirect_uri": suggested,
+            }))
         }
         Err(error) => return error.response(method, path, request_id),
     };
-    let (runtimes, specs) = tokio::join!(access.runtimes(), access.specs());
+    let (runtimes, specs, active_allocations) = tokio::join!(
+        access.runtimes(),
+        access.specs(),
+        list_ready_allocations(routes, owner, &access.grant_id)
+    );
     match (runtimes, specs) {
         (Ok(runtimes), Ok(specs)) => ok(json!({
-            "configured":true, "connected":true, "runtimes":runtimes, "runtime_specs":specs,
+            "configured": true,
+            "connected": true,
+            "client_id_preview": client_id_preview,
+            "redirect_uri": redirect_uri,
+            "suggested_redirect_uri": suggested,
+            "runtimes": runtimes,
+            "runtime_specs": specs,
+            "active_allocations": active_allocations,
         })),
-        (Err(AccessError::Reconnect), _) | (_, Err(AccessError::Reconnect)) => {
-            ok(json!({"configured":true, "connected":false, "reconnect":true}))
-        }
+        (Err(AccessError::Reconnect), _) | (_, Err(AccessError::Reconnect)) => ok(json!({
+            "configured": true,
+            "connected": false,
+            "reconnect": true,
+            "client_id_preview": client_id_preview,
+            "redirect_uri": redirect_uri,
+            "suggested_redirect_uri": suggested,
+        })),
         (Err(error), _) | (_, Err(error)) => error.response(method, path, request_id),
     }
 }
@@ -614,6 +1085,7 @@ pub(super) struct ColabHubSummary {
     pub connected: bool,
     pub pending: bool,
     pub transport_available: bool,
+    pub ready_allocations: usize,
 }
 
 pub(super) async fn hub_summary(
@@ -623,6 +1095,10 @@ pub(super) async fn hub_summary(
     let configured = configured_client(routes).await.ok().flatten().is_some();
     let (auth, _) = load(routes, owner).await?;
     let connected = auth.grant.is_some();
+    let ready_allocations = match auth.grant.as_ref() {
+        Some(grant) => list_ready_allocations(routes, owner, &grant.id).await.len(),
+        None => 0,
+    };
     let now_s = now_millis().div_euclid(1000);
     let pending = auth.pending.as_ref().is_some_and(|p| p.expires_at > now_s);
     Ok(ColabHubSummary {
@@ -630,5 +1106,6 @@ pub(super) async fn hub_summary(
         connected,
         pending,
         transport_available: routes.colab_transport.is_some(),
+        ready_allocations,
     })
 }

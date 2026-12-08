@@ -942,14 +942,19 @@ async fn handle_snapshot(
             } else {
                 HubHealthStatus::Unconfigured
             };
-            let summary = if colab_state.connected {
-                "Google Colab authorized · Ready for managed GPU/TPU runtimes".into()
+            let summary = if colab_state.connected && colab_state.ready_allocations > 0 {
+                format!(
+                    "Connected · {} ready runtime(s) · Agent can run GPU/Python directly",
+                    colab_state.ready_allocations
+                )
+            } else if colab_state.connected {
+                "Connected · Ready for 1-click GPU/TPU launch & direct Agent execution".into()
             } else if colab_state.pending {
                 "Google OAuth authorization pending completion".into()
             } else if colab_state.configured {
-                "OAuth client ready · Connect Google / Gemini account for Colab GPUs".into()
+                "OAuth client configured · Click to sign in with Google / Gemini".into()
             } else {
-                "Configure Google OAuth client on Home to unlock Gemini Colab GPU compute".into()
+                "1-step UI setup for Google OAuth to unlock Gemini Colab GPU compute".into()
             };
             let mut metrics = Vec::new();
             metrics.push(HubMetric::text(
@@ -957,12 +962,19 @@ async fn handle_snapshot(
                 if colab_state.connected {
                     "Connected"
                 } else if colab_state.configured {
-                    "Configured"
+                    "Ready to Sign In"
                 } else {
-                    "Not configured"
+                    "Setup in UI"
                 },
             ));
-            metrics.push(HubMetric::text("Compute", "GPU / TPU"));
+            metrics.push(HubMetric::text(
+                "Runtime",
+                if colab_state.ready_allocations > 0 {
+                    format!("{} ready", colab_state.ready_allocations)
+                } else {
+                    "GPU / TPU".into()
+                },
+            ));
             items.push(HubResourceItem {
                 id: "colab:managed".into(),
                 category: HubCategory::Compute,
@@ -999,6 +1011,7 @@ async fn handle_snapshot(
                     "connected": colab_state.connected,
                     "pending": colab_state.pending,
                     "transport_available": colab_state.transport_available,
+                    "ready_allocations": colab_state.ready_allocations,
                 })),
             });
         }

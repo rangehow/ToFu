@@ -1,10 +1,7 @@
-/** Sidebar Resource Hub dock, Quick-Peek popover, and welcome browser-extension CTA.
+/** Sleek Sidebar Resource Hub dock, floating Quick-Peek popover, and welcome browser CTA.
  *
- * The anchor (`#sidebarDevicesPill`, index.html) links directly to `#/resources`, so it works before this
- * module loads; this idle-loaded module fills in the unified live telemetry (nodes, compute/Colab, network,
- * cloud drives & storage, subscriptions) from the shared DevicesStore and powers the floating Quick-Peek
- * popover above the sidebar footer without forcing a full-page switch.
- * Entry point: mountDevicesPill. Dependencies: devices store, hub-model, i18n.
+ * Keeps the sidebar footer whisper-quiet and single-tier (icon + title + live summary + dot)
+ * while offering an instant floating Quick-Peek overview with 1-click category jump & resource add.
  */
 import { t } from '../i18n';
 import { goToWorkspace } from '../application-shell/page-host';
@@ -47,18 +44,19 @@ export function welcomeInstallVisible(snapshot: DevicesSnapshot): boolean {
   return browsers.value.length === 0;
 }
 
-const DOCK_PILLARS: ReadonlyArray<{ key: HubCategory; labelKey: 'devicesPage.hub.cat.nodes' | 'devicesPage.hub.cat.compute' | 'devicesPage.hub.cat.network' | 'devicesPage.hub.cat.storage' }> = [
+const PEEK_ROWS: ReadonlyArray<{
+  key: HubCategory;
+  labelKey:
+    | 'devicesPage.hub.cat.nodes'
+    | 'devicesPage.hub.cat.compute'
+    | 'devicesPage.hub.cat.network'
+    | 'devicesPage.hub.cat.storage'
+    | 'devicesPage.hub.cat.subscriptions';
+}> = [
   { key: 'nodes', labelKey: 'devicesPage.hub.cat.nodes' },
   { key: 'compute', labelKey: 'devicesPage.hub.cat.compute' },
-  { key: 'network', labelKey: 'devicesPage.hub.cat.network' },
   { key: 'storage', labelKey: 'devicesPage.hub.cat.storage' },
-];
-
-const PEEK_ROWS: ReadonlyArray<{ key: HubCategory; labelKey: 'devicesPage.hub.cat.nodes' | 'devicesPage.hub.cat.compute' | 'devicesPage.hub.cat.network' | 'devicesPage.hub.cat.storage' | 'devicesPage.hub.cat.subscriptions' }> = [
-  { key: 'nodes', labelKey: 'devicesPage.hub.cat.nodes' },
-  { key: 'compute', labelKey: 'devicesPage.hub.cat.compute' },
   { key: 'network', labelKey: 'devicesPage.hub.cat.network' },
-  { key: 'storage', labelKey: 'devicesPage.hub.cat.storage' },
   { key: 'subscriptions', labelKey: 'devicesPage.hub.cat.subscriptions' },
 ];
 
@@ -88,7 +86,6 @@ export function mountDevicesPill(): void {
   mounted = true;
 
   const status = anchor.querySelector<HTMLElement>('[data-devices-pill-status]');
-  const pillarsSlot = anchor.querySelector<HTMLElement>('[data-resource-dock-pillars]');
   const peekBtn = document.getElementById('resourceDockPeekBtn') as HTMLButtonElement | null;
   const peekHost = document.getElementById('resourceDockPeek');
   const dockRoot = document.getElementById('sidebarResourceDock');
@@ -110,33 +107,6 @@ export function mountDevicesPill(): void {
     if (open) renderPeek(latestSnapshot);
   };
 
-  const renderPillars = (snapshot: DevicesSnapshot) => {
-    if (!pillarsSlot) return;
-    if (snapshot.loading && !snapshot.fleet && snapshot.sources?.hub?.state !== 'ok') {
-      pillarsSlot.replaceChildren();
-      return;
-    }
-    const hub = projectHubFromDevicesSnapshot(snapshot);
-    const nodes: HTMLElement[] = [];
-    for (const pillar of DOCK_PILLARS) {
-      const counts = hub.summary.by_category[pillar.key] ?? { total: 0, online: 0, attention: 0 };
-      const cell = document.createElement('span');
-      cell.className = 'resource-dock__pillar';
-      const val = document.createElement('span');
-      val.className = 'resource-dock__pillar-val' + (
-        counts.attention > 0 ? ' resource-dock__pillar-val--warn'
-          : counts.online > 0 ? ' resource-dock__pillar-val--ok' : ''
-      );
-      val.textContent = `${counts.online}/${counts.total}`;
-      const lbl = document.createElement('span');
-      lbl.className = 'resource-dock__pillar-lbl';
-      lbl.textContent = t(pillar.labelKey);
-      cell.append(val, lbl);
-      nodes.push(cell);
-    }
-    pillarsSlot.replaceChildren(...nodes);
-  };
-
   const renderPeek = (snapshot: DevicesSnapshot) => {
     if (!peekHost || !peekOpen) return;
     const hub = projectHubFromDevicesSnapshot(snapshot);
@@ -147,7 +117,7 @@ export function mountDevicesPill(): void {
     title.textContent = t('devicesPage.dock.peekTitle');
     const refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
-    refreshBtn.className = 'resource-dock__peek-action';
+    refreshBtn.className = 'resource-dock__peek-refresh';
     refreshBtn.textContent = t('devicesPage.colab.refresh');
     refreshBtn.addEventListener('click', () => { void getDevicesStore().refresh(); });
     header.append(title, refreshBtn);
@@ -159,9 +129,19 @@ export function mountDevicesPill(): void {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'resource-dock__peek-row';
+
+      const left = document.createElement('span');
+      left.className = 'resource-dock__peek-row-left';
+      const dot = document.createElement('span');
+      dot.className = 'resource-dock__peek-dot' + (
+        counts.attention > 0 ? ' resource-dock__peek-dot--warn'
+          : counts.online > 0 ? ' resource-dock__peek-dot--ok' : ''
+      );
       const name = document.createElement('span');
       name.className = 'resource-dock__peek-row-name';
       name.textContent = t(rowSpec.labelKey);
+      left.append(dot, name);
+
       const meta = document.createElement('span');
       meta.className = 'resource-dock__peek-row-meta';
       const extras: string[] = [`${counts.online}/${counts.total}`];
@@ -169,9 +149,9 @@ export function mountDevicesPill(): void {
       if (rowSpec.key === 'storage' && hub.summary.highlights.cloud_drives > 0) {
         extras.push(t('devicesPage.dock.drivesShort', { count: String(hub.summary.highlights.cloud_drives) }));
       }
-      if (counts.attention > 0) extras.push(`!${counts.attention}`);
       meta.textContent = extras.join(' · ');
-      btn.append(name, meta);
+
+      btn.append(left, meta);
       btn.addEventListener('click', () => {
         setPeekOpen(false);
         navigateHub(rowSpec.key);
@@ -207,14 +187,12 @@ export function mountDevicesPill(): void {
     anchor.dataset.tone = tone;
     if (status) status.textContent = text;
     anchor.setAttribute('aria-label', `${t('devicesPage.pill.label')} · ${text}`);
-    renderPillars(snapshot);
     if (peekOpen) renderPeek(snapshot);
     ctaVisible = welcomeInstallVisible(snapshot);
     syncWelcomeInstall();
   };
 
   getDevicesStore().subscribe(paint);
-  // newChat() rebuilds the welcome screen; the last known connection state still applies.
   const chatInner = document.getElementById('chatInner');
   if (chatInner) new MutationObserver(syncWelcomeInstall).observe(chatInner, { childList: true });
 

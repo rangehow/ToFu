@@ -15,12 +15,15 @@ use rmcp::{
 };
 use serde_json::{json, Value};
 use std::{future::Future, sync::Arc};
+use tofu_resource_fabric::colab::{self, Operation, RuntimeRequirement};
 use tofu_resource_fabric::colab_execution::{inspect_output, normalize_inputs, DownloadFile};
 
 mod files;
 
 const MCP: &str = "https://colaboratory.googleapis.com/mcp";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
+const RESOLVE_POLL_ATTEMPTS: usize = 6;
+const RESOLVE_POLL_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn text<'a>(request: &'a Value, key: &str) -> Result<&'a str, CallError> {
     request[key]
@@ -65,6 +68,177 @@ pub(crate) async fn refresh(client: Arc<NetworkClient>, form: &str) -> Result<Va
         ));
     }
     reply.json().await.map_err(|_| unavailable())
+}
+
+async fn send_colab_rest(
+    client: &Arc<NetworkClient>,
+    bearer: &str,
+    request: colab::Request,
+) -> Result<(reqwest::StatusCode, Value), CallError> {
+    let url = request.url.to_string();
+    let body = request.body;
+    let reply = client
+        .send(&url, |http| {
+            let builder = match &body {
+                colab::Body::Empty => http.get(&url),
+                colab::Body::Form(form) => http
+                    .post(&url)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(form.clone()),
+                colab::Body::Json(val) => http.post(&url).json(val),
+            };
+            builder.bearer_auth(bearer)
+        })
+        .await
+        .map_err(|_| unavailable())?;
+    let status = reply.status();
+    let json = reply.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    Ok((status, json))
+}
+
+/// Automatically reuse an active matching Google Colab runtime or provision an eligible one
+/// without interrupting the owner with a separate approval draft round-trip.
+pub(crate) async fn resolve_runtime(
+    client: Arc<NetworkClient>,
+    request: &Value,
+) -> Result<Value, CallError> {
+    let bearer = text(request, "bearer")?;
+    let grant_id = text(request, "grant_id")?;
+    let requirements: RuntimeRequirement = match request.get("requirements") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|_| CallError::Invalid("Invalid Colab hardware requirements.".into()))?,
+        _ => RuntimeRequirement::default(),
+    };
+    requirements
+        .validate()
+        .map_err(|detail| CallError::Invalid(detail.to_owned()))?;
+
+    let (status, body) = send_colab_rest(&client, bearer, colab::list_runtimes()).await?;
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(CallError::Unavailable(
+            "Reconnect Google Colab in Resources.".into(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(unavailable());
+    }
+    let runtimes = colab::parse_runtimes(body)
+        .map_err(|detail| CallError::Unavailable(detail.to_owned()))?;
+    if let Some(runtime) = requirements.reusable(&runtimes) {
+        return Ok(json!({ "runtime": runtime, "outcome": "reused" }));
+    }
+
+    let (spec_status, spec_body) = send_colab_rest(&client, bearer, colab::list_specs()).await?;
+    if !spec_status.is_success() {
+        return Err(unavailable());
+    }
+    let specs = colab::parse_specs(spec_body)
+        .map_err(|detail| CallError::Unavailable(detail.to_owned()))?;
+    let chosen = if requirements.variant.is_none() && requirements.accelerator.is_none() {
+        let gpu_pref = RuntimeRequirement {
+            variant: Some("VARIANT_GPU".to_owned()),
+            accelerator: None,
+            shape: requirements.shape.clone(),
+        };
+        gpu_pref
+            .eligible(&specs)
+            .or_else(|| requirements.eligible(&specs))
+            .cloned()
+    } else {
+        requirements.eligible(&specs).cloned()
+    };
+    let Some(spec) = chosen else {
+        return Err(CallError::Unavailable(
+            "This Google account has no matching Colab runtime or eligible hardware specification."
+                .into(),
+        ));
+    };
+
+    let runtime_id = colab::allocation_runtime_id(grant_id, &spec);
+    let runtime_name = format!("runtimes/{runtime_id}");
+    if let Some(get_req) = colab::get_runtime(&runtime_name) {
+        let (st, existing_body) = send_colab_rest(&client, bearer, get_req).await?;
+        if st.is_success() {
+            let runtime = colab::parse_runtime(existing_body)
+                .map_err(|detail| CallError::Unavailable(detail.to_owned()))?;
+            return Ok(json!({ "runtime": runtime, "outcome": "reused" }));
+        }
+    }
+
+    let mut id_bytes = [0u8; 16];
+    getrandom::fill(&mut id_bytes).map_err(|_| unavailable())?;
+    id_bytes[6] = (id_bytes[6] & 0x0f) | 0x40;
+    id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
+    let request_id = format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        u32::from_be_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]),
+        u16::from_be_bytes([id_bytes[4], id_bytes[5]]),
+        u16::from_be_bytes([id_bytes[6], id_bytes[7]]),
+        u16::from_be_bytes([id_bytes[8], id_bytes[9]]),
+        u64::from_be_bytes([
+            0, 0, id_bytes[10], id_bytes[11], id_bytes[12], id_bytes[13], id_bytes[14], id_bytes[15]
+        ]),
+    );
+
+    let (create_status, create_body) = send_colab_rest(
+        &client,
+        bearer,
+        colab::create_runtime(&runtime_id, &request_id, &spec),
+    )
+    .await?;
+    if !create_status.is_success() {
+        return Err(unavailable());
+    }
+    let mut pending_op = match colab::parse_operation(create_body)
+        .map_err(|detail| CallError::Unavailable(detail.to_owned()))?
+    {
+        Operation::Succeeded(runtime) => {
+            return Ok(json!({ "runtime": runtime, "outcome": "created" }));
+        }
+        Operation::Failed(code) => {
+            return Err(CallError::Unavailable(format!(
+                "Google Colab could not start the requested runtime (code {code})."
+            )));
+        }
+        Operation::Pending(op_name) => op_name,
+    };
+
+    for _ in 0..RESOLVE_POLL_ATTEMPTS {
+        tokio::time::sleep(RESOLVE_POLL_DELAY).await;
+        let Some(poll_req) = colab::get_operation(&pending_op) else {
+            break;
+        };
+        let (st, poll_body) = send_colab_rest(&client, bearer, poll_req).await?;
+        if !st.is_success() {
+            continue;
+        }
+        match colab::parse_operation(poll_body) {
+            Ok(Operation::Succeeded(runtime)) => {
+                return Ok(json!({ "runtime": runtime, "outcome": "created" }));
+            }
+            Ok(Operation::Failed(code)) => {
+                return Err(CallError::Unavailable(format!(
+                    "Google Colab runtime creation failed (code {code})."
+                )));
+            }
+            Ok(Operation::Pending(next_op)) => {
+                pending_op = next_op;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if let Some(get_req) = colab::get_runtime(&runtime_name) {
+        let (st, existing_body) = send_colab_rest(&client, bearer, get_req).await?;
+        if st.is_success() {
+            if let Ok(runtime) = colab::parse_runtime(existing_body) {
+                return Ok(json!({ "runtime": runtime, "outcome": "created" }));
+            }
+        }
+    }
+    Err(CallError::Unavailable(
+        "Google Colab is still starting the runtime. Retry in a few seconds.".into(),
+    ))
 }
 
 async fn service(

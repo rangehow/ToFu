@@ -47,6 +47,99 @@ const API_ORIGIN: &str = "https://colaboratory.googleapis.com";
 pub const SCOPE: &str = "https://www.googleapis.com/auth/colaboratory";
 pub const CALLBACK_PATH: &str = "/api/v4/resources/colab/oauth/callback";
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OAuthClientConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+}
+
+impl OAuthClientConfig {
+    /// Parse OAuth client config from either direct `{client_id, client_secret, redirect_uri?}`,
+    /// a raw Google Cloud Console JSON (`{"web": {...}}` / `{"installed": {...}}`), or a wrapper
+    /// `{"google_json": "...json...", "redirect_uri"?: "..."}`. Validates against `OAuthClient::from_json`.
+    pub fn from_input_value(
+        input: &Value,
+        fallback_redirect_uri: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        let obj = input
+            .as_object()
+            .ok_or("Expected a JSON object for Colab OAuth client configuration.")?;
+        let explicit_redirect = obj
+            .get("redirect_uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let parsed_google: Option<Value> = match obj.get("google_json") {
+            Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                Some(serde_json::from_str(raw.trim()).map_err(|_| {
+                    "Could not parse the pasted Google OAuth JSON. Download the Web application OAuth client JSON from Google Cloud Console."
+                })?)
+            }
+            Some(v @ Value::Object(_)) => Some(v.clone()),
+            _ => None,
+        };
+
+        let source = parsed_google.as_ref().unwrap_or(input);
+        let root = source
+            .as_object()
+            .ok_or("Invalid Google OAuth JSON structure.")?;
+        let section = root
+            .get("web")
+            .or_else(|| root.get("installed"))
+            .and_then(Value::as_object)
+            .unwrap_or(root);
+
+        let client_id = section
+            .get("client_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing client_id in Colab OAuth configuration.")?
+            .to_owned();
+        let client_secret = section
+            .get("client_secret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing client_secret in Colab OAuth configuration.")?
+            .to_owned();
+
+        let from_google_uris = section
+            .get("redirect_uris")
+            .and_then(Value::as_array)
+            .and_then(|uris| {
+                uris.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .find(|u| u.ends_with(CALLBACK_PATH))
+            });
+        let section_redirect = section
+            .get("redirect_uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let redirect_uri = explicit_redirect
+            .or(section_redirect)
+            .or(from_google_uris)
+            .or(fallback_redirect_uri.map(str::trim).filter(|s| !s.is_empty()))
+            .ok_or("Missing redirect_uri ending with /api/v4/resources/colab/oauth/callback.")?
+            .to_owned();
+
+        let candidate = Self {
+            client_id,
+            client_secret,
+            redirect_uri,
+        };
+        let encoded = serde_json::to_vec(&candidate)
+            .map_err(|_| "Invalid Colab OAuth client configuration.")?;
+        OAuthClient::from_json(&encoded)?;
+        Ok(candidate)
+    }
+}
+
 #[derive(Deserialize)]
 pub struct OAuthClient {
     pub client_id: String,
@@ -57,6 +150,20 @@ pub struct OAuthClient {
 }
 
 impl OAuthClient {
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    pub fn client_id_preview(&self) -> String {
+        let id = self.client_id.trim();
+        let chars: Vec<char> = id.chars().collect();
+        if chars.len() <= 20 {
+            return id.to_owned();
+        }
+        let head: String = chars[..10].iter().collect();
+        let tail: String = chars[chars.len() - 10..].iter().collect();
+        format!("{head}…{tail}")
+    }
     pub fn from_json(bytes: &[u8]) -> Result<Self, &'static str> {
         let mut client: Self = serde_json::from_slice(bytes)
             .map_err(|_| "Invalid Colab OAuth client configuration.")?;
@@ -473,5 +580,34 @@ mod tests {
         assert!(!serde_json::to_string(&list)
             .unwrap()
             .contains("should-never-appear"));
+    }
+
+    #[test]
+    fn oauth_config_accepts_google_cloud_console_web_json_and_manual_fields() {
+        let fallback = format!("https://tofu.example{CALLBACK_PATH}");
+        let google_console = json!({
+            "google_json": json!({
+                "web": {
+                    "client_id": "1234567890-abcdefg.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-secret-value",
+                    "redirect_uris": ["http://localhost:8000/other", format!("https://tofu.example{CALLBACK_PATH}")]
+                }
+            }).to_string()
+        });
+        let cfg = OAuthClientConfig::from_input_value(&google_console, Some(&fallback)).unwrap();
+        assert_eq!(cfg.client_id, "1234567890-abcdefg.apps.googleusercontent.com");
+        assert_eq!(cfg.redirect_uri, fallback);
+
+        let manual = json!({
+            "client_id": "manual-id",
+            "client_secret": "manual-secret"
+        });
+        let cfg2 = OAuthClientConfig::from_input_value(&manual, Some("http://localhost:8000/api/v4/resources/colab/oauth/callback")).unwrap();
+        assert_eq!(cfg2.client_id, "manual-id");
+        assert_eq!(cfg2.redirect_uri, "http://localhost:8000/api/v4/resources/colab/oauth/callback");
+
+        let client = OAuthClient::from_json(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(client.client_id_preview().contains("…"));
+        assert!(!client.client_id_preview().contains("GOCSPX"));
     }
 }

@@ -29,6 +29,7 @@ export interface UiButtonTemplateOptions {
   disabled?: boolean;
   title?: string;
   ariaLabel?: string;
+  focusKey?: string;
   extraClass?: string;
   onClick?: (event: MouseEvent) => void;
 }
@@ -82,6 +83,7 @@ export function uiButtonTpl(options: UiButtonTemplateOptions): TemplateResult {
       ?disabled=${Boolean(options.disabled)}
       title=${options.title ?? nothing}
       aria-label=${options.ariaLabel ?? nothing}
+      data-focus-key=${options.focusKey ?? nothing}
       @click=${options.onClick ?? nothing}
     >${options.label}</button>
   `;

@@ -397,3 +397,172 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["data"]["deleted"], true);
 }
+
+struct FakeColabTransport;
+
+impl tofu_front_host::routes::colab::ColabTransport for FakeColabTransport {
+    fn send<'a>(
+        &'a self,
+        _owner: u64,
+        request: tofu_front_host::routes::colab::ColabRequest,
+        _bearer: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        tofu_front_host::routes::colab::ColabReply,
+                        tofu_front_host::routes::colab::ColabNetworkError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let path = request.url.path().to_owned();
+            let body = if path == "/token" {
+                json!({
+                    "access_token": "colab-access-token",
+                    "refresh_token": "colab-refresh-token",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                    "scope": "https://www.googleapis.com/auth/colaboratory"
+                })
+            } else if path == "/v1beta/runtimes" {
+                match request.body {
+                    tofu_front_host::routes::colab::ColabBody::Empty => json!({ "runtimes": [] }),
+                    _ => json!({
+                        "done": true,
+                        "response": {
+                            "name": "runtimes/gpu-t4-direct",
+                            "runtimeSpec": {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": "T4",
+                                "shape": "SHAPE_STANDARD"
+                            },
+                            "version": "v1"
+                        }
+                    }),
+                }
+            } else if path.starts_with("/v1beta/runtimes/") {
+                return Ok(tofu_front_host::routes::colab::ColabReply {
+                    status: StatusCode::NOT_FOUND,
+                    body: json!({}),
+                });
+            } else if path == "/v1beta/runtimespecs" {
+                json!({
+                    "runtimeSpecs": [
+                        {
+                            "eligible": true,
+                            "key": { "variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD" }
+                        },
+                        {
+                            "eligible": true,
+                            "key": { "variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD" }
+                        }
+                    ]
+                })
+            } else {
+                json!({})
+            };
+            Ok(tofu_front_host::routes::colab::ColabReply {
+                status: StatusCode::OK,
+                body,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
+    let store = Arc::new(HubMockStore::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.path().to_path_buf())
+        .with_colab_transport(Arc::new(FakeColabTransport));
+    let admin = principal(1, &["capabilities", "admin"]);
+
+    // 1. Unconfigured GET returns suggested_redirect_uri for GUI setup form.
+    let (status, initial) =
+        send(&routes, Method::GET, "/api/v4/resources/colab", None, &admin, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["data"]["configured"], false);
+    assert!(initial["data"]["suggested_redirect_uri"]
+        .as_str()
+        .unwrap()
+        .ends_with("/api/v4/resources/colab/oauth/callback"));
+
+    // 2. Save Google Cloud Console Web JSON via GUI endpoint (PUT /api/v4/resources/colab/config).
+    let (status, saved) = send(
+        &routes,
+        Method::PUT,
+        "/api/v4/resources/colab/config",
+        None,
+        &admin,
+        Some(json!({
+            "google_json": json!({
+                "web": {
+                    "client_id": "1234567890-colab.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-ultra-secret-value",
+                    "redirect_uris": ["http://localhost:8000/api/v4/resources/colab/oauth/callback"]
+                }
+            }).to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["data"]["configured"], true);
+    assert!(!serde_json::to_string(&saved).unwrap().contains("GOCSPX-ultra-secret-value"));
+    assert!(tmp.path().join("config").join("colab-oauth.json").is_file());
+
+    // 3. Complete OAuth flow and then trigger 1-click direct GPU allocation without approval modal.
+    let (status, auth) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/colab/oauth/authorize",
+        None,
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let url = url::Url::parse(auth["data"]["authorization_url"].as_str().unwrap()).unwrap();
+    let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let cb_resp = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/resources/colab/oauth/callback",
+            Some(&format!("state={state}&code=mock-code")),
+            &HeaderMap::new(),
+            bytes::Bytes::new(),
+            Some(&admin),
+            "cb-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::SEE_OTHER);
+
+    let (status, alloc) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/colab/allocate",
+        None,
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alloc["data"]["state"], "ready");
+    assert_eq!(alloc["data"]["runtime"]["runtimeSpec"]["variant"], "VARIANT_GPU");
+    assert_eq!(alloc["data"]["runtime"]["runtimeSpec"]["accelerator"], "T4");
+    let alloc_id = alloc["data"]["allocation_id"].as_str().unwrap().to_owned();
+    assert!(alloc_id.starts_with("rch-"));
+
+    // 4. Subsequent GET /api/v4/resources/colab includes active_allocations!
+    let (status, after) =
+        send(&routes, Method::GET, "/api/v4/resources/colab", None, &admin, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["data"]["connected"], true);
+    let active = after["data"]["active_allocations"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], alloc_id);
+}

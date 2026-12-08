@@ -18,6 +18,7 @@ import {
 import { clockTime } from '../../features/devices/dom';
 import type { ResourceCatalogSelection } from '../../features/devices/resource_catalog';
 import { openResourceConnectModal } from './add-modal';
+import { openResourceInspector } from './inspector';
 import {
   renderResourceHubView, type HubFilterCategory, type HubFilterStatus, type ResourceHubViewState,
 } from './view';
@@ -67,6 +68,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
   };
 
   let closeModal: (() => void) | null = null;
+  let closeInspector: (() => void) | null = null;
   let disposed = false;
 
   const customIdOf = (item: HubResourceItem): string => (
@@ -184,6 +186,20 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       }
     },
     onEditItem: item => openConnectModal(item),
+    onInspectItem: item => {
+      if (disposed) return;
+      closeInspector?.();
+      closeInspector = openResourceInspector({
+        item,
+        canManage: buildModel().canManage,
+        onProbe: item.managed ? () => void actions.onProbeItem(item) : undefined,
+        onEdit: item.managed ? () => actions.onEditItem(item) : undefined,
+        onDelete: item.managed ? () => void actions.onDeleteItem(item) : undefined,
+        onAskChat: () => actions.onAskChat(item),
+        onPrimaryAction: item.action ? () => actions.onPrimaryAction(item) : undefined,
+        onClosed: () => { closeInspector = null; },
+      });
+    },
     onDeleteItem: async item => {
       const id = customIdOf(item);
       if (!id || !ports.store.client.deleteHubItem || internal.deletingIds.has(id)) return;
@@ -264,6 +280,8 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       disposed = true;
       closeModal?.();
       closeModal = null;
+      closeInspector?.();
+      closeInspector = null;
       unsubscribe();
       window.removeEventListener('tofu:resource-hub-intent', onIntent);
       window.removeEventListener('tofu:language-change', onLangChange);

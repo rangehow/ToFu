@@ -1,17 +1,20 @@
-/** Device drawer: health, the two-ended capability table, shared folders, default-per-kind and removal.
+/** User-centric device & node detail drawer:
  *
- * The Home column is this Home's ceiling (PUT /api/v4/devices/{id}/ceiling); the Device column is what the
- * device itself allows and is read-only here; Effective is their intersection as the Home reports it. A
- * switch is disabled while its edit is queued or in flight; replacements are serialized by the store. The
- * drawer follows the live store, so a node going offline or a change from another tab shows at once.
- * Entry point: openDeviceDrawer. Dependencies: the devices store, ui kit, i18n.
+ * Leads with what owners actually care about—live hardware & compute specs
+ * (CPU, RAM, GPU, Disk free bar, installed toolchains), active workload &
+ * shared folders, and 1-click "Max Out All Permissions" full-trust control—
+ * while keeping granular per-capability switches, conflict reconciliation,
+ * default routing, and low-level technical diagnostics cleanly organized.
  */
 import { t } from '../../i18n';
-import { createAlert, createButton, createChoice, createDialog, createDrawer, createField, toast } from '../../ui';
+import { createAlert, createButton, createChoice, createDialog, createDisclosureSummary, createDrawer, createField, toast } from '../../ui';
 import { el, fullTime } from './dom';
 import { ageLabel, defaultKindLabel, routeLabel, tierLongLabel } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
-import { DEFAULT_KINDS, TIERS, type DefaultKind, type DeviceRow, type WireBrowserClient } from './model';
+import {
+  DEFAULT_KINDS, PRESETS, TIERS, type DefaultKind, type DeviceRow, type FabricNodeSummary,
+  type WireBrowserClient,
+} from './model';
 import { statusCell } from './page';
 
 export interface DrawerPorts {
@@ -40,8 +43,24 @@ function definition(list: HTMLElement, term: string, value: Node | string): void
   list.append(row);
 }
 
-export function openDeviceDrawer(store: DevicesStore, key: string, ports: DrawerPorts,
-  onClosed?: () => void): () => void {
+function formatGib(gib: number): string {
+  if (gib >= 1024) return `${(gib / 1024).toFixed(1)} TiB`;
+  return gib >= 10 ? `${Math.round(gib)} GiB` : `${gib.toFixed(1)} GiB`;
+}
+
+function fabricNodeFor(row: DeviceRow, snapshot: DevicesSnapshot): FabricNodeSummary | null {
+  if (snapshot.sources?.fabric?.state !== 'ok' || !snapshot.sources.fabric.value.available) return null;
+  const targetId = row.kind === 'self' ? 'home' : row.nodeId;
+  if (!targetId) return null;
+  return snapshot.sources.fabric.value.resource_center?.nodes.find(n => n.id === targetId) ?? null;
+}
+
+export function openDeviceDrawer(
+  store: DevicesStore,
+  key: string,
+  ports: DrawerPorts,
+  onClosed?: () => void,
+): () => void {
   const now = ports.now || (() => Date.now());
   const body = el('div', 'devices-drawer');
   const pending = new Set<string>();
@@ -69,7 +88,6 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       }
       return false;
     } finally {
-      // Ceiling saves reconcile themselves; other mutations refresh the fleet read model.
       if (!id.startsWith('ceiling:')) {
         const refreshed = store.refresh();
         if (id === 'default' || id === 'rename') await refreshed;
@@ -85,15 +103,19 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       const nodeId = row.nodeId;
       const field = createField({ label: t('devicesPage.drawer.renameLabel'), value: row.name, size: 'sm' });
       const input = field.control as HTMLInputElement;
-      const save = createButton({ label: t('devicesPage.drawer.renameSave'), variant: 'primary', size: 'sm',
+      const save = createButton({
+        label: t('devicesPage.drawer.renameSave'), variant: 'primary', size: 'sm',
         onClick: () => {
           const name = input.value.trim();
           renaming = false;
           if (name && name !== row.name) void write('rename', () => store.client.rename(nodeId, name));
           else render(store.snapshot());
-        } });
-      const cancel = createButton({ label: t('devicesPage.cancel'), variant: 'ghost', size: 'sm',
-        onClick: () => { renaming = false; render(store.snapshot()); } });
+        },
+      });
+      const cancel = createButton({
+        label: t('devicesPage.cancel'), variant: 'ghost', size: 'sm',
+        onClick: () => { renaming = false; render(store.snapshot()); },
+      });
       wrap.append(field.el, el('div', 'ui-row'));
       wrap.lastElementChild?.append(save, cancel);
       queueMicrotask(() => input.focus());
@@ -102,8 +124,10 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     wrap.append(statusCell(row, now(), store.snapshot().disconnected));
     const actions = el('div', 'ui-row devices-drawer__actions');
     if (row.nodeId && (row.kind === 'computer' || row.kind === 'server')) {
-      actions.append(createButton({ label: t('devicesPage.drawer.rename'), variant: 'secondary', size: 'sm',
-        disabled: pending.has('rename'), onClick: () => { renaming = true; render(store.snapshot()); } }));
+      actions.append(createButton({
+        label: t('devicesPage.drawer.rename'), variant: 'secondary', size: 'sm',
+        disabled: pending.has('rename'), onClick: () => { renaming = true; render(store.snapshot()); },
+      }));
       const remove = removeButton(row);
       if (remove) actions.append(remove);
     }
@@ -111,47 +135,107 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     return wrap;
   };
 
-  const health = (row: DeviceRow) => {
-    const section = el('section', 'devices-drawer__section');
-    section.append(el('h3', '', t('devicesPage.drawer.health')));
-    const list = el('dl', 'devices-drawer__facts');
-    if (row.lastSeenMs !== null && row.kind !== 'browser') {
-      const seen = el('span', '', t('devicesPage.drawer.ago', { age: ageLabel(row.lastSeenMs, now()) }));
-      seen.title = fullTime(row.lastSeenMs);
-      definition(list, t('devicesPage.drawer.lastSeen'), seen);
+  /** Hardware, compute, disk & live activity overview—what users actually care about first. */
+  const overviewCards = (row: DeviceRow, snapshot: DevicesSnapshot) => {
+    const node = fabricNodeFor(row, snapshot);
+    const tiles: Array<{ label: string; value: string; sub?: string }> = [];
+
+    if (node?.compute?.cpu_cores !== undefined) {
+      tiles.push({ label: t('devicesPage.fabric.cpu'), value: `${node.compute.cpu_cores} Cores` });
     }
-    if (row.kind !== 'self') {
-      definition(list, t('devicesPage.drawer.rtt'), row.rttMs === null ? '—' : t('devicesPage.status.rtt', { ms: String(row.rttMs) }));
+    if (node?.compute?.memory_gib !== undefined) {
+      tiles.push({ label: t('devicesPage.fabric.ram'), value: formatGib(node.compute.memory_gib) });
     }
-    const route = el('span', '', routeLabel(row.route));
-    if (row.route === 'browser_relay') {
-      route.append(el('span', 'devices-muted', ` — ${t('devicesPage.route.browserRelayHint')}`));
+    if (node?.compute?.accelerators?.length) {
+      const gpuText = node.compute.accelerators
+        .map(a => `${a.count}× ${a.model || a.kind}`)
+        .join(', ');
+      const vram = node.compute.accelerators
+        .map(a => (a.memory_gib_per_device ? `${formatGib(a.memory_gib_per_device)}` : ''))
+        .filter(Boolean)
+        .join(' / ');
+      tiles.push({ label: t('devicesPage.fabric.gpu'), value: gpuText, sub: vram || undefined });
     }
-    definition(list, t('devicesPage.drawer.route'), route);
-    if (row.version) {
-      definition(list, t('devicesPage.drawer.version'), `${row.version} · ${row.outdated
-        ? t('devicesPage.updateAvailable') : t('devicesPage.drawer.versionCurrent')}`);
-    }
-    if (row.system) definition(list, t('devicesPage.drawer.system'), row.system);
-    if (row.fingerprint) definition(list, t('devicesPage.drawer.fingerprint'), row.fingerprint);
     if (row.kind === 'computer' || row.kind === 'server') {
-      definition(list, t('devicesPage.drawer.running'), String(row.running));
-      definition(list, t('devicesPage.drawer.waiting'), String(row.waiting));
-    }
-    if (row.kind === 'self') {
-      const home = store.snapshot().sources?.home;
-      if (home?.state === 'ok') {
-        if (home.value.storage) definition(list, t('devicesPage.drawer.storage'), home.value.storage);
-        if (home.value.bootedAt) definition(list, t('devicesPage.drawer.uptime'), t('devicesPage.drawer.ago', {
-          age: ageLabel(home.value.bootedAt, now()),
-        }));
+      tiles.push({
+        label: t('devicesPage.drawer.running'),
+        value: `${row.running}`,
+        sub: row.waiting > 0 ? `${t('devicesPage.drawer.waiting')}: ${row.waiting}` : undefined,
+      });
+      if (row.rttMs !== null) {
+        tiles.push({
+          label: t('devicesPage.drawer.rtt'),
+          value: t('devicesPage.status.rtt', { ms: String(row.rttMs) }),
+        });
       }
     }
-    section.append(list);
-    if (row.route === 'browser_relay' && row.state !== 'online') {
-      section.append(createButton({ label: t('devicesPage.relay.start'), variant: 'secondary', size: 'sm',
-        onClick: () => ports.ensureRelay() }));
+    if (row.kind === 'self') {
+      const home = snapshot.sources?.home;
+      if (home?.state === 'ok') {
+        if (home.value.storage) {
+          tiles.push({ label: t('devicesPage.drawer.storage'), value: home.value.storage });
+        }
+        if (home.value.bootedAt) {
+          tiles.push({
+            label: t('devicesPage.drawer.uptime'),
+            value: t('devicesPage.drawer.ago', { age: ageLabel(home.value.bootedAt, now()) }),
+          });
+        }
+      }
     }
+
+    const hasStorage = !!(node?.storage && node.storage.disk_total_gib > 0);
+    const hasRuntimes = !!(node?.runtimes?.length);
+    if (!tiles.length && !hasStorage && !hasRuntimes) return null;
+
+    const section = el('section', 'devices-drawer__section devices-drawer__overview');
+    section.append(el('h3', '', t('devicesPage.drawer.overviewTitle')));
+
+    if (tiles.length) {
+      const grid = el('div', 'devices-drawer__stats');
+      for (const tile of tiles) {
+        const card = el('div', 'devices-drawer__stat');
+        card.append(
+          el('span', 'devices-drawer__stat-label', tile.label),
+          el('strong', 'devices-drawer__stat-value', tile.value),
+        );
+        if (tile.sub) card.append(el('span', 'devices-drawer__stat-sub', tile.sub));
+        grid.append(card);
+      }
+      section.append(grid);
+    }
+
+    if (hasStorage && node?.storage) {
+      const total = node.storage.disk_total_gib;
+      const free = node.storage.disk_free_gib;
+      const usedPct = Math.round(Math.max(0, Math.min(100, ((total - free) / total) * 100)));
+      const meter = el('div', 'rh-meter-block');
+      const head = el('div', 'rh-meter-block__head');
+      head.append(
+        el('span', '', t('devicesPage.drawer.diskCapacity')),
+        el('strong', '', `${formatGib(free)} / ${formatGib(total)}`),
+      );
+      const track = el('div', 'rh-meter');
+      track.setAttribute('role', 'progressbar');
+      track.setAttribute('aria-valuenow', String(usedPct));
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '100');
+      const fill = el('div', usedPct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill');
+      fill.style.width = `${usedPct}%`;
+      track.append(fill);
+      meter.append(head, track);
+      section.append(meter);
+    }
+
+    if (hasRuntimes && node?.runtimes) {
+      const rtWrap = el('div', 'devices-drawer__runtimes');
+      rtWrap.append(el('span', 'devices-drawer__stat-label', t('devicesPage.fabric.runtimes')));
+      const pills = el('div', 'devices-drawer__pills');
+      for (const rt of node.runtimes) pills.append(el('span', 'devices-drawer__pill', rt));
+      rtWrap.append(pills);
+      section.append(rtWrap);
+    }
+
     return section;
   };
 
@@ -163,7 +247,8 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     const host = home?.state === 'ok' ? home.value.host : window.location.host;
     section.append(el('p', '', t('devicesPage.drawer.elsewhere', { host })));
     section.append(el('p', 'devices-note', t('devicesPage.drawer.remoteGap')));
-    section.append(createButton({ label: t('devicesPage.drawer.copyAddress'), variant: 'secondary', size: 'sm',
+    section.append(createButton({
+      label: t('devicesPage.drawer.copyAddress'), variant: 'secondary', size: 'sm',
       onClick: async () => {
         try {
           await navigator.clipboard.writeText(`${window.location.protocol}//${host}`);
@@ -171,14 +256,18 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
         } catch (error) {
           toast(t('devicesPage.error.copy', { message: errorText(error) }), { variant: 'error' });
         }
-      } }));
+      },
+    }));
     return section;
   };
 
   const capabilities = (row: DeviceRow, snapshot: DevicesSnapshot) => {
     const section = el('section', 'devices-drawer__section');
-    section.append(el('h3', '', t(row.kind === 'browser'
+    const titleRow = el('div', 'devices-drawer__section-head');
+    titleRow.append(el('h3', '', t(row.kind === 'browser'
       ? 'devicesPage.drawer.colCapability' : 'devicesPage.drawer.caps')));
+    section.append(titleRow);
+
     if (row.kind === 'self') {
       section.append(el('p', 'devices-muted', t('devicesPage.drawer.selfBody')));
       return section;
@@ -189,7 +278,8 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       const browser = currentBrowser(snapshot, row.nodeId);
       const label = browser ? `${row.name} · ${browser.client_id} · ${browser.profile || '—'}` : row.name;
       section.append(el('p', 'devices-note', `${t('welcome.browser')}: ${label}`));
-      section.append(createButton({ label: t('settings.browserConnection'), variant: 'secondary', size: 'sm',
+      section.append(createButton({
+        label: t('settings.browserConnection'), variant: 'secondary', size: 'sm',
         disabled: !browser || !ports.openBrowserAccess,
         onClick: async () => {
           const selected = currentBrowser(store.snapshot(), row.nodeId);
@@ -207,13 +297,36 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
           } catch {
             toast(t('uiNav.jumpUnavailable'), { variant: 'error' });
           }
-        } }));
+        },
+      }));
       return section;
     }
+
     const permissions = row.permissions;
     const nodeId = row.nodeId;
     const review = nodeId ? snapshot.ceilingReviews.get(nodeId) : undefined;
     const stale = snapshot.staleSources.includes('permissions');
+
+    // 1-click "Max Out All Permissions" full-trust control
+    if (permissions && nodeId) {
+      const allHomeOn = TIERS.every(tier => tier === 'read' || !!permissions.home[tier]);
+      if (allHomeOn) {
+        titleRow.append(el('span', 'ui-badge ui-badge--success', t('devicesPage.drawer.fullTrustActive')));
+      } else {
+        titleRow.append(createButton({
+          label: t('devicesPage.drawer.enableAllPerms'),
+          variant: 'primary',
+          size: 'sm',
+          disabled: pending.has('ceiling:all') || row.state === 'pending' || stale || !!review || !Number.isSafeInteger(permissions.rev),
+          onClick: () => void write(
+            'ceiling:all',
+            () => store.setCeiling(nodeId, PRESETS.full, permissions.rev),
+            t('devicesPage.drawer.fullTrustSaved'),
+          ),
+        }));
+      }
+    }
+
     if (nodeId && review) {
       const alert = createAlert({ variant: 'error', title: t('devicesPage.error.save', { message: review.message }) }).el;
       section.append(alert);
@@ -227,16 +340,23 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
         const list = el('ul');
         list.append(...changes);
         section.append(list);
-        actions.append(createButton({ label: t('devicesPage.wizard.confirm'), variant: 'primary', size: 'sm',
+        actions.append(createButton({
+          label: t('devicesPage.wizard.confirm'), variant: 'primary', size: 'sm',
           disabled: stale || !!review.reading || pending.has('ceiling:review'),
-          onClick: () => void write('ceiling:review', () => store.confirmCeilingReview(nodeId, review, permissions.rev)) }));
+          onClick: () => void write('ceiling:review', () => store.confirmCeilingReview(nodeId, review, permissions.rev)),
+        }));
       }
-      if (stale) actions.append(createButton({ label: t('boot.retry'), variant: 'secondary', size: 'sm',
-        onClick: () => void store.refresh() }));
-      actions.append(createButton({ label: t('devicesPage.cancel'), variant: 'ghost', size: 'sm',
-        disabled: !!review.reading, onClick: () => store.discardCeilingReview(nodeId, review) }));
+      if (stale) actions.append(createButton({
+        label: t('boot.retry'), variant: 'secondary', size: 'sm',
+        onClick: () => void store.refresh(),
+      }));
+      actions.append(createButton({
+        label: t('devicesPage.cancel'), variant: 'ghost', size: 'sm',
+        disabled: !!review.reading, onClick: () => store.discardCeilingReview(nodeId, review),
+      }));
       section.append(actions);
     }
+
     const table = el('table', 'ui-table devices-caps');
     const head = el('tr');
     for (const label of [t('devicesPage.drawer.colCapability'), t('devicesPage.drawer.colHome'),
@@ -263,8 +383,10 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       } else if (tier !== 'read' && permissions && nodeId) {
         const id = `ceiling:${tier}`;
         const choice = createChoice({
-          type: 'switch', label: t('devicesPage.drawer.homeSwitch', { capability: tierLongLabel(tier) }),
-          checked: homeOn, disabled: pending.has(id) || row.state === 'pending' || stale || !!review || !Number.isSafeInteger(permissions.rev),
+          type: 'switch',
+          label: t('devicesPage.drawer.homeSwitch', { capability: tierLongLabel(tier) }),
+          checked: homeOn,
+          disabled: pending.has(id) || pending.has('ceiling:all') || row.state === 'pending' || stale || !!review || !Number.isSafeInteger(permissions.rev),
           onChange: checked => void write(id, () => store.setCeilingTier(nodeId, tier, checked, permissions.rev)),
         });
         choice.el.classList.add('devices-switch');
@@ -273,7 +395,6 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
         homeCell.append(el('span', 'devices-muted', '—'));
       }
       const deviceCell = el('td');
-      // The device's own switch is read-only here: a labelled state, not a disabled control.
       const deviceState = el('span', `ui-badge devices-chip ${deviceOn ? 'ui-badge--success' : 'devices-chip--off'}`,
         deviceOn ? t('devicesPage.drawer.effOn') : t('devicesPage.drawer.deviceOffShort'));
       deviceState.setAttribute('aria-label', t('devicesPage.drawer.deviceSwitch', { capability: tierLongLabel(tier) }));
@@ -298,6 +419,7 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
   };
 
   const folders = (row: DeviceRow) => {
+    if (row.kind === 'browser') return null;
     const section = el('section', 'devices-drawer__section');
     section.append(el('h3', '', t('devicesPage.drawer.shared')));
     if (!row.shareRoots.length) section.append(el('p', 'devices-muted', t('devicesPage.drawer.sharedNone')));
@@ -317,25 +439,70 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     const section = el('section', 'devices-drawer__section');
     section.append(el('h3', '', t('devicesPage.drawer.routing')));
     const choice = createChoice({
-      type: 'switch', label: t('devicesPage.drawer.default', { kind: defaultKindLabel(kind) }),
-      checked: row.isDefault, disabled: pending.has('default') || row.state === 'pending',
+      type: 'switch',
+      label: t('devicesPage.drawer.default', { kind: defaultKindLabel(kind) }),
+      checked: row.isDefault,
+      disabled: pending.has('default') || row.state === 'pending',
       onChange: checked => void write('default', () => store.client.setDefault(kind, checked ? nodeId : null)),
     });
     section.append(choice.el, el('p', 'devices-muted', t('devicesPage.drawer.defaultHint')));
     return section;
   };
 
+  /** Low-level connection & diagnostic details neatly tucked into a collapsible disclosure. */
+  const technicalDiagnostics = (row: DeviceRow, snapshot: DevicesSnapshot) => {
+    const node = fabricNodeFor(row, snapshot);
+    const list = el('dl', 'devices-drawer__facts');
+    if (row.lastSeenMs !== null && row.kind !== 'browser') {
+      const seen = el('span', '', t('devicesPage.drawer.ago', { age: ageLabel(row.lastSeenMs, now()) }));
+      seen.title = fullTime(row.lastSeenMs);
+      definition(list, t('devicesPage.drawer.lastSeen'), seen);
+    }
+    const route = el('span', '', routeLabel(row.route));
+    if (row.route === 'browser_relay') {
+      route.append(el('span', 'devices-muted', ` — ${t('devicesPage.route.browserRelayHint')}`));
+    }
+    definition(list, t('devicesPage.drawer.route'), route);
+    if (row.version) {
+      definition(list, t('devicesPage.drawer.version'), `${row.version} · ${row.outdated
+        ? t('devicesPage.updateAvailable') : t('devicesPage.drawer.versionCurrent')}`);
+    }
+    if (row.system) definition(list, t('devicesPage.drawer.system'), row.system);
+    if (row.fingerprint) definition(list, t('devicesPage.drawer.fingerprint'), row.fingerprint);
+    if (node?.reachability?.length) {
+      definition(list, t('devicesPage.fabric.directReachability'), node.reachability
+        .map(r => `${r.target}: ${r.state}`).join(' · '));
+    }
+
+    const details = document.createElement('details');
+    details.className = 'devices-drawer__tech';
+    if (row.route === 'browser_relay' && row.state !== 'online') details.open = true;
+    const summary = createDisclosureSummary(document, t('devicesPage.drawer.techDetails'));
+    summary.classList.add('devices-drawer__tech-summary');
+    details.append(summary, list);
+    if (row.route === 'browser_relay' && row.state !== 'online') {
+      details.append(createButton({
+        label: t('devicesPage.relay.start'), variant: 'secondary', size: 'sm',
+        onClick: () => ports.ensureRelay(),
+      }));
+    }
+    return details;
+  };
+
   const removeButton = (row: DeviceRow) => {
     if (!row.nodeId || row.inProcess || (row.kind !== 'computer' && row.kind !== 'server')) return null;
     const nodeId = row.nodeId;
-    return createButton({ label: t('devicesPage.drawer.remove'), variant: 'danger', size: 'sm', disabled: pending.has('remove'),
+    return createButton({
+      label: t('devicesPage.drawer.remove'), variant: 'danger', size: 'sm', disabled: pending.has('remove'),
       onClick: async () => {
         if (removalConfirmation) return;
         const confirmation = createDialog({
           title: t('devicesPage.drawer.removeTitle', { name: row.name }),
           body: t('devicesPage.drawer.removeBody'),
-          actions: [{ id: 'cancel', label: t('devicesPage.cancel') },
-            { id: 'remove', label: t('devicesPage.drawer.remove'), variant: 'danger' }],
+          actions: [
+            { id: 'cancel', label: t('devicesPage.cancel') },
+            { id: 'remove', label: t('devicesPage.drawer.remove'), variant: 'danger' },
+          ],
         });
         removalConfirmation = confirmation;
         const answer = await confirmation.open();
@@ -345,44 +512,13 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
         const removed = await write('remove', () => store.client.remove(nodeId),
           t('devicesPage.drawer.removed', { name: row.name }));
         if (removed && drawer.el.open) drawer.close();
-      } });
+      },
+    });
   };
 
   const removal = (row: DeviceRow) => {
     if (!row.inProcess) return null;
     return el('p', 'devices-muted', t('devicesPage.drawer.removeInProcess'));
-  };
-
-  const discoveredResources = (row: DeviceRow, snapshot: DevicesSnapshot) => {
-    if (snapshot.sources?.fabric?.state !== 'ok' || !snapshot.sources.fabric.value.available) return null;
-    const targetId = row.kind === 'self' ? 'home' : row.nodeId;
-    if (!targetId) return null;
-    const node = snapshot.sources.fabric.value.resource_center?.nodes.find(n => n.id === targetId);
-    if (!node) return null;
-    const hasFacts = !!(node.compute || (node.runtimes && node.runtimes.length) || (node.reachability && node.reachability.length));
-    if (!hasFacts) return null;
-    const section = el('section', 'devices-drawer__section');
-    section.append(el('h3', '', t('devicesPage.fabric.discovered')));
-    const list = el('dl', 'devices-drawer__facts');
-    if (node.compute?.cpu_cores !== undefined) {
-      definition(list, t('devicesPage.fabric.cpu'), String(node.compute.cpu_cores));
-    }
-    if (node.compute?.memory_gib !== undefined) {
-      definition(list, t('devicesPage.fabric.ram'), `${node.compute.memory_gib} GiB`);
-    }
-    if (node.compute?.accelerators?.length) {
-      definition(list, t('devicesPage.fabric.gpu'), node.compute.accelerators
-        .map(a => `${a.count}× ${a.model || a.kind}`).join(', '));
-    }
-    if (node.runtimes?.length) {
-      definition(list, t('devicesPage.fabric.runtimes'), node.runtimes.join(', '));
-    }
-    if (node.reachability?.length) {
-      definition(list, t('devicesPage.fabric.directReachability'), node.reachability
-        .map(r => `${r.target}: ${r.state}`).join(' · '));
-    }
-    section.append(list);
-    return section;
   };
 
   const render = (snapshot: DevicesSnapshot) => {
@@ -399,8 +535,15 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     }
     lastRow = row;
     body.replaceChildren(...[
-      header(row), removalAlert, health(row), discoveredResources(row, snapshot),
-      homeHelp(row), capabilities(row, snapshot), folders(row), routing(row, snapshot), removal(row),
+      header(row),
+      removalAlert,
+      overviewCards(row, snapshot),
+      folders(row),
+      capabilities(row, snapshot),
+      routing(row, snapshot),
+      homeHelp(row),
+      technicalDiagnostics(row, snapshot),
+      removal(row),
     ].filter((node): node is HTMLElement => !!node));
     if (focusLabel) {
       const match = [...body.querySelectorAll('label')].find(label => label.textContent === focusLabel);
@@ -424,4 +567,3 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
     drawer.close();
   };
 }
-

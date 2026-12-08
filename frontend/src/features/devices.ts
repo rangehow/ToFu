@@ -92,11 +92,23 @@ export function _mountDevicesPage(): void {
       const confirm = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
       entry.close = openAddDeviceWizard(store, { pageBase, openBrowserExtension: openBrowserExtension() }, confirm, closed);
     } else if (sub === 'colab' && (rest.length === 0 || (rest.length === 1 && rest[0] === 'authorization-failed'))) {
-      entry.close = openColab(store.client, rest.length > 0, closed, id => {
-        window.history.replaceState(window.history.state, '', `#/devices/changes/${id}`);
-        if (opener?.path === path) opener.path = `devices/changes/${id}`;
-        route(`devices/changes/${id}`);
-      });
+      entry.close = openColab(
+        store.client,
+        rest.length > 0,
+        closed,
+        id => {
+          window.history.replaceState(window.history.state, '', `#/devices/changes/${id}`);
+          if (opener?.path === path) opener.path = `devices/changes/${id}`;
+          route(`devices/changes/${id}`);
+        },
+        allocationId => {
+          goToWorkspace('chat');
+          const prompt = allocationId
+            ? t('devicesPage.colab.chatUse', { id: allocationId })
+            : t('devicesPage.colab.chatUseAuto');
+          prefillWorkUnitComposer(document, prompt, () => {});
+        },
+      );
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
       entry.close = openResourceChange(store, rest[0]!, applied => {
         if (current !== entry || workspacePath() !== path) return;

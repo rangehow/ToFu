@@ -1,50 +1,50 @@
-/* Sidebar Resource Hub dock + Quick-Peek popover (features/devices-pill.ts populates
- * live counts & quick view once idle; the anchor itself is static index.html markup).
+/* Sleek Single-Tier Sidebar Resource Hub Dock + Floating Quick-Peek Popover.
  * Strictly consumes only declared tokens from `00-design-tokens.css`. */
 .sidebar-resource-dock {
   position: relative;
   flex-shrink: 0;
   padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border-light);
   background: var(--bg-secondary);
 }
 .sidebar.paper-active .sidebar-resource-dock { display: none; }
 
 .resource-dock__bar {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__bar:hover {
+  border-color: var(--border);
 }
 
 .sidebar-devices-pill {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  align-items: center;
   flex: 1;
   min-width: 0;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border-light);
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius);
-  background: var(--surface-elevated);
   color: var(--text-primary);
   text-decoration: none;
   font-size: var(--font-size-sm);
   line-height: var(--leading-tight);
-  box-shadow: var(--shadow-sm);
-  transition:
-    background var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard),
-    box-shadow var(--motion-fast) var(--ease-standard);
+  transition: background var(--motion-fast) var(--ease-standard);
 }
 .sidebar-devices-pill:hover {
   background: var(--bg-hover);
-  border-color: var(--border);
 }
 .sidebar-devices-pill:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
 }
 .sidebar-devices-pill[aria-current="page"] {
-  border-color: var(--accent);
   background: var(--accent-subtle);
 }
 
@@ -52,15 +52,16 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  width: 100%;
   min-width: 0;
 }
 .resource-dock__icon {
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  width: var(--space-6);
-  height: var(--space-6);
-  border-radius: var(--radius-sm);
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: var(--radius);
   background: var(--accent-subtle);
   color: var(--accent);
 }
@@ -91,6 +92,7 @@
   font-size: var(--font-size-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .sidebar-devices-pill__status:empty { display: none; }
 
@@ -105,62 +107,24 @@
 .sidebar-devices-pill[data-tone="warn"] .sidebar-devices-pill__dot { background: var(--warning-text); }
 .sidebar-devices-pill[data-tone="off"] .sidebar-devices-pill__dot { background: var(--error-text); }
 
-.resource-dock__pillars {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-1);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--border-light);
-}
-.resource-dock__pillars:empty { display: none; }
-
-.resource-dock__pillar {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-0);
-  padding: var(--space-1);
-  border-radius: var(--radius-sm);
-  background: var(--bg-secondary);
-  text-align: center;
-  min-width: 0;
-}
-.resource-dock__pillar-val {
-  font-size: var(--font-size-xs);
-  font-weight: var(--weight-semibold);
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-}
-.resource-dock__pillar-val--ok { color: var(--success-text); }
-.resource-dock__pillar-val--warn { color: var(--warning-text); }
-.resource-dock__pillar-lbl {
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-}
-
 .resource-dock__peek-btn {
   display: grid;
   place-items: center;
   flex-shrink: 0;
   width: var(--space-8);
+  height: var(--space-8);
   padding: 0;
-  border: 1px solid var(--border-light);
+  border: 0;
   border-radius: var(--radius);
-  background: var(--surface-elevated);
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   transition:
     background var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
+    color var(--motion-fast) var(--ease-standard);
 }
 .resource-dock__peek-btn:hover {
   background: var(--bg-hover);
-  border-color: var(--border);
   color: var(--text-primary);
 }
 .resource-dock__peek-btn:focus-visible {
@@ -168,7 +132,6 @@
   box-shadow: var(--focus-ring);
 }
 .resource-dock__peek-btn[aria-expanded="true"] {
-  border-color: var(--accent);
   background: var(--accent-subtle);
   color: var(--accent);
 }
@@ -179,7 +142,7 @@
   transform: rotate(180deg);
 }
 
-/* Floating Quick-Peek card anchored directly above the sidebar dock */
+/* Floating Quick-Peek popover anchored cleanly above the dock */
 .resource-dock__peek {
   position: absolute;
   left: var(--space-3);
@@ -206,13 +169,28 @@
 }
 .resource-dock__peek-title {
   margin: 0;
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
+  color: var(--text-secondary);
 }
+.resource-dock__peek-refresh {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+.resource-dock__peek-refresh:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 .resource-dock__peek-list {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: var(--space-0);
 }
 .resource-dock__peek-row {
   display: flex;
@@ -220,20 +198,34 @@
   justify-content: space-between;
   gap: var(--space-2);
   width: 100%;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-sm);
-  background: var(--bg-primary);
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
   color: var(--text-primary);
   font-size: var(--font-size-xs);
   text-align: start;
   cursor: pointer;
-  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+  transition: background var(--motion-fast) var(--ease-standard);
 }
 .resource-dock__peek-row:hover {
   background: var(--bg-hover);
-  border-color: var(--border);
 }
+.resource-dock__peek-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.resource-dock__peek-dot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  flex-shrink: 0;
+}
+.resource-dock__peek-dot--ok { background: var(--success-text); }
+.resource-dock__peek-dot--warn { background: var(--warning-text); }
 .resource-dock__peek-row-name {
   font-weight: var(--weight-medium);
   color: var(--text-primary);
@@ -242,6 +234,7 @@
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
+
 .resource-dock__peek-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -254,15 +247,16 @@
   align-items: center;
   justify-content: center;
   gap: var(--space-1);
-  padding: var(--space-2);
+  height: var(--control-h-sm);
+  padding: 0 var(--space-2);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: var(--bg-secondary);
   color: var(--text-primary);
   font-size: var(--font-size-xs);
   font-weight: var(--weight-medium);
-  text-decoration: none;
   cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
 .resource-dock__peek-action:hover { background: var(--bg-hover); }
 .resource-dock__peek-action--primary {
@@ -275,11 +269,13 @@
   border-color: var(--accent-hover);
 }
 
-/* The Resource Hub workspace shows its own page in .main; the top bar keeps only the narrow-screen sidebar toggle. */
-#devicesPageContainer { display: none; }
-body[data-workspace="devices"] #devicesPageContainer { display: block; flex: 1; min-height: 0; overflow: auto; }
-body[data-workspace="devices"] .main > :not(#devicesPageContainer):not(.topbar) { display: none; }
-body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: none; }
-@media (min-width: 769px) {
-  body[data-workspace="devices"] .topbar { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .resource-dock__bar,
+  .sidebar-devices-pill,
+  .resource-dock__peek-btn,
+  .resource-dock__peek-btn svg,
+  .resource-dock__peek-row,
+  .resource-dock__peek-action {
+    transition: none;
+  }
 }

@@ -40026,6 +40026,30 @@ paths:
                       configured: {type: boolean}
                       connected: {type: boolean}
                       reconnect: {type: boolean}
+                      suggested_redirect_uri: {type: string}
+                      redirect_uri: {type: string}
+                      client_id_preview: {type: string}
+                      active_allocations:
+                        type: array
+                        items:
+                          type: object
+                          required: [id, runtime, outcome]
+                          properties:
+                            id: {type: string}
+                            outcome: {type: string}
+                            runtime:
+                              type: object
+                              required: [name, runtimeSpec, version]
+                              properties:
+                                name: {type: string}
+                                version: {type: string}
+                                runtimeSpec:
+                                  type: object
+                                  required: [variant, accelerator, shape]
+                                  properties:
+                                    variant: {type: string}
+                                    accelerator: {type: string}
+                                    shape: {type: string}
                       runtimes:
                         type: array
                         items:
@@ -40114,6 +40138,135 @@ paths:
         transport: http
         responseContract: tofu.api/v4
         summary: Remove the owner’s Colab authorization from Tofu
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/colab.rs
+        handler: serve
+  /api/v4/resources/colab/config:
+    put:
+      operationId: resources_colab_configure
+      tags: [capabilities]
+      summary: Configure Google Colab OAuth client directly from the UI
+      description: Accepts either raw Google Cloud Console OAuth client JSON or explicit client_id and client_secret, validates callback URL, and saves colab-oauth.json atomically on Home.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                google_json:
+                  oneOf:
+                    - type: string
+                    - type: object
+                client_id: {type: string}
+                client_secret: {type: string}
+                redirect_uri: {type: string}
+      responses:
+        '200':
+          description: Colab OAuth client saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [configured, redirect_uri, client_id_preview]
+                    properties:
+                      configured: {type: boolean}
+                      redirect_uri: {type: string}
+                      client_id_preview: {type: string}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid OAuth client payload
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/colab/config
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Configure Google Colab OAuth client directly from the UI
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/colab.rs
+        handler: serve
+  /api/v4/resources/colab/allocate:
+    post:
+      operationId: resources_colab_allocate
+      tags: [capabilities]
+      summary: Directly allocate or reuse a Google Colab runtime in one step
+      description: Reuses an existing compatible Colab runtime or starts a new eligible GPU/TPU/CPU runtime immediately without a separate approval draft round-trip.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                requirements:
+                  type: object
+                  properties:
+                    variant: {type: string}
+                    accelerator: {type: string}
+                    shape: {type: string}
+      responses:
+        '200':
+          description: Colab runtime allocated or reused
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [allocation_id, state]
+                    properties:
+                      allocation_id: {type: string}
+                      state: {type: string}
+                      outcome: {type: string}
+                      operation: {type: string}
+                      provider_code: {type: integer}
+                      runtime:
+                        type: object
+                      spec:
+                        type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/colab/allocate
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Directly allocate or reuse a Google Colab runtime in one step
         tags: [capabilities]
         scope: admin
         requiredScopes: [admin]

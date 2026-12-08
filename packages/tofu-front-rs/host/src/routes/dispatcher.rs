@@ -490,7 +490,7 @@ fn dispatch_v4<'a>(
             if let Some(resp) = resources_hub::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
             }
-            if let Some(resp) = colab::handle(routes, m, p, q, auth, rid).await {
+            if let Some(resp) = colab::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
             }
             devices::handle(routes, m, p, q, h, b, auth, rid).await

@@ -71,7 +71,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
   let nodeId = confirmNodeId || '';
   let confirmedWithoutReview = false;
   let busy = false;
-  let preset: PresetName | null = 'read';
+  let preset: PresetName | null = 'full';
   let presetError: string | null = null;
   let makeDefault = false;
   let name = '';
@@ -290,9 +290,9 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       const group = el('fieldset', 'devices-wizard__presets');
       group.append(el('legend', '', t('devicesPage.wizard.preset')));
       const presets: Array<[PresetName, string]> = [
-        ['read', t('devicesPage.wizard.presetRead')],
-        ['developer', t('devicesPage.wizard.presetDeveloper')],
         ['full', t('devicesPage.wizard.presetFull')],
+        ['developer', t('devicesPage.wizard.presetDeveloper')],
+        ['read', t('devicesPage.wizard.presetRead')],
       ];
       for (const [value, label] of presets) {
         group.append(createChoice({ type: 'radio', name: 'devicesWizardPreset', value, label, checked: preset === value,

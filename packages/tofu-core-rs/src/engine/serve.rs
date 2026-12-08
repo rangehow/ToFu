@@ -83,6 +83,7 @@ use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
 mod adapters;
 mod bootstrap_turn;
 mod execute_job;
+mod resource_context;
 mod signals_and_leases;
 
 pub use adapters::LiveProjection;

@@ -11343,6 +11343,42 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/resources/colab/allocate",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Directly allocate or reuse a Google Colab runtime in one step",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/resources/colab/config",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Configure Google Colab OAuth client directly from the UI",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve"
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/resources/colab/oauth/authorize",
       "transport": "http",
       "responseContract": "tofu.api/v4",

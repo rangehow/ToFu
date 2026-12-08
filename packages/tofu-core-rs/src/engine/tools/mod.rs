@@ -40,12 +40,15 @@ pub(super) mod device_wait;
 pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
+pub mod lsp;
 pub mod mcp;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
 #[cfg(unix)]
 pub(crate) mod project_files;
+pub mod ptc_runtime;
 pub mod registry;
+pub mod repo_map;
 pub(super) mod research_discovery;
 pub(crate) mod resource_download;
 mod resource_tools;
@@ -171,6 +174,14 @@ pub struct ProductionToolPort {
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
     pub disabled_tools: std::collections::HashSet<String>,
+    pub disabled_rules: Vec<String>,
+    pub plan_mode_soft_revoked: std::collections::HashSet<String>,
+    pub executable_catalog: Vec<Value>,
+    pub wire_visible_names: std::collections::HashSet<String>,
+    pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub ptc_enabled: bool,
+    pub enforce_read_before_edit: bool,
+    read_files_seen: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
     scratch: Option<ScratchBinding>,
@@ -234,6 +245,14 @@ impl ProductionToolPort {
             dag_read_only: false,
             data_root: None,
             disabled_tools: std::collections::HashSet::new(),
+            disabled_rules: Vec::new(),
+            plan_mode_soft_revoked: std::collections::HashSet::new(),
+            executable_catalog: Vec::new(),
+            wire_visible_names: std::collections::HashSet::new(),
+            disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            ptc_enabled: true,
+            enforce_read_before_edit: false,
+            read_files_seen: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
             read_only_roots: Vec::new(),
             scratch: None,
@@ -274,8 +293,48 @@ impl ProductionToolPort {
     }
 
     pub fn with_disabled_tools(mut self, disabled: std::collections::HashSet<String>) -> Self {
+        self.disabled_rules = disabled.iter().cloned().collect();
         self.disabled_tools = disabled;
         self
+    }
+
+    /// Bind prefix-preserving tool lifecycle projection (`executable_catalog`,
+    /// `wire_visible_names`, `disabled_rules`, `plan_mode_soft_revoked`, PTC).
+    pub fn with_lifecycle_projection(
+        mut self,
+        projection: &surface::LifecycleSurfaceProjection,
+        initial_disclosed: &[String],
+    ) -> Self {
+        self.disabled_rules = projection.disabled_rules.clone();
+        self.disabled_tools = projection.disabled_rules.iter().cloned().collect();
+        self.plan_mode_soft_revoked = projection.plan_mode_soft_revoked.clone();
+        self.executable_catalog = projection.executable_catalog.clone();
+        self.wire_visible_names = projection.wire_visible_names.clone();
+        self.ptc_enabled = projection.ptc_enabled;
+        if let Ok(mut guard) = self.disclosed_tools.lock() {
+            for name in initial_disclosed {
+                guard.insert(name.clone());
+            }
+        }
+        self
+    }
+
+    /// Enable or disable read-before-edit enforcement for local workspace edits.
+    pub fn with_read_before_edit(mut self, enforce: bool) -> Self {
+        self.enforce_read_before_edit = enforce;
+        self
+    }
+
+    /// Snapshot all tool names disclosed via `search_tools` during this task.
+    pub fn disclosed_tool_names(&self) -> Vec<String> {
+        self.disclosed_tools
+            .lock()
+            .map(|g| {
+                let mut v: Vec<String> = g.iter().cloned().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default()
     }
 
     pub fn with_workspace_roots(
@@ -964,9 +1023,44 @@ impl ProductionToolPort {
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: false };
         }
+        if self.plan_mode_soft_revoked.contains(&call.name) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: json!({
+                    "code": "plan_mode_soft_revoked",
+                    "tool": call.name,
+                    "message": format!("Tool {:?} is revoked while Plan Mode is active; inspect read-only files and present a plan instead.", call.name),
+                })
+                .to_string(),
+            };
+        }
+        let tool_ns = if let Some(rest) = call.name.strip_prefix("mcp__") {
+            rest.split_once("__").map(|(s, _)| s).unwrap_or("mcp")
+        } else {
+            ""
+        };
+        if let Some(rule) = crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
+            &call.name,
+            tool_ns,
+            &self.disabled_rules,
+        ) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: json!({
+                    "code": "disabled_by_user",
+                    "tool": call.name,
+                    "rule": rule,
+                    "message": format!("Tool {:?} is disabled for this conversation (matched rule {:?}).", call.name, rule),
+                })
+                .to_string(),
+            };
+        }
         if self.disabled_tools.contains(&call.name) {
             return ToolRun::RefusedBeforeEntry {
-                reason: format!("tool {:?} is disabled for this Turn", call.name),
+                reason: json!({
+                    "code": "disabled_by_user",
+                    "tool": call.name,
+                    "message": format!("tool {:?} is disabled for this Turn", call.name),
+                })
+                .to_string(),
             };
         }
         if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(&call.name)
@@ -1044,15 +1138,44 @@ impl ProductionToolPort {
                         fs_ops::tool_read_file_with(root, &args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
                         });
+                    if !is_error {
+                        let paths = fs_ops::collect_read_paths(root, &args);
+                        if let Ok(mut seen) = self.read_files_seen.lock() {
+                            for p in paths {
+                                seen.insert(p);
+                            }
+                        }
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "write_file" => {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
-                    fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    let run = fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
                         self.mutate_workspace_file(request, cancel)
-                    })
+                    });
+                    if let ToolRun::Finished { mut output, is_error: false } = run {
+                        if let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("Path"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX))
+                        {
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                                if let Ok(mut seen) = self.read_files_seen.lock() {
+                                    seen.insert(resolved.clone());
+                                }
+                                if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, &resolved) {
+                                    output.push('\n');
+                                    output.push_str(&diag);
+                                }
+                            }
+                        }
+                        ToolRun::Finished { output, is_error: false }
+                    } else {
+                        run
+                    }
                 }
                 "edit_file" | "multi_edit" => {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
@@ -1065,9 +1188,37 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    let edit_paths = fs_ops::collect_edit_paths(&self.workspace, &args);
+                    if self.enforce_read_before_edit && !edit_paths.is_empty() {
+                        let seen = self
+                            .read_files_seen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for (rel, resolved) in &edit_paths {
+                            if !seen.contains(resolved) {
+                                return ToolRun::Finished {
+                                    output: format!(
+                                        "Error editing {rel}: read {rel} with read_file/read_files before editing it so your target matches current file contents."
+                                    ),
+                                    is_error: true,
+                                };
+                            }
+                        }
+                    }
+                    let run = fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
                         self.mutate_workspace_file(request, cancel)
-                    })
+                    });
+                    if let ToolRun::Finished { mut output, is_error: false } = run {
+                        for (_, resolved) in &edit_paths {
+                            if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
+                                output.push('\n');
+                                output.push_str(&diag);
+                            }
+                        }
+                        ToolRun::Finished { output, is_error: false }
+                    } else {
+                        run
+                    }
                 }
                 "delete_file" => {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
@@ -1147,7 +1298,7 @@ impl ProductionToolPort {
                     );
                     ToolRun::Finished { output, is_error }
                 }
-                "glob" => {
+                "glob" | "find_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_glob(root, &args);
                     ToolRun::Finished { output, is_error }
@@ -1156,6 +1307,20 @@ impl ProductionToolPort {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_grep_search(root, &args);
                     ToolRun::Finished { output, is_error }
+                }
+                "repo_map" => {
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let (output, is_error) = repo_map::tool_repo_map(root, &args);
+                    ToolRun::Finished { output, is_error }
+                }
+                "code_symbols" => {
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let (output, is_error) = lsp::tool_code_symbols(root, &args);
+                    ToolRun::Finished { output, is_error }
+                }
+                "search_tools" => self.run_search_tools(&args),
+                "execute" | "execute_tools" | "execute_program" => {
+                    self.run_execute_gateway(&call.name, &args, cancel)
                 }
                 "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
@@ -1580,6 +1745,357 @@ impl ProductionToolPort {
             ToolRoute::Retired { reason } => ToolRun::RefusedBeforeEntry {
                 reason: format!("tool {:?} is unavailable: {reason}", call.name),
             },
+        }
+    }
+
+    fn effective_search_catalog(&self) -> Vec<Value> {
+        if !self.executable_catalog.is_empty() {
+            return self.executable_catalog.clone();
+        }
+        let mut catalog: Vec<Value> = surface::all_tool_specifications().into_values().collect();
+        if let Some(mcp) = &self.mcp_client {
+            catalog.extend(mcp.openai_tool_defs(self.owner_user_id));
+        }
+        catalog.retain(|spec| {
+            let name = spec["function"]["name"].as_str().unwrap_or("");
+            !name.is_empty()
+                && !self.disabled_tools.contains(name)
+                && !self.plan_mode_soft_revoked.contains(name)
+                && crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
+                    name,
+                    "",
+                    &self.disabled_rules,
+                )
+                .is_none()
+        });
+        catalog
+    }
+
+    fn search_tools_value(&self, args: &Value) -> Value {
+        use crate::tools_catalog::{gateway_schema, gateway_search, tool_lifecycle};
+
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
+        let limit = args.get("limit").and_then(Value::as_i64);
+        let cursor = args.get("cursor").and_then(Value::as_str).unwrap_or("");
+
+        let catalog = self.effective_search_catalog();
+        let mut namespace_by_name = Map::new();
+        for spec in &catalog {
+            if let Some(name) = spec["function"]["name"].as_str() {
+                let ns = if let Some(rest) = name.strip_prefix("mcp__") {
+                    rest.split_once("__")
+                        .map(|(s, _)| s.to_lowercase())
+                        .unwrap_or_else(|| "mcp".into())
+                } else if name.starts_with("browser_") {
+                    "browser".into()
+                } else if name.starts_with("git_") {
+                    "git".into()
+                } else {
+                    "core".into()
+                };
+                namespace_by_name.insert(name.to_owned(), Value::String(ns));
+            }
+        }
+        let empty_map = Map::new();
+        let disclosed_snapshot = self
+            .disclosed_tools
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
+            catalog: &catalog,
+            query,
+            namespace,
+            limit,
+            cursor,
+            namespace_by_name: &namespace_by_name,
+            search_text_by_name: &empty_map,
+            contract_documents_by_name: &empty_map,
+            visible_names: &self.wire_visible_names,
+            disclosed_names: &disclosed_snapshot,
+            execution_gateway: gateway_schema::EXECUTE_NAME,
+            pre_resolved_alias: None,
+        });
+
+        // Surface explicit availability note if user disabled the queried tool.
+        if !self.disabled_rules.is_empty() {
+            let ns_hashmap: HashMap<String, String> = namespace_by_name
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect();
+            let avail = tool_lifecycle::disabled_tool_search_availability(
+                query,
+                namespace,
+                &self.disabled_rules,
+                &self.disabled_rules,
+                &ns_hashmap,
+            );
+            if !avail.is_empty() {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("capability_availability".into(), Value::Array(avail));
+                }
+            }
+        }
+
+        // Record disclosed tools into per-task `_toolDisclosureState`.
+        if let Some(items) = res.get("items").and_then(Value::as_array) {
+            if let Ok(mut guard) = self.disclosed_tools.lock() {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        guard.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    fn run_search_tools(&self, args: &Value) -> ToolRun {
+        let res = self.search_tools_value(args);
+        let is_error = res.get("status").and_then(Value::as_str) == Some("error");
+        ToolRun::Finished {
+            output: res.to_string(),
+            is_error,
+        }
+    }
+
+    fn invoke_gateway_child(
+        &self,
+        name: &str,
+        args: &Value,
+        call_index: usize,
+        cancel: &CancelToken,
+    ) -> ptc_runtime::PtcChildOutcome {
+        let call_id = format!("gw_{}_{call_index}", self.task_id);
+        let read_only = self.effect_class(name) == EffectClass::ReadOnly;
+        if crate::tools_catalog::gateway_schema::is_gateway_tool_name(name) {
+            return ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!(
+                    "Error: nested gateway call '{name}' is not permitted inside execute"
+                ),
+                is_error: true,
+                read_only: true,
+            };
+        }
+        let child_call = ToolCall {
+            id: call_id.clone(),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        };
+        match self.run_inner(&child_call, cancel) {
+            ToolRun::Finished { output, is_error } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output,
+                is_error,
+                read_only,
+            },
+            ToolRun::RefusedBeforeEntry { reason } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!("Refused: {reason}"),
+                is_error: true,
+                read_only,
+            },
+            ToolRun::Cancelled { .. } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: "Cancelled".into(),
+                is_error: true,
+                read_only,
+            },
+            ToolRun::LostAfterEntry { detail } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!("Lost after entry: {detail}"),
+                is_error: true,
+                read_only,
+            },
+            ToolRun::Raised {
+                class,
+                type_name,
+                detail,
+            } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!("Raised {class:?} ({type_name}): {detail}"),
+                is_error: true,
+                read_only,
+            },
+        }
+    }
+
+    fn run_execute_gateway(
+        &self,
+        gateway_name: &str,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        use crate::tools_catalog::{gateway_schema, gateway_search};
+
+        let normalized = match gateway_name {
+            gateway_schema::EXECUTE_PROGRAM_NAME => {
+                let Some(code) = args
+                    .get("code")
+                    .or_else(|| args.get("program"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return ToolRun::Finished {
+                        output: "Error: execute_program requires non-empty code".into(),
+                        is_error: true,
+                    };
+                };
+                json!({"program": code})
+            }
+            gateway_schema::EXECUTE_TOOLS_NAME => {
+                if let Some(prog) = args
+                    .get("program")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    json!({"program": prog})
+                } else {
+                    match gateway_search::normalize_unified_execute_payload(args) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return ToolRun::Finished {
+                                output: format!("Error: {err}"),
+                                is_error: true,
+                            }
+                        }
+                    }
+                }
+            }
+            _ => match gateway_search::normalize_unified_execute_payload(args) {
+                Ok(v) => v,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: {err}"),
+                        is_error: true,
+                    }
+                }
+            },
+        };
+
+        // Programmatic Tool Calling (async JS sandbox)
+        if let Some(program) = normalized.get("program").and_then(Value::as_str) {
+            if !self.ptc_enabled {
+                return ToolRun::Finished {
+                    output: "Error: programmatic JavaScript execution is disabled for this Turn; submit a JSON calls batch instead.".into(),
+                    is_error: true,
+                };
+            }
+            struct PortPtcBridge<'a> {
+                port: &'a ProductionToolPort,
+                cancel: &'a CancelToken,
+            }
+            impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
+                fn is_read_only(&self, tool_name: &str) -> bool {
+                    self.port.effect_class(tool_name) == EffectClass::ReadOnly
+                }
+                fn invoke_tool(
+                    &self,
+                    tool_name: &str,
+                    args: &Value,
+                    call_index: usize,
+                ) -> ptc_runtime::PtcChildOutcome {
+                    self.port
+                        .invoke_gateway_child(tool_name, args, call_index, self.cancel)
+                }
+                fn search_catalog(&self, args: &Value) -> Value {
+                    self.port.search_tools_value(args)
+                }
+            }
+            let bridge = PortPtcBridge { port: self, cancel };
+            let outcome = ptc_runtime::execute_ptc_program(program, &bridge);
+            let is_error = outcome.status == "error";
+            return ToolRun::Finished {
+                output: outcome.to_json().to_string(),
+                is_error,
+            };
+        }
+
+        // JSON `calls` batch execution (parallel scoped threads when all calls are ReadOnly)
+        let Some(calls) = normalized.get("calls").and_then(Value::as_array) else {
+            return ToolRun::Finished {
+                output: "Error: execute requires calls array or program".into(),
+                is_error: true,
+            };
+        };
+        let execution = normalized
+            .get("execution")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let parsed_calls: Vec<(String, Value, Option<String>)> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap_or("").to_owned(),
+                    c.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    c.get("call_id").and_then(Value::as_str).map(str::to_owned),
+                )
+            })
+            .collect();
+        let all_readonly = parsed_calls
+            .iter()
+            .all(|(name, _, _)| self.effect_class(name) == EffectClass::ReadOnly);
+        let run_parallel = execution != "sequential" && all_readonly && parsed_calls.len() > 1;
+
+        let outcomes: Vec<ptc_runtime::PtcChildOutcome> = if run_parallel {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = parsed_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (name, call_args, _))| {
+                        s.spawn(move || self.invoke_gateway_child(name, call_args, idx, cancel))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("gateway parallel call panicked"))
+                    .collect()
+            })
+        } else {
+            let mut out = Vec::with_capacity(parsed_calls.len());
+            for (idx, (name, call_args, _)) in parsed_calls.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                out.push(self.invoke_gateway_child(name, call_args, idx, cancel));
+            }
+            out
+        };
+
+        let mut any_error = false;
+        let results: Vec<Value> = outcomes
+            .into_iter()
+            .zip(parsed_calls.iter())
+            .map(|(res, (_, _, supplied_id))| {
+                if res.is_error {
+                    any_error = true;
+                }
+                json!({
+                    "call_id": supplied_id.clone().unwrap_or(res.call_id),
+                    "name": res.name,
+                    "status": if res.is_error { "error" } else { "ok" },
+                    "is_error": res.is_error,
+                    "output": res.output,
+                })
+            })
+            .collect();
+        ToolRun::Finished {
+            output: json!({
+                "status": if any_error { "partial_error" } else { "ok" },
+                "execution": if run_parallel { "parallel" } else { "sequential" },
+                "results": results,
+            })
+            .to_string(),
+            is_error: false,
         }
     }
 }

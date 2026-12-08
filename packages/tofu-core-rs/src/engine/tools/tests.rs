@@ -1989,3 +1989,338 @@ fn production_tool_port_dispatches_linked_domains_in_process_and_refuses_retired
     pool.close();
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn wave2_drift_tolerant_edit_read_before_edit_json_check_and_retired_operation() {
+    let ws = temp_workspace("wave2-edit");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("src/indent.rs"),
+        "fn outer() {\n    let x = 1;\n    let y = 2;\n}\n",
+    )
+    .unwrap();
+    fs::write(ws.join("config.json"), "{\"ok\": true}\n").unwrap();
+
+    let port =
+        ProductionToolPort::new(ws.clone(), 1, "t-edit", None, None).with_read_before_edit(true);
+    let cancel = CancelToken::new();
+
+    // 1. Read-before-edit refuses unread file cleanly
+    let unread = port.run(
+        &ToolCall {
+            id: "e0".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "src/indent.rs",
+                "target": "let x = 1;",
+                "replacement": "let x = 10;"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(unread, ToolRun::Finished { ref output, is_error: true } if output.contains("read_file")),
+        "expected read-before-edit refusal, got {unread:?}"
+    );
+
+    // 2. Read both files in one batch `read_files` call
+    let read_res = port.run(
+        &ToolCall {
+            id: "r1".into(),
+            name: "read_files".into(),
+            arguments: json!({"paths": ["src/indent.rs", "config.json"]}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(matches!(
+        read_res,
+        ToolRun::Finished {
+            is_error: false,
+            ..
+        }
+    ));
+
+    // 3. Retired `operation: "insert_after"` returns actionable replacement guidance
+    let retired = port.run(
+        &ToolCall {
+            id: "e1".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "src/indent.rs",
+                "operation": "insert_after",
+                "target": "let x = 1;",
+                "replacement": "let z = 3;"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(retired, ToolRun::Finished { ref output, is_error: true } if output.contains("retired")),
+        "expected retired operation refusal, got {retired:?}"
+    );
+
+    // 4. 6-rung drift-tolerant matching: 2-space drifted indent matches 4-space file and reindents!
+    let drifted = port.run(
+        &ToolCall {
+            id: "e2".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "src/indent.rs",
+                "target": "  let x = 1;\n  let y = 2;",
+                "replacement": "  let x = 42;\n  let y = 99;"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(
+            drifted,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "expected indent-tolerant edit to succeed, got {drifted:?}"
+    );
+    let updated = fs::read_to_string(ws.join("src/indent.rs")).unwrap();
+    assert!(
+        updated.contains("    let x = 42;\n    let y = 99;"),
+        "{updated}"
+    );
+
+    // 5. Post-edit JSON syntax check reports broken JSON without crashing
+    let broken_json = port.run(
+        &ToolCall {
+            id: "e3".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "config.json",
+                "target": "{\"ok\": true}",
+                "replacement": "{\"ok\": }"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(broken_json, ToolRun::Finished { ref output, is_error: false } if output.to_lowercase().contains("json")),
+        "expected JSON syntax warning note, got {broken_json:?}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn wave2_prefix_preserving_lifecycle_mcp_search_only_and_ptc_gateway() {
+    let ws = temp_workspace("wave2-lifecycle-ptc");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("src/alpha.rs"),
+        "pub fn alpha_calc(v: i64) -> i64 { v + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/beta.rs"),
+        "pub fn beta_caller() { let _ = alpha_calc(7); }\n",
+    )
+    .unwrap();
+
+    // Turn 1: advertise role tools + MCP tool (MCP must stay off top-level wire!)
+    let mut turn1_specs = Vec::new();
+    let mcp_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "mcp__jira__search_issues",
+            "description": "Search Jira tickets by JQL query",
+            "parameters": {"type": "object", "properties": {"jql": {"type": "string"}}, "required": ["jql"]}
+        }
+    });
+    let turn1_cfg = Map::new();
+    surface::advertise_role_tools(
+        &mut turn1_specs,
+        &surface::ToolSurfaceOptions {
+            role: SessionRole::Unspecified,
+            config: &turn1_cfg,
+            ledger_active: false,
+            can_write_worker: true,
+            has_git_workspace: false,
+            conversation_input_allowed: true,
+            has_project_workspace: true,
+            mcp_tools: std::slice::from_ref(&mcp_tool),
+        },
+    );
+    let proj1 = surface::reconcile_turn_tool_surface(
+        turn1_specs.clone(),
+        &turn1_cfg,
+        7,
+        "conv-w2",
+        0,
+        None,
+        &[],
+    );
+    assert!(proj1.search_gateway_active);
+    assert!(!proj1
+        .wire_visible_names
+        .contains("mcp__jira__search_issues"));
+    assert!(proj1.wire_visible_names.contains("search_tools"));
+    assert!(proj1.wire_visible_names.contains("execute"));
+    assert!(
+        proj1.catalog_delta_content.is_none(),
+        "Turn 1 must never emit delta"
+    );
+
+    // Turn 2: disable `delete_file` and toggle Plan Mode -> wire prefix stays byte-identical,
+    // Responses `tool_choice: allowed_tools` excludes soft-revoked tools, `<tool_catalog_delta>` fires!
+    let mut turn2_cfg = Map::new();
+    turn2_cfg.insert(
+        "disabledTools".into(),
+        json!(["delete_file", "mcp__jira__*"]),
+    );
+    turn2_cfg.insert("planMode".into(), json!(true));
+    let proj2 = surface::reconcile_turn_tool_surface(
+        turn1_specs,
+        &turn2_cfg,
+        7,
+        "conv-w2",
+        0,
+        Some(&proj1.next_baseline),
+        &[],
+    );
+    let names1: Vec<&str> = proj1
+        .wire_tools
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str())
+        .collect();
+    let names2: Vec<&str> = proj2
+        .wire_tools
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str())
+        .collect();
+    assert_eq!(
+        names1, names2,
+        "Turn 2 wire_tools must stay prefix-identical"
+    );
+    assert!(proj2
+        .soft_revoked_wire_names
+        .iter()
+        .any(|n| n == "delete_file"));
+    assert!(proj2.plan_mode_soft_revoked.contains("run_command"));
+    assert_eq!(
+        proj2
+            .wire_extras
+            .get("tool_choice")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str),
+        Some("allowed_tools")
+    );
+    let delta = proj2.catalog_delta_content.as_deref().unwrap_or("");
+    assert!(delta.contains("<tool_catalog_delta>"), "{delta}");
+
+    // Verify OpenAI Responses wire emitter converts `allowed_tools` cleanly!
+    let mut body = Map::new();
+    body.insert("model".into(), json!("gpt-5"));
+    body.insert("max_tokens".into(), json!(256));
+    body.insert("stream".into(), json!(true));
+    body.insert(
+        "messages".into(),
+        json!([{"role": "user", "content": "hi"}]),
+    );
+    body.insert("tools".into(), Value::Array(proj2.wire_tools.clone()));
+    for (k, v) in &proj2.wire_extras {
+        body.insert(k.clone(), v.clone());
+    }
+    let sealed = crate::wire::prepare(
+        body,
+        crate::wire::Protocol::Responses,
+        &crate::route::RouteSpec::plain("https://api.openai.com/v1", "sk-test"),
+    )
+    .expect("Responses wire projection with allowed_tools must succeed");
+    let wire_json: Value = serde_json::from_slice(&sealed.payload).unwrap();
+    assert_eq!(wire_json["tool_choice"]["type"], "allowed_tools");
+
+    // Hard runtime revocation in ProductionToolPort for soft-revoked disabled & Plan Mode tools
+    let port2 = ProductionToolPort::new(ws.clone(), 7, "t-w2", None, None)
+        .with_lifecycle_projection(&proj2, &[]);
+    let cancel = CancelToken::new();
+    let del_refused = port2.run(
+        &ToolCall {
+            id: "d1".into(),
+            name: "delete_file".into(),
+            arguments: json!({"path": "src/alpha.rs"}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(del_refused, ToolRun::RefusedBeforeEntry { ref reason } if reason.contains("disabled_by_user")),
+        "expected hard disabled_by_user refusal, got {del_refused:?}"
+    );
+    let cmd_refused = port2.run(
+        &ToolCall {
+            id: "c1".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "echo hi"}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(cmd_refused, ToolRun::RefusedBeforeEntry { ref reason } if reason.contains("plan_mode_soft_revoked")),
+        "expected hard plan_mode_soft_revoked refusal, got {cmd_refused:?}"
+    );
+
+    // Turn 1 port: `search_tools` discovers hidden MCP tool & records disclosure;
+    // `execute` runs both JSON parallel batch AND async JS PTC program over real workspace tools!
+    let port1 = ProductionToolPort::new(ws.clone(), 7, "t-w1", None, None)
+        .with_lifecycle_projection(&proj1, &[]);
+    let search_res = port1.run(
+        &ToolCall {
+            id: "st1".into(),
+            name: "search_tools".into(),
+            arguments: json!({"query": "jira tickets"}).to_string(),
+        },
+        &cancel,
+    );
+    match search_res {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            assert!(output.contains("mcp__jira__search_issues"), "{output}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(port1
+        .disclosed_tool_names()
+        .contains(&"mcp__jira__search_issues".to_owned()));
+
+    let ptc_res = port1.run(
+        &ToolCall {
+            id: "ptc1".into(),
+            name: "execute".into(),
+            arguments: json!({
+                "input": r#"
+                    const [mapOut, grepOut] = await Promise.all([
+                        tools.invoke("repo_map", {}),
+                        tools.invoke("search_files", {query: "alpha_calc"})
+                    ]);
+                    const lines = grepOut.split("\n").filter(l => l.includes("alpha_calc"));
+                    return { hasMap: mapOut.includes("alpha_calc"), matchCount: lines.length };
+                "#
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    match ptc_res {
+        ToolRun::Finished { output, is_error } => {
+            assert!(!is_error, "{output}");
+            let v: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(v["status"], "ok");
+            assert_eq!(v["result"]["hasMap"], true);
+            assert_eq!(v["result"]["matchCount"], 2);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}

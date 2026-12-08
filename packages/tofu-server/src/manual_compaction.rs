@@ -315,6 +315,7 @@ fn summary_provider(
         trace_id: request_id.to_owned(),
         sleep_fn: None,
         circuit_breaker: None,
+        wire_extras: None,
     }
 }
 

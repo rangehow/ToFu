@@ -254,6 +254,14 @@ pub fn prepare(
     request: &ProviderRequest,
     options: &RequestOptions<'_>,
 ) -> canonical::Result<PreparedRequest> {
+    prepare_with_extras(request, options, None)
+}
+
+pub fn prepare_with_extras(
+    request: &ProviderRequest,
+    options: &RequestOptions<'_>,
+    body_extras: Option<&serde_json::Map<String, Value>>,
+) -> canonical::Result<PreparedRequest> {
     let max_tokens = i64::try_from(options.max_tokens).map_err(|_| {
         canonical::Error::Unsupported("max_tokens exceeds stream parser i64 range".into())
     })?;
@@ -380,6 +388,23 @@ pub fn prepare(
         reasoning: options.reasoning,
     };
     let mut body = canonical::build_body_for_engine(&messages, &spec, has_media)?;
+    if let Some(extras) = body_extras {
+        for (k, v) in extras {
+            if k == "tool_choice" && !request.allow_tools {
+                continue;
+            }
+            if !request.allow_tools
+                && (k.starts_with("_executable_tool")
+                    || k.starts_with("_tool_search")
+                    || k.starts_with("_tool_wire")
+                    || k.starts_with("_tool_discovery")
+                    || k.starts_with("_programmatic"))
+            {
+                continue;
+            }
+            body.insert(k.clone(), v.clone());
+        }
+    }
     if compiler_breakpoints {
         // The four-layer compiler already placed the exact breakpoints; the
         // automatic mid-anchor layout must not move or multiply them.
@@ -2464,6 +2489,9 @@ pub struct ResilientStreamingProvider<T> {
     pub trace_id: String,
     pub sleep_fn: Option<SleepHook>,
     pub circuit_breaker: Option<Arc<ProviderCircuitBreaker>>,
+    /// Optional Tool Search / PTC / `tool_choice` / wire-projection fields
+    /// forwarded into `wire::prepare` -> `tool_wire::project_tool_wire`.
+    pub wire_extras: Option<serde_json::Map<String, Value>>,
 }
 
 impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
@@ -2510,7 +2538,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             tools: self.tools.as_deref(),
             reasoning: self.reasoning.as_ref(),
         };
-        let mut prepared = prepare(&wire_request, &options).map_err(|err| err.to_string())?;
+        let mut prepared = prepare_with_extras(&wire_request, &options, self.wire_extras.as_ref())
+            .map_err(|err| err.to_string())?;
         let vendor = ProviderVendor::detect("", &target.base_url, &target.wire_model_id);
         apply_vendor_adaptations(
             &mut prepared.sealed,

@@ -131,6 +131,7 @@ impl ServeContext {
             trace_id: format!("{trace_id}-ledger-compaction"),
             sleep_fn: None,
             circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
+            wire_extras: None,
         });
         let owner = self.owner_user_id;
         let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
@@ -896,6 +897,35 @@ pub(super) fn build_provider_with_context_window(
         }
     }
 
+    let mut wire_extras = serde_json::Map::new();
+    for key in [
+        "_executable_tool_catalog",
+        "_tool_wire_catalog",
+        "_tool_search_mode",
+        "_tool_search_fail_open",
+        "_tool_search_catalog_size",
+        "_tool_searchable_count",
+        "_tool_schema_budget_tokens",
+        "_tool_discovery_policy_by_name",
+        "_frontend_selected_tool_names",
+        "_required_direct_tool_names",
+        "_programmatic_tool_calling",
+        "_programmatic_stage",
+        "_programmatic_tier",
+        "_programmatic_eligible_tools",
+        "_programmatic_exposure",
+        "_force_local_programmatic",
+        "_wire_tool_rows",
+        "tool_choice",
+    ] {
+        if let Some(val) = attempt_config.get(key) {
+            if !val.is_null() {
+                wire_extras.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    let wire_extras = (!wire_extras.is_empty()).then_some(wire_extras);
+
     Ok((
         ResilientStreamingProvider {
             routes,
@@ -909,6 +939,7 @@ pub(super) fn build_provider_with_context_window(
             trace_id: format!("resident-{attempt_id}"),
             sleep_fn: None,
             circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
+            wire_extras,
         },
         context,
     ))

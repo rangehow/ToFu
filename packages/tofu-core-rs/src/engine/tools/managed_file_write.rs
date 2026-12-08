@@ -110,16 +110,34 @@ impl Binding {
                 return None;
             }
             let source = std::str::from_utf8(bytes).ok()?;
-            let hits = source.matches(&edit.edit.target).count();
-            let replaced_bytes = hits * edit.edit.target.len();
-            let replacement_bytes = hits.checked_mul(edit.edit.replacement.len())?;
-            let length = (source.len() - replaced_bytes).checked_add(replacement_bytes)?;
-            if length > MAX_IMAGE_BYTES {
+            let outcome = tofu_project::edit_text::compute_diff(
+                source,
+                path,
+                &edit.edit.target,
+                &edit.edit.replacement,
+                edit.edit.replace_all,
+            );
+            if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
                 return None;
             }
-            let mut next = source.to_owned();
-            let replacements = edit.edit.apply(&mut next).ok()?;
-            let output = format!("applied {replacements} replacement(s) to {path}");
+            let next = outcome
+                .get("new_content")
+                .and_then(Value::as_str)?
+                .to_owned();
+            if next.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+            let replacements = outcome.get("count").and_then(Value::as_u64).unwrap_or(1);
+            let mut output = format!("applied {replacements} replacement(s) to {path}");
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".json") || lower.ends_with(".jsonc") {
+                let note = tofu_project::post_edit_checks::json_check(path, Some(source), &next);
+                let trimmed = note.trim();
+                if !trimmed.is_empty() {
+                    output.push('\n');
+                    output.push_str(trimmed);
+                }
+            }
             if next == source {
                 return Some(ToolRun::Finished {
                     output,

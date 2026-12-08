@@ -64,7 +64,7 @@ pub(super) fn coordinator_workspace_matches(
             .is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
 }
 
-fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
+pub(super) fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
     if !settings.contains_key("planMode") {
         return protected(conversation, settings);
     }
@@ -73,7 +73,7 @@ fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> b
     protected(conversation, &other)
 }
 
-fn without_project_roots(settings: &Map<String, Value>) -> Map<String, Value> {
+pub(super) fn without_project_roots(settings: &Map<String, Value>) -> Map<String, Value> {
     let mut other = settings.clone();
     other.remove("projectPath");
     other.remove("projectPaths");
@@ -87,10 +87,6 @@ fn has_project_roots(settings: &Map<String, Value>) -> bool {
         .any(|key| settings.get(*key).is_some_and(meaningful))
 }
 
-/// An ordinary attended chat may select the owner's project roots (with or
-/// without Plan Mode) without becoming that project's Coordinator or Worker.
-/// A specialized role, flow, autopilot or managed mode keeps the
-/// declared-owner fence: only the bound Coordinator may execute it.
 pub(super) fn coordinator_session_role(
     routes: &NativeRoutes,
     owner: i64,
@@ -116,6 +112,10 @@ pub(super) fn coordinator_session_role(
     }
 }
 
+/// An ordinary attended chat may select the owner's project roots (with or
+/// without Plan Mode) without becoming that project's Coordinator or Worker.
+/// A specialized role, flow, autopilot or managed mode keeps the
+/// declared-owner fence: only the bound Coordinator may execute it.
 pub(super) fn ordinary_project_chat(
     conversation_id: &str,
     sources: &[Option<&Map<String, Value>>],

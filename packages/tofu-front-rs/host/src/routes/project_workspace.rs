@@ -1803,8 +1803,19 @@ async fn handle_coordination_dispatch_post(
     if let Err(resp) = require_chat_scope(method, path, principal, request_id) {
         return Some(resp);
     }
-    let (allowed, required): (&[&str], &[&str]) = match path {
+    enum CoordinationDispatchRoute {
+        Authorize,
+        DispatchAssignment,
+        RevokeAssignment,
+        ReviewAssignment,
+        PublishAssignment,
+        CreateResponsibility,
+        ScopeChange,
+        DispatchBatch,
+    }
+    let (route, allowed, required): (CoordinationDispatchRoute, &[&str], &[&str]) = match path {
         "/api/v4/project/coordination/assignments" => (
+            CoordinationDispatchRoute::Authorize,
             &[
                 "acceptance",
                 "attachments",
@@ -1833,14 +1844,17 @@ async fn handle_coordination_dispatch_post(
             ],
         ),
         "/api/v4/project/coordination/assignments/dispatch" => (
+            CoordinationDispatchRoute::DispatchAssignment,
             &["assignmentId", "projectPath"],
             &["projectPath", "assignmentId"],
         ),
         "/api/v4/project/coordination/assignments/revoke" => (
+            CoordinationDispatchRoute::RevokeAssignment,
             &["assignmentId", "expectedRevision", "projectPath"],
             &["projectPath", "assignmentId", "expectedRevision"],
         ),
         "/api/v4/project/coordination/assignments/review" => (
+            CoordinationDispatchRoute::ReviewAssignment,
             &[
                 "assignmentId",
                 "decision",
@@ -1859,6 +1873,7 @@ async fn handle_coordination_dispatch_post(
             ],
         ),
         "/api/v4/project/coordination/assignments/publish" => (
+            CoordinationDispatchRoute::PublishAssignment,
             &[
                 "assignmentId",
                 "expectedCheckpointSha",
@@ -1875,6 +1890,7 @@ async fn handle_coordination_dispatch_post(
             ],
         ),
         "/api/v4/project/coordination/responsibilities" => (
+            CoordinationDispatchRoute::CreateResponsibility,
             &[
                 "allowance",
                 "assignment",
@@ -1893,6 +1909,7 @@ async fn handle_coordination_dispatch_post(
             ],
         ),
         "/api/v4/project/coordination/scope-changes" => (
+            CoordinationDispatchRoute::ScopeChange,
             &[
                 "authorizationSource",
                 "coordinatorId",
@@ -1910,10 +1927,13 @@ async fn handle_coordination_dispatch_post(
                 "targets",
             ],
         ),
-        "/api/v4/project/coordination/scope-changes/retry" => {
-            (&["changeId", "projectPath"], &["projectPath", "changeId"])
-        }
+        "/api/v4/project/coordination/scope-changes/retry" => (
+            CoordinationDispatchRoute::ScopeChange,
+            &["changeId", "projectPath"],
+            &["projectPath", "changeId"],
+        ),
         "/api/v4/project/coordination/batches" => (
+            CoordinationDispatchRoute::Authorize,
             &[
                 "authorizationSource",
                 "budget",
@@ -1931,9 +1951,11 @@ async fn handle_coordination_dispatch_post(
                 "workers",
             ],
         ),
-        "/api/v4/project/coordination/batches/dispatch" => {
-            (&["batchId", "projectPath"], &["projectPath", "batchId"])
-        }
+        "/api/v4/project/coordination/batches/dispatch" => (
+            CoordinationDispatchRoute::DispatchBatch,
+            &["batchId", "projectPath"],
+            &["projectPath", "batchId"],
+        ),
         _ => return None,
     };
     let parsed = match parse_json_body(body, headers, true, true, Some(allowed)) {
@@ -1969,62 +1991,51 @@ async fn handle_coordination_dispatch_post(
         Ok(auth) => auth,
         Err(resp) => return Some(resp),
     };
-    if let Some((id_field, batch)) = match path {
-        "/api/v4/project/coordination/assignments/dispatch" => Some(("assignmentId", false)),
-        "/api/v4/project/coordination/batches/dispatch" => Some(("batchId", true)),
-        _ => None,
-    } {
-        return Some(
+    let response = match route {
+        CoordinationDispatchRoute::DispatchAssignment => {
             consultation::dispatch(
-                routes, method, path, auth, &parsed, id_field, batch, request_id,
+                routes,
+                method,
+                path,
+                auth,
+                &parsed,
+                "assignmentId",
+                false,
+                request_id,
             )
-            .await,
-        );
-    }
-    if path == "/api/v4/project/coordination/assignments/review" {
-        return Some(consultation::review(routes, method, path, auth, &parsed, request_id).await);
-    }
-    if path == "/api/v4/project/coordination/assignments/publish" {
-        return Some(
+            .await
+        }
+        CoordinationDispatchRoute::DispatchBatch => {
+            consultation::dispatch(
+                routes, method, path, auth, &parsed, "batchId", true, request_id,
+            )
+            .await
+        }
+        CoordinationDispatchRoute::ReviewAssignment => {
+            consultation::review(routes, method, path, auth, &parsed, request_id).await
+        }
+        CoordinationDispatchRoute::PublishAssignment => {
             consultation::publication::publish(routes, method, path, auth, &parsed, request_id)
-                .await,
-        );
-    }
-    if path == "/api/v4/project/coordination/assignments/revoke" {
-        return Some(consultation::revoke(routes, method, path, auth, &parsed, request_id).await);
-    }
-    if matches!(
-        path,
-        "/api/v4/project/coordination/scope-changes"
-            | "/api/v4/project/coordination/scope-changes/retry"
-    ) {
-        return Some(
+                .await
+        }
+        CoordinationDispatchRoute::RevokeAssignment => {
+            consultation::revoke(routes, method, path, auth, &parsed, request_id).await
+        }
+        CoordinationDispatchRoute::ScopeChange => {
             consultation::scope_change::write(
                 routes, method, path, headers, auth, parsed, request_id,
             )
-            .await,
-        );
-    }
-    if path == "/api/v4/project/coordination/responsibilities" {
-        return Some(
+            .await
+        }
+        CoordinationDispatchRoute::CreateResponsibility => {
             consultation::responsibility::create(
                 routes, method, path, headers, auth, parsed, request_id,
             )
-            .await,
-        );
-    }
-    if matches!(
-        path,
-        "/api/v4/project/coordination/assignments" | "/api/v4/project/coordination/batches"
-    ) {
-        return Some(
-            consultation::authorize(routes, method, path, headers, auth, parsed, request_id).await,
-        );
-    }
-    Some(crate::routes::v4_native_route_unavailable(
-        method,
-        "Project coordination dispatch route is not implemented in the native host.",
-        path,
-        request_id,
-    ))
+            .await
+        }
+        CoordinationDispatchRoute::Authorize => {
+            consultation::authorize(routes, method, path, headers, auth, parsed, request_id).await
+        }
+    };
+    Some(response)
 }

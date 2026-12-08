@@ -11,7 +11,8 @@ use tofu_contracts::video_attachments::submitted_video_ids;
 use super::turn_references::owned_references;
 use super::turn_submit::{
     attended_tenant, coordinator_session_role, coordinator_workspace_matches, meaningful,
-    ordinary_config, ordinary_project_chat, protected, valid_reply_quotes, AdmissionError,
+    ordinary_config, ordinary_project_chat, protected_except_plan, valid_reply_quotes,
+    AdmissionError,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
@@ -250,21 +251,18 @@ pub(super) async fn submit(
                 | "expectedInputProjectionRevision"
                 | "humanResponse"
         )
-    }) || [
-        "externalRuntime",
-        "tools",
-        "_explicitToolSchemas",
-        "providerRoute",
-    ]
-    .iter()
-    .any(|key| config.get(*key).is_some_and(meaningful))
+    }) || ["externalRuntime", "_explicitToolSchemas"]
+        .iter()
+        .any(|key| config.get(*key).is_some_and(meaningful))
     {
         return unsupported();
     }
     // `autoTranslate` is a presentation preference, not an execution owner:
     // a resume/regenerate reuses the submitted Turn's already-translated
     // input projection, so carrying the conversation's setting must not turn
-    // every retry into a 501.
+    // every retry into a 501. Browser-supplied `tools` and `providerRoute`
+    // are likewise not execution authority: `ordinary_config` rebuilds the
+    // attempt config from the server-owned whitelist, matching `turn_submit`.
     let tenant = match attended_tenant(routes, principal, owner) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
@@ -287,15 +285,18 @@ pub(super) async fn submit(
     {
         return unsupported();
     }
-    let protected_selection = protected(conversation_id, config)
-        || protected(conversation_id, metadata)
-        || settings.is_some_and(|settings| protected(conversation_id, settings));
+    let protected_selection = [Some(config), settings, Some(metadata)]
+        .into_iter()
+        .flatten()
+        .any(|source| protected_except_plan(conversation_id, source));
     let project_ordinary =
         ordinary_project_chat(conversation_id, &[Some(config), settings, Some(metadata)]);
     let coordinator_required = protected_selection && !project_ordinary;
+    // A declared-owner Turn needs its own binding. An ordinary project chat
+    // needs one only when this conversation is that project's bound lead.
     let coordinator = if (coordinator_required || project_ordinary)
-        && !conversation_id.starts_with("worker-")
         && principal.has_scope("conversations")
+        && !conversation_id.starts_with("worker-")
     {
         let project = settings
             .and_then(|settings| settings.get("projectPath"))
@@ -307,8 +308,10 @@ pub(super) async fn submit(
                     .and_then(Value::as_str)
                     .filter(|project| !project.is_empty())
             });
+        if project.is_none() && coordinator_required {
+            return unsupported();
+        }
         match project {
-            None if coordinator_required => return unsupported(),
             None => None,
             Some(project) => {
                 match coordinator_turn_scope(routes, owner, project, conversation_id).await {
@@ -434,5 +437,249 @@ pub(super) async fn submit(
             request_id,
         ),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    struct Store {
+        settings: Value,
+        tenant: u64,
+        writes: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl crate::routes::ApiStoragePort for Store {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            Some(self.tenant)
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            match operation {
+                "conversation.get" => {
+                    assert_eq!(payload["user_id"], 7);
+                    Ok(json!({"metadata": {"rev": 12, "settings": self.settings}}))
+                }
+                "record.get" => Ok(Value::Null),
+                other => panic!("unexpected query {other}"),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            assert_eq!(operation, "turn.attempt.create");
+            self.writes
+                .lock()
+                .unwrap()
+                .push((command_id.unwrap().to_owned(), payload.clone()));
+            Ok(json!({
+                "ok": true,
+                "_needsStart": false,
+                "conversationRevision": 13,
+                "attempt": {"attemptId": "att-1", "taskId": "conversation-attempt:att-1"},
+            }))
+        }
+    }
+
+    async fn post_attempt(
+        routes: &NativeRoutes,
+        conv_id: &str,
+        turn_id: &str,
+        scopes: &[&str],
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "account-seven".into(),
+            tenant_id: Some("37".into()),
+        };
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let response = routes
+            .handle_with_peer(
+                &Method::POST,
+                &format!("/api/v4/conversations/{conv_id}/turns/{turn_id}/attempts"),
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                None,
+                Some(&principal),
+                "test",
+            )
+            .await
+            .expect("attempt route must be claimed");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ordinary_project_chat_admits_regenerate_continue_resume_and_guidance() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let store = Arc::new(Store {
+            settings: json!({
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+            }),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+
+        let base_config = || {
+            json!({
+                "model": "mock-model",
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+                "tools": {"run_command": true},
+                "providerRoute": {"provider_id": "stale"},
+            })
+        };
+
+        let cases = [
+            (
+                &["chat"][..],
+                json!({
+                    "commandId": "regen-1",
+                    "operation": "regenerate",
+                    "expectedProjectionRevision": 2,
+                    "config": base_config(),
+                }),
+            ),
+            (
+                &["chat", "conversations"][..],
+                json!({
+                    "commandId": "cont-1",
+                    "operation": "continue",
+                    "expectedProjectionRevision": 2,
+                    "resumeAnchor": {"kind": "continue"},
+                    "config": base_config(),
+                }),
+            ),
+            (
+                &["chat", "conversations"][..],
+                json!({
+                    "commandId": "ckpt-1",
+                    "operation": "checkpoint_resume",
+                    "expectedProjectionRevision": 2,
+                    "resumeAnchor": {"kind": "checkpoint"},
+                    "config": base_config(),
+                }),
+            ),
+            (
+                &["chat"][..],
+                json!({
+                    "commandId": "guid-1",
+                    "operation": "answer_guidance",
+                    "expectedProjectionRevision": 2,
+                    "humanResponse": "go ahead",
+                    "config": base_config(),
+                }),
+            ),
+        ];
+
+        for (scopes, body) in cases {
+            let (status, resp) =
+                post_attempt(&routes, "project-chat", "turn-1", scopes, body).await;
+            assert_eq!(status, StatusCode::OK, "{resp}");
+            assert_eq!(resp["data"]["conversationId"], "project-chat");
+        }
+
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 4);
+        for (_, payload) in writes.iter() {
+            let cfg = &payload["config"];
+            assert_eq!(cfg["projectPath"], project_value);
+            assert_eq!(cfg["workspace"], project_value);
+            assert!(cfg.get("tools").is_none());
+            assert!(cfg.get("providerRoute").is_none());
+        }
+        assert_eq!(
+            writes[3].1["config"]["_humanGuidanceAnswer"]["response"],
+            "go ahead"
+        );
+    }
+
+    #[tokio::test]
+    async fn attempt_still_refuses_protected_roles_and_explicit_schemas_or_external_runtime() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let store = Arc::new(Store {
+            settings: json!({
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+            }),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+
+        let base = json!({
+            "commandId": "deny-1",
+            "operation": "regenerate",
+            "expectedProjectionRevision": 2,
+            "config": {"model": "mock-model", "projectPath": project_value.clone()},
+        });
+
+        // Worker and unbound Coordinator stay refused with 501.
+        for conv_id in ["worker-1", "coordinator-1"] {
+            let (status, _) = post_attempt(
+                &routes,
+                conv_id,
+                "turn-1",
+                &["chat", "conversations"],
+                base.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{conv_id}");
+        }
+
+        // Explicit tool schemas and externalRuntime stay refused with 501.
+        let mut with_schemas = base.clone();
+        with_schemas["config"]["_explicitToolSchemas"] = json!([{"name": "bash"}]);
+        let (status, _) =
+            post_attempt(&routes, "project-chat", "turn-1", &["chat"], with_schemas).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        let mut with_ext = base;
+        with_ext["config"]["externalRuntime"] =
+            json!({"runtime": "acp", "subscription": "antigravity"});
+        let (status, _) =
+            post_attempt(&routes, "project-chat", "turn-1", &["chat"], with_ext).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        assert!(store.writes.lock().unwrap().is_empty());
     }
 }

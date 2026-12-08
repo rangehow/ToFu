@@ -1019,6 +1019,159 @@ fn spawn_paper_background_task(
     task_id
 }
 
+async fn load_library_paper_text(routes: &NativeRoutes, owner_id: i64, paper_id: &str) -> String {
+    if paper_id.is_empty() {
+        return String::new();
+    }
+    let mut query = Map::new();
+    query.insert("user_id".to_owned(), Value::from(owner_id));
+    query.insert("id".to_owned(), Value::String(paper_id.to_owned()));
+    routes
+        .query("paper.library.get", query)
+        .await
+        .ok()
+        .and_then(|v| {
+            v.get("parsedText")
+                .or_else(|| v.get("parsed_text"))
+                .or_else(|| v.get("title"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_paper_translate_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: String,
+    obj: &Map<String, Value>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let raw_text = obj
+        .get("text")
+        .or_else(|| obj.get("paper_text"))
+        .or_else(|| obj.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let paper_hash = obj
+        .get("paper_hash")
+        .or_else(|| obj.get("paper_id"))
+        .or_else(|| obj.get("arxiv_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if raw_text.is_empty() && paper_hash.is_empty() {
+        return v4_bad_request(method, "text or paper_hash is required", path, request_id);
+    }
+    let text = if raw_text.is_empty() {
+        load_library_paper_text(routes, owner_id, &paper_hash).await
+    } else {
+        raw_text.to_owned()
+    };
+    let lang = obj
+        .get("target_lang")
+        .or_else(|| obj.get("lang"))
+        .or_else(|| obj.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh")
+        .to_owned();
+    let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+    let task_id = spawn_paper_background_task(
+        routes,
+        owner_id,
+        tenant,
+        "translate",
+        "paper_translate",
+        paper_hash,
+        model,
+        "Translate the academic paper accurately into the requested language.",
+        format!(
+            "Target language: {lang}\n\n{}",
+            text.chars().take(12_000).collect::<String>()
+        ),
+        json!({"target_lang": lang}),
+    );
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({ "task_id": task_id, "status": "running" }),
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_paper_report_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: String,
+    obj: &Map<String, Value>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let paper_hash = obj
+        .get("paper_hash")
+        .or_else(|| obj.get("paper_id"))
+        .or_else(|| obj.get("arxiv_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let raw_text = obj
+        .get("text")
+        .or_else(|| obj.get("paper_text"))
+        .or_else(|| obj.get("content"))
+        .or_else(|| obj.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if paper_hash.is_empty() && raw_text.is_empty() {
+        return v4_bad_request(method, "paper_hash or text is required", path, request_id);
+    }
+    let text = if raw_text.is_empty() {
+        load_library_paper_text(routes, owner_id, &paper_hash).await
+    } else {
+        raw_text.to_owned()
+    };
+    let lang = obj
+        .get("lang")
+        .or_else(|| obj.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh")
+        .to_owned();
+    let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+    let task_id = spawn_paper_background_task(
+        routes,
+        owner_id,
+        tenant,
+        "report",
+        "paper_report",
+        paper_hash,
+        model,
+        "Produce a thorough structured academic reading report in Markdown.",
+        format!(
+            "Language: {lang}\n\nPaper:\n{}",
+            text.chars().take(12_000).collect::<String>()
+        ),
+        json!({"lang": lang}),
+    );
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({ "task_id": task_id, "status": "running" }),
+        request_id,
+    )
+}
+
 fn arxiv_api_base() -> String {
     ARXIV_API_BASE.to_owned()
 }
@@ -1797,55 +1950,18 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            let text = obj
-                .get("text")
-                .or_else(|| obj.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let paper_hash = obj
-                .get("paper_hash")
-                .or_else(|| obj.get("paper_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            if text.is_empty() && paper_hash.is_empty() {
-                return Some(v4_bad_request(
+            Some(
+                start_paper_translate_task(
+                    routes,
+                    owner_id,
+                    tenant_id_str(Some(ctx)),
+                    &obj,
                     method,
-                    "text or paper_hash is required",
                     path,
                     request_id,
-                ));
-            }
-            let lang = obj
-                .get("target_lang")
-                .or_else(|| obj.get("lang"))
-                .and_then(Value::as_str)
-                .unwrap_or("zh")
-                .to_owned();
-            let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
-            let task_id = spawn_paper_background_task(
-                routes,
-                owner_id,
-                tenant_id_str(Some(ctx)),
-                "translate",
-                "paper_translate",
-                paper_hash,
-                model,
-                "Translate the academic paper accurately into the requested language.",
-                format!(
-                    "Target language: {lang}\n\n{}",
-                    text.chars().take(12_000).collect::<String>()
-                ),
-                json!({"target_lang": lang}),
-            );
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({ "task_id": task_id, "status": "running" }),
-                request_id,
-            ))
+                )
+                .await,
+            )
         }
         "/api/v4/paper/report/start" => {
             let Some(ctx) = principal else {
@@ -1858,54 +1974,18 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            let paper_hash = obj
-                .get("paper_hash")
-                .or_else(|| obj.get("paper_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let text = obj
-                .get("text")
-                .or_else(|| obj.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if paper_hash.is_empty() && text.is_empty() {
-                return Some(v4_bad_request(
+            Some(
+                start_paper_report_task(
+                    routes,
+                    owner_id,
+                    tenant_id_str(Some(ctx)),
+                    &obj,
                     method,
-                    "paper_hash or text is required",
                     path,
                     request_id,
-                ));
-            }
-            let lang = obj
-                .get("lang")
-                .and_then(Value::as_str)
-                .unwrap_or("zh")
-                .to_owned();
-            let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
-            let task_id = spawn_paper_background_task(
-                routes,
-                owner_id,
-                tenant_id_str(Some(ctx)),
-                "report",
-                "paper_report",
-                paper_hash,
-                model,
-                "Produce a thorough structured academic reading report in Markdown.",
-                format!(
-                    "Language: {lang}\n\nPaper:\n{}",
-                    text.chars().take(12_000).collect::<String>()
-                ),
-                json!({"lang": lang}),
-            );
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({ "task_id": task_id, "status": "running" }),
-                request_id,
-            ))
+                )
+                .await,
+            )
         }
         "/api/v4/paper/qa/start" => {
             let Some(ctx) = principal else {

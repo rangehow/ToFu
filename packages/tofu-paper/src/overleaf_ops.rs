@@ -408,6 +408,38 @@ fn resolve_catalog_capabilities<'a>(
     Ok(Value::Object(result))
 }
 
+/// Verify the three paper-build MCP capabilities (`build`, `read`, `release`)
+/// for `mcp_server` against conversation `settings` (`mcpEnabled`) and the
+/// owner's resident MCP `catalog` snapshot.
+pub fn resolve_overleaf_paper_capabilities(
+    settings: &Value,
+    catalog: &[Value],
+    mcp_server: &str,
+) -> PaperResult<Value> {
+    let mcp_enabled = matches!(settings.get("mcpEnabled"), None | Some(Value::Bool(true)));
+    if !mcp_enabled {
+        return Err(PaperError::build_error(
+            "overleaf_capability",
+            "MCP is disabled for this conversation",
+        ));
+    }
+    let schema = paper_build_schema();
+    let roles = schema["x-mcp-tools"].as_object().expect("paper MCP roles");
+    let expected_shapes = expected_paper_capability_shapes();
+    let capabilities = resolve_catalog_capabilities(mcp_server, catalog, roles, expected_shapes)?;
+    if !roles.keys().all(|role| {
+        capabilities[role]["name"]
+            .as_str()
+            .is_some_and(|name| name.chars().count() <= 512)
+    }) {
+        return Err(PaperError::build_error(
+            "overleaf_capability",
+            "Paper export tool name exceeds contract limit",
+        ));
+    }
+    Ok(capabilities)
+}
+
 fn paper_build_schema() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
     SCHEMA.get_or_init(|| {
@@ -1300,5 +1332,33 @@ mod tests {
         let defs = shaped["$defs"].as_object().unwrap();
         assert!(defs.contains_key("Used"));
         assert!(!defs.contains_key("Unused"));
+    }
+
+    #[test]
+    fn resolve_overleaf_paper_capabilities_verifies_roles_and_mcp_enabled() {
+        let catalog = paper_catalog("overleaf");
+        let caps = resolve_overleaf_paper_capabilities(&json!({}), &catalog, "overleaf").unwrap();
+        for role in ["build", "read", "release"] {
+            assert!(caps[role]["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("mcp__overleaf__")));
+            assert_eq!(caps[role]["contract_hash"].as_str().unwrap().len(), 64);
+        }
+
+        let err = resolve_overleaf_paper_capabilities(
+            &json!({"mcpEnabled": false}),
+            &catalog,
+            "overleaf",
+        )
+        .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("overleaf_capability"));
+
+        let missing =
+            resolve_overleaf_paper_capabilities(&json!({}), &catalog[1..], "overleaf").unwrap_err();
+        assert_eq!(missing.code.as_deref(), Some("overleaf_capability"));
+
+        let wrong_server =
+            resolve_overleaf_paper_capabilities(&json!({}), &catalog, "other").unwrap_err();
+        assert_eq!(wrong_server.code.as_deref(), Some("overleaf_capability"));
     }
 }

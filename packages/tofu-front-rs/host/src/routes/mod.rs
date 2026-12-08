@@ -179,6 +179,53 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tofu_storage_client::StorageV2Client;
 
+/// Debug-only fence used by the contract-wiring gate. When enabled, the
+/// dispatcher refuses any `/api/` path that is not in the generated operation
+/// table, so a handler can no longer answer a path the contract never
+/// published. Release builds compile this away and keep the production authz
+/// gate as the registration authority.
+#[cfg(debug_assertions)]
+static REGISTRATION_GUARD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+pub struct RegistrationGuard;
+
+#[cfg(debug_assertions)]
+impl Drop for RegistrationGuard {
+    fn drop(&mut self) {
+        REGISTRATION_GUARD.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Enable the debug registration fence for the current test scope.
+#[cfg(debug_assertions)]
+pub fn registration_guard() -> RegistrationGuard {
+    REGISTRATION_GUARD.store(true, Ordering::SeqCst);
+    RegistrationGuard
+}
+
+#[cfg(debug_assertions)]
+fn registration_guard_enabled() -> bool {
+    REGISTRATION_GUARD.load(Ordering::Relaxed)
+}
+
+/// Match against every published native operation, including WebSocket rules
+/// that the HTTP-only authz matcher intentionally excludes.
+#[cfg(debug_assertions)]
+fn registered_native_route(method: &str, path: &str) -> bool {
+    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
+    let method = if method.eq_ignore_ascii_case("HEAD") {
+        "GET"
+    } else {
+        method
+    };
+    OPERATIONS.iter().any(|operation| {
+        operation.method.eq_ignore_ascii_case(method)
+            && (operation.rule == path || crate::authz::rule_matches(operation.rule, path))
+            && matches!(operation.transport, Transport::Http | Transport::Websocket)
+    })
+}
+
 const VERSION_FILE: &str = include_str!("../../../../../VERSION");
 
 fn paper_build_instance() -> String {
@@ -843,6 +890,13 @@ impl NativeRoutes {
     /// [`FrontHost::handle`](crate::FrontHost::handle); every other mutation
     /// keeps streaming untouched straight to [`FrontHost::proxy`].
     pub fn claims_mutation(&self, method: &Method, path: &str) -> bool {
+        #[cfg(debug_assertions)]
+        if registration_guard_enabled()
+            && path.starts_with("/api/")
+            && !registered_native_route(method.as_str(), path)
+        {
+            return false;
+        }
         dispatcher::claims_mutation(method, path)
     }
 
@@ -908,6 +962,13 @@ impl NativeRoutes {
         request_id: &str,
         request_started_at_ms: i64,
     ) -> Option<Response<BoxBody>> {
+        #[cfg(debug_assertions)]
+        if registration_guard_enabled()
+            && path.starts_with("/api/")
+            && !registered_native_route(method.as_str(), path)
+        {
+            return None;
+        }
         let req = RouteRequest {
             method,
             path,

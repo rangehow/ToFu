@@ -801,6 +801,8 @@ async fn task_abort_refuses_a_replay_record_without_status() {
 
 #[tokio::test]
 async fn audit_endpoint_coverage_inventory() {
+    #[cfg(debug_assertions)]
+    let _registration_guard = tofu_front_host::routes::registration_guard();
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize()

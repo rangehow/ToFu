@@ -928,6 +928,8 @@ async fn spawn_mock_external_http_server(
 /// empty JSON request and mock state, bypassing the production request gate.
 #[tokio::test]
 async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
+    #[cfg(debug_assertions)]
+    let _registration_guard = tofu_front_host::routes::registration_guard();
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize()

@@ -104,6 +104,40 @@ fn endpoint_index_owners_are_native_rust_files() {
 }
 
 #[test]
+fn operations_table_is_a_complete_route_registration_table() {
+    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
+    let mut seen = BTreeSet::new();
+    for operation in OPERATIONS {
+        assert!(!operation.method.is_empty(), "empty method");
+        assert!(!operation.rule.is_empty(), "empty rule");
+        assert!(
+            !operation.owner.is_empty(),
+            "empty owner for {}",
+            operation.rule
+        );
+        assert!(
+            !operation.handler.is_empty(),
+            "empty handler for {}",
+            operation.rule
+        );
+        assert!(matches!(
+            operation.transport,
+            Transport::Http | Transport::Websocket
+        ));
+        let transport = match operation.transport {
+            Transport::Http => "http",
+            Transport::Websocket => "websocket",
+        };
+        assert!(
+            seen.insert((operation.method, operation.rule, transport)),
+            "duplicate operation {} {}",
+            operation.method,
+            operation.rule
+        );
+    }
+}
+
+#[test]
 fn conversation_sync_fixtures_round_trip() {
     round_trip::<api::ConversationSyncV3ConversationSyncSnapshot>("ConversationSyncSnapshot.json");
     round_trip::<api::ConversationSyncV3ConversationTurnPage>("ConversationTurnPage.json");

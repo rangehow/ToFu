@@ -19,7 +19,8 @@ Authority by surface:
   first-party HTTP/WebSocket operation (OpenAPI operation plus its
   `x-tofu-route` record). OpenAPI paths use `{parameter}`; native
   `x-tofu-route.rule` captures use `<parameter>`, verified by `tofu-xtask`
-  before emission.
+  before emission. Generated `OPERATIONS` is the runtime registration table
+  consumed by authz and the debug dispatch fence.
 - **Native route owners (`contracts/route_owners_v1.json`)**: canonical map
   from a legacy `api_v1.yaml` owner to the Rust module(s) that implement it.
   `tofu-xtask contracts` rewrites the endpoint index `owner` to the first

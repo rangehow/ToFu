@@ -22,18 +22,26 @@
    server-signs and persists `<project_dir>/approvals.json`). Once approved, pass the
    approved `quote_hash` and `estimated_cost_usd` directly — no need to transcribe any
    64-char signature.
-3. **First-class Cinema Director Mode (`cinemaMode`).** In the ToFu browser composer,
-   click `...` → **「导演模式」** to activate an isolated per-conversation workspace
-   (`<data_root>/cinema_projects/<conv_id>/` when no external project is attached),
-   auto-inject the Cinema Director system prompt, surface the live 6-stage progress bar +
-   cumulative `$USD` spend badge + Workspace Artifacts drawer, and unlock inline image
-   lightbox, `<video>` / `<audio>` players, one-click budget approval, and the visual
-   candidate tasting grid directly inside chat cards.
-3. **Immutable cuts, reversible iteration.** Never overwrite `cut_vN.json`. Every edit
+3. **Modeless Deliverable Studio (zero mode toggles; native Coordinator↔Worker parity).**
+   Video/Cinema, Slides/PPTX, and Reports are first-class modeless capabilities — never
+   separate composer modes:
+   - In plain chat (no attached project), Cinema/Media, Slides/PPTX, and Report tools stay
+     out of eager wire schemas (`< 1,000` schema tokens) and are discovered on demand via
+     `search_tools` + `execute` (which automatically appends this workflow guide on discovery),
+     lazily isolating artifacts into `<data_root>/deliverables/<conv_id>/` (with automatic
+     fallback to legacy `cinema_projects/<conv_id>/`).
+   - In project-attached chats and delegated `TaskWorkerL2` sessions (when a Coordinator
+     delegates media/deck/report production to a Worker), the full deliverable toolset is
+     advertised directly on the session's workspace/worktree.
+   - In the browser UI, `#deliverableStudioBar` stays invisible on ordinary chat and
+     automatically surfaces whenever any conversation produces Cinema, Slides/PPTX, or
+     Report artifacts — showing Cinema 6-stage progress + cumulative `$USD` spend, PPT/Report
+     summary pills, and the unified Workspace Deliverables drawer alongside inline chat cards.
+4. **Immutable cuts, reversible iteration.** Never overwrite `cut_vN.json`. Every edit
    writes `cut_v(N+1).json` via `cinema_render_cutlist(save_version_dir=...)`, records
    a structured diff in `changelog.jsonl`, and can be compared vertically against `vN`
    with `cinema_compare_versions`.
-4. **Mix modalities deliberately.** Reserve AI video (`generate_video` I2V) for shots
+5. **Mix modalities deliberately.** Reserve AI video (`generate_video` I2V) for shots
    needing rich physical motion. Use zero-cost pure-Rust `procedural_vfx` (10 seeded
    deterministic passes: `sparks`, `embers`, `ink_reveal`, `steam_advect`, `color_wash`,
    `light_trails`, `orbit_drift`, `ripple`, `thermal_map`, `wireframe_edge`), locked

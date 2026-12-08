@@ -752,9 +752,6 @@ let _lastImageGenMode = null;   // track previous state to skip redundant reflow
 function _applyImageGenUI(enabled) {
   const prev = imageGenMode;
   imageGenMode = !!enabled;
-  if (imageGenMode && cinemaMode) {
-    _applyCinemaModeUI(false);
-  }
   const box = document.querySelector('.input-box');
   if (box) box.classList.toggle('ig-active', imageGenMode);
   document.getElementById('imageGenModeBtn')?.classList.toggle('active', imageGenMode);
@@ -762,9 +759,7 @@ function _applyImageGenUI(enabled) {
   const textarea = document.getElementById('userInput');
   if (textarea) textarea.placeholder = imageGenMode
     ? t('ig.placeholder')
-    : (cinemaMode
-      ? '描述你的短片主题、风格、时长，或粘贴参考视频路径…（导演模式已开启）'
-      : t('chat.messagePlaceholder'));
+    : t('chat.messagePlaceholder');
   const hint = document.getElementById('inputHint');
   if (hint) hint.innerHTML = _renderHintHtml(imageGenMode
     ? t('ig.hint')
@@ -780,7 +775,6 @@ function _applyImageGenUI(enabled) {
 
 const _cinemaDirectorController = createCinemaDirectorController({
   getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
-  isCinemaMode: () => Boolean(cinemaMode),
   getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
   sendPrompt: (promptText) => {
     const input = document.getElementById('userInput');
@@ -799,56 +793,14 @@ const _cinemaDirectorController = createCinemaDirectorController({
   showToast: (msg, type) => {
     if (typeof showToast === 'function') showToast(msg, type);
   },
+  onVisibilityChange: () => {
+    if (typeof _scheduleReflow === 'function') _scheduleReflow();
+  },
 });
 if (typeof document !== 'undefined') {
   _cinemaDirectorController.install(document);
 }
 
-function _applyCinemaModeUI(enabled) {
-  const prev = cinemaMode;
-  cinemaMode = !!enabled;
-  if (cinemaMode && imageGenMode) {
-    _applyImageGenUI(false);
-  }
-  const box = document.querySelector('.input-box');
-  if (box) box.classList.toggle('cinema-active', cinemaMode);
-  document.getElementById('cinemaModeBtn')?.classList.toggle('active', cinemaMode);
-  const textarea = document.getElementById('userInput');
-  if (textarea && !imageGenMode) {
-    textarea.placeholder = cinemaMode
-      ? '描述你的短片主题、风格、时长，或粘贴参考视频路径…（导演模式已开启）'
-      : t('chat.messagePlaceholder');
-  }
-  if (!cinemaMode) {
-    _cinemaDirectorController.closeDrawer();
-  } else {
-    void _cinemaDirectorController.refresh();
-  }
-  if (prev !== cinemaMode) {
-    _scheduleReflow();
-  }
-}
-
-function enterCinemaMode() {
-  _applyCinemaModeUI(true);
-  captureActiveConversationSettings();
-  if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
-  document.getElementById('userInput')?.focus();
-}
-
-function exitCinemaMode() {
-  _applyCinemaModeUI(false);
-  captureActiveConversationSettings();
-  if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
-}
-
-function toggleCinemaMode() {
-  if (cinemaMode) {
-    exitCinemaMode();
-  } else {
-    enterCinemaMode();
-  }
-}
 function captureActiveConversationSettings() {
   const conv = getActiveConv();
   if (!conv) return;
@@ -882,7 +834,6 @@ function captureActiveConversationSettings() {
   conv.activeFlow = activeFlow || '';
   conv.imageGenEnabled = !!imageGenEnabled;
   conv.imageGenMode = !!imageGenMode;
-  conv.cinemaMode = !!cinemaMode;
   conv.humanGuidanceEnabled = !!humanGuidanceEnabled;
   conv.chatMode = chatMode || 'chat';
   conv.planMode = !!planMode;
@@ -967,7 +918,6 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyFlowUI(_restoredInteraction.activeFlow);
   _applyImageGenToolUI(!!conv.imageGenEnabled);
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
-  if (typeof _applyCinemaModeUI === 'function') _applyCinemaModeUI(!!conv.cinemaMode && !imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
   /* Per-conv write-mode override; absent means the global default (Auto). */

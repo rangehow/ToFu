@@ -371,6 +371,37 @@ impl ProductionToolPort {
         self
     }
 
+    /// Resolve the owner-isolated deliverable workspace for Cinema, Slides/PPTX,
+    /// and Report tools. Attached projects and delegated Worker worktrees use
+    /// `self.workspace` directly; unattached ordinary chats lazily isolate under
+    /// `<data_root>/deliverables/<safe_conv_id>/` (reusing legacy `cinema_projects/`
+    /// if already present) so deliverables never pollute `data_root`.
+    pub fn deliverable_workspace(&self) -> PathBuf {
+        if let Some(ref dr) = self.data_root {
+            let ws_is_data_root = self.workspace == *dr
+                || (self.workspace.canonicalize().ok() == dr.canonicalize().ok() && dr.exists());
+            if ws_is_data_root && !self.conversation_id.is_empty() {
+                let slug: String = self
+                    .conversation_id
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .take(96)
+                    .collect();
+                if !slug.is_empty() {
+                    let primary = dr.join("deliverables").join(&slug);
+                    let legacy = dr.join("cinema_projects").join(&slug);
+                    if !primary.is_dir() && legacy.is_dir() {
+                        return legacy;
+                    }
+                    let _ = std::fs::create_dir_all(&primary);
+                    return primary;
+                }
+            }
+        }
+        self.workspace.clone()
+    }
+
     /// Resolve which approved root owns a read path (primary workspace, extra
     /// `projectPaths`, or `readOnlyPaths`).
     fn read_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
@@ -1159,8 +1190,9 @@ impl ProductionToolPort {
         match route {
             ToolRoute::Native => match call.name.as_str() {
                 "inspect_image" => {
+                    let deliverable_ws = self.deliverable_workspace();
                     match media_inspect::run_inspect_image(
-                        &self.workspace,
+                        &deliverable_ws,
                         &self.extra_workspace_roots,
                         &self.read_only_roots,
                         &args,
@@ -1179,8 +1211,9 @@ impl ProductionToolPort {
                     }
                 }
                 "inspect_video" => {
+                    let deliverable_ws = self.deliverable_workspace();
                     match media_inspect::run_inspect_video(
-                        &self.workspace,
+                        &deliverable_ws,
                         &self.extra_workspace_roots,
                         &self.read_only_roots,
                         &args,
@@ -1210,7 +1243,8 @@ impl ProductionToolPort {
                 | "cinema_cost_quote"
                 | "cinema_taste_summary"
                 | "cinema_blender_render" => {
-                    match media_studio_tools::run_cinema_tool(&self.workspace, &call.name, &args) {
+                    let deliverable_ws = self.deliverable_workspace();
+                    match media_studio_tools::run_cinema_tool(&deliverable_ws, &call.name, &args) {
                         Ok((output, staged)) => {
                             if let Some((caption, img)) = staged {
                                 self.stage_tool_image(caption, img);
@@ -1229,8 +1263,9 @@ impl ProductionToolPort {
                 "motion_video_env_check"
                 | "motion_video_storyboard_check"
                 | "motion_video_check" => {
+                    let deliverable_ws = self.deliverable_workspace();
                     match media_studio_tools::run_motion_video_tool(
-                        &self.workspace,
+                        &deliverable_ws,
                         &call.name,
                         &args,
                     ) {
@@ -1245,8 +1280,9 @@ impl ProductionToolPort {
                     }
                 }
                 "generate_image" | "generate_video" | "generate_audio_stem" => {
+                    let deliverable_ws = self.deliverable_workspace();
                     match media_studio_tools::run_paid_media_generation(
-                        &self.workspace,
+                        &deliverable_ws,
                         self.owner_user_id,
                         &call.name,
                         &args,
@@ -1908,9 +1944,43 @@ impl ProductionToolPort {
                     op
                 };
                 let mut payload = args.as_object().cloned().unwrap_or_default();
+                let effective_ws = match domain {
+                    DomainKind::MediaStudio | DomainKind::Research => self.deliverable_workspace(),
+                    _ => self.workspace.clone(),
+                };
+                if matches!(domain, DomainKind::MediaStudio | DomainKind::Research) {
+                    for path_key in ["out_path", "path", "output_path", "cutlist_path", "out_mp4"] {
+                        if let Some(raw) = payload
+                            .get(path_key)
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            match fs_ops::resolve_confined_path(&effective_ws, &raw) {
+                                Ok(resolved) => {
+                                    if path_key == "out_path" || path_key == "output_path" {
+                                        if let Some(parent) = resolved.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                    }
+                                    payload.insert(
+                                        path_key.to_owned(),
+                                        json!(resolved.to_string_lossy()),
+                                    );
+                                }
+                                Err(err) => {
+                                    return ToolRun::Finished {
+                                        output: format!("path confinement error for {path_key}: {err}"),
+                                        is_error: true,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
                 payload
                     .entry("workspace".to_owned())
-                    .or_insert_with(|| json!(self.workspace.to_string_lossy()));
+                    .or_insert_with(|| json!(effective_ws.to_string_lossy()));
                 payload
                     .entry("owner_user_id".to_owned())
                     .or_insert_with(|| json!(self.owner_user_id));
@@ -1966,18 +2036,10 @@ impl ProductionToolPort {
         let mut namespace_by_name = Map::new();
         for spec in &catalog {
             if let Some(name) = spec["function"]["name"].as_str() {
-                let ns = if let Some(rest) = name.strip_prefix("mcp__") {
-                    rest.split_once("__")
-                        .map(|(s, _)| s.to_lowercase())
-                        .unwrap_or_else(|| "mcp".into())
-                } else if name.starts_with("browser_") {
-                    "browser".into()
-                } else if name.starts_with("git_") {
-                    "git".into()
-                } else {
-                    "core".into()
-                };
-                namespace_by_name.insert(name.to_owned(), Value::String(ns));
+                namespace_by_name.insert(
+                    name.to_owned(),
+                    Value::String(surface::tool_namespace_for_name(name)),
+                );
             }
         }
         let empty_map = Map::new();
@@ -2022,14 +2084,34 @@ impl ProductionToolPort {
             }
         }
 
-        // Record disclosed tools into per-task `_toolDisclosureState`.
+        // Record disclosed tools into per-task `_toolDisclosureState` and attach
+        // self-guiding workflow playbooks whenever cinema or slides tools are discovered.
+        let mut disclosed_cinema = false;
+        let mut disclosed_slides = false;
         if let Some(items) = res.get("items").and_then(Value::as_array) {
             if let Ok(mut guard) = self.disclosed_tools.lock() {
                 for item in items {
                     if let Some(name) = item.get("name").and_then(Value::as_str) {
                         guard.insert(name.to_owned());
+                        match surface::tool_namespace_for_name(name).as_str() {
+                            "cinema" => disclosed_cinema = true,
+                            "slides" => disclosed_slides = true,
+                            _ => {}
+                        }
                     }
                 }
+            }
+        }
+        if disclosed_cinema || disclosed_slides {
+            let mut guides = Vec::new();
+            if disclosed_cinema {
+                guides.push(surface::CINEMA_WORKFLOW_GUIDE);
+            }
+            if disclosed_slides {
+                guides.push(surface::SLIDES_WORKFLOW_GUIDE);
+            }
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("workflow_guide".into(), Value::String(guides.join("\n\n")));
             }
         }
         res

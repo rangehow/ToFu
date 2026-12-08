@@ -82021,8 +82021,8 @@ paths:
       operationId: api_v1_motion_v4_cinema_file_get
       tags:
       - motion
-      summary: Serve an owner-confined Cinema Director media artifact
-      description: Serves workspace-confined image, video, or audio artifacts belonging to an owned conversation with conditional ETag and HTTP Range support.
+      summary: Serve an owner-confined deliverable artifact (image, video, audio, PPTX, PDF)
+      description: Serves workspace-confined media (inline) and PPTX/PDF deliverables (forced attachment) belonging to an owned conversation with conditional ETag and HTTP Range support.
       parameters:
       - name: conv_id
         in: query
@@ -82059,6 +82059,14 @@ paths:
                 type: string
                 format: binary
             audio/mpeg:
+              schema:
+                type: string
+                format: binary
+            application/vnd.openxmlformats-officedocument.presentationml.presentation:
+              schema:
+                type: string
+                format: binary
+            application/pdf:
               schema:
                 type: string
                 format: binary

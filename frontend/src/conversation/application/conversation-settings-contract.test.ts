@@ -45,7 +45,7 @@ const storedComposerChoices: Settings = {
   thinkingDepth: 'high', searchMode: 'single',
   fetchEnabled: false, codeExecEnabled: true, browserEnabled: true, desktopEnabled: true,
   memoryEnabled: false, schedulerEnabled: true, autopilotEnabled: true, activeFlow: 'review',
-  imageGenEnabled: true, imageGenMode: true, cinemaMode: true, imageGenModel: 'image-a',
+  imageGenEnabled: true, imageGenMode: true, imageGenModel: 'image-a',
   imageGenProviderId: 'image-provider', imageGenCount: 3, imageGenAspect: '16:9',
   imageGenResolution: '2K', humanGuidanceEnabled: true, planMode: true, delegateMode: true,
   disabledTools: ['web_search', 'mcp__github__*'],

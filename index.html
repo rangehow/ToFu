@@ -560,14 +560,14 @@
             </div>
             <nav class="turn-nav" id="turnNav" data-empty="true" data-i18n-aria-label="conversationBar.turns" aria-label="Turns"></nav>
           </div>
-          <!-- ═══ Cinema Director Mode Monitor Bar (shown when cinemaMode is active) ═══ -->
-          <div class="cinema-toolbar" id="cinemaModeToolbar" role="region" aria-label="Cinema Director Monitor">
+          <!-- ═══ Unified Modeless Deliverable Studio Bar (auto-surfaces when a conversation has Cinema/Slides/Report deliverables) ═══ -->
+          <div class="cinema-toolbar deliverable-bar" id="deliverableStudioBar" role="region" aria-label="Deliverable Studio">
             <div class="cinema-toolbar-row">
               <span class="cinema-mode-badge">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16"/><path d="M17 4v16"/><path d="M2 12h20"/></svg>
-                <span>导演模式</span>
+                <span>交付物工作台</span>
               </span>
-              <div class="cinema-stage-stepper" id="cinemaStageStepper">
+              <div class="cinema-stage-stepper" id="cinemaStageStepper" hidden>
                 <span class="cinema-stage-pill cinema-stage-active" data-stage="forensics">① 拉片</span>
                 <span class="cinema-stage-pill cinema-stage-pending" data-stage="plates">② 选图</span>
                 <span class="cinema-stage-pill cinema-stage-pending" data-stage="lock">③ 锁锚</span>
@@ -575,20 +575,16 @@
                 <span class="cinema-stage-pill cinema-stage-pending" data-stage="score">⑤ 配乐</span>
                 <span class="cinema-stage-pill cinema-stage-pending" data-stage="final">⑥ 成片</span>
               </div>
+              <div class="deliverable-summary-pills" id="deliverableSummaryPills"></div>
               <span class="cinema-toolbar-spacer"></span>
-              <span class="cinema-spend-pill" id="cinemaSpendPill" title="本项目累计生成花费">$0.00</span>
-              <button type="button" class="cinema-toolbar-btn" id="cinemaDrawerToggleBtn" data-cinema-action="toggle-drawer" title="展开/收起工作区素材抽屉">
-                <span>素材</span>
+              <span class="cinema-spend-pill" id="cinemaSpendPill" title="本项目累计生成花费" hidden>$0.00</span>
+              <button type="button" class="cinema-toolbar-btn" id="cinemaDrawerToggleBtn" data-cinema-action="toggle-drawer" title="展开/收起工作区交付物抽屉">
+                <span>交付物</span>
                 <span class="cinema-artifacts-count" id="cinemaArtifactsCount">0</span>
               </button>
-              <button type="button" class="cinema-toolbar-exit" data-tofu-action="exitCinemaMode()" title="退出导演模式">
+              <button type="button" class="cinema-toolbar-exit" data-cinema-action="dismiss-bar" title="收起交付物工作台">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
               </button>
-            </div>
-            <div class="cinema-starter-chips" id="cinemaStarterChips">
-              <button type="button" class="cinema-starter-chip" data-cinema-action="starter" data-cinema-starter="forensics">🎞️ 拉片拆解参考短片</button>
-              <button type="button" class="cinema-starter-chip" data-cinema-action="starter" data-cinema-starter="scratch">✨ 从零策划 15 秒短片</button>
-              <button type="button" class="cinema-starter-chip" data-cinema-action="starter" data-cinema-starter="score">🎵 为现有画面卡点配乐</button>
             </div>
             <div class="cinema-artifacts-drawer" id="cinemaArtifactsDrawer"></div>
           </div>
@@ -708,11 +704,6 @@
                   <div class="submenu-item" id="imageGenModeBtn" role="button" tabindex="0" data-tofu-action="toggleSubmenu('submenuExtras');enterImageGenMode()" title="Creative image canvas">
                     <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></span>
                     <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.creativeMode">创作模式</span><span class="submenu-item-desc" data-i18n="toolbar.creativeModeDesc">切换到图像创作画布</span></span>
-                  </div>
-                  <div class="submenu-item" id="cinemaModeBtn" role="button" tabindex="0" data-tofu-action="toggleSubmenu('submenuExtras');toggleCinemaMode()" title="Cinema Director Studio">
-                    <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16"/><path d="M17 4v16"/><path d="M2 12h20"/></svg></span>
-                    <span class="submenu-item-text"><span class="submenu-item-name">导演模式</span><span class="submenu-item-desc">电影级短片全流程 · 预算审批 · 锚点品鉴</span></span>
-                    <span class="submenu-item-check icon-box"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
                   </div>
                   <!-- Hidden badges for JS compatibility -->
                   <span class="tool-badge" id="translateBadge" style="display:none">译</span>

@@ -216,3 +216,72 @@ test('interactive cinema cards render inline media previews, approval bar, tasti
   assert.match(aDom.window.document.querySelector('audio').getAttribute('src'), /master\.wav/);
   aDom.window.close();
 });
+
+test('unified slides and report cards render download links, QA status, revision chips and cross-deliverable handoffs', () => {
+  const ports = {
+    text: (_, fallback) => fallback,
+    convId: () => 'conv-99',
+    resolveCinemaFileUrl: (cid, p) => `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(cid)}&path=${encodeURIComponent(p)}`,
+  };
+  const renderDeliv = (toolName, payload) =>
+    renderMotionCard({ toolName, roundNum: 12, toolContent: JSON.stringify(payload) }, '<svg></svg>', '', ports);
+
+  // 1. produce_slides with out_path renders PPTX download link, QA badge, and quick revision chips
+  const deckHtml = renderDeliv('produce_slides', {
+    ok: true,
+    topic: 'Q4 Strategy',
+    out_path: 'deliverables/q4_deck.pptx',
+    slide_count: 8,
+    pptx_qa: { ok: true, slide_count: 8, issues: [] },
+  });
+  const dDom = new JSDOM(deckHtml);
+  assert.equal(dDom.window.document.querySelector('details').hasAttribute('open'), true);
+  const dl = dDom.window.document.querySelector('a[download="q4_deck.pptx"]');
+  assert.ok(dl);
+  assert.match(dl.getAttribute('href'), /conv_id=conv-99.*q4_deck\.pptx/);
+  const chips = dDom.window.document.querySelectorAll('[data-cinema-action="quick-prompt"]');
+  assert.ok(chips.length >= 4);
+  assert.match(dDom.window.document.body.textContent, /passed/);
+  dDom.window.close();
+
+  // 2. slides_plan renders slide outline and one-click generate button
+  const planHtml = renderDeliv('slides_plan', {
+    ok: true,
+    topic: 'AI Roadmap',
+    theme: 'editorial',
+    slides: [{ title: 'Cover <script>x</script>' }, { title: 'Key Metrics' }],
+  });
+  assert.doesNotMatch(planHtml, /<script>x/);
+  const pDom = new JSDOM(planHtml);
+  assert.equal(pDom.window.document.querySelector('.ptool-convmeta-src').textContent, 'Slides');
+  assert.match(pDom.window.document.body.textContent, /1\. Cover <script>x<\/script>/);
+  assert.ok(pDom.window.document.querySelector('[data-cinema-action="quick-prompt"]'));
+  pDom.window.close();
+
+  // 3. slides_qa renders findings and auto-fix chip when issues are present
+  const qaHtml = renderDeliv('slides_qa', {
+    ok: false,
+    out_path: 'deck.pptx',
+    pptx_qa: { ok: false, slide_count: 6, issues: ['Slide 3 text overflow'] },
+  });
+  const qaDom = new JSDOM(qaHtml);
+  assert.match(qaDom.window.document.body.textContent, /Slide 3 text overflow/);
+  assert.ok(qaDom.window.document.querySelector('[data-cinema-action="quick-prompt"]'));
+  qaDom.window.close();
+
+  // 4. produce_report renders PDF download + cross-deliverable handoffs (PPT + Video)
+  const reportHtml = renderDeliv('produce_report', {
+    ok: true,
+    topic: 'Market Analysis',
+    out_path: 'reports/market_2026.pdf',
+  });
+  const rDom = new JSDOM(reportHtml);
+  const pdfLink = rDom.window.document.querySelector('a[download="market_2026.pdf"]');
+  assert.ok(pdfLink);
+  assert.match(pdfLink.getAttribute('href'), /market_2026\.pdf/);
+  const handoffs = Array.from(rDom.window.document.querySelectorAll('[data-cinema-action="quick-prompt"]'))
+    .map((el) => el.textContent);
+  assert.ok(handoffs.some((t) => t.includes('PPT')));
+  assert.ok(handoffs.some((t) => t.includes('短片')));
+  rDom.window.close();
+});

@@ -9984,7 +9984,7 @@ details[open] > .ptool-coord-toggle > svg { transform: rotate(90deg); }
 .ptool-commit-reason { font-family: var(--font-ui); font-size: var(--font-size-xs); color: var(--text-secondary); flex: 1; min-width: 0; }
 .ptool-commit-empty { font-size: var(--font-size-sm); color: var(--text-secondary); font-style: italic; }
 
-/* ── Cinema Director Mode Toolbar, Inline Media Previews, Budget Approval & Tasting Grid ── */
+/* ── Unified Modeless Deliverable Studio Bar, Inline Previews, Budget Approval & Tasting Grid ── */
 .cinema-toolbar {
   display: none;
   flex-direction: column;
@@ -9993,7 +9993,28 @@ details[open] > .ptool-coord-toggle > svg { transform: rotate(90deg); }
   border-bottom: var(--control-edge-inset) solid var(--border);
   background: var(--bg-secondary);
 }
-.input-box.cinema-active .cinema-toolbar { display: flex; }
+.input-box.deliverables-active .cinema-toolbar { display: flex; }
+.deliverable-summary-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.deliverable-pill {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-pill, var(--radius-sm));
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium, 500);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.deliverable-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .cinema-toolbar-row {
   display: flex;
   align-items: center;
@@ -10155,6 +10176,32 @@ details[open] > .ptool-coord-toggle > svg { transform: rotate(90deg); }
   font-size: var(--font-size-xs);
   font-family: var(--font-mono, monospace);
   color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cinema-drawer-doc-item {
+  justify-content: space-between;
+  padding: var(--space-2);
+}
+.cinema-drawer-doc-badge {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-bold);
+  color: var(--accent);
+}
+.cinema-drawer-doc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.cinema-media-doc .cinema-media-meta {
+  border-top: none;
+  padding: var(--space-2);
+}
+.cinema-doc-title {
+  color: var(--text-primary);
+  font-family: var(--font-mono, monospace);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

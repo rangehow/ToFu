@@ -118,17 +118,35 @@ pub fn bool_toggle(config: &Map<String, Value>, camel: &str, snake: &str, defaul
         .unwrap_or(default)
 }
 
-const CINEMA_DIRECTOR_SYSTEM_ADDENDUM: &str = "\
-# Cinema Director Mode (ToFu Pure-Rust Film Pipeline)
-You are directing a cinema-grade short film inside an isolated conversation workspace. Follow this exact verifiable discipline:
-1. Reference forensics first: if a reference video is given, run `cinema_analyze_reference` (write `derived_rules.json` + `lines_sheet.jpg`) before designing shots. If starting from scratch, verify tools with `motion_video_env_check` and propose a concise shot plan.
-2. Pre-spend budget gate (MANDATORY): BEFORE calling `generate_image`, `generate_video`, or `generate_audio_stem`, ALWAYS call `cinema_cost_quote` (with `project_dir: \".tofu_cinema\"`), present the quote to the user, and STOP so the user can click 'Approve Budget' on the card. After user approval, pass the approved `quote_hash` and `estimated_cost_usd` directly (no need to copy signatures).
-3. Visual inspection loop: NEVER judge plates, contact sheets, or renders blindly — call `inspect_image` / `inspect_video` and inspect what you actually see.
-4. Anchor lock before motion: run `cinema_lock_anchor` across candidate plates (saving `lock.json` and `lock_sheet.jpg`) and run `cinema_prepare_first_frame` (binding SHA-256) before `generate_video` I2V.
-5. Cadence self-check: run `cinema_check_clip` on EVERY generated video clip; if `drop_frame_judder` or `speed_drift` appears, run `cinema_retime_clip` immediately and verify even cadence.
-6. Cut-synced solo-stem score: generate solo-instrument stems (`generate_audio_stem`), analyze peaks/cuts (`cinema_audio_analyze`), and render declarative `motion-audio-v2` scores (`cinema_score_render`).
-7. Immutable versioned cuts & A/B comparison: render with `cinema_render_cutlist` (`save_version_dir: \".tofu_cinema\"`) and compare v2+ against the previous cut with `cinema_compare_versions`.
-8. Always save outputs to clean workspace-relative paths (`plates/`, `clips/`, `score/`, `renders/`) so the UI renders inline image, video, and audio players directly in chat.";
+/// Concise, model-agnostic Cinema Director workflow guide returned automatically
+/// when `search_tools` discloses cinema tools (and referenced by delegated Workers).
+pub const CINEMA_WORKFLOW_GUIDE: &str = "\
+# Cinema Director Workflow (Modeless Pure-Rust Film Pipeline)
+1. Reference forensics first: if a reference video is given, run `cinema_analyze_reference` (`derived_rules.json` + `lines_sheet.jpg`). Otherwise check `motion_video_env_check` and propose a concise shot plan.
+2. Pre-spend budget gate (MANDATORY): BEFORE `generate_image`, `generate_video`, or `generate_audio_stem`, call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`), show the quote card, and STOP until the user clicks 'Approve Budget'. Then pass `quote_hash` + `estimated_cost_usd` directly.
+3. Visual inspection loop: NEVER judge plates, sheets, or clips blindly — call `inspect_image` / `inspect_video`.
+4. Anchor lock before motion: run `cinema_lock_anchor` (`lock.json` + `lock_sheet.jpg`) and `cinema_prepare_first_frame` (SHA-256 binding) before `generate_video` I2V.
+5. Cadence self-check: run `cinema_check_clip` on EVERY generated video clip; fix `drop_frame_judder`/`speed_drift` immediately via `cinema_retime_clip`.
+6. Cut-synced score: generate solo-instrument stems (`generate_audio_stem`), analyze with `cinema_audio_analyze`, and render `motion-audio-v2` scores (`cinema_score_render`).
+7. Immutable cuts & A/B compare: render via `cinema_render_cutlist` (`save_version_dir: \".tofu_cinema\"`) and compare v2+ via `cinema_compare_versions`.
+8. Save outputs under clean workspace-relative paths (`plates/`, `clips/`, `score/`, `renders/`) so ToFu renders inline previews and the Deliverable Bar automatically.";
+
+/// Concise, model-agnostic Slides / PPTX workflow guide returned automatically
+/// when `search_tools` discloses slides tools.
+pub const SLIDES_WORKFLOW_GUIDE: &str = "\
+# Slides / PPTX Production Workflow (Modeless Pure-Rust Deck Pipeline)
+1. Plan first with `slides_plan` (topic, page count, aspect size, grounded material cards).
+2. Author structured pages and call `produce_slides` with `deck` and a clean workspace-relative `out_path` (e.g. `slides/deck.pptx`); `produce_slides` automatically exports the editable PPTX and runs `pptx_qa`.
+3. Inspect `pptx_qa` findings (and render/inspect key slides with `inspect_image` when visual screenshots exist); fix any layout overflow or missing text before delivering.
+4. Keep outputs under `slides/` so ToFu surfaces one-click PPTX download, QA status, and revision actions automatically.";
+
+const COORDINATOR_DELIVERABLES_NOTE: &str = "\
+# Deliverable Delegation Capability
+Writable Project Workers (`TaskWorkerL2`) natively possess ToFu's pure-Rust Cinema/Video (`cinema_*`, `generate_image`/`generate_video`/`generate_audio_stem`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools without any special mode toggle. When delegating media/deck/report work via `delegate_project_work`, remind the worker to write clean workspace-relative outputs (`plates/`, `renders/`, `slides/`, `reports/`) and call `cinema_cost_quote` before paid generation so the owner can approve in one click.";
+
+const WORKER_DELIVERABLES_NOTE: &str = "\
+# Native Deliverable Tools (Video / PPTX / Reports)
+You have native access to Cinema (`cinema_*`, `generate_*`, `inspect_image`/`inspect_video`), Slides/PPTX (`slides_plan`, `produce_slides`, `slides_qa`), and Report (`produce_report`) tools inside your workspace. For paid media generation, ALWAYS call `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) first and stop for owner approval unless already approved; visually inspect generated contact sheets/clips, run `cinema_check_clip` + `cinema_retime_clip` on video cadence defects, and check `pptx_qa` on PPTX exports.";
 
 /// Assemble the authoritative system prompt for a Turn, combining role policy,
 /// custom `systemPrompt` / `systemPromptMode`, and optional owner memories.
@@ -155,6 +173,7 @@ pub fn compose_system_prompt(
         SessionRole::GlobalRouterL0 => {
             sections.push(COORDINATOR_ROLE_GUIDANCE.to_owned());
             sections.push(ROUTER_ROLE_ADDENDUM.to_owned());
+            sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
             if let Some(turn_val) = turn {
                 let req = coordination_request_lines(turn_val, true);
                 if !req.trim().is_empty() {
@@ -165,6 +184,7 @@ pub fn compose_system_prompt(
         SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
             sections.push(COORDINATOR_ROLE_GUIDANCE.to_owned());
             sections.push(COORDINATOR_QUESTION_DISCIPLINE.to_owned());
+            sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
             if let Some(turn_val) = turn {
                 let req = coordination_request_lines(turn_val, false);
                 if !req.trim().is_empty() {
@@ -195,6 +215,7 @@ pub fn compose_system_prompt(
                     sections.push(DELEGATED_WORKER_ROLE_GUIDANCE.to_owned());
                 }
             }
+            sections.push(WORKER_DELIVERABLES_NOTE.to_owned());
         }
         SessionRole::Unspecified => {}
     }
@@ -208,10 +229,6 @@ pub fn compose_system_prompt(
         }
     } else if let Some(c) = custom {
         sections.push(c.to_owned());
-    }
-
-    if bool_toggle(config, "cinemaMode", "cinema_mode", false) && role != SessionRole::Watchdog {
-        sections.push(CINEMA_DIRECTOR_SYSTEM_ADDENDUM.to_owned());
     }
 
     if !owner_memories.is_empty()
@@ -1584,8 +1601,106 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
             }
         }),
     );
+    add(
+        "slides_plan",
+        "Plan an editable PPTX slide deck: normalize topic, page_count, canvas size, and grounded material cards before authoring pages.",
+        json!({
+            "type": "object",
+            "required": ["topic"],
+            "properties": {
+                "topic": {"type": "string"},
+                "page_count": {"type": "integer"},
+                "size": {"type": "string"},
+                "material": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "produce_slides",
+        "Author, validate, render HTML slide pages, or export an editable PPTX presentation package with automatic pptx_qa verification. Save PPTX under a workspace-relative out_path (e.g. slides/deck.pptx).",
+        json!({
+            "type": "object",
+            "properties": {
+                "deck": {"type": "object"},
+                "out_path": {"type": "string"},
+                "page": {"type": "object"},
+                "title": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "theme": {"type": "object"},
+                "lang": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "slides_qa",
+        "Inspect an exported PPTX presentation file for slide count, XML integrity, font/layout issues, and readability.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string"},
+                "expected_pages": {"type": "integer"}
+            }
+        }),
+    );
+    add(
+        "produce_report",
+        "Generate a structured research or analysis report deliverable inside the workspace.",
+        json!({
+            "type": "object",
+            "required": ["topic"],
+            "properties": {
+                "topic": {"type": "string"},
+                "depth": {"type": "string"},
+                "sources": {"type": "array", "items": {"type": "string"}},
+                "out_path": {"type": "string"}
+            }
+        }),
+    );
 
     specs
+}
+
+/// Modeless deliverable tool names available across Cinema/Video, Slides/PPTX, and Reports.
+const DELIVERABLE_TOOL_NAMES: &[&str] = &[
+    "inspect_image",
+    "inspect_video",
+    "cinema_analyze_reference",
+    "cinema_lock_anchor",
+    "cinema_prepare_first_frame",
+    "cinema_check_clip",
+    "cinema_retime_clip",
+    "cinema_render_cutlist",
+    "cinema_compare_versions",
+    "cinema_audio_analyze",
+    "cinema_score_render",
+    "cinema_cost_quote",
+    "cinema_taste_summary",
+    "cinema_blender_render",
+    "motion_video_env_check",
+    "motion_video_storyboard_check",
+    "generate_image",
+    "generate_video",
+    "generate_audio_stem",
+    "slides_plan",
+    "produce_slides",
+    "slides_qa",
+    "produce_report",
+];
+
+/// Return searchable-only deliverable tool schemas for ordinary unattached chats so
+/// users can create films, PPTX decks, or reports naturally via `search_tools` + `execute`
+/// without any mode toggle and without bloating everyday chat wire schemas.
+pub fn deferred_deliverable_tool_specs(role: SessionRole) -> Vec<Value> {
+    if role != SessionRole::Unspecified {
+        return Vec::new();
+    }
+    let catalog = all_tool_specifications();
+    DELIVERABLE_TOOL_NAMES
+        .iter()
+        .filter_map(|name| catalog.get(*name).cloned())
+        .collect()
 }
 
 /// Options driving unified tool advertisement for a single Turn.
@@ -1830,6 +1945,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "generate_image",
                         "generate_video",
                         "generate_audio_stem",
+                        "slides_plan",
+                        "produce_slides",
+                        "slides_qa",
+                        "produce_report",
                     ],
                 );
                 if opts.has_git_workspace {
@@ -1839,11 +1958,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         }
         SessionRole::Unspecified => {
             // Only expose filesystem, git, and shell execution tools when the
-            // conversation is bound to an explicit project workspace (or auto-provisioned
-            // Cinema Director workspace); plain unattached chats never receive write/shell
-            // access into `data_root`.
-            let cinema_mode = bool_toggle(opts.config, "cinemaMode", "cinema_mode", false);
-            if opts.has_project_workspace || cinema_mode {
+            // conversation is bound to an explicit project workspace; plain
+            // unattached chats keep wire schemas ultra-lean and discover
+            // deliverable tools (Cinema, Slides/PPTX, Reports) via `search_tools`.
+            if opts.has_project_workspace {
                 push_unique(
                     specs,
                     &catalog,
@@ -1888,6 +2006,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "generate_image",
                         "generate_video",
                         "generate_audio_stem",
+                        "slides_plan",
+                        "produce_slides",
+                        "slides_qa",
+                        "produce_report",
                     ],
                 );
                 if code_exec {
@@ -2027,12 +2149,39 @@ const PLAN_MODE_BANNED_TOOLS: &[&str] = &[
     "integration_checkpoint",
 ];
 
-fn tool_namespace_for_name(name: &str) -> String {
+pub fn tool_namespace_for_name(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("mcp__") {
         if let Some((server, _)) = rest.split_once("__") {
             return server.to_lowercase();
         }
         return "mcp".into();
+    }
+    if name.starts_with("cinema_")
+        || name.starts_with("motion_video_")
+        || matches!(
+            name,
+            "generate_image"
+                | "generate_video"
+                | "generate_audio_stem"
+                | "inspect_image"
+                | "inspect_video"
+        )
+    {
+        return "cinema".into();
+    }
+    if name.starts_with("slides_")
+        || matches!(
+            name,
+            "produce_slides" | "edit_slides" | "patch_slides" | "restyle_slides" | "revert_slides"
+        )
+    {
+        return "slides".into();
+    }
+    if matches!(
+        name,
+        "produce_report" | "produce_video" | "produce_research"
+    ) {
+        return "deliverables".into();
     }
     if name.starts_with("browser_") {
         return "browser".into();
@@ -2076,7 +2225,46 @@ pub fn reconcile_turn_tool_surface(
     previous_baseline: Option<&Value>,
     disclosed_names: &[String],
 ) -> LifecycleSurfaceProjection {
+    reconcile_turn_tool_surface_with_deferred(
+        authority_specs,
+        &[],
+        config,
+        owner_user_id,
+        conversation_id,
+        compaction_epoch,
+        previous_baseline,
+        disclosed_names,
+    )
+}
+
+/// Reconcile eager `authority_specs` plus `deferred_searchable_specs` (modeless
+/// deliverable capabilities disclosed on demand via `search_tools` + `execute`
+/// without bloating top-level wire schemas).
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_turn_tool_surface_with_deferred(
+    mut authority_specs: Vec<Value>,
+    deferred_searchable_specs: &[Value],
+    config: &Map<String, Value>,
+    owner_user_id: u64,
+    conversation_id: &str,
+    compaction_epoch: i64,
+    previous_baseline: Option<&Value>,
+    disclosed_names: &[String],
+) -> LifecycleSurfaceProjection {
     use crate::tools_catalog::{gateway_schema, tool_lifecycle};
+
+    let mut deferred_names: HashSet<String> = HashSet::new();
+    let existing_names: HashSet<String> = authority_specs
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    for spec in deferred_searchable_specs {
+        if let Some(name) = spec["function"]["name"].as_str() {
+            if !existing_names.contains(name) && deferred_names.insert(name.to_owned()) {
+                authority_specs.push(spec.clone());
+            }
+        }
+    }
 
     let disabled_rules = disabled_tool_rules(config);
     let plan_mode = bool_toggle(config, "planMode", "plan_mode", false);
@@ -2123,6 +2311,7 @@ pub fn reconcile_turn_tool_surface(
     });
     let search_gateway_active = !tool_search_mode.eq_ignore_ascii_case("off")
         && (has_mcp
+            || !deferred_names.is_empty()
             || authority_specs.len() >= gateway_schema::LOCAL_TOOL_SEARCH_MIN_FUNCTIONS
             || prev_has_gateway);
 
@@ -2137,7 +2326,7 @@ pub fn reconcile_turn_tool_surface(
             name.to_owned(),
             Value::String(tool_namespace_for_name(name)),
         );
-        if name.starts_with("mcp__") {
+        if name.starts_with("mcp__") || deferred_names.contains(name) {
             discovery_policy_by_name.insert(name.to_owned(), Value::String("searchable".into()));
         } else {
             discovery_policy_by_name.insert(name.to_owned(), Value::String("eager".into()));
@@ -2593,24 +2782,23 @@ mod tests {
             compose_system_prompt(SessionRole::GlobalRouterL0, &cfg, None, &[]).unwrap();
         assert!(router_prompt.contains("Global Router"));
         assert!(router_prompt.contains("route_to_project"));
+        assert!(router_prompt.contains("Deliverable Delegation Capability"));
         let wd_prompt = compose_system_prompt(SessionRole::Watchdog, &cfg, None, &[]).unwrap();
         assert!(wd_prompt.contains("watchdog_snapshot"));
+        let worker_prompt =
+            compose_system_prompt(SessionRole::TaskWorkerL2, &cfg, None, &[]).unwrap();
+        assert!(worker_prompt.contains("Native Deliverable Tools"));
+        assert!(worker_prompt.contains("cinema_cost_quote"));
+        assert!(worker_prompt.contains("produce_slides"));
 
-        // Cinema Mode injects the director addendum and advertises cinema tools even
-        // without an external git project attached, while plain unattached chat does not.
-        let mut cinema_cfg = Map::new();
-        cinema_cfg.insert("cinemaMode".into(), json!(true));
-        let cinema_prompt =
-            compose_system_prompt(SessionRole::Unspecified, &cinema_cfg, None, &[]).unwrap();
-        assert!(cinema_prompt.contains("Cinema Director Mode"));
-        assert!(cinema_prompt.contains("cinema_cost_quote"));
-
-        let mut cinema_specs = Vec::new();
+        // Modeless progressive disclosure: ordinary unattached chats keep eager wire tools
+        // ultra-lean while exposing Cinema, Slides/PPTX, and Report tools via `search_tools`.
+        let mut plain_specs = Vec::new();
         advertise_role_tools(
-            &mut cinema_specs,
+            &mut plain_specs,
             &ToolSurfaceOptions {
                 role: SessionRole::Unspecified,
-                config: &cinema_cfg,
+                config: &cfg,
                 ledger_active: false,
                 can_write_worker: false,
                 has_git_workspace: false,
@@ -2619,13 +2807,42 @@ mod tests {
                 mcp_tools: &[],
             },
         );
-        let c_names: HashSet<&str> = cinema_specs
+        let deferred = deferred_deliverable_tool_specs(SessionRole::Unspecified);
+        assert!(deferred
             .iter()
-            .filter_map(|s| s["function"]["name"].as_str())
-            .collect();
-        assert!(c_names.contains("cinema_cost_quote"));
-        assert!(c_names.contains("cinema_lock_anchor"));
-        assert!(c_names.contains("generate_video"));
-        assert!(c_names.contains("inspect_image"));
+            .any(|s| s["function"]["name"] == "cinema_cost_quote"));
+        assert!(deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "produce_slides"));
+        assert!(deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "produce_report"));
+        let proj = reconcile_turn_tool_surface_with_deferred(
+            plain_specs,
+            &deferred,
+            &cfg,
+            7,
+            "conv-modeless",
+            0,
+            None,
+            &[],
+        );
+        assert!(proj.search_gateway_active);
+        assert!(proj.wire_visible_names.contains("search_tools"));
+        assert!(proj.wire_visible_names.contains("execute"));
+        assert!(!proj.wire_visible_names.contains("cinema_cost_quote"));
+        assert!(!proj.wire_visible_names.contains("produce_slides"));
+        assert!(proj
+            .executable_catalog
+            .iter()
+            .any(|s| s["function"]["name"] == "cinema_cost_quote"));
+        assert!(proj
+            .executable_catalog
+            .iter()
+            .any(|s| s["function"]["name"] == "produce_slides"));
+        assert!(w_names.contains("produce_slides"));
+        assert!(w_names.contains("slides_plan"));
+        assert!(w_names.contains("cinema_cost_quote"));
+        assert!(w_names.contains("produce_report"));
     }
 }

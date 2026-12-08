@@ -96,7 +96,6 @@ function newChat() {
     prevConv.activeFlow = activeFlow || '';
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
-    prevConv.cinemaMode = typeof cinemaMode !== 'undefined' ? !!cinemaMode : false;
     if (imageGenMode) {
       prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
@@ -123,6 +122,7 @@ function newChat() {
   runtimeScope.PaperPreviewPresentation?.activateConversation(null);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(null);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.('');
   /* Show folder context in topbar when creating a new chat from folder view */
   const selectedFolderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : null;
   // New draft identity owns confirmed folder defaults once, even with text.
@@ -213,9 +213,6 @@ function loadConversation(id, options = {}) {
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
-    if (typeof cinemaMode !== 'undefined' && Boolean(prevConv.cinemaMode) !== !!cinemaMode) {
-      outgoingSettings.cinemaMode = !!cinemaMode;
-    }
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
@@ -818,7 +815,6 @@ function _buildToolbarOverrides() {
     browserEnabled,
     imageGenEnabled,
     imageGenMode,
-    cinemaMode: typeof cinemaMode !== 'undefined' ? !!cinemaMode : false,
     imageGenModel: _igSelectedModel,
     imageGenProviderId: _igSelectedProviderId,
     imageGenCount: _igSelectedCount,

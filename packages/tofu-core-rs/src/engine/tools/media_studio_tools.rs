@@ -126,6 +126,24 @@ pub fn run_cinema_tool(
 
     let mut result = dispatch_cinema_op(tool_name, &resolved_args)?;
 
+    // Self-guiding next-step hints so lightweight vision models (e.g. DeepSeek Flash)
+    // and delegated Workers follow the exact verification discipline without a mode switch.
+    if let Some(obj) = result.as_object_mut() {
+        match tool_name {
+            "cinema_cost_quote" => {
+                obj.entry("next_step_hint".to_string()).or_insert_with(|| {
+                    json!("Present this quote to the user and STOP until they click 'Approve Budget' on the card; then pass this quote_hash and estimated_cost_usd to generate_image / generate_video / generate_audio_stem.")
+                });
+            }
+            "cinema_lock_anchor" => {
+                obj.entry("next_step_hint".to_string()).or_insert_with(|| {
+                    json!("Visually inspect the attached lock_sheet.jpg; gather candidate taste ratings if selecting hero plates, then call cinema_prepare_first_frame before any generate_video I2V call.")
+                });
+            }
+            _ => {}
+        }
+    }
+
     let attach_sheet = args
         .get("attach_sheet")
         .and_then(Value::as_bool)

@@ -1,4 +1,4 @@
-//! Owner-scoped interactive Cinema Director HTTP handlers:
+//! Owner-scoped interactive Deliverable Studio (Cinema / Slides / Documents) HTTP handlers:
 //! - `GET` / `HEAD` `/api/v4/motion/cinema/file?conv_id=...&path=...`
 //! - `GET` / `HEAD` `/api/v4/motion/cinema/workspace?conv_id=...&project_dir=...`
 //! - `POST` `/api/v4/motion/cinema/approve-quote`
@@ -9,14 +9,20 @@
 //!   ownership of `conv_id` via `conversation.get` before touching the filesystem.
 //! - File serving strictly confines paths inside the owned conversation's
 //!   workspace (after canonicalization, rejecting traversal & external symlinks)
-//!   and allowlists only media extensions (`png/jpg/jpeg/webp/gif/mp4/webm/mov/wav/mp3/m4a`).
+//!   and allowlists only safe deliverable extensions: inline media
+//!   (`png/jpg/jpeg/webp/gif/mp4/webm/mov/wav/mp3/m4a`) and forced-attachment
+//!   deliverable packages (`pptx`, `pdf`). Active web content (`html`, `svg`, `js`)
+//!   and secrets/config (`json`, `key`, `env`) are refused fail-closed.
 //! - Quote approvals are server-signed with `approved_by = "user:{owner_id}"`
 //!   and persisted atomically to `<project_dir>/approvals.json`.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use http::{HeaderMap, Method, Response, StatusCode};
+use http::{
+    header::{CONTENT_DISPOSITION, X_CONTENT_TYPE_OPTIONS},
+    HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode,
+};
 use serde_json::{json, Map, Value};
 use tofu_media_studio::motion::cinema::{
     budget::{
@@ -48,26 +54,68 @@ pub(crate) fn safe_cinema_conv_slug(conv_id: &str) -> Option<String> {
     }
 }
 
-/// Resolve the default auto-provisioned Cinema workspace directory for `conv_id`.
+/// Resolve the default lazily-provisioned deliverable workspace directory for `conv_id`.
+/// Prefers `<data_dir>/deliverables/<safe_conv_id>` and seamlessly falls back to legacy
+/// `<data_dir>/cinema_projects/<safe_conv_id>` if a prior conversation already stored
+/// artifacts there.
 pub(crate) fn default_cinema_workspace(data_dir: &Path, conv_id: &str) -> Option<PathBuf> {
     let slug = safe_cinema_conv_slug(conv_id)?;
-    Some(data_dir.join("cinema_projects").join(slug))
+    let primary = data_dir.join("deliverables").join(&slug);
+    let legacy = data_dir.join("cinema_projects").join(&slug);
+    if !primary.is_dir() && legacy.is_dir() {
+        Some(legacy)
+    } else {
+        Some(primary)
+    }
 }
 
-fn allowed_media_mime(path: &Path) -> Option<(&'static str, &'static str)> {
+/// Allowlisted deliverable artifact MIME types.
+/// Returns `(mime_type, logical_kind, force_attachment)`.
+/// Active browser types (`.html`, `.svg`, `.js`) and metadata/secrets (`.json`, `.key`)
+/// are strictly refused.
+fn allowed_deliverable_mime(path: &Path) -> Option<(&'static str, &'static str, bool)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "png" => Some(("image/png", "image")),
-        "jpg" | "jpeg" => Some(("image/jpeg", "image")),
-        "webp" => Some(("image/webp", "image")),
-        "gif" => Some(("image/gif", "image")),
-        "mp4" => Some(("video/mp4", "video")),
-        "webm" => Some(("video/webm", "video")),
-        "mov" => Some(("video/quicktime", "video")),
-        "wav" => Some(("audio/wav", "audio")),
-        "mp3" => Some(("audio/mpeg", "audio")),
-        "m4a" => Some(("audio/mp4", "audio")),
+        "png" => Some(("image/png", "image", false)),
+        "jpg" | "jpeg" => Some(("image/jpeg", "image", false)),
+        "webp" => Some(("image/webp", "image", false)),
+        "gif" => Some(("image/gif", "image", false)),
+        "mp4" => Some(("video/mp4", "video", false)),
+        "webm" => Some(("video/webm", "video", false)),
+        "mov" => Some(("video/quicktime", "video", false)),
+        "wav" => Some(("audio/wav", "audio", false)),
+        "mp3" => Some(("audio/mpeg", "audio", false)),
+        "m4a" => Some(("audio/mp4", "audio", false)),
+        "pptx" => Some((
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "slides",
+            true,
+        )),
+        "pdf" => Some(("application/pdf", "document", true)),
         _ => None,
+    }
+}
+
+fn sanitize_download_filename(path: &Path, fallback: &str) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback);
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        fallback.to_owned()
+    } else {
+        cleaned
     }
 }
 
@@ -237,23 +285,36 @@ pub(crate) async fn handle_file(
     if !target.is_file() {
         return v4_not_found(method, "file_not_found", path, request_id);
     }
-    let Some((mime, _kind)) = allowed_media_mime(&target) else {
+    let Some((mime, kind, force_attachment)) = allowed_deliverable_mime(&target) else {
         return v4_problem_with_code(
             method,
             StatusCode::FORBIDDEN,
             "unsupported_media_type",
-            "Only image, video, and audio artifacts may be served by cinema/file",
+            "Only image, video, audio, PPTX, and PDF deliverable artifacts may be served",
             path,
             request_id,
         );
     };
+    let mut extra_headers: Vec<(HeaderName, HeaderValue)> =
+        vec![(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"))];
+    if force_attachment {
+        let fallback = if kind == "slides" {
+            "presentation.pptx"
+        } else {
+            "document.pdf"
+        };
+        let filename = sanitize_download_filename(&target, fallback);
+        if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+            extra_headers.push((CONTENT_DISPOSITION, val));
+        }
+    }
     serve_conditional_file(
         method,
         headers,
         &target,
         mime,
         "private, no-cache",
-        &[],
+        &extra_headers,
         "file_not_found",
         path,
         request_id,
@@ -270,10 +331,30 @@ struct ScannedMedia {
     modified_ms: u64,
 }
 
+fn is_deliverable_image_rel_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let first_seg = lower.split('/').next().unwrap_or("");
+    matches!(
+        first_seg,
+        ".tofu_cinema"
+            | "deliverables"
+            | "plates"
+            | "renders"
+            | "cinema"
+            | "slides"
+            | "output"
+            | "out"
+    ) || lower.contains("lock_sheet")
+        || lower.contains("lines_sheet")
+        || lower.contains("first_frame")
+        || lower.contains("contact_sheet")
+}
+
 fn scan_workspace_tree(
     root: &Path,
     dir: &Path,
     depth: usize,
+    isolated_workspace: bool,
     media: &mut Vec<ScannedMedia>,
     flags: &mut WorkspaceScanFlags,
 ) {
@@ -287,36 +368,57 @@ fn scan_workspace_tree(
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if p.is_dir() {
-            if matches!(
+            let skip_common = matches!(
                 name.as_str(),
                 ".git" | "node_modules" | "target" | "__pycache__" | ".venv"
-            ) {
+            );
+            let skip_repo_assets = !isolated_workspace
+                && matches!(
+                    name.as_str(),
+                    "static"
+                        | "dist"
+                        | "build"
+                        | "public"
+                        | "vendor"
+                        | ".next"
+                        | ".nuxt"
+                        | "assets"
+                );
+            if skip_common || skip_repo_assets {
                 continue;
             }
-            scan_workspace_tree(root, &p, depth + 1, media, flags);
+            if name == ".tofu_cinema" {
+                flags.has_cinema_meta = true;
+            }
+            scan_workspace_tree(root, &p, depth + 1, isolated_workspace, media, flags);
             continue;
         }
         let lower = name.to_ascii_lowercase();
         if lower == "derived_rules.json" || lower.contains("lines_sheet") {
             flags.has_forensics = true;
+            flags.has_cinema_meta = true;
         }
         if lower == "lock.json" || lower.contains("lock_sheet") {
             flags.has_lock = true;
+            flags.has_cinema_meta = true;
         }
         if lower == "taste_summary.json" && flags.taste_summary_path.is_none() {
             flags.taste_summary_path = Some(p.clone());
+            flags.has_cinema_meta = true;
         }
         if lower.starts_with("first_frame") {
             flags.has_motion = true;
+            flags.has_cinema_meta = true;
         }
         if let Some(rest) = lower.strip_prefix("cut_v") {
             if let Some(num_str) = rest.strip_suffix(".json") {
                 if let Ok(ver) = num_str.parse::<u32>() {
                     flags.cut_versions.push(ver);
+                    flags.has_cinema_meta = true;
                 }
             }
         }
-        if let Some((_mime, kind)) = allowed_media_mime(&p) {
+        if let Some((_mime, kind, _force_attachment)) = allowed_deliverable_mime(&p) {
             let meta = entry.metadata().ok();
             let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let modified_ms = meta
@@ -327,6 +429,7 @@ fn scan_workspace_tree(
             let rel_path = rel_display(root, &p);
             if kind == "video" {
                 flags.has_motion = true;
+                flags.has_cinema_meta = true;
                 if lower.contains("cut")
                     || lower.contains("final")
                     || lower.contains("compare")
@@ -336,7 +439,11 @@ fn scan_workspace_tree(
                 }
             } else if kind == "audio" {
                 flags.has_score = true;
+                flags.has_cinema_meta = true;
             } else if kind == "image" {
+                if !isolated_workspace && !is_deliverable_image_rel_path(&rel_path) {
+                    continue;
+                }
                 flags.has_plates = true;
                 if lower.contains("lock_sheet") && flags.lock_sheet.is_none() {
                     flags.lock_sheet = Some(rel_path.clone());
@@ -355,6 +462,7 @@ fn scan_workspace_tree(
 
 #[derive(Default)]
 struct WorkspaceScanFlags {
+    has_cinema_meta: bool,
     has_forensics: bool,
     has_plates: bool,
     has_lock: bool,
@@ -366,6 +474,14 @@ struct WorkspaceScanFlags {
     cut_versions: Vec<u32>,
 }
 
+fn is_isolated_deliverable_workspace(workspace: &Path) -> bool {
+    workspace
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| matches!(n, "deliverables" | "cinema_projects"))
+}
+
 /// Pure filesystem projection used by `GET /api/v4/motion/cinema/workspace` and unit tests.
 pub(crate) fn build_workspace_snapshot(
     conv_id: &str,
@@ -374,8 +490,16 @@ pub(crate) fn build_workspace_snapshot(
 ) -> Value {
     let mut media = Vec::new();
     let mut flags = WorkspaceScanFlags::default();
+    let isolated_workspace = is_isolated_deliverable_workspace(workspace);
     if workspace.is_dir() {
-        scan_workspace_tree(workspace, workspace, 0, &mut media, &mut flags);
+        scan_workspace_tree(
+            workspace,
+            workspace,
+            0,
+            isolated_workspace,
+            &mut media,
+            &mut flags,
+        );
     }
     media.sort_by(|a, b| {
         b.modified_ms
@@ -460,6 +584,30 @@ pub(crate) fn build_workspace_snapshot(
             })
         })
         .collect();
+    let slides: Vec<Value> = media
+        .iter()
+        .filter(|m| m.kind == "slides")
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "path": m.rel_path,
+                "size_bytes": m.size_bytes,
+                "modified_ms": m.modified_ms,
+            })
+        })
+        .collect();
+    let documents: Vec<Value> = media
+        .iter()
+        .filter(|m| m.kind == "document")
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "path": m.rel_path,
+                "size_bytes": m.size_bytes,
+                "modified_ms": m.modified_ms,
+            })
+        })
+        .collect();
     let approved_quotes: Vec<Value> = approvals
         .iter()
         .map(|a| {
@@ -470,11 +618,23 @@ pub(crate) fn build_workspace_snapshot(
             })
         })
         .collect();
+    let has_cinema = flags.has_cinema_meta
+        || total_usd > 0.0
+        || !approvals.is_empty()
+        || !taste_json.is_null()
+        || !flags.cut_versions.is_empty();
+    let has_slides = !slides.is_empty();
+    let has_documents = !documents.is_empty();
+    let has_deliverables = has_cinema || !media.is_empty();
 
     json!({
         "conv_id": conv_id,
         "workspace_exists": workspace.is_dir(),
         "project_dir": rel_display(workspace, project_dir),
+        "has_deliverables": has_deliverables,
+        "has_cinema": has_cinema,
+        "has_slides": has_slides,
+        "has_documents": has_documents,
         "stages": stages,
         "cut_versions": flags.cut_versions,
         "latest_video": latest_video,
@@ -486,6 +646,8 @@ pub(crate) fn build_workspace_snapshot(
             "approved_quotes": approved_quotes,
         },
         "taste": taste_json,
+        "slides": slides,
+        "documents": documents,
         "artifacts": artifacts,
     })
 }
@@ -757,27 +919,86 @@ mod tests {
         // Allowed media inside workspace
         let resolved = confine_to_workspace(&ws, "plates/s01.png", true).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&plate).unwrap());
-        assert_eq!(allowed_media_mime(&resolved), Some(("image/png", "image")));
+        assert_eq!(
+            allowed_deliverable_mime(&resolved),
+            Some(("image/png", "image", false))
+        );
 
         // Traversal outside workspace MUST fail closed
         assert!(confine_to_workspace(&ws, "../secret.png", true).is_err());
         assert!(confine_to_workspace(&ws, &secret.to_string_lossy(), true).is_err());
         assert!(confine_to_workspace(&ws, "../escape_dir", false).is_err());
 
-        // Non-media files (json, key, rs) MUST be refused by MIME allowlist
-        assert_eq!(allowed_media_mime(Path::new("approvals.json")), None);
+        // Active web files & secrets/metadata MUST be refused fail-closed
+        assert_eq!(allowed_deliverable_mime(Path::new("approvals.json")), None);
+        assert_eq!(allowed_deliverable_mime(Path::new("evil.html")), None);
+        assert_eq!(allowed_deliverable_mime(Path::new("vector.svg")), None);
         assert_eq!(
-            allowed_media_mime(Path::new(".secret_encryption.key")),
+            allowed_deliverable_mime(Path::new(".secret_encryption.key")),
             None
         );
+        // Media is served inline; PPTX and PDF require forced attachment download
         assert_eq!(
-            allowed_media_mime(Path::new("final.mp4")),
-            Some(("video/mp4", "video"))
+            allowed_deliverable_mime(Path::new("final.mp4")),
+            Some(("video/mp4", "video", false))
         );
         assert_eq!(
-            allowed_media_mime(Path::new("score.wav")),
-            Some(("audio/wav", "audio"))
+            allowed_deliverable_mime(Path::new("score.wav")),
+            Some(("audio/wav", "audio", false))
         );
+        assert_eq!(
+            allowed_deliverable_mime(Path::new("deck.pptx")),
+            Some((
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "slides",
+                true
+            ))
+        );
+        assert_eq!(
+            allowed_deliverable_mime(Path::new("report.pdf")),
+            Some(("application/pdf", "document", true))
+        );
+    }
+
+    #[test]
+    fn default_deliverable_workspace_prefers_deliverables_with_legacy_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        assert_eq!(
+            default_cinema_workspace(data, "conv_new").unwrap(),
+            data.join("deliverables").join("conv_new")
+        );
+        let legacy = data.join("cinema_projects").join("conv_old");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(default_cinema_workspace(data, "conv_old").unwrap(), legacy);
+    }
+
+    #[test]
+    fn workspace_snapshot_surfaces_slides_and_reports_without_false_positives_on_code_repos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("my_code_repo");
+        std::fs::create_dir_all(repo.join("static")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        // Repo boilerplate icons / screenshots should NOT trigger Deliverable Studio bar
+        std::fs::write(repo.join("static/favicon.png"), b"\x89PNG").unwrap();
+        std::fs::write(repo.join("docs/screenshot.png"), b"\x89PNG").unwrap();
+
+        let empty_snap = build_workspace_snapshot("conv-code", &repo, &repo.join(".tofu_cinema"));
+        assert_eq!(empty_snap["has_deliverables"], false);
+        assert_eq!(empty_snap["has_cinema"], false);
+        assert_eq!(empty_snap["has_slides"], false);
+        assert_eq!(empty_snap["has_documents"], false);
+
+        // Once a deck or report is produced, Deliverable Studio surfaces cleanly
+        std::fs::write(repo.join("launch_deck.pptx"), b"PK\x03\x04").unwrap();
+        std::fs::write(repo.join("q4_report.pdf"), b"%PDF-1.7").unwrap();
+        let snap = build_workspace_snapshot("conv-code", &repo, &repo.join(".tofu_cinema"));
+        assert_eq!(snap["has_deliverables"], true);
+        assert_eq!(snap["has_cinema"], false);
+        assert_eq!(snap["has_slides"], true);
+        assert_eq!(snap["has_documents"], true);
+        assert_eq!(snap["slides"][0]["name"], "launch_deck.pptx");
+        assert_eq!(snap["documents"][0]["name"], "q4_report.pdf");
     }
 
     #[test]
@@ -832,6 +1053,10 @@ mod tests {
 
         let snap = build_workspace_snapshot("conv-1", &ws, &proj);
         assert_eq!(snap["conv_id"], "conv-1");
+        assert_eq!(snap["has_deliverables"], true);
+        assert_eq!(snap["has_cinema"], true);
+        assert_eq!(snap["has_slides"], false);
+        assert_eq!(snap["has_documents"], false);
         assert_eq!(snap["spend"]["total_usd"], 0.14);
         assert_eq!(snap["spend"]["approved_quotes"][0]["quote_hash"], "abc123");
         assert_eq!(snap["cut_versions"], json!([1]));

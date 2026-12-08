@@ -8,6 +8,7 @@ import { readMotionPayload } from './payload';
 import { renderEnvCheck, renderStoryboard, renderCheck } from './validation';
 import { renderRender, renderProbe, renderConcat, renderNarrate, renderMux } from './media';
 import { renderProduce, renderPatchSlides, renderEditVideo, renderRestyleSlides, renderRevert } from './production';
+import { CINEMA_TOOL_META, renderCinemaReceipt } from './cinema';
 import { renderWorkUnitShell } from '../work-unit/shell';
 
 const BODY_RENDERERS: Readonly<Record<string, (payload: MotionPayload, text: MotionText) => string>> = {
@@ -34,15 +35,16 @@ export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: str
   const meta = (round.results || [])[0] || {};
   const text = ports.text;
   const tn = round.toolName || "";
+  const cinemaMeta = CINEMA_TOOL_META[tn];
   const headEntry = MOTION_CARD_TITLES[tn];
-  const headLabel = headEntry ? text(headEntry[0], headEntry[1]) : (round.query || tn);
+  const headLabel = headEntry ? text(headEntry[0], headEntry[1]) : (cinemaMeta ? cinemaMeta.title : (round.query || tn));
   const purposeEntry = MOTION_CARD_PURPOSES[tn];
-  const purpose = purposeEntry ? text(purposeEntry[0], purposeEntry[1]) : "";
+  const purpose = purposeEntry ? text(purposeEntry[0], purposeEntry[1]) : (cinemaMeta ? cinemaMeta.purpose : "");
   const purposeHtml = purpose
     ? `<div class="ptool-convmeta-why">${escapeValue(purpose)}</div>` : "";
   const p = readMotionPayload(round);
   const bodyFn = BODY_RENDERERS[tn];
-  const bodyInner = bodyFn ? bodyFn(p, text) : "";
+  const bodyInner = bodyFn ? bodyFn(p, text) : (cinemaMeta ? renderCinemaReceipt(tn, p) : "");
   /* The call line ("Render scene-001 → scene-001.mp4 (draft)") is kept as the
    * last detail row — it's the model-facing label, still useful verbatim. */
   const callLine = (typeof round.query === "string" && round.query && round.query !== tn)
@@ -55,7 +57,7 @@ export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: str
     ? `<div class="ptool-convmeta-empty">${escapeValue(text("tool.noContent", "No content returned."))}</div>` : "";
   const bodyHtml = `<div class="ptool-motion-body">${purposeHtml}${bodyInner}${snippetHtml}${emptyNote}${callLine}</div>`;
   const srcEntry = MOTION_CARD_SOURCES[tn];
-  const srcLabel = srcEntry ? text(srcEntry[0], srcEntry[1]) : text("motionSrc", "Video");
+  const srcLabel = srcEntry ? text(srcEntry[0], srcEntry[1]) : (cinemaMeta ? cinemaMeta.source : text("motionSrc", "Video"));
   /* WorkUnit re-attach handle (docs/contracts/API_CONTRACT.md §2.18): the acceptance
    * meta carries workUnitRef {taskId, kind}; the card renders the handle +
    * an empty live region, and ui/workunit_tracker.js hydrates it in place.

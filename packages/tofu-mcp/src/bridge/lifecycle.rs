@@ -1105,12 +1105,19 @@ impl Bridge {
         let (tools, version) = tokio::time::timeout(MCP_CONNECT_TIMEOUT, session.list_tools())
             .await
             .map_err(|_| CallError::Timeout("tools/list timed out".into()))??;
-        let config = self
-            .lock()
-            .servers
-            .get(name)
-            .map(|h| h.config.clone())
-            .unwrap_or(Value::Null);
+        let (config, declared_list_changed) = {
+            let state = self.lock();
+            let handle = state.servers.get(name);
+            (
+                handle.map(|h| h.config.clone()).unwrap_or(Value::Null),
+                handle.is_some_and(|h| h.tools_list_changed),
+            )
+        };
+        let strict_pin = config
+            .get("pin_tool_schemas")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.audit_and_quarantine_catalog_drift(name, &tools, declared_list_changed, strict_pin);
         let mut reviewed = self.hooks.reviewed_read_only(name, &config);
         reviewed.extend(self.registry_reviewed(name));
         let changed =

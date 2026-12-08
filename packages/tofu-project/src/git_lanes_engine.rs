@@ -1002,7 +1002,7 @@ pub fn lanes_create(
     )?;
     if !branch_tip(top_p, branch, caller_env).is_empty() {
         return Err(lane_err(format!(
-            "branch {branch} already exists; continue it with `python3 scripts/lane.py restore {branch}` or choose another name"
+            "branch {branch} already exists; continue it with `tofu-project-cli lanes-restore {branch}` or choose another name"
         )));
     }
     let base_ref = match base.filter(|s| !s.is_empty()) {

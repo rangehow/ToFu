@@ -22,7 +22,14 @@ use crate::subscriptions;
 
 /// Capabilities whose installed operation binding is OpenAI non-chat (`OPENAI_OPERATION_PROTOCOLS`),
 /// stripped from scoped Codex OAuth candidates (`RouteCandidate.dispatch_capabilities`).
-const OPENAI_OPERATION_CAPABILITIES: &[&str] = &["image_gen", "embedding", "transcription", "tts"];
+const OPENAI_OPERATION_CAPABILITIES: &[&str] = &[
+    "image_gen",
+    "video_gen",
+    "audio_gen",
+    "embedding",
+    "transcription",
+    "tts",
+];
 
 pub fn is_openai_operation_capability(cap: &str) -> bool {
     OPENAI_OPERATION_CAPABILITIES.contains(&cap)

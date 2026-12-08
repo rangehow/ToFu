@@ -174,6 +174,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   private suspended = false;
   private generation = 0;
   private retryCount = 0;
+  private heartbeatMismatchCount = 0;
   private sequence = 0;
   private cursorValue = '';
   private serverBootId = '';
@@ -534,6 +535,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
   pause(): void {
     this.shouldConnect = false;
     this.stalled = false;
+    this.heartbeatMismatchCount = 0;
     this.closeSource();
     this.clearReconnectTimer();
     if (!this.closed && this.terminalStatus === null) this.publishHealth('idle');
@@ -543,6 +545,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     if (this.closed) return;
     this.closed = true;
     this.shouldConnect = false;
+    this.heartbeatMismatchCount = 0;
     this.closeSource();
     this.clearReconnectTimer();
     this.reads.abort();
@@ -777,7 +780,19 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
         || event.serverBootId !== this.serverBootId)) {
       // Liveness is not a projection acknowledgement. A skipped suffix or
       // restarted source cannot move the only recovery cursor past the Store.
-      void this.recover('heartbeat-cursor-mismatch').catch(() => undefined);
+      // Recover immediately once (normal server restart), then apply backoff
+      // on consecutive mismatches so a persistent server bootId/cursor mismatch
+      // cannot spin into an unbounded 0ms resync storm.
+      const consecutive = this.heartbeatMismatchCount;
+      this.heartbeatMismatchCount = consecutive + 1;
+      if (consecutive === 0) {
+        void this.recover('heartbeat-cursor-mismatch').catch(() => undefined);
+      } else {
+        this.retryCount += 1;
+        this.snapshotRequired = true;
+        this.closeSource();
+        this.scheduleReconnect('heartbeat-cursor-mismatch');
+      }
       return;
     }
     this.touchFrame(event.type !== 'sync.heartbeat');
@@ -898,6 +913,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     this.stalled = false;
     this.lastFrameAt = Date.now();
     this.retryCount = 0;
+    this.heartbeatMismatchCount = 0;
     // Heartbeats publish their final live/degraded verdict once below. An
     // intermediate live callback duplicates Surface repair demand and can
     // momentarily erase a storage-wedge notice on every degraded heartbeat.

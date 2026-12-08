@@ -1,0 +1,670 @@
+//! Live Cinema Director, Motion Video validation, and budget-gated Media Generation
+//! tools wired directly into `ProductionToolPort`.
+//!
+//! All pure-Rust cinema analysis, anchor locking, optical-flow retiming, cut-list
+//! compositing, and stem/score engines execute natively in-process via
+//! `tofu_media_studio::motion::cinema`. Paid media generation tools
+//! (`generate_image`, `generate_video`, `generate_audio_stem`) enforce a hard
+//! pre-spend approval-token + `ledger.jsonl` budget gate BEFORE dispatching through
+//! the owner-scoped `MediaGenTool` port.
+
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_media_studio::motion::{
+    cinema::{
+        budget::{
+            record_spend_and_check_budget, verify_approval_token, ApprovalToken, LedgerEntry,
+            MediaSpendKind,
+        },
+        dispatch_cinema_op, resolve_binary,
+    },
+    gates::check_storyboard,
+    shot_recipes::shot_contract_errors,
+};
+
+use super::fs_ops::resolve_confined_path;
+use super::media_inspect::load_sheet_as_verified_image;
+use super::MediaGenTool;
+use crate::engine::types::MessageImage;
+
+/// Normalize relative file path fields in a cinema tool payload against `workspace`
+/// while preserving workspace confinement.
+fn resolve_payload_paths(
+    workspace: &Path,
+    args: &Value,
+    path_keys: &[&str],
+) -> Result<Value, String> {
+    let mut map = args.as_object().cloned().unwrap_or_default();
+    for key in path_keys {
+        if let Some(raw) = map.get(*key).and_then(Value::as_str) {
+            if !raw.trim().is_empty() {
+                let resolved = resolve_confined_path(workspace, raw)?;
+                map.insert((*key).to_string(), json!(resolved.to_string_lossy()));
+            }
+        }
+    }
+    // Also resolve `plates[].path` if present
+    if let Some(plates) = map.get("plates").and_then(Value::as_array).cloned() {
+        let mut resolved_plates = Vec::with_capacity(plates.len());
+        for mut item in plates {
+            if let Some(raw) = item.get("path").and_then(Value::as_str) {
+                let resolved = resolve_confined_path(workspace, raw)?;
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("path".into(), json!(resolved.to_string_lossy()));
+                }
+            }
+            resolved_plates.push(item);
+        }
+        map.insert("plates".into(), Value::Array(resolved_plates));
+    }
+    map.entry("base_dir".to_string())
+        .or_insert_with(|| json!(workspace.to_string_lossy()));
+    Ok(Value::Object(map))
+}
+
+/// Execute any `cinema_*` tool natively in-process, automatically returning any
+/// generated contact-sheet image (`lock_sheet`, `clip_sheet`, `lines_sheet`, `cut_sheet`)
+/// for immediate vision inspection when `attach_sheet` is not explicitly `false`.
+pub fn run_cinema_tool(
+    workspace: &Path,
+    tool_name: &str,
+    args: &Value,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let resolved_args = resolve_payload_paths(
+        workspace,
+        args,
+        &[
+            "video_path",
+            "rules_out",
+            "lines_sheet_out",
+            "lock_json_out",
+            "lock_json_path",
+            "sheet_out",
+            "plate_path",
+            "out_path",
+            "clip_path",
+            "out_dir",
+            "cutlist_path",
+            "save_version_dir",
+            "out_mp4",
+            "prev_video",
+            "curr_video",
+            "audio_path",
+            "spec_path",
+            "out_wav",
+            "stems_dir",
+            "project_dir",
+            "script_path",
+            "output_dir",
+            "blend_file",
+            "base_dir",
+        ],
+    )?;
+
+    let mut result = dispatch_cinema_op(tool_name, &resolved_args)?;
+
+    let attach_sheet = args
+        .get("attach_sheet")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut staged: Option<(String, MessageImage)> = None;
+    if attach_sheet {
+        let sheet_path_str = result
+            .get("contact_sheet")
+            .or_else(|| result.get("sheet_path"))
+            .or_else(|| result.get("lines_sheet"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        if let Some(sp) = sheet_path_str {
+            let p = Path::new(&sp);
+            if let Some(img) = load_sheet_as_verified_image(p) {
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("attached_sheet_for_vision".into(), json!(true));
+                }
+                staged = Some((format!("{tool_name} contact sheet ({sp})"), img));
+            }
+        }
+    }
+
+    Ok((result.to_string(), staged))
+}
+
+/// Native pure-Rust `motion_video_env_check`, `motion_video_storyboard_check`,
+/// and `motion_video_check` tools.
+pub fn run_motion_video_tool(
+    workspace: &Path,
+    tool_name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    match tool_name {
+        "motion_video_env_check" => {
+            let ffmpeg = resolve_binary(
+                args.get("ffmpeg_path").and_then(Value::as_str),
+                "TOFU_FFMPEG_PATH",
+                "ffmpeg",
+            );
+            let ffprobe = resolve_binary(
+                args.get("ffprobe_path").and_then(Value::as_str),
+                "TOFU_FFPROBE_PATH",
+                "ffprobe",
+            );
+            let blender = resolve_binary(
+                args.get("blender_path").and_then(Value::as_str),
+                "TOFU_BLENDER_PATH",
+                "blender",
+            );
+            let node = resolve_binary(None, "TOFU_NODE_PATH", "node");
+            Ok(json!({
+                "ok": ffmpeg.is_some(),
+                "ffmpeg": ffmpeg.map(|p| p.to_string_lossy().into_owned()),
+                "ffprobe": ffprobe.map(|p| p.to_string_lossy().into_owned()),
+                "blender": blender.map(|p| p.to_string_lossy().into_owned()),
+                "node": node.map(|p| p.to_string_lossy().into_owned()),
+                "cinema_pure_rust_ready": true,
+            })
+            .to_string())
+        }
+        "motion_video_storyboard_check" | "motion_video_check" => {
+            let storyboard_val: Value = if let Some(path_str) = args
+                .get("path")
+                .or_else(|| args.get("storyboard_path"))
+                .and_then(Value::as_str)
+            {
+                let p = resolve_confined_path(workspace, path_str)?;
+                let raw = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("failed to read storyboard {}: {e}", p.display()))?;
+                serde_json::from_str(&raw).map_err(|e| format!("invalid storyboard JSON: {e}"))?
+            } else if let Some(sb) = args.get("storyboard") {
+                sb.clone()
+            } else {
+                args.clone()
+            };
+
+            let scenes_val = storyboard_val.get("scenes").unwrap_or(&storyboard_val);
+            let findings = check_storyboard(scenes_val, [0.5, 18.0], 0.25);
+            let mut shot_errors = Vec::new();
+            if let Some(scenes) = scenes_val.as_array() {
+                for (idx, scene) in scenes.iter().enumerate() {
+                    let errs = shot_contract_errors(scene);
+                    if !errs.is_empty() {
+                        shot_errors.push(json!({
+                            "scene_index": idx,
+                            "errors": errs,
+                        }));
+                    }
+                }
+            }
+            Ok(json!({
+                "ok": findings.is_empty() && shot_errors.is_empty(),
+                "storyboard_findings": findings,
+                "shot_contract_errors": shot_errors,
+            })
+            .to_string())
+        }
+        other => Err(format!("unsupported motion_video tool '{other}'")),
+    }
+}
+
+/// Execute budget-gated paid media generation (`generate_image`, `generate_video`,
+/// `generate_audio_stem`). Refuses before network entry unless a valid
+/// `approval_token` matching `quote_hash` is provided and cumulative spend in
+/// `<project_dir>/ledger.jsonl` stays within `budget_cap_usd`.
+pub fn run_paid_media_generation(
+    workspace: &Path,
+    owner_user_id: u64,
+    tool_name: &str,
+    args: &Value,
+    media_provider: Option<&MediaGenTool>,
+) -> Result<(String, Option<(String, MessageImage)>), String> {
+    let spend_kind = match tool_name {
+        "generate_image" => MediaSpendKind::Image,
+        "generate_video" => MediaSpendKind::Video,
+        "generate_audio_stem" => MediaSpendKind::Audio,
+        other => return Err(format!("unknown media generation tool '{other}'")),
+    };
+
+    // 1. Pre-spend approval token & budget cap enforcement (hard gate).
+    let quote_hash = args
+        .get("quote_hash")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "budget gate refused {tool_name}: missing 'quote_hash'. Call cinema_cost_quote first, present the itemised cost and retry ceiling to the user, and pass the approved quote_hash + approval_token."
+            )
+        })?;
+    let approval_val = args.get("approval_token").ok_or_else(|| {
+        format!(
+            "budget gate refused {tool_name}: missing 'approval_token'. Obtain explicit user approval for quote_hash '{quote_hash}' before calling paid media generation."
+        )
+    })?;
+    let token: ApprovalToken = serde_json::from_value(approval_val.clone())
+        .map_err(|e| format!("budget gate refused {tool_name}: invalid approval_token: {e}"))?;
+    let estimated_cost_usd = args
+        .get("estimated_cost_usd")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| {
+            format!(
+                "budget gate refused {tool_name}: missing numeric 'estimated_cost_usd' from cinema_cost_quote"
+            )
+        })?;
+    verify_approval_token(&token, quote_hash, estimated_cost_usd)
+        .map_err(|e| format!("budget gate refused {tool_name}: {e}"))?;
+
+    let project_dir: PathBuf = match args.get("project_dir").and_then(Value::as_str) {
+        Some(dir) if !dir.trim().is_empty() => resolve_confined_path(workspace, dir)?,
+        _ => workspace.join(".tofu_cinema"),
+    };
+    let budget_cap_usd = args
+        .get("budget_cap_usd")
+        .and_then(Value::as_f64)
+        .or(Some(token.max_usd));
+
+    // 2. For I2V (`generate_video` with `first_frame_path`), verify framing binding digest if provided.
+    let mut forwarded = args.as_object().cloned().unwrap_or_else(Map::new);
+    if let Some(ff) = args
+        .get("first_frame_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let resolved_ff = resolve_confined_path(workspace, ff)?;
+        if !resolved_ff.is_file() {
+            return Err(format!(
+                "generate_video first_frame_path not found: {}",
+                resolved_ff.display()
+            ));
+        }
+        if let Some(expected_sha) = args
+            .get("expected_first_frame_sha256")
+            .and_then(Value::as_str)
+        {
+            let bytes = std::fs::read(&resolved_ff)
+                .map_err(|e| format!("failed to read first_frame_path: {e}"))?;
+            let actual = hex::encode(Sha256::digest(&bytes));
+            if !actual.eq_ignore_ascii_case(expected_sha) {
+                return Err(format!(
+                    "first_frame_path SHA-256 mismatch (expected {expected_sha}, got {actual}); re-run cinema_prepare_first_frame"
+                ));
+            }
+        }
+        forwarded.insert(
+            "first_frame_path".into(),
+            json!(resolved_ff.to_string_lossy()),
+        );
+    }
+    if let Some(lf) = args
+        .get("last_frame_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let resolved_lf = resolve_confined_path(workspace, lf)?;
+        if !resolved_lf.is_file() {
+            return Err(format!(
+                "generate_video last_frame_path not found: {}",
+                resolved_lf.display()
+            ));
+        }
+        forwarded.insert(
+            "last_frame_path".into(),
+            json!(resolved_lf.to_string_lossy()),
+        );
+    }
+    if let Some(out) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let resolved_out = resolve_confined_path(workspace, out)?;
+        forwarded.insert("output_path".into(), json!(resolved_out.to_string_lossy()));
+    }
+
+    // Check ledger headroom BEFORE calling provider
+    let (spent_before, _) =
+        tofu_media_studio::motion::cinema::budget::read_ledger_total_usd(&project_dir)
+            .map_err(|e| format!("failed to read budget ledger: {e}"))?;
+    if let Some(cap) = budget_cap_usd {
+        if spent_before + estimated_cost_usd > cap + 1e-6 {
+            return Err(format!(
+                "budget gate refused {tool_name}: cumulative spend ${:.4} + estimated ${:.4} exceeds cap ${:.4}",
+                spent_before, estimated_cost_usd, cap
+            ));
+        }
+    }
+
+    // 3. Dispatch through owner-scoped MediaGenTool port.
+    let provider = media_provider.ok_or_else(|| {
+        format!(
+            "no live media provider port is bound for {tool_name}; configure an image/video/audio provider in ToFu Settings or bind ProductionToolPort::with_media_provider"
+        )
+    })?;
+    let mut provider_resp = provider(tool_name, owner_user_id, &Value::Object(forwarded))?;
+
+    // 4. Record actual (or quoted) spend into append-only ledger.jsonl.
+    let actual_cost = provider_resp
+        .get("cost_usd")
+        .and_then(Value::as_f64)
+        .unwrap_or(estimated_cost_usd);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let entry = LedgerEntry {
+        timestamp_ms: ts_ms,
+        owner_id: owner_user_id.to_string(),
+        quote_hash: quote_hash.to_string(),
+        kind: spend_kind,
+        creator_id: args
+            .get("creator_id")
+            .and_then(Value::as_str)
+            .unwrap_or("configured")
+            .to_string(),
+        model_id: args
+            .get("model_id")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string(),
+        units: args.get("count").and_then(Value::as_f64).unwrap_or(1.0),
+        cost_usd: actual_cost,
+        provider_request_id: provider_resp
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    let ledger_receipt = record_spend_and_check_budget(&project_dir, &entry, budget_cap_usd)
+        .map_err(|e| format!("spend recorded warning / budget refusal: {e}"))?;
+
+    if let Some(obj) = provider_resp.as_object_mut() {
+        obj.insert("ledger".into(), ledger_receipt);
+    }
+
+    // Optionally stage generated image directly into vision inspection loop.
+    let mut staged = None;
+    if tool_name == "generate_image"
+        && args
+            .get("attach_result")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    {
+        if let Some(out_str) = provider_resp.get("output_path").and_then(Value::as_str) {
+            if let Some(img) = load_sheet_as_verified_image(Path::new(out_str)) {
+                staged = Some((format!("generate_image output ({out_str})"), img));
+            }
+        }
+    }
+
+    Ok((provider_resp.to_string(), staged))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tofu_media_studio::motion::cinema::{
+        budget::issue_approval_token,
+        image_ops::{save_rgb_f32, RgbF32},
+    };
+
+    use crate::engine::cancel::CancelToken;
+    use crate::engine::ports::{ProviderRequest, ToolPort};
+    use crate::engine::provider_wire::{self, RequestOptions};
+    use crate::engine::tools::{
+        registry::{effect_class_for_tool, route_for_tool, ToolRoute},
+        DomainCliPool, DomainKind, ProductionToolPort,
+    };
+    use crate::engine::types::{EffectClass, Message, Role, ToolCall, ToolRun};
+    use crate::route::RouteSpec;
+    use crate::wire::Protocol;
+
+    fn temp_ws(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tofu-core-cinema-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    fn write_test_plate(path: &std::path::Path) {
+        let mut img = RgbF32::zeros(160, 90);
+        for y in 0..90 {
+            for x in 0..160 {
+                let u = (x as f64 / 159.0) * 2.0 - 1.0;
+                let arc = 0.45 + 0.12 * u * u;
+                let yn = y as f64 / 90.0;
+                img.set(
+                    x,
+                    y,
+                    if yn < arc {
+                        [0.85, 0.90, 0.96]
+                    } else {
+                        [0.14, 0.16, 0.22]
+                    },
+                );
+            }
+        }
+        save_rgb_f32(&img, path, 95).expect("save test plate");
+    }
+
+    #[test]
+    fn inspect_image_stages_verified_image_into_openai_chat_wire_payload() {
+        let ws = temp_ws("inspect");
+        let plate_path = ws.join("plate.png");
+        write_test_plate(&plate_path);
+
+        let port = ProductionToolPort::new(ws.clone(), 42, "task-1", None, None);
+        assert_eq!(
+            effect_class_for_tool("inspect_image"),
+            EffectClass::ReadOnly
+        );
+        assert_eq!(route_for_tool("inspect_image"), Some(ToolRoute::Native));
+
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "inspect_image".into(),
+            arguments: json!({
+                "path": "plate.png",
+                "grid": true,
+                "anchor_y": 0.505
+            })
+            .to_string(),
+        };
+        let run = port.run(&call, &CancelToken::new());
+        match run {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "inspect_image failed: {output}");
+                let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["attached_for_vision"], true);
+            }
+            other => panic!("unexpected run: {other:?}"),
+        }
+
+        let staged = port.drain_pending_tool_images();
+        assert_eq!(staged.len(), 1);
+        let (caption, msg_img) = staged.into_iter().next().unwrap();
+        assert!(caption.contains("plate.png"));
+
+        // Verify the staged image encodes cleanly into Protocol::OpenAi (OpenCode Go DeepSeek wire)
+        let req = ProviderRequest {
+            allow_tools: true,
+            model: "deepseek-v4.1-flash".into(),
+            messages: vec![Message {
+                role: Role::User,
+                content: format!("[Visual inspection output]\n{caption}"),
+                images: vec![msg_img],
+                is_meta: true,
+                ..Message::default()
+            }],
+            round: 2,
+        };
+        let opts = RequestOptions {
+            protocol: Protocol::OpenAi,
+            route: RouteSpec::plain("https://opencode.ai/zen/go/v1", "test-key"),
+            max_tokens: 1024,
+            temperature: None,
+            tools: None,
+            reasoning: None,
+        };
+        let prepared = provider_wire::prepare(&req, &opts).expect("prepare OpenAI wire");
+        let body: serde_json::Value =
+            serde_json::from_slice(&prepared.sealed.payload).expect("valid JSON wire body");
+        let content = body["messages"][0]["content"]
+            .as_array()
+            .expect("multimodal content array");
+        assert!(content.iter().any(|part| {
+            part["type"] == "image_url"
+                && part["image_url"]["url"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        }));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn cinema_lock_and_budget_gated_generation_work_end_to_end() {
+        let ws = temp_ws("cinema-e2e");
+        let plate_path = ws.join("p1.png");
+        write_test_plate(&plate_path);
+
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-2", None, None)
+            .with_media_provider(Arc::new(|tool_name, owner_id, args| {
+                assert_eq!(owner_id, 7);
+                let out = args["output_path"].as_str().unwrap();
+                let mut img = RgbF32::zeros(64, 36);
+                img.set(10, 10, [0.9, 0.5, 0.2]);
+                save_rgb_f32(&img, std::path::Path::new(out), 90).unwrap();
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool_name,
+                    "output_path": out,
+                    "cost_usd": 0.05,
+                    "request_id": "mock-req-1"
+                }))
+            }));
+
+        // 1. cinema_lock_anchor auto-stages lock_sheet.jpg for vision inspection
+        let lock_call = ToolCall {
+            id: "c_lock".into(),
+            name: "cinema_lock_anchor".into(),
+            arguments: json!({
+                "plates": [{"name": "p1", "path": "p1.png"}],
+                "lock_json_out": "lock.json",
+                "sheet_out": "lock_sheet.jpg",
+                "canvas_w": 320,
+                "canvas_h": 180
+            })
+            .to_string(),
+        };
+        let lock_run = port.run(&lock_call, &CancelToken::new());
+        match lock_run {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "cinema_lock_anchor failed: {output}");
+                let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["attached_sheet_for_vision"], true);
+            }
+            other => panic!("unexpected lock run: {other:?}"),
+        }
+        assert_eq!(port.drain_pending_tool_images().len(), 1);
+
+        // 2. Paid generate_image without approval_token is REFUSED before provider call
+        let unapproved = ToolCall {
+            id: "c_unapproved".into(),
+            name: "generate_image".into(),
+            arguments: json!({
+                "prompt": "architectural concrete vault",
+                "output_path": "out1.png"
+            })
+            .to_string(),
+        };
+        match port.run(&unapproved, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(is_error);
+                assert!(output.contains("budget gate refused"));
+            }
+            other => panic!("unexpected run: {other:?}"),
+        }
+
+        // 3. Quote -> approve -> generate_image succeeds and records ledger.jsonl; second call exceeds cap -> refused
+        let quote_call = ToolCall {
+            id: "c_quote".into(),
+            name: "cinema_cost_quote".into(),
+            arguments: json!({
+                "items": [{
+                    "kind": "image",
+                    "creator_id": "openai",
+                    "model_id": "gpt-image-2",
+                    "tier": "medium",
+                    "count": 1
+                }],
+                "budget_cap_usd": 0.08
+            })
+            .to_string(),
+        };
+        let quote_json: serde_json::Value = match port.run(&quote_call, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "quote failed: {output}");
+                serde_json::from_str(&output).unwrap()
+            }
+            other => panic!("unexpected quote run: {other:?}"),
+        };
+        let qhash = quote_json["quote_hash"].as_str().unwrap();
+        let token = issue_approval_token(qhash, "owner-7", 0.08);
+
+        let approved_call = ToolCall {
+            id: "c_gen1".into(),
+            name: "generate_image".into(),
+            arguments: json!({
+                "prompt": "clean porcelain arch",
+                "output_path": "gen1.png",
+                "quote_hash": qhash,
+                "approval_token": token,
+                "estimated_cost_usd": 0.05,
+                "budget_cap_usd": 0.08,
+                "project_dir": "proj"
+            })
+            .to_string(),
+        };
+        match port.run(&approved_call, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "approved generate_image failed: {output}");
+                let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["ledger"]["cumulative_usd"], 0.05);
+            }
+            other => panic!("unexpected gen1 run: {other:?}"),
+        }
+        assert_eq!(port.drain_pending_tool_images().len(), 1);
+
+        // Second call pushes spend to 0.10 > 0.08 -> refused before provider runs!
+        match port.run(&approved_call, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(is_error);
+                assert!(output.contains("budget gate refused"));
+            }
+            other => panic!("unexpected gen2 run: {other:?}"),
+        }
+
+        // 4. DomainKind::MediaStudio dispatches live in-process
+        let pool = DomainCliPool::new();
+        match pool.run_tool(
+            DomainKind::MediaStudio,
+            "cinema_taste_summary",
+            &json!({"ratings": [{"candidate_id": "a", "verdict": "like", "moving": true}]}),
+            &CancelToken::new(),
+        ) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "DomainKind::MediaStudio failed: {output}");
+                let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["liked"], 1);
+            }
+            other => panic!("unexpected domain cli run: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

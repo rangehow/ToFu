@@ -16,13 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{ProjectError, ProjectResult};
 use crate::landing_core::{cs_entry_bytes, cs_relative, cs_validate_manifest};
 
-// Linux O_NOFOLLOW | O_NONBLOCK values (identical across x86_64/aarch64 Linux;
-// wait: on aarch64 O_NOFOLLOW is 0o100000 and on x86_64 O_NOFOLLOW is 0o400000).
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
-const O_NONBLOCK: i32 = 0o4000;
+// Use OS-native flags from `rustix` so Linux x86_64/aarch64 and macOS/BSD all
+// get the exact kernel `O_NOFOLLOW | O_NONBLOCK` constants without `unsafe`.
+const O_NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+const O_NONBLOCK: i32 = rustix::fs::OFlags::NONBLOCK.bits() as i32;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

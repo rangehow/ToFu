@@ -911,6 +911,9 @@ impl Loop<'_> {
                         .collect();
                     span["videos"] = Value::Array(videos);
                 }
+                if message.is_meta {
+                    span["is_meta"] = json!(true);
+                }
                 span
             }
         }
@@ -1746,6 +1749,23 @@ impl Loop<'_> {
             let (effect, run) = slot.expect("every call is planned");
             let effect = prepared_files.remove(&index).unwrap_or(effect);
             self.settle_tool(round, call, effect, run);
+        }
+        let staged_images = self.ports.tools.drain_pending_tool_images();
+        if !staged_images.is_empty() {
+            let mut captions = Vec::with_capacity(staged_images.len());
+            let mut images = Vec::with_capacity(staged_images.len());
+            for (caption, img) in staged_images {
+                captions.push(caption);
+                images.push(img);
+            }
+            self.trace.messages.push(Message {
+                role: Role::User,
+                content: format!("[Visual inspection output]\n{}", captions.join("\n")),
+                images,
+                is_meta: true,
+                ..Message::default()
+            });
+            self.request_messages = None;
         }
     }
 

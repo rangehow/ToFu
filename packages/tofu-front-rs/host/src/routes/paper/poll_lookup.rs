@@ -133,20 +133,31 @@ pub(super) async fn handle_translate_pdf_status(
             return Some(v4_storage_problem(method, &error, path, request_id, false));
         }
     };
-    let has_providers = match row.as_object() {
-        None => false,
-        Some(obj) => match obj.get("document").and_then(|d| d.get("providers")) {
-            Some(Value::Array(arr)) => !arr.is_empty(),
-            Some(Value::Object(map)) => !map.is_empty(),
-            Some(Value::Null) | None => false,
-            _ => true,
-        },
+    let has_non_empty = |doc: &Map<String, Value>, key: &str| match doc.get(key) {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Null) | None => false,
+        _ => true,
     };
+    let has_providers = row
+        .as_object()
+        .and_then(|obj| obj.get("document"))
+        .and_then(Value::as_object)
+        .is_some_and(|doc| {
+            has_non_empty(doc, "providers")
+                || has_non_empty(doc, "connections")
+                || has_non_empty(doc, "deployments")
+                || has_non_empty(doc, "accesses")
+        });
     if has_providers {
-        return Some(crate::routes::v4_native_runtime_unavailable(
+        return Some(v4_conditional_read_response(
             method,
-            "PDF translation transport status probe is not implemented in the native host.",
-            path,
+            headers,
+            &json!({
+                "ok": true,
+                "configured": true,
+                "reason": "",
+            }),
             request_id,
         ));
     }
@@ -154,6 +165,7 @@ pub(super) async fn handle_translate_pdf_status(
         method,
         headers,
         &json!({
+            "ok": true,
             "configured": false,
             "reason": "no_text_model_transport",
         }),

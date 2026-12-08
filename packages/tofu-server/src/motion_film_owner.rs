@@ -151,10 +151,30 @@ pub(super) fn start(
     } else {
         text("lang").to_owned()
     };
+    let creative_mode = if text("creative_mode").is_empty() {
+        "standard"
+    } else {
+        text("creative_mode")
+    };
+    let alignment = if text("alignment").is_empty() {
+        "strict"
+    } else {
+        text("alignment")
+    };
+    let parallel = payload
+        .get("parallel")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(1)
+        .clamp(1, 8);
+    let author_token_budget = payload
+        .get("author_token_budget")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
     let manifest = json!({
         "task_id":id,"user_id":owner,"tenant_id":tenant,"film_publication_version":1,
         "initial_request_digest":digest,
         "topic":topic,"width":width,"height":height,"quality":quality,
+        "creative_mode":creative_mode,"alignment":alignment,"parallel":parallel,
+        "author_token_budget":author_token_budget,"scene_author":author_scenes,
         "state":"running","model":model,"narration":payload.get("narration").and_then(Value::as_bool).unwrap_or(true),
         "burn_in":payload.get("burn_in").and_then(Value::as_bool).unwrap_or(false),
         "burn_in_fontsdir":text("burn_in_fontsdir"),"lang":lang,"source_kind":"motion-video",
@@ -197,8 +217,15 @@ pub(super) fn start(
                     if !author_scenes {
                         return Ok(None);
                     }
-                    let input = SceneAuthorInput { scene, current_html: baseline,
-                        instruction: "Author a legible motion composition for this storyboard scene." };
+                    let packet = tofu_media_studio::motion::creative_plan::frame_packet(scene, None);
+                    let instruction = format!(
+                        "Author a legible motion composition for this storyboard scene following its creative brief:\n{packet}"
+                    );
+                    let input = SceneAuthorInput {
+                        scene,
+                        current_html: baseline,
+                        instruction: &instruction,
+                    };
                     match author_scene(provider.as_deref(), &model, input, &task.cancel) {
                         Ok(html) => Ok(Some(html)),
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
@@ -392,8 +419,8 @@ fn plan_film(
     cancel: &CancelToken,
 ) -> io::Result<Vec<Value>> {
     let provider = provider.ok_or_else(|| io::Error::other("motion author is unavailable"))?;
-    let prompt = ProviderRequest { allow_tools: true, model: model.to_owned(), round: 1, messages: vec![
-        Message::text(Role::System, "Draft a timed video storyboard as a JSON array. Each scene has text, on_screen, visual and duration_s. Use the requested language. Do not invent evidence or citations."),
+    let prompt = ProviderRequest { allow_tools: false, model: model.to_owned(), round: 1, messages: vec![
+        Message::text(Role::System, "Draft a timed video storyboard as a JSON array. Each scene has text, on_screen, visual, craft_role, and duration_s. Use the requested language. Do not invent evidence or citations."),
         Message::text(Role::User, json!({"topic":topic,"language":lang,"maximumScenes":max_scenes}).to_string()),
     ]};
     let ProviderOutcome::Completed {

@@ -56,7 +56,11 @@ impl MessageImage {
         }
     }
 
-    pub(super) fn verified(reference: ImageReference, mime: &'static str, bytes: Vec<u8>) -> Self {
+    pub(in crate::engine) fn verified(
+        reference: ImageReference,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    ) -> Self {
         Self::Verified(VerifiedImage {
             reference,
             mime,

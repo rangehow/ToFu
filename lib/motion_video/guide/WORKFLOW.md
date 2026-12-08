@@ -9,6 +9,11 @@
 
 ## Choose the right film structure first
 
+- **Cinema-grade montage / multi-modality match-cut film (stills + I2V + 3D + VFX +
+  beat-synced score):** use [CINEMA_WORKFLOW.md](CINEMA_WORKFLOW.md). Uses the pure-Rust
+  `cinema_*` and `inspect_*` tools for quantitative reference forensics, geometric anchor
+  locking, locked first-frame I2V, optical-flow cadence retiming, solo-stem scoring,
+  immutable versioned cut-lists, and pre-spend cost quoting.
 - **Continuous motion film / product launch / one-take:** use
   [CONTINUOUS_FILM.md](CONTINUOUS_FILM.md). Author one persistent composition,
   explicitly carry objects/camera between editorial beats, inspect boundary

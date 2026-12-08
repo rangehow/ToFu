@@ -41,6 +41,9 @@ pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
 pub mod mcp;
+pub mod media_inspect;
+pub mod media_studio_tools;
+pub mod os_sandbox;
 pub(crate) mod paper_build;
 #[cfg(unix)]
 pub(crate) mod project_files;
@@ -113,6 +116,8 @@ pub use web::{
 
 /// Production `ToolPort` wired into `tofu-engine serve`.
 pub type RouterProjectTool = dyn Fn(&Value) -> Result<Value, String> + Send + Sync;
+/// Owner-scoped paid media generation hook (`tool_name`, `owner_user_id`, `args`) -> JSON receipt.
+pub type MediaGenTool = dyn Fn(&str, u64, &Value) -> Result<Value, String> + Send + Sync;
 
 pub struct ProductionToolPort {
     pub workspace: PathBuf,
@@ -122,6 +127,7 @@ pub struct ProductionToolPort {
     /// Context-ledger execution frame of this tool host.
     pub frame_id: u64,
     pending_subframe_folds: Mutex<Vec<(u64, String)>>,
+    pending_tool_images: Mutex<Vec<(String, super::types::MessageImage)>>,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
@@ -167,6 +173,7 @@ pub struct ProductionToolPort {
     /// the composition root that owns both the harness and dispatch storage.
     pub dag_pulse: Option<Arc<dyn DagPulseSink>>,
     router_project: Option<Arc<RouterProjectTool>>,
+    media_provider: Option<Arc<MediaGenTool>>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
     pub disabled_tools: std::collections::HashSet<String>,
@@ -193,6 +200,7 @@ impl ProductionToolPort {
             conversation_id: String::new(),
             frame_id: 0,
             pending_subframe_folds: Mutex::new(Vec::new()),
+            pending_tool_images: Mutex::new(Vec::new()),
             registry,
             human_gates: None,
             native_swarm: None,
@@ -230,6 +238,7 @@ impl ProductionToolPort {
             session_role: SessionRole::Unspecified,
             dag_pulse: None,
             router_project: None,
+            media_provider: None,
             dag_read_only: false,
             data_root: None,
             disabled_tools: std::collections::HashSet::new(),
@@ -260,6 +269,21 @@ impl ProductionToolPort {
     pub fn with_router_project(mut self, tool: Arc<RouterProjectTool>) -> Self {
         self.router_project = Some(tool);
         self
+    }
+
+    /// Bind an owner-scoped media generation adapter (`generate_image`, `generate_video`,
+    /// `generate_audio_stem`) backed by ToFu's shared network & provider routing authority.
+    pub fn with_media_provider(mut self, provider: Arc<MediaGenTool>) -> Self {
+        self.media_provider = Some(provider);
+        self
+    }
+
+    pub fn stage_tool_image(&self, caption: String, image: super::types::MessageImage) {
+        let mut guard = self
+            .pending_tool_images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.push((caption, image));
     }
 
     pub fn with_dag_read_only(mut self) -> Self {
@@ -875,6 +899,14 @@ impl ToolPort for ProductionToolPort {
             .unwrap_or_else(|poison| poison.into_inner());
         std::mem::take(&mut *guard)
     }
+
+    fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
+        let mut guard = self
+            .pending_tool_images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *guard)
+    }
 }
 
 impl ProductionToolPort {
@@ -1031,6 +1063,115 @@ impl ProductionToolPort {
 
         match route {
             ToolRoute::Native => match call.name.as_str() {
+                "inspect_image" => {
+                    match media_inspect::run_inspect_image(
+                        &self.workspace,
+                        &self.extra_workspace_roots,
+                        &self.read_only_roots,
+                        &args,
+                    ) {
+                        Ok((output, image, caption)) => {
+                            self.stage_tool_image(caption, image);
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "inspect_video" => {
+                    match media_inspect::run_inspect_video(
+                        &self.workspace,
+                        &self.extra_workspace_roots,
+                        &self.read_only_roots,
+                        &args,
+                    ) {
+                        Ok((output, image, caption)) => {
+                            self.stage_tool_image(caption, image);
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "cinema_analyze_reference"
+                | "cinema_lock_anchor"
+                | "cinema_prepare_first_frame"
+                | "cinema_check_clip"
+                | "cinema_retime_clip"
+                | "cinema_render_cutlist"
+                | "cinema_compare_versions"
+                | "cinema_audio_analyze"
+                | "cinema_score_render"
+                | "cinema_cost_quote"
+                | "cinema_taste_summary"
+                | "cinema_blender_render" => {
+                    match media_studio_tools::run_cinema_tool(&self.workspace, &call.name, &args) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "motion_video_env_check"
+                | "motion_video_storyboard_check"
+                | "motion_video_check" => {
+                    match media_studio_tools::run_motion_video_tool(
+                        &self.workspace,
+                        &call.name,
+                        &args,
+                    ) {
+                        Ok(output) => ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        },
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "generate_image" | "generate_video" | "generate_audio_stem" => {
+                    match media_studio_tools::run_paid_media_generation(
+                        &self.workspace,
+                        self.owner_user_id,
+                        &call.name,
+                        &args,
+                        self.media_provider.as_deref(),
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
                 "paper_build" => self.run_paper_build(call, &args, cancel),
                 "read_file" | "read_files" => {
                     if args["bind_sources"] == true {
@@ -1188,6 +1329,7 @@ impl ProductionToolPort {
                         cancel,
                         background,
                         self.exposes_resource_reviews(),
+                        &self.extra_workspace_roots,
                     )
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
@@ -1216,29 +1358,35 @@ impl ProductionToolPort {
                     reason: format!("unhandled native tool {other:?}"),
                 },
             },
-            ToolRoute::Web => match call.name.as_str() {
-                "web_fetch" | "fetch_url" => web::tool_web_fetch(
-                    &self.web_config, &args, cancel, self.exposes_resource_reviews(),
-                ),
-                resource_download::NAME => self.download_file(&args, cancel),
-                "web_search" => {
-                    let managed_search = self
-                        .managed_search_host
-                        .as_deref()
-                        .or(self.mcp_client.as_deref())
-                        .filter(|host| host.has_native_network(self.owner_user_id))
-                        .map(|host| (host, self.owner_user_id));
-                    web::tool_web_search(
+            ToolRoute::Web => {
+                let run = match call.name.as_str() {
+                    "web_fetch" | "fetch_url" => web::tool_web_fetch(
                         &self.web_config,
-                        managed_search,
                         &args,
                         cancel,
-                    )
-                }
-                other => ToolRun::RefusedBeforeEntry {
-                    reason: format!("unhandled web tool {other:?}"),
-                },
-            },
+                        self.exposes_resource_reviews(),
+                    ),
+                    resource_download::NAME => self.download_file(&args, cancel),
+                    "web_search" => {
+                        let managed_search = self
+                            .managed_search_host
+                            .as_deref()
+                            .or(self.mcp_client.as_deref())
+                            .filter(|host| host.has_native_network(self.owner_user_id))
+                            .map(|host| (host, self.owner_user_id));
+                        web::tool_web_search(
+                            &self.web_config,
+                            managed_search,
+                            &args,
+                            cancel,
+                        )
+                    }
+                    other => ToolRun::RefusedBeforeEntry {
+                        reason: format!("unhandled web tool {other:?}"),
+                    },
+                };
+                sanitize_external_tool_run(&call.name, run)
+            }
             ToolRoute::Storage => match call.name.as_str() {
                 #[cfg(unix)]
                 file_effect_inspection::NAME => match &self.managed_file_write {
@@ -1513,16 +1661,24 @@ impl ProductionToolPort {
                     reason: format!("unhandled storage tool {other:?}"),
                 },
             },
-            ToolRoute::Mcp => mcp::tool_mcp_call(
-                self.mcp_client.as_ref(),
-                self.owner_user_id,
-                &call.name,
-                &args,
-                cancel,
-            ),
+            ToolRoute::Mcp => {
+                let run = mcp::tool_mcp_call(
+                    self.mcp_client.as_ref(),
+                    self.owner_user_id,
+                    &call.name,
+                    &args,
+                    cancel,
+                );
+                sanitize_external_tool_run(&call.name, run)
+            }
             ToolRoute::Browser => match &self.browser {
-                Some(browser) => browser.run(self.owner_user_id, &call.name, &args, cancel),
-                None => ToolRun::RefusedBeforeEntry { reason: "Browser tools are unavailable for this Turn.".into() },
+                Some(browser) => {
+                    let run = browser.run(self.owner_user_id, &call.name, &args, cancel);
+                    sanitize_external_tool_run(&call.name, run)
+                }
+                None => ToolRun::RefusedBeforeEntry {
+                    reason: "Browser tools are unavailable for this Turn.".into(),
+                },
             },
             ToolRoute::Interactive => self.run_interactive(call, &args, cancel),
             ToolRoute::DomainCli { domain, op } => {
@@ -1565,6 +1721,20 @@ impl ProductionToolPort {
                 reason: format!("tool {:?} is unavailable: {reason}", call.name),
             },
         }
+    }
+}
+
+fn sanitize_external_tool_run(source: &str, run: ToolRun) -> ToolRun {
+    match run {
+        ToolRun::Finished { output, is_error } => {
+            let (sanitized, _findings) =
+                tofu_core_utils::untrusted_fence::sanitize_external_tool_output(source, &output);
+            ToolRun::Finished {
+                output: sanitized,
+                is_error,
+            }
+        }
+        other => other,
     }
 }
 

@@ -65,7 +65,6 @@ const HEADER_X_TOFU_STREAM_ADMISSION: HeaderName =
     HeaderName::from_static("x-tofu-stream-admission");
 const HEADER_LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 
-static NEXT_BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
 
 // ── Cursor codec (byte-identical to lib/conversation_sync/cursor.py) ──
@@ -897,18 +896,10 @@ pub struct ConversationSseConfig {
 
 impl Default for ConversationSseConfig {
     fn default() -> Self {
-        let seq = NEXT_BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let mut hasher = Sha256::new();
-        hasher.update(format!("tofu-front-host:{}:{nanos}:{seq}", std::process::id()).as_bytes());
-        let boot_id = hex::encode(hasher.finalize())[..32].to_owned();
         Self {
             heartbeat_interval: Duration::from_millis(HEARTBEAT_INTERVAL_MS),
             watch_backoff: Duration::from_millis(WATCH_FAILURE_BACKOFF_MS),
-            server_boot_id: boot_id,
+            server_boot_id: crate::process_boot_id().to_owned(),
         }
     }
 }

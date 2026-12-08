@@ -1170,6 +1170,317 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
         json!({"type": "object", "properties": {"memo_id": {"type": "string"}, "reason": {"type": "string"}}}),
     );
 
+    // ── Visual inspection & Cinema Director tools ────────────────────────────
+    add(
+        "inspect_image",
+        "Inspect a workspace image with optional crop [x0,y0,x1,y1], zoom, rotate_deg, coordinate grid, and horizontal anchor_y line; attaches the image directly to vision context.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string"},
+                "crop": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "zoom": {"type": "number"},
+                "rotate_deg": {"type": "integer"},
+                "grid": {"type": "boolean"},
+                "anchor_y": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "inspect_video",
+        "Inspect a workspace video or frame directory by sampling frames into an annotated contact sheet + cadence report; attaches the contact sheet directly to vision context.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string"},
+                "samples": {"type": "integer"},
+                "fps": {"type": "number"},
+                "start_s": {"type": "number"},
+                "end_s": {"type": "number"},
+                "anchor_y": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "cinema_analyze_reference",
+        "Quantitatively analyze a reference or rendered video: auto-detect shots, camera/subject motion, anchor crest IQR, upper-frame clutter, Lab cut polarity flips, saliency jump, glitches, derived film rules JSON, and lines contact sheet.",
+        json!({
+            "type": "object",
+            "required": ["video_path"],
+            "properties": {
+                "video_path": {"type": "string"},
+                "fps": {"type": "number"},
+                "anchor_mode": {"type": "string", "enum": ["convex_arc", "horizon_line", "focal_point"]},
+                "target_y": {"type": "number"},
+                "rules_out": {"type": "string"},
+                "lines_sheet_out": {"type": "string"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_lock_anchor",
+        "Detect geometric anchor (convex_arc/horizon_line/focal_point) across candidate plates, solve subpixel framing to lock crest/horizon across cuts, write lock.json and annotated lock_sheet.jpg.",
+        json!({
+            "type": "object",
+            "required": ["plates", "lock_json_out"],
+            "properties": {
+                "plates": {"type": "array", "items": {"type": "object", "required": ["name", "path"], "properties": {"name": {"type": "string"}, "path": {"type": "string"}}}},
+                "anchor_mode": {"type": "string", "enum": ["convex_arc", "horizon_line", "focal_point"]},
+                "canvas_w": {"type": "integer"},
+                "canvas_h": {"type": "integer"},
+                "target_x": {"type": "number"},
+                "target_y": {"type": "number"},
+                "sag_target": {"type": "number"},
+                "max_scale": {"type": "number"},
+                "hints": {"type": "object"},
+                "lock_json_out": {"type": "string"},
+                "sheet_out": {"type": "string"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_prepare_first_frame",
+        "Warp a plate using lock.json into an exact target-locked first-frame PNG (optionally shift_only for wide architectural plates) and return its SHA-256 framing binding digest before calling I2V.",
+        json!({
+            "type": "object",
+            "required": ["plate_path", "lock_json_path", "plate_name", "out_path"],
+            "properties": {
+                "plate_path": {"type": "string"},
+                "lock_json_path": {"type": "string"},
+                "plate_name": {"type": "string"},
+                "out_path": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "shift_only": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_check_clip",
+        "Check a video clip or frame directory for 30->24 drop-frame judder (exact jump_frame_mod4), speed drift, and anchor-crest drift, writing an 8-tile annotated clip_sheet.jpg.",
+        json!({
+            "type": "object",
+            "required": ["clip_path"],
+            "properties": {
+                "clip_path": {"type": "string"},
+                "anchor_mode": {"type": "string", "enum": ["convex_arc", "horizon_line", "focal_point"]},
+                "target_y": {"type": "number"},
+                "crest_window": {"type": "array", "items": {"type": "number"}},
+                "sheet_out": {"type": "string"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_retime_clip",
+        "Retime a video clip using dense optical flow (drop_frame, even_speed, or fill_gaps with forward-backward consistency mask) into numbered PNGs and self-verify even cadence.",
+        json!({
+            "type": "object",
+            "required": ["video_path", "out_dir", "mode"],
+            "properties": {
+                "video_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "mode": {"type": "string", "enum": ["drop_frame", "even_speed", "fill_gaps"]},
+                "first_frame": {"type": "integer"},
+                "count": {"type": "integer"},
+                "jump_frame_mod4": {"type": "integer"},
+                "band": {"type": "array", "items": {"type": "number"}},
+                "speed_px_per_frame": {"type": "number"},
+                "output_width": {"type": "integer"},
+                "output_height": {"type": "integer"},
+                "apply_grade": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_render_cutlist",
+        "Render an immutable versioned motion-cutlist-v1 (still/video/frames/html_motion/procedural_vfx + unified print grade + curved anchor-following title) to MP4 and/or annotated contact sheet.",
+        json!({
+            "type": "object",
+            "properties": {
+                "cutlist_path": {"type": "string"},
+                "cutlist": {"type": "object"},
+                "lock_json_path": {"type": "string"},
+                "save_version_dir": {"type": "string"},
+                "change_reason": {"type": "string"},
+                "out_mp4": {"type": "string"},
+                "sheet_out": {"type": "string"},
+                "sheet_only": {"type": "boolean"},
+                "crf": {"type": "integer"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_compare_versions",
+        "Render a stacked vertical A/B comparison MP4 (prev top vs curr bottom) with live orange/gray motion activity bars and white cut markers.",
+        json!({
+            "type": "object",
+            "required": ["prev_video", "curr_video", "out_mp4"],
+            "properties": {
+                "prev_video": {"type": "string"},
+                "curr_video": {"type": "string"},
+                "out_mp4": {"type": "string"},
+                "prev_label": {"type": "string"},
+                "curr_label": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "fps": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "cinema_audio_analyze",
+        "Analyze an audio stem or mix in pure Rust (pick=RMS/key/BPM, strokes=onset/ring/glide/instrument, notes=YIN pitch tracker, cuts=cut-to-onset sync ms, arc=build & 10ms 5-band drop).",
+        json!({
+            "type": "object",
+            "required": ["audio_path", "mode"],
+            "properties": {
+                "audio_path": {"type": "string"},
+                "mode": {"type": "string", "enum": ["pick", "strokes", "notes", "cuts", "arc"]},
+                "cut_timestamps_s": {"type": "array", "items": {"type": "number"}},
+                "fps": {"type": "number"},
+                "title_drop_s": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "cinema_score_render",
+        "Render a declarative multi-bus tempo-ramped motion-audio-v2 score (slices with attack alignment & semitone shift, loop beds, sub drone/drop, EQ, FFT reverb, 4x soft-clip, EBU R128 loudnorm) + automatic cut/arc sync verification.",
+        json!({
+            "type": "object",
+            "required": ["out_wav"],
+            "properties": {
+                "spec_path": {"type": "string"},
+                "spec": {"type": "object"},
+                "out_wav": {"type": "string"},
+                "stems_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "cinema_cost_quote",
+        "Compute an itemised pre-spend cost quote, retry ceiling, cheaper verified model options, and quote_hash from official media_model_facts.json before invoking paid generation.",
+        json!({
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "items": {"type": "array", "items": {"type": "object"}},
+                "retry_multiplier": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "cinema_taste_summary",
+        "Correlate liked vs rejected candidate ratings by modality, motion, and tags into taste_summary.json.",
+        json!({
+            "type": "object",
+            "required": ["ratings"],
+            "properties": {
+                "ratings": {"type": "array", "items": {"type": "object"}},
+                "out_path": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "cinema_blender_render",
+        "Run headless Blender (blender -b --factory-startup --python <script>) to render deterministic 3D PNG frame sequences into output_dir.",
+        json!({
+            "type": "object",
+            "required": ["script_path", "output_dir"],
+            "properties": {
+                "script_path": {"type": "string"},
+                "output_dir": {"type": "string"},
+                "blend_file": {"type": "string"},
+                "extra_args": {"type": "array", "items": {"type": "string"}}
+            }
+        }),
+    );
+    add(
+        "motion_video_env_check",
+        "Check local FFmpeg, FFprobe, Blender, and Node availability for video production.",
+        json!({"type": "object", "properties": {}}),
+    );
+    add(
+        "motion_video_storyboard_check",
+        "Validate a motion video storyboard JSON against pacing, duration, and shot recipe contracts.",
+        json!({"type": "object", "properties": {"path": {"type": "string"}, "storyboard": {"type": "object"}}}),
+    );
+    add(
+        "generate_image",
+        "Budget-gated image generation (T2I/I2I via configured provider: Volcengine Ark Seedream, Google Gemini Image, OpenAI GPT Image). Requires quote_hash + approval_token from cinema_cost_quote.",
+        json!({
+            "type": "object",
+            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "output_path": {"type": "string"},
+                "size": {"type": "string"},
+                "reference_images": {"type": "array", "items": {"type": "string"}},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"},
+                "attach_result": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "generate_video",
+        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenAI). Requires quote_hash + approval_token from cinema_cost_quote.",
+        json!({
+            "type": "object",
+            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "output_path": {"type": "string"},
+                "first_frame_path": {"type": "string"},
+                "last_frame_path": {"type": "string"},
+                "expected_first_frame_sha256": {"type": "string"},
+                "duration_s": {"type": "number"},
+                "resolution": {"type": "string"},
+                "ratio": {"type": "string"},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "generate_audio_stem",
+        "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria). Requires quote_hash + approval_token from cinema_cost_quote.",
+        json!({
+            "type": "object",
+            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "output_path": {"type": "string"},
+                "seed": {"type": "integer"},
+                "format": {"type": "string"},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+
     specs
 }
 
@@ -1379,6 +1690,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "read_artifact",
                     "list_artifacts",
                     "search_memories",
+                    "inspect_image",
+                    "inspect_video",
+                    "motion_video_env_check",
+                    "motion_video_storyboard_check",
                 ],
             );
             if opts.can_write_worker {
@@ -1393,6 +1708,21 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "move_file",
                         "apply_patch",
                         "run_command",
+                        "cinema_analyze_reference",
+                        "cinema_lock_anchor",
+                        "cinema_prepare_first_frame",
+                        "cinema_check_clip",
+                        "cinema_retime_clip",
+                        "cinema_render_cutlist",
+                        "cinema_compare_versions",
+                        "cinema_audio_analyze",
+                        "cinema_score_render",
+                        "cinema_cost_quote",
+                        "cinema_taste_summary",
+                        "cinema_blender_render",
+                        "generate_image",
+                        "generate_video",
+                        "generate_audio_stem",
                     ],
                 );
                 if opts.has_git_workspace {
@@ -1427,6 +1757,25 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "store_artifact",
                         "read_artifact",
                         "list_artifacts",
+                        "inspect_image",
+                        "inspect_video",
+                        "cinema_analyze_reference",
+                        "cinema_lock_anchor",
+                        "cinema_prepare_first_frame",
+                        "cinema_check_clip",
+                        "cinema_retime_clip",
+                        "cinema_render_cutlist",
+                        "cinema_compare_versions",
+                        "cinema_audio_analyze",
+                        "cinema_score_render",
+                        "cinema_cost_quote",
+                        "cinema_taste_summary",
+                        "cinema_blender_render",
+                        "motion_video_env_check",
+                        "motion_video_storyboard_check",
+                        "generate_image",
+                        "generate_video",
+                        "generate_audio_stem",
                     ],
                 );
                 if code_exec {

@@ -2959,7 +2959,7 @@ pub fn ln_remove_precheck(
     let Some(co) = checkout else {
         return Err(ProjectError::runtime(format!(
             "branch {branch} has no lane checkout; give it one with \
-             `python3 scripts/lane.py restore {branch}` first"
+             `tofu-project-cli lanes-restore {branch}` first"
         )));
     };
     if !is_lane {
@@ -2972,7 +2972,7 @@ pub fn ln_remove_precheck(
         let trunk_short = trunk.strip_prefix("refs/heads/").unwrap_or(trunk);
         return Err(ProjectError::runtime(format!(
             "lane {branch} has {ahead} commit{plural} {trunk_short} does not contain; \
-             land it with `python3 scripts/git_land.py {branch}`"
+             land it with `tofu-project-cli land {branch}`"
         )));
     }
     if !saved.is_empty() {

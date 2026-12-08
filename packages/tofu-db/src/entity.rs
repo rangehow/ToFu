@@ -206,6 +206,9 @@ pub trait EntityBlockIo {
     fn is_cache_only(&self) -> bool {
         false
     }
+    /// Evict a decoded entity page from the lower raw `BlockPayloadCache` to
+    /// eliminate 2x RAM amplification across hot B+Tree pages.
+    fn evict_raw_block_cache(&self, _id: BlockId) {}
 }
 
 impl EntityBlockIo for Engine {
@@ -217,6 +220,9 @@ impl EntityBlockIo for Engine {
     }
     fn write_fresh_owned(&self, payload: Vec<u8>) -> io::Result<BlockId> {
         self.write_block_fresh_owned(payload)
+    }
+    fn evict_raw_block_cache(&self, id: BlockId) {
+        self.evict_cached_block(id);
     }
 }
 
@@ -271,6 +277,9 @@ impl EntityBlockIo for ReplicaBlockIo {
             io::ErrorKind::PermissionDenied,
             "entity read replica cannot stage pages",
         ))
+    }
+    fn evict_raw_block_cache(&self, id: BlockId) {
+        self.blocks.evict_cached_block(id);
     }
 }
 
@@ -994,12 +1003,12 @@ impl DecodedPageCache {
         Some(Arc::clone(&entry.node))
     }
 
-    fn insert(&mut self, id: BlockId, node: Arc<RootNode>, encoded_len: usize) {
+    fn insert(&mut self, id: BlockId, node: Arc<RootNode>, encoded_len: usize) -> bool {
         let charge = encoded_len
             .max(node.owned_allocation_bytes())
             .saturating_add(PAGE_CACHE_ENTRY_OVERHEAD_BYTES);
         if charge > self.capacity_bytes || self.entries.contains_key(&id) {
-            return;
+            return false;
         }
         // Evict before admitting the verified miss, so a recently referenced
         // old page cannot immediately evict the page we have just decoded.
@@ -1014,6 +1023,7 @@ impl DecodedPageCache {
         );
         self.clock.push_back(id);
         self.resident_bytes += charge;
+        true
     }
 
     fn set_capacity_bytes(&mut self, capacity_bytes: usize) {
@@ -3060,6 +3070,7 @@ impl<'a> Tree<'a> {
         };
         drop(decoding);
         let node = Arc::new(node);
+        let mut admitted_decoded = false;
         if let Some(cache) = self.page_cache {
             let waiting = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_ENTITY_PAGE_CACHE_WRITE_WAIT,
@@ -3068,7 +3079,10 @@ impl<'a> Tree<'a> {
                 .write()
                 .map_err(|_| io::Error::other("entity page cache lock was poisoned"))?;
             drop(waiting);
-            guard.insert(id, Arc::clone(&node), encoded.len());
+            admitted_decoded = guard.insert(id, Arc::clone(&node), encoded.len());
+        }
+        if admitted_decoded {
+            self.backend.evict_raw_block_cache(id);
         }
         Ok(node)
     }
@@ -6749,6 +6763,12 @@ impl EntityDatabase {
         let committed = self
             .writer_engine_mut()?
             .commit_references_with_authority_state(&root_record, &written_block_ids, next_root)?;
+        if written_block_ids.len() >= 16 {
+            let _ = self
+                .writer_engine()?
+                .block_store_shared()
+                .wake_background_packer();
+        }
         let publication = self.begin_query_publication();
         self.root = next_root;
         if directory.materialized.is_none() {
@@ -7148,6 +7168,15 @@ impl EntityDatabase {
         let committed = self
             .writer_engine_mut()?
             .commit_references_with_authority_state(&root_record, &written_block_ids, next_root)?;
+        // Prompt the single-fsync background packer immediately after large
+        // overlay merges so newly created CoW pages pack into immutable payload
+        // segments promptly without triggering loose per-file fsync spills.
+        if carried_bytes >= 64 * 1024 {
+            let _ = self
+                .writer_engine()?
+                .block_store_shared()
+                .wake_background_packer();
+        }
         let publication = self.begin_query_publication();
         self.root = next_root;
         let mut overlay = self

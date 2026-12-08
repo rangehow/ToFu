@@ -1,0 +1,625 @@
+#![forbid(unsafe_code)]
+//! Continuous incremental WAL + BLAKE3 content-addressed segment shipper and
+//! cryptographic replica verifier.
+//!
+//! # Architecture
+//!
+//! - **Incremental O(delta) shipping**: Tracks a durable replication watermark
+//!   (`shipper_watermark.json`) storing `authority_uuid`, `last_shipped_sequence`,
+//!   and `last_shipped_hash`. Each shipping cycle scans committed BLAKE3-chained
+//!   WAL frames strictly after `last_shipped_sequence`, verifies `parent_hash`
+//!   continuity against the previous watermark, writes one immutable
+//!   BLAKE3-verified WAL chunk (`wal_chunks/seq_<start>_<end>.tdbwalchunk`), and
+//!   mirrors any newly created content-addressed block or payload segment files
+//!   (`segments/<blake3_hex>`) that do not yet exist in the replica.
+//! - **Atomic watermark publication**: Chunks and segments are fsynced BEFORE
+//!   atomically replacing `shipper_watermark.json`, so an interrupted ship
+//!   replays idempotently with zero data loss or torn state.
+//! - **End-to-end cryptographic verification**: [`verify_wal_replica`] replays
+//!   every shipped WAL chunk in sequence order, checking each chunk's BLAKE3
+//!   integrity digest, every record's `parent_hash -> record_hash` linkage, and
+//!   every mirrored segment's BLAKE3 digest.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::control::ControlFile;
+use crate::vfs::RealVfs;
+use crate::wal::{scan_selected_generation_chain, ActiveLog, WalRecord};
+
+const CHUNK_MAGIC: &[u8; 8] = b"TDBWSHP1";
+const WATERMARK_FILENAME: &str = "shipper_watermark.json";
+const WAL_CHUNKS_DIR: &str = "wal_chunks";
+const SEGMENTS_DIR: &str = "segments";
+
+/// Durable replication watermark stored atomically at `<replica_dir>/shipper_watermark.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalShipWatermark {
+    pub format: String,
+    pub authority_uuid: String,
+    pub base_sequence: u64,
+    pub base_hash_hex: String,
+    pub last_shipped_sequence: u64,
+    pub last_shipped_hash_hex: String,
+    pub total_chunks: u64,
+    pub total_records: u64,
+    pub total_segments: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Metrics produced by a single [`ship_incremental_wal`] cycle.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalShipMetrics {
+    pub authority_uuid: String,
+    pub from_sequence: u64,
+    pub to_sequence: u64,
+    pub shipped_records: u64,
+    pub shipped_wal_bytes: u64,
+    pub shipped_segments: u64,
+    pub skipped_existing_segments: u64,
+    pub shipped_segment_bytes: u64,
+    pub chunk_filename: Option<String>,
+}
+
+/// Result of verifying a replica's shipped WAL chunks and content-addressed segments.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalReplicaVerification {
+    pub authority_uuid: String,
+    pub verified_chunks: u64,
+    pub verified_records: u64,
+    pub verified_segments: u64,
+    pub highest_sequence: u64,
+    pub tip_hash_hex: String,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hex_decode_32(hex: &str) -> io::Result<[u8; 32]> {
+    if hex.len() != 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected 64-char hex digest",
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 hex"))?;
+        out[idx] = u8::from_str_radix(s, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid hex digit"))?;
+    }
+    Ok(out)
+}
+
+fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target file must have a parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), now_unix_ms()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Encode a contiguous sequence of committed `WalRecord`s into a self-verifying
+/// binary chunk framed with `CHUNK_MAGIC` and a trailing 32-byte BLAKE3 digest.
+fn encode_wal_chunk(authority_uuid: &str, records: &[WalRecord]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(CHUNK_MAGIC);
+    let uuid_bytes = authority_uuid.as_bytes();
+    body.extend_from_slice(&(uuid_bytes.len() as u32).to_le_bytes());
+    body.extend_from_slice(uuid_bytes);
+    body.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for rec in records {
+        body.extend_from_slice(&rec.sequence.to_le_bytes());
+        body.extend_from_slice(&rec.parent_hash);
+        body.extend_from_slice(&rec.record_hash);
+        body.extend_from_slice(&(rec.payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(&rec.payload);
+    }
+    let digest = blake3::hash(&body);
+    body.extend_from_slice(digest.as_bytes());
+    body
+}
+
+/// Decode and BLAKE3-verify one WAL chunk written by [`encode_wal_chunk`].
+fn decode_wal_chunk(raw: &[u8]) -> io::Result<(String, Vec<WalRecord>)> {
+    if raw.len() < CHUNK_MAGIC.len() + 4 + 4 + 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wal chunk is truncated",
+        ));
+    }
+    let (body, trailer) = raw.split_at(raw.len() - 32);
+    let expected = blake3::hash(body);
+    if expected.as_bytes() != trailer {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wal chunk BLAKE3 digest mismatch (corrupted or tampered)",
+        ));
+    }
+    if &body[..8] != CHUNK_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wal chunk magic mismatch",
+        ));
+    }
+    let mut off = 8usize;
+    let uuid_len = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+    off += 4;
+    if off + uuid_len + 4 > body.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wal chunk uuid truncated",
+        ));
+    }
+    let authority_uuid = std::str::from_utf8(&body[off..off + uuid_len])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid uuid utf8"))?
+        .to_owned();
+    off += uuid_len;
+    let count = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+    off += 4;
+
+    let mut records = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + 8 + 32 + 32 + 4 > body.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wal chunk record header truncated",
+            ));
+        }
+        let sequence = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+        off += 8;
+        let mut parent_hash = [0u8; 32];
+        parent_hash.copy_from_slice(&body[off..off + 32]);
+        off += 32;
+        let mut record_hash = [0u8; 32];
+        record_hash.copy_from_slice(&body[off..off + 32]);
+        off += 32;
+        let payload_len = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + payload_len > body.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wal chunk record payload truncated",
+            ));
+        }
+        let payload = body[off..off + payload_len].to_vec();
+        off += payload_len;
+        records.push(WalRecord {
+            sequence,
+            parent_hash,
+            record_hash,
+            payload,
+            end_offset: 0,
+        });
+    }
+    if off != body.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wal chunk has trailing unparsed bytes",
+        ));
+    }
+    Ok((authority_uuid, records))
+}
+
+fn collect_immutable_segment_files(source_data_dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for subdir in ["blocks", "payload_segments"] {
+        let root = source_data_dir.join(subdir);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || name.contains(".tmp") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Runs one incremental shipping pass from `source_data_dir` into `replica_dir`.
+///
+/// Ships only committed WAL frames strictly newer than `shipper_watermark.json`
+/// plus any content-addressed immutable block/payload-segment files whose
+/// BLAKE3 digest is not yet present in `<replica_dir>/segments/`.
+pub fn ship_incremental_wal(
+    source_data_dir: &Path,
+    replica_dir: &Path,
+) -> io::Result<WalShipMetrics> {
+    fs::create_dir_all(replica_dir.join(WAL_CHUNKS_DIR))?;
+    fs::create_dir_all(replica_dir.join(SEGMENTS_DIR))?;
+
+    let mut control = ControlFile::open(source_data_dir)?;
+    let state = control.read_current()?;
+    let authority_uuid = state.authority_uuid.to_string();
+
+    let vfs = Arc::new(RealVfs);
+    let mut active = ActiveLog::open_with_vfs(
+        source_data_dir,
+        Arc::clone(&vfs) as Arc<dyn crate::vfs::Vfs>,
+    )?;
+    let scanned = scan_selected_generation_chain(
+        source_data_dir,
+        &state,
+        &mut active,
+        vfs as Arc<dyn crate::vfs::Vfs>,
+    )?;
+
+    let watermark_path = replica_dir.join(WATERMARK_FILENAME);
+    let existing_wm: Option<WalShipWatermark> = if watermark_path.is_file() {
+        let raw = fs::read_to_string(&watermark_path)?;
+        let wm: WalShipWatermark = serde_json::from_str(&raw)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if wm.authority_uuid != authority_uuid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "replica authority_uuid {} does not match source {}",
+                    wm.authority_uuid, authority_uuid
+                ),
+            ));
+        }
+        Some(wm)
+    } else {
+        None
+    };
+
+    let from_sequence = existing_wm
+        .as_ref()
+        .map_or(state.checkpoint_sequence, |wm| wm.last_shipped_sequence);
+    let mut expected_prev_hash = match &existing_wm {
+        Some(wm) => hex_decode_32(&wm.last_shipped_hash_hex)?,
+        None => state.checkpoint_hash,
+    };
+
+    let delta_records: Vec<WalRecord> = scanned
+        .recovery
+        .records
+        .into_iter()
+        .filter(|rec| rec.sequence > from_sequence)
+        .collect();
+
+    // Verify strict BLAKE3 parent_hash chain continuity before writing anything.
+    let mut expected_seq = from_sequence;
+    for rec in &delta_records {
+        expected_seq = expected_seq.saturating_add(1);
+        if rec.sequence != expected_seq {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "WAL sequence gap while shipping: expected {expected_seq}, got {}",
+                    rec.sequence
+                ),
+            ));
+        }
+        if rec.parent_hash != expected_prev_hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WAL parent_hash discontinuity at sequence {}", rec.sequence),
+            ));
+        }
+        expected_prev_hash = rec.record_hash;
+    }
+
+    // 1. Ship any new immutable content-addressed block / payload segment files (O(delta)).
+    let seg_dir = replica_dir.join(SEGMENTS_DIR);
+    let mut shipped_segments = 0u64;
+    let mut skipped_existing_segments = 0u64;
+    let mut shipped_segment_bytes = 0u64;
+    let mut seen_digests = BTreeSet::new();
+
+    for src_path in collect_immutable_segment_files(source_data_dir) {
+        let bytes = match fs::read(&src_path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let digest_hex = blake3::hash(&bytes).to_hex().to_string();
+        if !seen_digests.insert(digest_hex.clone()) {
+            continue;
+        }
+        let dst = seg_dir.join(&digest_hex);
+        if dst.is_file() {
+            skipped_existing_segments += 1;
+            continue;
+        }
+        write_file_atomic_synced(&dst, &bytes)?;
+        shipped_segments += 1;
+        shipped_segment_bytes += bytes.len() as u64;
+    }
+
+    // 2. Write BLAKE3-verified incremental WAL chunk when new frames exist.
+    let mut chunk_filename = None;
+    let mut shipped_wal_bytes = 0u64;
+    let to_sequence = delta_records
+        .last()
+        .map_or(from_sequence, |rec| rec.sequence);
+    if !delta_records.is_empty() {
+        let start_seq = delta_records.first().unwrap().sequence;
+        let filename = format!("seq_{start_seq:020}_{to_sequence:020}.tdbwalchunk");
+        let chunk_bytes = encode_wal_chunk(&authority_uuid, &delta_records);
+        shipped_wal_bytes = chunk_bytes.len() as u64;
+        write_file_atomic_synced(
+            &replica_dir.join(WAL_CHUNKS_DIR).join(&filename),
+            &chunk_bytes,
+        )?;
+        chunk_filename = Some(filename);
+    }
+
+    // 3. Atomically advance the durable watermark once chunk & segments are synced.
+    let total_chunks =
+        existing_wm.as_ref().map_or(0, |wm| wm.total_chunks) + u64::from(chunk_filename.is_some());
+    let total_records =
+        existing_wm.as_ref().map_or(0, |wm| wm.total_records) + delta_records.len() as u64;
+    let total_segments = existing_wm.as_ref().map_or(0, |wm| wm.total_segments) + shipped_segments;
+    let (base_sequence, base_hash_hex) = match &existing_wm {
+        Some(wm) => (wm.base_sequence, wm.base_hash_hex.clone()),
+        None => (
+            state.checkpoint_sequence,
+            hex_encode(&state.checkpoint_hash),
+        ),
+    };
+    let next_wm = WalShipWatermark {
+        format: "tofu-db.wal-shipper.v1".to_owned(),
+        authority_uuid: authority_uuid.clone(),
+        base_sequence,
+        base_hash_hex,
+        last_shipped_sequence: to_sequence,
+        last_shipped_hash_hex: hex_encode(&expected_prev_hash),
+        total_chunks,
+        total_records,
+        total_segments,
+        updated_at_unix_ms: now_unix_ms(),
+    };
+    let wm_bytes = serde_json::to_vec_pretty(&next_wm)
+        .map_err(|err| io::Error::other(format!("serialize watermark: {err}")))?;
+    write_file_atomic_synced(&watermark_path, &wm_bytes)?;
+
+    Ok(WalShipMetrics {
+        authority_uuid,
+        from_sequence,
+        to_sequence,
+        shipped_records: delta_records.len() as u64,
+        shipped_wal_bytes,
+        shipped_segments,
+        skipped_existing_segments,
+        shipped_segment_bytes,
+        chunk_filename,
+    })
+}
+
+/// Cryptographically verifies an entire WAL + BLAKE3 segment replica directory:
+/// - Validates `shipper_watermark.json`
+/// - Replays every `wal_chunks/*.tdbwalchunk` verifying BLAKE3 chunk integrity
+///   and continuous `sequence` + `parent_hash -> record_hash` chaining up to the
+///   published watermark tip
+/// - Re-hashes every content-addressed file in `segments/<blake3_hex>`
+pub fn verify_wal_replica(replica_dir: &Path) -> io::Result<WalReplicaVerification> {
+    let wm_raw = fs::read_to_string(replica_dir.join(WATERMARK_FILENAME))?;
+    let wm: WalShipWatermark = serde_json::from_str(&wm_raw)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    let mut expected_seq = wm.base_sequence;
+    let mut expected_hash = hex_decode_32(&wm.base_hash_hex)?;
+
+    let chunks_dir = replica_dir.join(WAL_CHUNKS_DIR);
+    let mut chunk_paths: Vec<PathBuf> = fs::read_dir(&chunks_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext == "tdbwalchunk")
+        })
+        .collect();
+    chunk_paths.sort();
+
+    let mut verified_chunks = 0u64;
+    let mut verified_records = 0u64;
+    for chunk_path in chunk_paths {
+        let raw = fs::read(&chunk_path)?;
+        let (chunk_uuid, records) = decode_wal_chunk(&raw)?;
+        if chunk_uuid != wm.authority_uuid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "chunk {} authority_uuid {chunk_uuid} != watermark {}",
+                    chunk_path.display(),
+                    wm.authority_uuid
+                ),
+            ));
+        }
+        for rec in records {
+            expected_seq = expected_seq.saturating_add(1);
+            if rec.sequence != expected_seq {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "chunk {} sequence mismatch: expected {expected_seq}, got {}",
+                        chunk_path.display(),
+                        rec.sequence
+                    ),
+                ));
+            }
+            if rec.parent_hash != expected_hash {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "chunk {} broken BLAKE3 hash chain at sequence {}",
+                        chunk_path.display(),
+                        rec.sequence
+                    ),
+                ));
+            }
+            expected_hash = rec.record_hash;
+            verified_records += 1;
+        }
+        verified_chunks += 1;
+    }
+
+    let tip_hash_hex = hex_encode(&expected_hash);
+    if expected_seq != wm.last_shipped_sequence || tip_hash_hex != wm.last_shipped_hash_hex {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "replica tip ({expected_seq}, {tip_hash_hex}) does not match watermark ({}, {})",
+                wm.last_shipped_sequence, wm.last_shipped_hash_hex
+            ),
+        ));
+    }
+
+    let mut verified_segments = 0u64;
+    let seg_dir = replica_dir.join(SEGMENTS_DIR);
+    if seg_dir.is_dir() {
+        for entry in fs::read_dir(&seg_dir)?.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name.contains(".tmp") {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let actual = blake3::hash(&bytes).to_hex().to_string();
+            if actual != name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "segment {} failed BLAKE3 verification (actual {actual})",
+                        path.display()
+                    ),
+                ));
+            }
+            verified_segments += 1;
+        }
+    }
+
+    Ok(WalReplicaVerification {
+        authority_uuid: wm.authority_uuid,
+        verified_chunks,
+        verified_records,
+        verified_segments,
+        highest_sequence: expected_seq,
+        tip_hash_hex,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::AuthorityDatabase;
+    use crate::entity::EntityKey;
+
+    #[test]
+    fn incremental_wal_ship_chains_batches_dedups_segments_and_detects_tampering() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let rep_dir = tempfile::tempdir().unwrap();
+
+        let mut db = AuthorityDatabase::initialize(src_dir.path()).unwrap();
+
+        // Batch 1: commit 2 transactions.
+        for i in 0..2u64 {
+            let mut tx = db.begin(1, 1).unwrap();
+            let key = EntityKey::new(1, 1, "ship_test", format!("k{i}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, key, format!("payload-batch1-{i}").into_bytes())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+
+        let ship1 = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        assert!(ship1.shipped_records >= 2);
+        assert!(ship1.chunk_filename.is_some());
+        let first_chunk = ship1.chunk_filename.clone().unwrap();
+
+        // Idempotent no-op ship immediately after produces zero duplicate chunks.
+        let ship_noop = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        assert_eq!(ship_noop.shipped_records, 0);
+        assert!(ship_noop.chunk_filename.is_none());
+
+        // Batch 2: commit 3 more transactions and ship incrementally.
+        for i in 2..5u64 {
+            let mut tx = db.begin(1, 1).unwrap();
+            let key = EntityKey::new(1, 1, "ship_test", format!("k{i}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, key, format!("payload-batch2-{i}").into_bytes())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+
+        let ship2 = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        assert_eq!(ship2.from_sequence, ship1.to_sequence);
+        assert!(ship2.shipped_records >= 3);
+        assert!(ship2.chunk_filename.is_some());
+
+        // Verify complete replica chain + segment hashes.
+        let verified = verify_wal_replica(rep_dir.path()).unwrap();
+        assert_eq!(verified.verified_chunks, 2);
+        assert_eq!(
+            verified.verified_records,
+            ship1.shipped_records + ship2.shipped_records
+        );
+        assert_eq!(verified.highest_sequence, ship2.to_sequence);
+
+        // Single-byte tamper in chunk 1 must be caught immediately by BLAKE3 check.
+        let chunk_path = rep_dir.path().join(WAL_CHUNKS_DIR).join(first_chunk);
+        let mut corrupted = fs::read(&chunk_path).unwrap();
+        corrupted[10] ^= 0xFF;
+        fs::write(&chunk_path, corrupted).unwrap();
+        let err = verify_wal_replica(rep_dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

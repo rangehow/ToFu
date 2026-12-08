@@ -539,6 +539,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
 
 struct StorageReady {
     port: u16,
+    unix_socket: Option<String>,
     native_fastpath: Value,
 }
 
@@ -618,6 +619,12 @@ impl StorageReady {
             .ok_or_else(|| ServiceError::Failed("storage.ready has no valid port".into()))?;
         Ok(Self {
             port,
+            unix_socket: record
+                .get("unixSocket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             native_fastpath: record["nativeFastpath"].clone(),
         })
     }
@@ -691,6 +698,9 @@ fn storage_connection_document(
     });
     if backend == "tofudb" {
         document["format"] = json!("tofu.storage-connection/v2");
+        if let Some(ref sock) = ready.unix_socket {
+            document["unixSocket"] = json!(sock);
+        }
     }
     Ok(document)
 }

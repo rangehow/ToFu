@@ -4659,13 +4659,13 @@ impl BlockStore {
         });
         drop(published);
         if let Some(replaced) = replaced {
-            let previous_spare = self
-                .retired_catalog_locations
-                .lock()
-                .ok()
-                .and_then(|mut retired| retired.replace(replaced.table));
-            // Released outside the lock: it may be the last handle.
-            drop(previous_spare);
+            // Drop the previous catalog location table outside the lock rather
+            // than parking a full second copy in `retired_catalog_locations`
+            // indefinitely between derivations, keeping steady-state RSS lean.
+            drop(replaced);
+            if let Ok(mut retired) = self.retired_catalog_locations.lock() {
+                drop(retired.take());
+            }
         }
         crate::engine_log::info(
             "catalog_locations",
@@ -5067,6 +5067,15 @@ impl BlockStore {
     /// Overrides the payload cache byte budget. Capacity zero disables
     /// caching entirely; embedders with tighter memory budgets lower this
     /// before serving traffic.
+    /// Evict a single block from the raw payload cache (used after a decoded
+    /// entity B+Tree page is admitted to `DecodedPageCache` so hot pages are
+    /// not double-cached in both raw and decoded form).
+    pub(crate) fn evict_cached_block(&self, id: BlockId) {
+        if let Ok(mut cache) = self.cache.write() {
+            cache.remove(id);
+        }
+    }
+
     pub fn set_cache_capacity_bytes(&self, capacity_bytes: usize) -> io::Result<()> {
         self.cache
             .write()

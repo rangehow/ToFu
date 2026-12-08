@@ -285,7 +285,9 @@ fn arguments() -> Arguments {
         _ => usage(),
     };
     let data_dir = match command.as_str() {
-        "prune-backup" | "certify-release" | "certify-release-keygen" if data_dir.is_none() => {
+        "prune-backup" | "verify-wal-replica" | "certify-release" | "certify-release-keygen"
+            if data_dir.is_none() =>
+        {
             PathBuf::new()
         }
         _ => data_dir.unwrap_or_else(|| usage()),
@@ -374,7 +376,15 @@ fn arguments() -> Arguments {
                 && owner_id.is_some()
                 && maximum_rows.is_none()
                 && !execute => {}
-        "backup" | "restore" | "fastpath-export"
+        "backup" | "restore" | "fastpath-export" | "ship-wal"
+            if backup_dir.is_some()
+                && retain_generations.is_none()
+                && owner_id.is_none()
+                && tenant_id.is_none()
+                && search_projection_dir.is_none()
+                && maximum_rows.is_none()
+                && !execute => {}
+        "verify-wal-replica"
             if backup_dir.is_some()
                 && retain_generations.is_none()
                 && owner_id.is_none()
@@ -989,6 +999,25 @@ fn run() -> io::Result<()> {
                 total_reclaimed,
                 elapsed_ms,
                 report.durable_sequence,
+            );
+            return Ok(());
+        }
+        "ship-wal" => {
+            let replica_dir = arguments.backup_dir.as_deref().unwrap_or_else(|| usage());
+            let metrics =
+                tofu_db::wal_shipper::ship_incremental_wal(&arguments.data_dir, replica_dir)?;
+            println!(
+                "{}",
+                serde_json::to_string(&metrics).map_err(io::Error::other)?
+            );
+            return Ok(());
+        }
+        "verify-wal-replica" => {
+            let replica_dir = arguments.backup_dir.as_deref().unwrap_or_else(|| usage());
+            let verified = tofu_db::wal_shipper::verify_wal_replica(replica_dir)?;
+            println!(
+                "{}",
+                serde_json::to_string(&verified).map_err(io::Error::other)?
             );
             return Ok(());
         }

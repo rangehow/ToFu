@@ -3711,8 +3711,11 @@ impl SessionTransport for SqlSession {
             .collect()
     }
 
-    fn interrupt_handle(&mut self) -> Option<TcpStream> {
-        self.stream.try_clone().ok()
+    fn interrupt_handle(&mut self) -> Option<crate::cancel::InterruptSocket> {
+        self.stream
+            .try_clone()
+            .ok()
+            .map(crate::cancel::InterruptSocket::Tcp)
     }
 
     fn probe_liveness(&mut self) -> bool {

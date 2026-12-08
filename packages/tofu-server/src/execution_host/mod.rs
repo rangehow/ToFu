@@ -1,4 +1,4 @@
-//! `tofu-execution-host`: the resident Rust execution owner.
+//! `execution_host`: the resident Rust execution owner inside `tofu-server`.
 //!
 //! Responsibility: accept owner-scoped start/steer/abort operations, run each
 //! accepted Turn on the `tofu-core-rs` agent loop in its own OS thread, and

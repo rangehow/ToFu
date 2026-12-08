@@ -3,7 +3,7 @@ name = "tofu-core-rs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-execution-host and composed by tofu-server."
+description = "Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-server's execution_host module and run by the resident tofu-engine."
 publish = false
 
 [dependencies]

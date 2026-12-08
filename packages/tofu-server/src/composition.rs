@@ -7,7 +7,7 @@
 //!   not;
 //! - one shared `PushHub` for native wake hints and authenticated WebSockets;
 //! - the [`ExecutionGate`] before native routing, backed by the composed
-//!   `tofu-execution-host` native owner;
+//!   `execution_host` native owner;
 //! - an in-process [`Lifecycle`] and an explicit [`ManagerPort`] whose default
 //!   names the external supervisor as the restart owner.
 //!

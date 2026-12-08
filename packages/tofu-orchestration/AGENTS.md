@@ -13,7 +13,7 @@ Entry points: `src/graph.rs`, `engine_runtime.rs`, `loop_engine.rs`,
 ## Boundaries
 
 - This crate owns orchestration state and graph execution policy; task
-  execution remains `tofu-execution-host`/`tofu-core-rs`, and durable state is
+  execution remains `tofu-server/src/execution_host/` and `tofu-core-rs`, and durable state is
   in the storage authority.
 - A run has one graph/definition identity; a resume uses the recorded journal,
   not a recompiled guess.

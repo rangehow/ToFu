@@ -13,7 +13,7 @@
 //!   external `tofu-manager` supervisor as the restart owner instead of
 //!   pretending to replace it;
 //! - a resident native execution owner ([`native_execution`],
-//!   `tofu-execution-host`) for `native-turn` start/abort over the
+//!   `execution_host`) for `native-turn` start/abort over the
 //!   `tofu-core-rs` agent loop; unsupported execution operations stay typed
 //!   `501`s and never spawn Python.
 //!

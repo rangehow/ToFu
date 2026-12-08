@@ -209,7 +209,7 @@ impl NativeEnginePortsFactory {
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     eprintln!(
-                        "tofu-execution-host: ledger compaction usage owner={owner} conv={conv} model={used_model} prompt_tokens={prompt} completion_tokens={completion}"
+                        "tofu-server execution_host: ledger compaction usage owner={owner} conv={conv} model={used_model} prompt_tokens={prompt} completion_tokens={completion}"
                     );
                 }),
             ),

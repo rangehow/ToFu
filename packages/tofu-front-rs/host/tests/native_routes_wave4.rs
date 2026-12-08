@@ -260,12 +260,10 @@ impl ApiStoragePort for Wave4MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
-            "model_routing.get" => Ok(json!({
-                "document": {
-                    "offerings": [],
-                    "models": [{"model_id": "claude-sonnet-4-5"}]
-                }
-            })),
+            "model_routing.get" => Ok(json!({"document": {
+                "offerings": [],
+                "models": [{"creator_id": "anthropic", "model_id": "claude-sonnet-4-5"}],
+            }})),
             "billing.wallet.get" => {
                 let uid_str = payload
                     .get("user_id")
@@ -2329,6 +2327,7 @@ async fn orchestrations_paper_router_and_conversations_wave4() {
     )
     .await;
     assert_eq!(wm_set.status, 200);
+    assert_eq!(wm_set.headers.get("x-proxied-by"), None);
     assert_eq!(wm_set.json()["data"]["workerModel"], "claude-sonnet-4-5");
 
     // Unknown model is rejected cleanly with 400 natively.

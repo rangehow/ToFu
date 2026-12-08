@@ -12,9 +12,9 @@
 //! - `POST` `/api/v4/channels/outbox/{item_id}/{approve,discard}`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
-//! Intentionally delegated:
+//! Unavailable out-of-tree adapter:
 //! - `GET`/`PUT /api/v4/channels/dx` and `POST /api/v4/channels/dx/command-chat`
-//!   (out-of-tree Meituan dx adapter).
+//!   return `409 channel_unavailable` natively.
 //! - Enabling or live-probing 企业微信/QQ requires the resident platform
 //!   runtime. 微信 QR login start, redirect/status polling and token storage
 //!   are native here.
@@ -26,9 +26,9 @@ use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
     random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_native_route_unavailable,
-    v4_problem_with_code, v4_problem_with_headers, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError, RouteStore,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
+    v4_problem_with_headers, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    RouteStore,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -171,23 +171,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-fn dx_overlay_installed(routes: &NativeRoutes) -> bool {
-    let root = routes.project_root();
-    if root.join("bundles").join("meituan").is_dir() {
-        return true;
-    }
-    // Check if an installed venv carries a `tofu_meituan` distribution.
-    if let Ok(entries) = std::fs::read_dir(root.join(".venv").join("lib")) {
-        for entry in entries.flatten() {
-            let sp = entry.path().join("site-packages");
-            if sp.join("tofu_meituan").is_dir() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -212,14 +195,6 @@ pub(crate) async fn handle(
                     return Some(v4_forbidden(
                         method,
                         "Missing required scope: conversations",
-                        path,
-                        request_id,
-                    ));
-                }
-                if dx_overlay_installed(routes) {
-                    return Some(v4_native_route_unavailable(
-                        method,
-                        "The dx channel overlay is not implemented in the native host.",
                         path,
                         request_id,
                     ));
@@ -257,14 +232,6 @@ pub(crate) async fn handle(
                 ) {
                     return Some(v4_bad_request(method, &detail, path, request_id));
                 }
-                if dx_overlay_installed(routes) {
-                    return Some(v4_native_route_unavailable(
-                        method,
-                        "The dx channel overlay is not implemented in the native host.",
-                        path,
-                        request_id,
-                    ));
-                }
                 Some(v4_problem_with_code(
                     method,
                     StatusCode::CONFLICT,
@@ -296,14 +263,6 @@ pub(crate) async fn handle(
             }
             if let Err(detail) = parse_json_body(body, headers, true, false, Some(&[])) {
                 return Some(v4_bad_request(method, &detail, path, request_id));
-            }
-            if dx_overlay_installed(routes) {
-                return Some(v4_native_route_unavailable(
-                    method,
-                    "The dx channel overlay is not implemented in the native host.",
-                    path,
-                    request_id,
-                ));
             }
             Some(v4_problem_with_code(
                 method,

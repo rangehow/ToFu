@@ -647,6 +647,48 @@ pub(super) async fn handle_chat_background_command(
     Some(v4_not_found(method, "Not found", path, request_id))
 }
 
+const AUTOPILOT_KICK_PROMPT: &str = "Continue advancing the current task autonomously.";
+
+fn autopilot_identity_contract(
+) -> &'static tofu_conversation_sync::execution_identity::IdentityContract {
+    static CONTRACT: OnceLock<tofu_conversation_sync::execution_identity::IdentityContract> =
+        OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let source =
+            include_str!("../../../../../../contracts/conversation_execution_identity_v1.json");
+        tofu_conversation_sync::execution_identity::IdentityContract::from_value(
+            &serde_json::from_str(source).expect("execution identity JSON"),
+        )
+        .expect("execution identity contract")
+    })
+}
+
+fn ensure_autopilot_managed_dir(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+) -> std::io::Result<()> {
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(std::io::Error::other)?;
+    let mut current = root.to_path_buf();
+    for part in relative.components() {
+        let std::path::Component::Normal(part) = part else {
+            return Err(std::io::Error::other("Invalid workspace path"));
+        };
+        current.push(part);
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&current)?.is_dir() {
+                    return Err(std::io::Error::other("Invalid workspace directory"));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn handle_autopilot_kick(
     routes: &NativeRoutes,
     method: &Method,
@@ -656,7 +698,11 @@ pub(super) async fn handle_autopilot_kick(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    let principal = match crate::routes::require_principal(principal, method, path, request_id) {
+        Ok(p) => p,
+        Err(resp) => return Some(resp),
+    };
+    let Some(owner_id) = require_owner_id(Some(principal)) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
     let parsed = match parse_json_body(body, headers, false, false, Some(&["config", "convId"])) {
@@ -672,16 +718,26 @@ pub(super) async fn handle_autopilot_kick(
             request_id,
         ));
     }
+    let request_config = match parsed.get("config") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(cfg)) => cfg.clone(),
+        Some(_) => {
+            return Some(v4_bad_request(
+                method,
+                "config must be an object",
+                path,
+                request_id,
+            ));
+        }
+    };
     let mut conv_payload = Map::new();
-    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id));
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
     conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
         Err(error) => {
-            return Some(crate::routes::v4_storage_problem(
-                method, &error, path, request_id, false,
-            ));
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
         }
     };
     let Some(conv_obj) = conv_val.as_object() else {
@@ -700,12 +756,324 @@ pub(super) async fn handle_autopilot_kick(
     if messages.is_empty() {
         return Some(v4_conflict(method, "conversation_empty", path, request_id));
     }
-    Some(crate::routes::v4_native_route_unavailable(
-        method,
-        "Autopilot kick execution is not implemented in the native host.",
-        path,
-        request_id,
-    ))
+    if conversation_has_active_worker_job(routes, owner_id, &conv_id).await {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "conversation_busy",
+            "conversation_busy",
+            path,
+            request_id,
+        ));
+    }
+
+    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+    let tenant: Option<String> = if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        if u64::try_from(owner_id).ok() != Some(bound_owner) || principal.tenant_id.is_some() {
+            return Some(v4_forbidden(
+                method,
+                "Conversation tenant differs from the storage scope",
+                path,
+                request_id,
+            ));
+        }
+        None
+    } else {
+        if authority_tenant
+            .as_deref()
+            .zip(principal.tenant_id.as_deref())
+            .is_some_and(|(authority, authenticated)| authority != authenticated)
+        {
+            return Some(v4_forbidden(
+                method,
+                "Conversation tenant differs from the storage scope",
+                path,
+                request_id,
+            ));
+        }
+        principal.tenant_id.clone().or(authority_tenant)
+    };
+
+    let metadata = conv_obj.get("metadata").and_then(Value::as_object);
+    let stored_settings = conv_obj
+        .get("settings")
+        .or_else(|| metadata.and_then(|m| m.get("settings")))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let expected_revision = metadata
+        .and_then(|m| m.get("rev"))
+        .or_else(|| conv_obj.get("rev"))
+        .and_then(Value::as_u64);
+
+    let now_ms = now_millis();
+    let data_dir = routes.data_dir();
+    let config_dir = routes.config_dir();
+    let conv_id_clone = conv_id.clone();
+    let account_user_id = principal.account_user_id.clone();
+    let principal_tenant = principal.tenant_id.clone();
+    let tenant_clone = tenant.clone();
+    let scopes: Vec<String> = principal.scopes.iter().cloned().collect();
+    let has_conversations_scope = principal.has_scope("conversations");
+    let has_admin_scope = principal.has_scope("admin");
+
+    let config_res = tokio::task::spawn_blocking(move || -> Result<Map<String, Value>, (StatusCode, &'static str, &'static str)> {
+        let default_model = tofu_core_utils::server_config::default_conversation_model(
+            &tofu_core_utils::server_config::read_saved(&config_dir),
+        );
+        let mut defaults = Map::new();
+        defaults.insert("serverModel".to_owned(), Value::String(default_model));
+        for key in [
+            "maxTokens",
+            "systemPrompt",
+            "systemPromptMode",
+            "systemPromptBlocks",
+            "temperature",
+        ] {
+            if let Some(val) = stored_settings.get(key) {
+                defaults.insert(key.to_owned(), val.clone());
+            }
+        }
+        let mut merged_conv = stored_settings.clone();
+        for (k, v) in &request_config {
+            if !v.is_null() {
+                merged_conv.insert(k.clone(), v.clone());
+            }
+        }
+        let mut config = super::settings_resolution::resolve_conv_config_map(
+            &merged_conv,
+            &request_config,
+            &defaults,
+            false,
+        );
+        if config
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "A conversation model is required",
+            ));
+        }
+        if !has_admin_scope {
+            config.remove("schedulerEnabled");
+        }
+        config.insert("autopilot".to_owned(), Value::Bool(true));
+        config.insert("autopilotEnabled".to_owned(), Value::Bool(true));
+        config.insert("planMode".to_owned(), Value::Bool(false));
+        config.insert("imageGenMode".to_owned(), Value::Bool(false));
+        config.insert("activeFlow".to_owned(), Value::String(String::new()));
+        config.insert("chatMode".to_owned(), Value::String("chat".to_owned()));
+        for key in ["flowDefinition", "flowBuiltin", "flowId"] {
+            config.remove(key);
+        }
+        config.insert(
+            tofu_contracts::working_facts_records::ATTEMPT_SCOPE.to_owned(),
+            tofu_contracts::working_facts_records::capture_attempt_scope(
+                owner_id as u64,
+                principal_tenant.as_deref(),
+                &conv_id_clone,
+            ),
+        );
+        let subject_id = if account_user_id.is_empty() {
+            format!("user:{owner_id}")
+        } else {
+            account_user_id
+        };
+        let mut config = tofu_conversation_sync::execution_identity::capture_execution_identity(
+            autopilot_identity_contract(),
+            &config,
+            owner_id,
+            "user",
+            &subject_id,
+            tenant_clone.as_deref(),
+            &scopes,
+            tofu_conversation_sync::execution_identity::CapabilityIssuance::None,
+        )
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Conversation execution scope is unavailable",
+            )
+        })?;
+        if let Ok(root) = data_dir.canonicalize() {
+            let tenant_root = root.join("conversation-tenants").join(
+                crate::routes::sha256_hex(tenant_clone.as_deref().unwrap_or_default().as_bytes()),
+            );
+            if let Ok(resolved) = tofu_conversation_sync::workspace::resolve_workspace_config(
+                &config,
+                &conv_id_clone,
+                Some(owner_id),
+                &tenant_root.to_string_lossy(),
+                true,
+            ) {
+                if let Some(ws_cfg) = resolved.get("config").and_then(Value::as_object).cloned() {
+                    config = ws_cfg;
+                    if let Some(workspace) = config.get("projectPath").and_then(Value::as_str).map(str::to_owned) {
+                        let ws_path = std::path::Path::new(&workspace);
+                        if ws_path.starts_with(&root) {
+                            let _ = ensure_autopilot_managed_dir(&root, ws_path);
+                        } else if ws_path.is_absolute() {
+                            if let Ok(canon) = ws_path.canonicalize() {
+                                if canon.is_dir() {
+                                    let canon_str = canon.to_string_lossy().into_owned();
+                                    config.insert("projectPath".to_owned(), Value::String(canon_str.clone()));
+                                    config.insert("workspace".to_owned(), Value::String(canon_str));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        config.insert(
+            tofu_conversation_sync::command_policy::ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY
+                .to_owned(),
+            json!(now_ms),
+        );
+        if has_conversations_scope {
+            config.insert("_loadOwnedConversationReferences".to_owned(), Value::Bool(true));
+        }
+        Ok(config)
+    })
+    .await;
+
+    let config = match config_res {
+        Ok(Ok(cfg)) => cfg,
+        Ok(Err((status, code, detail))) => {
+            return Some(v4_problem_with_code(
+                method, status, code, detail, path, request_id,
+            ));
+        }
+        Err(_) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Conversation execution scope is unavailable",
+                path,
+                request_id,
+            ));
+        }
+    };
+
+    let command_id =
+        http_idempotency_command_id("autopilot.kick", owner_id, &conv_id, headers, request_id);
+    let dispatch_principal = config
+        .get("_conversationExecutionIdentity")
+        .and_then(|id| id.get("principal"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let input_projection = json!({
+        "role": "user",
+        "content": AUTOPILOT_KICK_PROMPT,
+        "timestamp": now_ms,
+        "_msgId": command_id,
+        "autopilotKick": true,
+    });
+    let mut pair_payload = Map::new();
+    pair_payload.insert("conversation_id".to_owned(), Value::String(conv_id.clone()));
+    pair_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    pair_payload.insert("command_id".to_owned(), Value::String(command_id.clone()));
+    pair_payload.insert("lane_id".to_owned(), Value::String("main".to_owned()));
+    pair_payload.insert("input_actor".to_owned(), Value::String("human".to_owned()));
+    pair_payload.insert("input_kind".to_owned(), Value::String("input".to_owned()));
+    pair_payload.insert(
+        "output_actor".to_owned(),
+        Value::String("assistant".to_owned()),
+    );
+    pair_payload.insert("kind".to_owned(), Value::String("reply".to_owned()));
+    pair_payload.insert("input_projection".to_owned(), input_projection);
+    pair_payload.insert(
+        "dispatch_mode".to_owned(),
+        Value::String("conversation_executor".to_owned()),
+    );
+    pair_payload.insert("dispatch_worker".to_owned(), Value::Bool(true));
+    pair_payload.insert("require_new_conversation".to_owned(), Value::Bool(false));
+    pair_payload.insert("require_lane_idle".to_owned(), Value::Bool(true));
+    pair_payload.insert("reject_if_human_queued".to_owned(), Value::Bool(true));
+    pair_payload.insert("dispatch_principal".to_owned(), dispatch_principal);
+    if let Some(rev) = expected_revision {
+        pair_payload.insert(
+            "expected_conversation_revision".to_owned(),
+            Value::from(rev),
+        );
+    }
+    pair_payload.insert(
+        "conversation_defaults".to_owned(),
+        json!({
+            "allowCreate": false,
+            "settings": {"autopilotEnabled": true},
+        }),
+    );
+    pair_payload.insert("config".to_owned(), Value::Object(config));
+
+    match routes
+        .command("turn.create_pair", pair_payload, Some(command_id))
+        .await
+    {
+        Ok(Value::Object(result)) => {
+            let Some(task_id) = result
+                .get("attempt")
+                .and_then(|a| a.get("taskId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "execution_host_unavailable",
+                    "Autopilot continuation did not produce a task",
+                    path,
+                    request_id,
+                ));
+            };
+            routes.notify_conv_changed(owner_id, &conv_id, None, false);
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "taskId": task_id }),
+                request_id,
+            ))
+        }
+        Ok(_) => Some(v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            "Autopilot continuation did not produce a task",
+            path,
+            request_id,
+        )),
+        Err(error) if error.code == "database_not_found" => Some(v4_conflict(
+            method,
+            "conversation_not_found",
+            path,
+            request_id,
+        )),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "turn_in_progress"
+                    | "turn_parent_invalid"
+                    | "turn_lane_advanced"
+                    | "turn_superseded_by_human"
+                    | "database_conflict"
+            ) =>
+        {
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "conversation_busy",
+                "conversation_busy",
+                path,
+                request_id,
+            ))
+        }
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1285,4 +1653,171 @@ pub(super) async fn handle_usage_recovery_post_v3(
         reason,
         &source,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    struct AutopilotKickStore {
+        conversations: Map<String, Value>,
+        active_jobs: Vec<Value>,
+        tenant: u64,
+        writes: Mutex<Vec<(String, String, Map<String, Value>)>>,
+    }
+
+    impl crate::routes::ApiStoragePort for AutopilotKickStore {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            Some(self.tenant)
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "conversation.get" => {
+                    let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                    Ok(self.conversations.get(cid).cloned().unwrap_or(Value::Null))
+                }
+                "worker_job.active.list" => Ok(Value::Array(self.active_jobs.clone())),
+                other => panic!("unexpected query {other}"),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.writes.lock().unwrap().push((
+                operation.to_owned(),
+                command_id.unwrap_or("").to_owned(),
+                payload.clone(),
+            ));
+            assert_eq!(operation, "turn.create_pair");
+            Ok(json!({
+                "ok": true,
+                "conversationRevision": 6,
+                "attempt": {
+                    "attemptId": "att-kick-1",
+                    "taskId": "conversation-attempt:att-kick-1",
+                }
+            }))
+        }
+    }
+
+    async fn post_kick(routes: &NativeRoutes, body: Value) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: ["chat", "conversations"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "account-seven".into(),
+            tenant_id: Some("37".into()),
+        };
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/chat/autopilot/kick",
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                Some(&principal),
+                "req-kick-1",
+            )
+            .await
+            .expect("autopilot kick route must be claimed");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn autopilot_kick_creates_continuation_turn_pair_and_handles_busy_or_empty() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut conversations = Map::new();
+        conversations.insert(
+            "conv-idle".to_owned(),
+            json!({
+                "metadata": {"rev": 5, "settings": {"model": "mock-model"}},
+                "messages": [{"role": "user", "content": "Finish the report"}],
+            }),
+        );
+        conversations.insert(
+            "conv-empty".to_owned(),
+            json!({
+                "metadata": {"rev": 1, "settings": {"model": "mock-model"}},
+                "messages": [],
+            }),
+        );
+
+        let store = Arc::new(AutopilotKickStore {
+            conversations: conversations.clone(),
+            active_jobs: Vec::new(),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+
+        let (status, body) = post_kick(&routes, json!({"convId": "conv-idle"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["taskId"], "conversation-attempt:att-kick-1");
+        {
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].0, "turn.create_pair");
+            assert!(!writes[0].1.is_empty());
+            let payload = &writes[0].2;
+            assert_eq!(payload["conversation_id"], "conv-idle");
+            assert_eq!(payload["user_id"], 7);
+            assert_eq!(payload["dispatch_worker"], true);
+            assert_eq!(payload["dispatch_mode"], "conversation_executor");
+            assert_eq!(payload["expected_conversation_revision"], 5);
+            assert_eq!(payload["config"]["autopilot"], true);
+            assert_eq!(
+                payload["config"]["_conversationExecutionIdentity"]["principal"],
+                payload["dispatch_principal"]
+            );
+            assert!(payload["input_projection"]["content"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()));
+        }
+
+        // Empty conversation -> 409 conversation_empty.
+        let (status, empty_body) = post_kick(&routes, json!({"convId": "conv-empty"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{empty_body}");
+        assert_eq!(empty_body["detail"], "conversation_empty");
+
+        // Busy conversation -> 409 conversation_busy.
+        let busy_store = Arc::new(AutopilotKickStore {
+            conversations,
+            active_jobs: vec![json!({"userId": 7, "conversationId": "conv-idle"})],
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let busy_routes =
+            NativeRoutes::with_store(busy_store.clone()).with_data_dir(data_dir.path());
+        let (status, busy_body) = post_kick(&busy_routes, json!({"convId": "conv-idle"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{busy_body}");
+        assert_eq!(busy_body["code"], "conversation_busy");
+        assert!(busy_store.writes.lock().unwrap().is_empty());
+    }
 }

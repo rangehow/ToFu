@@ -417,3 +417,57 @@ fn key_is_enabled(snapshot: &Value, key: &str, model: &str) -> Result<bool, Fail
         tofu_core_utils::key_stats::eval_is_key_enabled(key, model, true, &[], stats, overrides);
     Ok(enabled)
 }
+
+/// Authorized owner text target (standard provider or Codex OAuth fallback)
+/// shared with sibling routes such as `POST /api/v4/orchestrations/compose`.
+pub(crate) struct AuthorizedTextTarget(TextTarget);
+
+impl AuthorizedTextTarget {
+    pub(crate) async fn complete(
+        self,
+        routes: &NativeRoutes,
+        messages: &[Value],
+    ) -> Result<String, StatusCode> {
+        match self.0 {
+            TextTarget::Regular(target, endpoint, outputs) => {
+                auxiliary_chat_text(&target, &endpoint, messages, outputs).await
+            }
+            TextTarget::Codex(route) => {
+                let config = routes.config_dir();
+                route
+                    .complete(
+                        routes.route_store(),
+                        &config,
+                        routes.task_execution(),
+                        messages,
+                        Some(routes.desktop_commands.clone()),
+                    )
+                    .await
+            }
+        }
+    }
+}
+
+/// Resolve the owner's configured text model target (including Codex OAuth
+/// fallback) through the shared model-routing and key-health checks.
+pub(crate) async fn resolve_authorized_text_target(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+) -> Result<AuthorizedTextTarget, StatusCode> {
+    let config = routes.config_dir();
+    authorized_text_target(
+        routes.route_store(),
+        &config,
+        owner,
+        tenant,
+        routes.task_execution().is_some(),
+    )
+    .await
+    .map(AuthorizedTextTarget)
+    .map_err(|failure| match failure {
+        Failure::Model(status) => status,
+        Failure::Goal(GoalError::Storage(error)) => error.http_status(),
+        Failure::Goal(_) | Failure::Stale => StatusCode::SERVICE_UNAVAILABLE,
+    })
+}

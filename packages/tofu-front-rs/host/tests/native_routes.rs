@@ -3107,3 +3107,124 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
         None
     );
 }
+
+#[tokio::test]
+async fn personal_owner_signup_creates_the_password_login_and_locks_setup() {
+    let store = MockApiStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Open,
+        HashMap::new(),
+        Some(data.path().to_path_buf()),
+        None,
+    )
+    .await;
+
+    let before = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("Accept", "application/json")],
+    )
+    .await;
+    assert_eq!(before.status, 200);
+    assert_eq!(before.json()["data"]["owner_password_configured"], false);
+    assert_eq!(before.json()["data"]["owner_setup_available"], true);
+
+    let signup = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/signup",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"owner@example.com","password":"correct horse","display_name":"Owner"}"#,
+    )
+    .await;
+    assert_eq!(
+        signup.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&signup.body)
+    );
+    assert!(signup.json()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .starts_with("tofu_admin_"));
+    let cookie = signup.headers.get("set-cookie").expect("session cookie");
+    assert!(cookie.starts_with("tofu_session=tofu_admin_"));
+    assert!(cookie.contains("HttpOnly"));
+
+    let config = data.path().join("config/owner_auth.json");
+    assert!(config.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("pbkdf2$"));
+    assert!(!saved.contains("correct horse"));
+
+    let after = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("Accept", "application/json")],
+    )
+    .await;
+    assert_eq!(after.json()["data"]["owner_password_configured"], true);
+    assert_eq!(after.json()["data"]["owner_setup_available"], false);
+
+    let denied = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"owner@example.com","password":"wrong password"}"#,
+    )
+    .await;
+    assert_eq!(denied.status, 401);
+
+    let login = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"OWNER@example.com","password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(
+        login.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&login.body)
+    );
+    assert!(login
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .starts_with("tofu_session=tofu_admin_"));
+
+    let second_setup = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/signup",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        br#"{"email":"other@example.com","password":"correct horse"}"#,
+    )
+    .await;
+    assert_eq!(second_setup.status, 403);
+}

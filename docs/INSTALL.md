@@ -284,6 +284,16 @@ Wait until `docker compose ps` reports the `tofu` service healthy, then open
 <http://localhost:15000>. If it does not become healthy, run
 `docker compose logs --tail=200 tofu` for the startup cause.
 
+On a fresh personal instance the first browser page asks you to create the
+owner account with an email and password. That account is stored as a PBKDF2
+verifier in the data directory (`config/owner_auth.json`, mode `0600`); the
+browser receives an HttpOnly session cookie after signing in. Complete this
+setup before exposing the port to a LAN or the public internet: while no owner
+password exists, the first same-origin visitor can claim the instance. After
+setup, every non-loopback browser must sign in, and the setup form closes
+permanently. If you delete the verifier file to reset the password, you re-open
+first-run setup with the same exposure.
+
 The personal Compose image builds the application with `make build-native`.
 Its entrypoint prepares the mounted data layout, then starts TofuDB or the
 configured storage authority, the resident and HTTP through the Rust manager.

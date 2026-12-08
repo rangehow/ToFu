@@ -125,7 +125,10 @@ endpoint and the behavior a production request actually reaches:
   disconnected extension, optional trading archive) are listed as accepted.
 - `contract_registration` resolves every published HTTP operation through the
   production `authz::operation_for` matcher, including dynamic path converters
-  and the `HEAD`→`GET` fallback. Static/docs routes are documented as pre-auth.
+  and the `HEAD`→`GET` fallback. It also reverse-scans every complete
+  `/api/...` literal in route source and fails when the path is absent from
+  `contracts/api_v1.yaml` paths or `x-tofu-unpublished-routes`. Static/docs
+  routes are documented as pre-auth.
 - `storage_backed_route::core_read_routes_are_storage_wired_on_a_fresh_authority`
   sends core reads through the real HTTP server and a real `AuthorityDatabase`
   and requires `200`. This is the composed storage-wiring proof that a mock
@@ -133,6 +136,10 @@ endpoint and the behavior a production request actually reaches:
 - `frontend_api_inventory` requires the real source scan's computed URLs to
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.
+- `tofu-xtask contracts` resolves every endpoint `owner` through
+  `contracts/route_owners_v1.json`, rewrites it to a native Rust module, keeps
+  the historical path in `legacyOwner`, and fails on a missing module.
+  `tofu-contracts::api_contract` rechecks the generated index independently.
 
 When adding a route, run the nearest audit above in addition to the focused
 handler test. A new storage operation must be added to the contract first.

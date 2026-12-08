@@ -4375,6 +4375,58 @@ paths:
         documented: false
         owner: routes/push.py
         handler: push_ws
+  /api/browser/ws:
+    get:
+      operationId: browser_ws_get
+      tags:
+      - browser
+      summary: Browser extension bridge WebSocket
+      description: Full-duplex command transport for the paired browser extension.
+      parameters: []
+      responses:
+        '101':
+          description: WebSocket upgrade
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Service unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth: []
+      x-tofu-transport: websocket
+      x-tofu-route:
+        rule: /api/browser/ws
+        transport: websocket
+        responseContract: null
+        summary: ''
+        tags: []
+        scope: agents:bridge
+        public: false
+        requiredScopes:
+        - agents:bridge
+        documented: true
+        bridge: true
+        owner: packages/tofu-front-rs/host/src/routes/browser/ws.rs
+        handler: handle_upgrade
   /v1/chat/completions:
     post:
       operationId: compat_openai_chat_completions_post

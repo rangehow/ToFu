@@ -1046,6 +1046,13 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
             continue;
         }
 
+        // The browser bridge WebSocket is upgraded by `FrontHost` before the
+        // JSON router (with its own agents:bridge secret check).
+        if method == Method::GET && path == "/api/browser/ws" {
+            native_non_v4 += 1;
+            continue;
+        }
+
         if path == "/api/desktop/workspace-stream/<transfer_id>" {
             // Workspace streams own the raw body before JSON dispatch.
             let transfer = path.replace("<transfer_id>", "00000000000000000000000000000000");

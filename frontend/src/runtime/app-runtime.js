@@ -771,6 +771,7 @@ const availabilityHealthProbe = createAvailabilityHealthProbeCoordinator({
   request: (timeoutMs) => Api.health.check({
     signal: AbortSignal.timeout(timeoutMs),
   }),
+  schedule: backendAvailabilitySchedule,
 });
 
 // Android native shell bridge: a WebView keeps document.visibilityState
@@ -865,6 +866,7 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
       'conn.backendOfflineElapsed', { t: duration },
     ),
     retryNow: () => t('conn.backendRetryNow'),
+    reloadPage: () => t('conn.reloadPage'),
     snooze: () => t('conn.backendSnooze'),
     restoredTitle: () => t('conn.backendRestored'),
     restoredDescription: () => t('conn.backendRestoredDesc'),

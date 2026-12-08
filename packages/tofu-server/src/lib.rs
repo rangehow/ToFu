@@ -47,7 +47,6 @@ pub mod manager;
 mod manual_compaction;
 mod metered_text;
 pub mod native_execution;
-mod optimizer_model_run;
 pub mod server;
 pub mod storage;
 mod timer_model_check;

@@ -187,7 +187,7 @@ fn validate_ir(ir: &Value, catalog: &Value) -> Result<(), String> {
     let tables = document
         .get("logicalTables")
         .and_then(Value::as_array)
-        .filter(|items| items.len() == 39)
+        .filter(|items| items.len() == 37)
         .ok_or_else(|| "Tofu-DB IR v1 must declare its implemented logical tables".to_string())?;
     let table_map = index_tables(tables)?;
 
@@ -2244,8 +2244,6 @@ fn render_content(tables: &HashMap<&str, &Object>, lines: &mut Vec<String>) -> R
     let artifacts = table_ref(tables, "chat_artifacts")?;
     let tool_result_artifacts = table_ref(tables, "tool_result_artifacts")?;
     let log_aggregates = table_ref(tables, "log_aggregates")?;
-    let optimizer_actions = table_ref(tables, "optimizer_actions")?;
-    let optimizer_proposals = table_ref(tables, "optimizer_proposals")?;
     let paper_library = table_ref(tables, "paper_library")?;
     let paper_notes = table_ref(tables, "paper_notes")?;
     let plugin_manifests = table_ref(tables, "plugin_manifests")?;
@@ -2797,50 +2795,6 @@ fn render_content(tables: &HashMap<&str, &Object>, lines: &mut Vec<String>) -> R
         "RESEARCH_WORKSPACE_DOCUMENT_NAMESPACE",
         research_workspaces,
         "physicalNamespace",
-    )?;
-    for (name, key) in [
-        ("OPTIMIZER_PROPOSAL_DOCUMENT_NAMESPACE", "physicalNamespace"),
-        (
-            "OPTIMIZER_PROPOSAL_CREATED_INDEX_NAMESPACE",
-            "createdIndexNamespace",
-        ),
-        (
-            "OPTIMIZER_PROPOSAL_STATUS_INDEX_NAMESPACE",
-            "statusCreatedIndexNamespace",
-        ),
-        ("OPTIMIZER_PROPOSAL_STATUS_NAMESPACE", "statusNamespace"),
-        ("OPTIMIZER_PROPOSAL_COUNT_NAMESPACE", "countNamespace"),
-    ] {
-        push_str(lines, name, optimizer_proposals, key)?;
-    }
-    for (name, key) in [
-        ("OPTIMIZER_ACTION_DOCUMENT_NAMESPACE", "physicalNamespace"),
-        (
-            "OPTIMIZER_ACTION_APPLIED_INDEX_NAMESPACE",
-            "appliedIndexNamespace",
-        ),
-        (
-            "OPTIMIZER_ACTION_ACTIVE_APPLIED_INDEX_NAMESPACE",
-            "activeAppliedIndexNamespace",
-        ),
-        (
-            "OPTIMIZER_ACTION_PROPOSAL_INDEX_NAMESPACE",
-            "proposalIndexNamespace",
-        ),
-        (
-            "OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE",
-            "expiryIndexNamespace",
-        ),
-        ("OPTIMIZER_ACTION_COUNT_NAMESPACE", "countNamespace"),
-    ] {
-        push_str(lines, name, optimizer_actions, key)?;
-    }
-    push_int(
-        lines,
-        "DEFAULT_OPTIMIZER_LIST_ROWS",
-        "usize",
-        optimizer_proposals,
-        "defaultListRows",
     )?;
     push_int(
         lines,
@@ -4188,10 +4142,6 @@ fn render_migration_suffix(document: &Object, lines: &mut Vec<String>) -> Result
         (
             "MIGRATION_SESSION_PROJECT_BRAIN_OPERATIONS",
             "projectBrainOperations",
-        ),
-        (
-            "MIGRATION_SESSION_OPTIMIZER_OPERATIONS",
-            "optimizerOperations",
         ),
         (
             "MIGRATION_SESSION_LOG_AGGREGATE_OPERATIONS",

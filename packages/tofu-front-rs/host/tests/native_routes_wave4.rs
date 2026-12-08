@@ -3,7 +3,7 @@
 //! domain modules (`webhooks`, `browser`, `oauth`, `slides`, `motion`, `media`,
 //! `mobile`, `config_surface`, `research`, `logs`, `skills`) and 12 expanded
 //! Wave 1–3 modules (`memory`, `billing`, `knowledge`, `devices`, `channels`,
-//! `optimizer`, `myday`, `orchestrations`, `paper`, `router`, `conversations`,
+//! `myday`, `orchestrations`, `paper`, `router`, `conversations`,
 //! `projects`, `automations`, `tasks`):
 //! - Full CRUD read/write lifecycles with zero upstream hits
 //! - Multi-owner isolation & fail-closed AuthGate/admin scope refusal (401/403)
@@ -45,7 +45,6 @@ struct Wave4MockStore {
     knowledge_settings: Mutex<HashMap<i64, Value>>,
     billing_wallets: Mutex<HashMap<i64, i64>>,
     redeem_codes: Mutex<HashMap<String, i64>>,
-    optimizer_proposals: Mutex<HashMap<(i64, String), Value>>,
     log_aggregates: Mutex<Vec<Value>>,
     recent_projects: Mutex<HashMap<i64, Vec<Value>>>,
     project_brains: Mutex<HashMap<(i64, String), Value>>,
@@ -374,20 +373,6 @@ impl ApiStoragePort for Wave4MockStore {
                 .get(&owner)
                 .cloned()
                 .unwrap_or_else(|| json!({"enabled": true}))),
-            "optimizer.proposal.get" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
             "log_aggregate.query" => {
                 let items = self.log_aggregates.lock().unwrap().clone();
                 let total_rows = items.len();
@@ -694,30 +679,6 @@ impl ApiStoragePort for Wave4MockStore {
                     .unwrap()
                     .push(Value::Object(row.clone()));
                 Ok(Value::Object(row))
-            }
-            "optimizer.proposal.update" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let status = payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rejected")
-                    .to_owned();
-                let mut guard = self.optimizer_proposals.lock().unwrap();
-                let Some(entry) = guard.get_mut(&(owner, pid)) else {
-                    return Ok(json!({"changed":false}));
-                };
-                if payload
-                    .get("expected_status")
-                    .is_some_and(|status| entry["status"] != *status)
-                {
-                    return Ok(json!({"changed":false}));
-                }
-                entry["status"] = json!(status);
-                Ok(json!({"changed":true}))
             }
             "conversation.settings.update" => {
                 let conv_id = payload
@@ -1901,10 +1862,10 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     assert_eq!(mem_clear.status, 200);
 }
 
-// ── Test 5: Billing Writes + Admin Pricing Gate + Knowledge + Devices + Channels + Optimizer + MyDay ──
+// ── Test 5: Billing Writes + Admin Pricing Gate + Knowledge + Devices + Channels + MyDay ──
 
 #[tokio::test]
-async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
+async fn billing_knowledge_devices_channels_and_myday_expansions() {
     let store = Wave4MockStore::new();
     store
         .redeem_codes
@@ -1944,16 +1905,6 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
         }),
         1,
     );
-    store.optimizer_proposals.lock().unwrap().insert(
-        (1, "prop_1".to_owned()),
-        json!({
-            "id": "prop_1",
-            "owner_user_id": 1,
-            "status": "pending",
-            "title": "Tune prompt",
-        }),
-    );
-
     let (server, _data_dir, _) = start_wave4_server(Arc::clone(&store)).await;
     let auth1 = &[
         ("Authorization", "Bearer tofu_live_owner1"),
@@ -2075,17 +2026,6 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
     assert_eq!(discard.status, 200);
     let myday_req = send_req(server.addr, "GET", "/api/v4/myday/requests", auth1, b"").await;
     assert_eq!(myday_req.status, 200);
-
-    // Optimizer proposal reject: non-admin -> 403, admin -> 200 (or 403 if feature flag disabled).
-    let opt_non_admin = send_req(
-        server.addr,
-        "POST",
-        "/api/v4/optimizer/proposals/prop_1/reject",
-        auth1,
-        b"{}",
-    )
-    .await;
-    assert_eq!(opt_non_admin.status, 403);
 
     let enable_vision = send_req(
         server.addr,

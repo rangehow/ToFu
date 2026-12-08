@@ -96,8 +96,6 @@
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_knowledge_documents_created\n    ON storage_knowledge_documents(user_id, created_at DESC, id)\n    ",
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_knowledge_assets_enrichment\n    ON storage_knowledge_assets(user_id, enrichment_status, updated_at, id)\n    ",
   "\n    CREATE INDEX IF NOT EXISTS idx_storage_knowledge_terms_chunk\n    ON storage_knowledge_terms(user_id, document_id, chunk_ordinal)\n    ",
-  "\n    CREATE TABLE IF NOT EXISTS optimizer_proposals (\n        user_id BIGINT NOT NULL,\n        id TEXT NOT NULL,\n        created_at TEXT NOT NULL,\n        title TEXT NOT NULL,\n        rationale TEXT NOT NULL,\n        action_type TEXT NOT NULL,\n        action_args TEXT NOT NULL,\n        severity TEXT NOT NULL DEFAULT 'low',\n        confidence DOUBLE PRECISION NOT NULL DEFAULT 0,\n        evidence TEXT NOT NULL DEFAULT '',\n        status TEXT NOT NULL DEFAULT 'pending_review',\n        status_reason TEXT NOT NULL DEFAULT '',\n        PRIMARY KEY (user_id, id)\n    )\n    ",
-  "\n    CREATE TABLE IF NOT EXISTS optimizer_action_log (\n        user_id BIGINT NOT NULL,\n        id TEXT NOT NULL,\n        proposal_id TEXT NOT NULL,\n        applied_at TEXT NOT NULL,\n        expires_at TEXT NOT NULL DEFAULT '',\n        pre_metric TEXT NOT NULL DEFAULT '',\n        outcome_metric TEXT NOT NULL DEFAULT '',\n        outcome_recorded_at TEXT NOT NULL DEFAULT '',\n        reverted_at TEXT NOT NULL DEFAULT '',\n        revert_reason TEXT NOT NULL DEFAULT '',\n        PRIMARY KEY (user_id, id),\n        FOREIGN KEY (user_id, proposal_id)\n            REFERENCES optimizer_proposals(user_id, id)\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS log_aggregates (\n        fingerprint TEXT PRIMARY KEY,\n        level TEXT NOT NULL,\n        logger TEXT NOT NULL DEFAULT '',\n        template TEXT NOT NULL DEFAULT '',\n        sample TEXT NOT NULL DEFAULT '',\n        count BIGINT NOT NULL DEFAULT 0,\n        first_seen BIGINT NOT NULL DEFAULT 0,\n        last_seen BIGINT NOT NULL DEFAULT 0\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_plugin_manifests (\n        namespace TEXT PRIMARY KEY,\n        manifest_version BIGINT NOT NULL,\n        manifest_json BLOB NOT NULL,\n        updated_at_ms BIGINT NOT NULL\n    )\n    ",
   "\n    CREATE TABLE IF NOT EXISTS storage_plugin_rows (\n        namespace TEXT NOT NULL,\n        table_name TEXT NOT NULL,\n        row_key TEXT NOT NULL,\n        document_json BLOB NOT NULL,\n        version BIGINT NOT NULL,\n        updated_at_ms BIGINT NOT NULL,\n        PRIMARY KEY (namespace, table_name, row_key)\n    )\n    ",
@@ -242,18 +240,7 @@
    "ALTER TABLE storage_scheduled_tasks ADD COLUMN system_key TEXT NOT NULL DEFAULT ''",
    "DELETE FROM storage_scheduled_tasks WHERE task_type IN ('pg_backup', 'pg_basebackup')"
   ],
-  "37": [
-   "ALTER TABLE optimizer_proposals ADD COLUMN user_id BIGINT NOT NULL DEFAULT 1",
-   "ALTER TABLE optimizer_action_log ADD COLUMN user_id BIGINT NOT NULL DEFAULT 1",
-   "CREATE TABLE optimizer_proposals_v37 (user_id BIGINT NOT NULL, id TEXT NOT NULL, created_at TEXT NOT NULL, title TEXT NOT NULL, rationale TEXT NOT NULL, action_type TEXT NOT NULL, action_args TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'low', confidence DOUBLE PRECISION NOT NULL DEFAULT 0, evidence TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending_review', status_reason TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id, id))",
-   "INSERT INTO optimizer_proposals_v37(user_id, id, created_at, title, rationale, action_type, action_args, severity, confidence, evidence, status, status_reason) SELECT user_id, id, created_at, title, rationale, action_type, action_args, severity, confidence, evidence, status, status_reason FROM optimizer_proposals",
-   "CREATE TABLE optimizer_action_log_v37 (user_id BIGINT NOT NULL, id TEXT NOT NULL, proposal_id TEXT NOT NULL, applied_at TEXT NOT NULL, expires_at TEXT NOT NULL DEFAULT '', pre_metric TEXT NOT NULL DEFAULT '', outcome_metric TEXT NOT NULL DEFAULT '', outcome_recorded_at TEXT NOT NULL DEFAULT '', reverted_at TEXT NOT NULL DEFAULT '', revert_reason TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id, id), FOREIGN KEY(user_id, proposal_id) REFERENCES optimizer_proposals_v37(user_id, id))",
-   "INSERT INTO optimizer_action_log_v37(user_id, id, proposal_id, applied_at, expires_at, pre_metric, outcome_metric, outcome_recorded_at, reverted_at, revert_reason) SELECT user_id, id, proposal_id, applied_at, expires_at, pre_metric, outcome_metric, outcome_recorded_at, reverted_at, revert_reason FROM optimizer_action_log",
-   "DROP TABLE optimizer_action_log",
-   "DROP TABLE optimizer_proposals",
-   "ALTER TABLE optimizer_proposals_v37 RENAME TO optimizer_proposals",
-   "ALTER TABLE optimizer_action_log_v37 RENAME TO optimizer_action_log"
-  ],
+  "37": [],
   "38": [],
   "39": [],
   "40": [
@@ -396,12 +383,6 @@
   "CREATE INDEX IF NOT EXISTS idx_orch_definitions_owner_updated ON orchestration_definitions(tenant_id, user_id, updated_at_ms DESC, id)",
   "CREATE INDEX IF NOT EXISTS idx_paper_reports_owner_latest ON paper_reports(user_id, paper_hash, created_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_paper_notes_owner_document ON paper_notes(user_id, paper_hash, lang, created_at, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_prop_owner_created ON optimizer_proposals(user_id, created_at DESC, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_prop_owner_status ON optimizer_proposals(user_id, status, created_at DESC, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_prop_owner_action ON optimizer_proposals(user_id, action_type, created_at DESC, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_proposal ON optimizer_action_log(user_id, proposal_id, applied_at DESC, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_applied ON optimizer_action_log(user_id, applied_at DESC, id)",
-  "CREATE INDEX IF NOT EXISTS idx_opt_actlog_owner_expires ON optimizer_action_log(user_id, expires_at, id)",
   "CREATE INDEX IF NOT EXISTS idx_swarm_lifecycle_key ON swarm_run_lifecycle(swarm_key)",
   "CREATE INDEX IF NOT EXISTS idx_swarm_sessions_run ON swarm_sessions(task_id)",
   "CREATE INDEX IF NOT EXISTS idx_swarm_mailbox_run ON storage_records((CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmRunId') END)) WHERE namespace = 'swarm.run_messages.v1'",
@@ -423,6 +404,8 @@
   "storage_board_tasks",
   "storage_watch_items",
   "storage_watch_runs",
-  "storage_watch_responses"
+  "storage_watch_responses",
+  "optimizer_proposals",
+  "optimizer_action_log"
  ]
 }

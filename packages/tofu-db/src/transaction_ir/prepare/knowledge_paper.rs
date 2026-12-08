@@ -1,4 +1,4 @@
-//! Execution arms for paper, raw archive, research, optimizer, and knowledge domain steps.
+//! Execution arms for paper, raw archive, research, and knowledge domain steps.
 
 use super::super::types::TransactionIrStep;
 use super::PrepareContext;
@@ -126,13 +126,6 @@ pub(super) fn execute_step<F: Fn() -> bool>(
         }
         TransactionIrStep::Research { request, slot } => {
             ctx.slots[*slot] = Some(crate::research::execute(
-                ctx.database,
-                ctx.transaction,
-                request,
-            )?);
-        }
-        TransactionIrStep::Optimizer { request, slot } => {
-            ctx.slots[*slot] = Some(crate::optimizer::execute(
                 ctx.database,
                 ctx.transaction,
                 request,

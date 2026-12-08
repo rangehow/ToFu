@@ -869,15 +869,6 @@ pub(super) fn compile_record(
         return compile_device_policy_commit(admitted, &payload, now_unix_ms);
     }
     let namespace = required_text(&payload, "namespace", 128)?.to_owned();
-    if namespace == tofu_contracts::optimizer_run::NAMESPACE
-        && !tofu_contracts::optimizer_run::owns_record(
-            admitted.request.owner_id,
-            admitted.operation.name,
-            &payload,
-        )
-    {
-        return Err(SemanticExecutionError::AuthorityScopeMismatch);
-    }
     let namespace_for_guard = namespace.clone();
     if namespace == facts::CONSUMERS
         && admitted.operation.name == "record.put"
@@ -1989,158 +1980,6 @@ pub(super) fn compile_plugin(
         operation_kind: admitted.operation.kind,
         steps,
         result,
-        command_effects,
-    })
-}
-
-pub(super) fn compile_optimizer(
-    admitted: AdmittedRequest<'_>,
-    now_unix_ms: u64,
-) -> Result<TransactionIr, SemanticExecutionError> {
-    let payload = payload_object(&admitted.request.payload)?;
-    let owner_user_id = positive_identity(&payload, "user_id")?;
-    if owner_user_id != admitted.request.owner_id {
-        return Err(SemanticExecutionError::AuthorityScopeMismatch);
-    }
-    let tenant_id = admitted
-        .request
-        .tenant_id
-        .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
-    let optional =
-        |field: &str, maximum: usize| log_aggregate_optional_text(&payload, field, "", maximum);
-    let limit = |field: &str, default: usize, maximum: usize| match payload.get(field) {
-        None => Ok(default),
-        Some(value) => value
-            .as_u64()
-            .and_then(|value| usize::try_from(value).ok())
-            .filter(|value| (1..=maximum).contains(value))
-            .ok_or(SemanticExecutionError::InvalidPayload),
-    };
-    let boolean = |field: &str, default: bool| match payload.get(field) {
-        None => Ok(default),
-        Some(Value::Bool(value)) => Ok(*value),
-        _ => Err(SemanticExecutionError::InvalidPayload),
-    };
-    use tofu_contracts::optimizer_fetch_quality as quality;
-    let native_fetch_quality = payload.contains_key(quality::FLAG);
-    if native_fetch_quality
-        && !quality::owns_operation(owner_user_id, admitted.operation.name, &payload)
-    {
-        return Err(SemanticExecutionError::AuthorityScopeMismatch);
-    }
-    let request = match admitted.operation.name {
-        quality::APPLY if native_fetch_quality => crate::optimizer::Request::ApplyFetchQuality {
-            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-            now_unix_ms,
-        },
-        quality::REVERT if native_fetch_quality => crate::optimizer::Request::RevertFetchQuality {
-            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-            now_unix_ms,
-        },
-        quality::ACTIVE if native_fetch_quality => {
-            crate::optimizer::Request::ActiveFetchQuality { now_unix_ms }
-        }
-        "optimizer.proposal.create" => crate::optimizer::Request::ProposalCreate {
-            proposal: crate::optimizer::Proposal {
-                user_id: owner_user_id,
-                id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-                created_at: required_text(&payload, "created_at", 64)?.to_owned(),
-                title: optional("title", usize::MAX)?,
-                rationale: optional("rationale", usize::MAX)?,
-                action_type: required_text(&payload, "action_type", 256)?.to_owned(),
-                action_args: required_text(&payload, "action_args", usize::MAX)?.to_owned(),
-                severity: log_aggregate_optional_text(&payload, "severity", "low", 64)?,
-                confidence: payload
-                    .get("confidence")
-                    .and_then(Value::as_f64)
-                    .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                    .ok_or(SemanticExecutionError::InvalidPayload)?,
-                evidence: required_text(&payload, "evidence", usize::MAX)?.to_owned(),
-                status: log_aggregate_optional_text(&payload, "status", "pending_review", 64)?,
-                status_reason: optional("status_reason", usize::MAX)?,
-            },
-            updated_at_ms: now_unix_ms,
-        },
-        "optimizer.proposal.update" => crate::optimizer::Request::ProposalUpdate {
-            id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-            status: required_text(&payload, "status", 64)?.to_owned(),
-            expected_status: payload
-                .get("expected_status")
-                .map(|_| required_text(&payload, "expected_status", 64).map(str::to_owned))
-                .transpose()?,
-            reason: optional("reason", usize::MAX)?,
-            updated_at_ms: now_unix_ms,
-        },
-        "optimizer.proposal.get" => crate::optimizer::Request::ProposalGet {
-            id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-        },
-        "optimizer.proposal.list" => crate::optimizer::Request::ProposalList {
-            status: optional("status", 64)?,
-            limit: limit(
-                "limit",
-                crate::generated_tofudb_ir::DEFAULT_OPTIMIZER_LIST_ROWS,
-                usize::MAX,
-            )?,
-        },
-        "optimizer.action.record" => crate::optimizer::Request::ActionRecord {
-            action: crate::optimizer::Action {
-                user_id: owner_user_id,
-                id: required_text(&payload, "log_id", 128)?.to_owned(),
-                proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-                applied_at: required_text(&payload, "applied_at", 64)?.to_owned(),
-                expires_at: required_text(&payload, "expires_at", 64)?.to_owned(),
-                pre_metric: required_text(&payload, "pre_metric", usize::MAX)?.to_owned(),
-                outcome_metric: String::new(),
-                outcome_recorded_at: String::new(),
-                reverted_at: String::new(),
-                revert_reason: String::new(),
-            },
-            updated_at_ms: now_unix_ms,
-        },
-        "optimizer.action.outcome" => crate::optimizer::Request::ActionOutcome {
-            id: required_text(&payload, "log_id", 128)?.to_owned(),
-            metric: required_text(&payload, "outcome_metric", usize::MAX)?.to_owned(),
-            recorded_at: required_text(&payload, "recorded_at", 64)?.to_owned(),
-            updated_at_ms: now_unix_ms,
-        },
-        "optimizer.action.revert" => crate::optimizer::Request::ActionRevert {
-            id: required_text(&payload, "log_id", 128)?.to_owned(),
-            reverted_at: required_text(&payload, "reverted_at", 64)?.to_owned(),
-            reason: optional("reason", usize::MAX)?,
-            updated_at_ms: now_unix_ms,
-        },
-        "optimizer.action.list" => crate::optimizer::Request::ActionList {
-            include_reverted: boolean("include_reverted", false)?,
-            limit: limit(
-                "limit",
-                crate::generated_tofudb_ir::DEFAULT_OPTIMIZER_LIST_ROWS,
-                usize::MAX,
-            )?,
-        },
-        "optimizer.action.expired" => crate::optimizer::Request::ActionExpired {
-            now_iso: required_text(&payload, "now_iso", 64)?.to_owned(),
-        },
-        "optimizer.action.for_proposal" => crate::optimizer::Request::ActionForProposal {
-            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
-        },
-        _ => return Err(SemanticExecutionError::UnsupportedOperation),
-    };
-    let command_effects = admitted
-        .operation
-        .kind
-        .mutates_state()
-        .then(|| command_effects(admitted, &payload, now_unix_ms))
-        .transpose()?;
-    Ok(TransactionIr {
-        tenant_id,
-        owner_user_id,
-        operation: admitted.operation.name.to_owned(),
-        operation_kind: admitted.operation.kind,
-        steps: vec![TransactionIrStep::Optimizer { request, slot: 0 }],
-        result: TransactionIrResult::SlotOrLiteral {
-            slot: 0,
-            missing: b"null".to_vec(),
-        },
         command_effects,
     })
 }
@@ -3984,12 +3823,7 @@ pub(super) fn compile_scheduler(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
-    use tofu_contracts::optimizer_run::{builtin_ensure, BUILTIN_FIELD};
     let payload = payload_object(&admitted.request.payload)?;
-    let optimizer_builtin = payload.contains_key(BUILTIN_FIELD);
-    if optimizer_builtin && payload[BUILTIN_FIELD].as_bool() != Some(true) {
-        return Err(SemanticExecutionError::InvalidPayload);
-    }
     let owner_user_id = if admitted.operation.name == "scheduler.task.list_all" {
         admitted.request.owner_id
     } else {
@@ -4013,9 +3847,6 @@ pub(super) fn compile_scheduler(
             }
         }
         "scheduler.task.ensure" => {
-            if optimizer_builtin && !builtin_ensure(&payload) {
-                return Err(SemanticExecutionError::InvalidPayload);
-            }
             let task_id = scheduler_task_id(&payload)?;
             let system_key = required_text(
                 &payload,
@@ -4078,7 +3909,6 @@ pub(super) fn compile_scheduler(
             crate::scheduler::Request::Ensure {
                 task_id,
                 system_key,
-                optimizer_builtin,
                 create_document,
                 definition,
                 updated_at: scheduler_optional_text(&payload, "updated_at", 20_000)?,
@@ -4192,7 +4022,6 @@ pub(super) fn compile_scheduler(
         },
         "scheduler.task.record_result" => crate::scheduler::Request::RecordResult {
             task_id: scheduler_task_id(&payload)?,
-            optimizer_builtin,
             now: required_text(&payload, "now", 64)?.to_owned(),
             result: scheduler_truncated_text(&payload, "result", 10_000)?,
             success: python_truthy(payload.get("success")),

@@ -4,7 +4,7 @@
 //! - `POST` `/api/v4/private-hosts/{host}/toggle` (enable/disable)
 //! - `DELETE` `/api/v4/private-hosts/{host}` (remove)
 //! - `GET` / `HEAD` `/api/v4/features` (`data/config/features.json` + env defaults)
-//! - `POST` `/api/v4/features` (admin: merge into `features.json` + toggle Daily Optimizer)
+//! - `POST` `/api/v4/features` (admin: merge into `features.json`)
 //! - `POST` `/api/v4/database/preferences` (`data/config/database_panel.json`, admin + personal)
 //! - `GET` / `HEAD` `/api/v4/database/migration` (personal + admin; disk checkpoint or idle `null`)
 //! - `POST` `/api/v4/database/migration/cancel` (personal + admin; idle `409 no_migration`, live/checkpoint falls through)
@@ -1004,12 +1004,8 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
-            const MANAGED_KEYS: [&str; 4] = [
-                "pptx_translate_enabled",
-                "cache_extended_ttl",
-                "debug_mode",
-                "optimizer_enabled",
-            ];
+            const MANAGED_KEYS: [&str; 3] =
+                ["pptx_translate_enabled", "cache_extended_ttl", "debug_mode"];
             let updates: Vec<(&'static str, bool)> = MANAGED_KEYS
                 .iter()
                 .filter_map(|&k| parsed.get(k).map(|v| (k, json_truthy(Some(v)))))

@@ -1,6 +1,6 @@
 //! Pure-Rust knowledge studio engine for Tofu (Phase 5 vertical cutover).
 //!
-//! Covers `skills`, `knowledge`, `daily_report`, and `optimizer`.
+//! Covers `skills`, `knowledge`, and `daily_report`.
 //! Zero CPython / `libpython` linkage, `#![forbid(unsafe_code)]`, and zero
 //! hardware-derived worker caps or concurrency semaphores.
 
@@ -9,7 +9,6 @@
 pub mod daily_report;
 pub mod error;
 pub mod knowledge;
-pub mod optimizer;
 pub mod skills;
 pub mod util;
 pub mod zip_util;

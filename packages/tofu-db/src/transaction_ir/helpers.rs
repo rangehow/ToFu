@@ -132,7 +132,6 @@ pub(super) fn step_domain(step: &TransactionIrStep) -> StepDomain {
         | TransactionIrStep::PaperPodcast { .. }
         | TransactionIrStep::RawArchive { .. }
         | TransactionIrStep::Research { .. }
-        | TransactionIrStep::Optimizer { .. }
         | TransactionIrStep::Knowledge { .. } => StepDomain::KnowledgePaper,
         TransactionIrStep::TaskResultCheckpoint { .. }
         | TransactionIrStep::TaskResultRecordGet { .. }

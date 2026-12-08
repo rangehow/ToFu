@@ -529,21 +529,6 @@ pub const MAX_RESEARCH_DIRECTION_SCAN_ROWS: usize = 2000;
 pub const MAX_RESEARCH_ARTIFACT_DOCUMENT_BYTES: usize = 67108864;
 pub const MAX_RESEARCH_RESPONSE_BYTES: usize = 67108864;
 pub const RESEARCH_WORKSPACE_DOCUMENT_NAMESPACE: &str = "research_workspace_documents";
-pub const OPTIMIZER_PROPOSAL_DOCUMENT_NAMESPACE: &str = "optimizer_proposal_documents";
-pub const OPTIMIZER_PROPOSAL_CREATED_INDEX_NAMESPACE: &str = "optimizer_proposals_by_created_desc";
-pub const OPTIMIZER_PROPOSAL_STATUS_INDEX_NAMESPACE: &str =
-    "optimizer_proposals_by_status_created_desc";
-pub const OPTIMIZER_PROPOSAL_STATUS_NAMESPACE: &str = "optimizer_proposal_status";
-pub const OPTIMIZER_PROPOSAL_COUNT_NAMESPACE: &str = "optimizer_proposal_counts";
-pub const OPTIMIZER_ACTION_DOCUMENT_NAMESPACE: &str = "optimizer_action_documents";
-pub const OPTIMIZER_ACTION_APPLIED_INDEX_NAMESPACE: &str = "optimizer_actions_by_applied_desc";
-pub const OPTIMIZER_ACTION_ACTIVE_APPLIED_INDEX_NAMESPACE: &str =
-    "optimizer_active_actions_by_applied_desc";
-pub const OPTIMIZER_ACTION_PROPOSAL_INDEX_NAMESPACE: &str =
-    "optimizer_actions_by_proposal_applied_desc";
-pub const OPTIMIZER_ACTION_EXPIRY_INDEX_NAMESPACE: &str = "optimizer_actions_by_expiry";
-pub const OPTIMIZER_ACTION_COUNT_NAMESPACE: &str = "optimizer_action_counts";
-pub const DEFAULT_OPTIMIZER_LIST_ROWS: usize = 50;
 pub const MAX_PROVIDER_TENANT_LABEL_CHARACTERS: usize = 256;
 pub const MODEL_ROUTING_AUTHORITY_NAMESPACE: &str = "model_routing_authorities";
 pub const MODEL_ROUTING_AUTHORITY_METADATA_NAMESPACE: &str = "model_routing_authority_metadata";
@@ -881,16 +866,6 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "model_routing.secret.list",
     "model_routing.secret.prune",
     "model_routing.secret.put",
-    "optimizer.action.expired",
-    "optimizer.action.for_proposal",
-    "optimizer.action.list",
-    "optimizer.action.outcome",
-    "optimizer.action.record",
-    "optimizer.action.revert",
-    "optimizer.proposal.create",
-    "optimizer.proposal.get",
-    "optimizer.proposal.list",
-    "optimizer.proposal.update",
     "orchestration.definition.create",
     "orchestration.definition.delete",
     "orchestration.definition.get",
@@ -1394,11 +1369,6 @@ pub const MIGRATION_SESSION_PROJECT_BRAIN_OPERATIONS: &[&str] = &[
     "migration.project.brain.project.restore",
     "migration.project.brain.project.get",
     "migration.project.brain.project.scan",
-];
-pub const MIGRATION_SESSION_OPTIMIZER_OPERATIONS: &[&str] = &[
-    "migration.optimizer.restore",
-    "migration.optimizer.get",
-    "migration.optimizer.scan",
 ];
 pub const MIGRATION_SESSION_LOG_AGGREGATE_OPERATIONS: &[&str] = &[
     "migration.log.aggregate.restore",

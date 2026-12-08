@@ -14,13 +14,11 @@ use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
 use crate::generated_tofudb_ir::EVENT_FORMAT_VERSION;
 use crate::generated_tofudb_ir::EXECUTABLE_STORAGE_OPERATIONS;
 #[cfg(test)]
-use crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
 #[cfg(test)]
 use crate::generated_tofudb_ir::MAX_RECENT_PROJECT_PATH_CHARACTERS;
 #[cfg(test)]
 use crate::generated_tofudb_ir::MAX_TASK_RESULT_CACHE_BASELINE_BYTES;
 #[cfg(test)]
-use crate::generated_tofudb_ir::MAX_TURN_PRESENTATION_ID_CHARACTERS;
 #[cfg(test)]
 use crate::generated_tofudb_ir::MAX_WORKER_JOB_CLAIM_KINDS;
 #[cfg(test)]
@@ -42,14 +40,8 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 #[cfg(test)]
-use std::collections::BTreeMap;
-#[cfg(test)]
 use std::io;
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
-#[cfg(test)]
-use uuid::Uuid;
 
 #[path = "../semantic_project_dispatch.rs"]
 mod project_dispatch;
@@ -71,14 +63,12 @@ use compile_conversation::{
     compile_compaction_archive, compile_conversation, compile_desktop, compile_event,
     compile_event_item,
 };
-#[cfg(test)]
-use compile_domains::timer_id;
 use compile_domains::{
     compile_artifact, compile_automation_run, compile_billing, compile_browser_site_observation,
     compile_coordinator_report, compile_credential, compile_daily_cost,
     compile_integration_workspace, compile_invocation, compile_knowledge, compile_log_aggregate,
-    compile_model_continuation, compile_model_routing, compile_optimizer, compile_orchestration,
-    compile_paper, compile_paper_artifact, compile_paper_build_artifact, compile_paper_document,
+    compile_model_continuation, compile_model_routing, compile_orchestration, compile_paper,
+    compile_paper_artifact, compile_paper_build_artifact, compile_paper_document,
     compile_paper_library, compile_paper_podcast, compile_plugin, compile_project_brain,
     compile_project_relink, compile_provider, compile_queue, compile_rate_limit,
     compile_raw_archive, compile_receipt_prune, compile_recent_project, compile_record,
@@ -345,8 +335,6 @@ fn compile_admitted_transaction(
         compile_log_aggregate(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("plugin.") {
         compile_plugin(admitted, now_unix_ms)?
-    } else if admitted.operation.name.starts_with("optimizer.") {
-        compile_optimizer(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("knowledge.") {
         compile_knowledge(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("paper.podcast.") {

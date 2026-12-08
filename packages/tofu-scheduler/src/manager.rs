@@ -2,9 +2,7 @@
 //! evaluation, listing enrichment, built-in task specifications, and system
 //! result formatters.
 
-use chrono::{
-    DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike,
-};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{json, Map, Value};
 
 use crate::authority::{attribution, encode_json_value, json_truthy, row_scope};
@@ -476,22 +474,6 @@ pub fn sorted_json_result(summary: &Value) -> String {
     format_python_sorted_json(summary, true)
 }
 
-pub fn format_optimizer_summary(summary: &Value) -> String {
-    let count = |k: &str| summary.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-    let obj = json!({
-        "proposals": count("proposals"),
-        "applied": count("applied"),
-        "pending_review": count("pending_review"),
-        "rejected": count("rejected"),
-        "reverts": count("reverts"),
-    });
-    // Preserve insertion order as Python does for literal dicts
-    format!(
-        "{{\"proposals\": {}, \"applied\": {}, \"pending_review\": {}, \"rejected\": {}, \"reverts\": {}}}",
-        obj["proposals"], obj["applied"], obj["pending_review"], obj["rejected"], obj["reverts"]
-    )
-}
-
 /// Validate and build the `scheduler.task.create` payload.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_create_task(
@@ -841,73 +823,9 @@ pub fn evaluate_due_tasks(
     Ok(actions)
 }
 
-pub use tofu_contracts::optimizer_run::{DAILY_OPTIMIZER_COMMAND, DAILY_OPTIMIZER_KEY};
-const DAILY_OPTIMIZER_HOUR: u32 = 3;
-const DAILY_OPTIMIZER_MINUTE: u32 = 30;
-
-pub fn daily_optimizer_local_timestamp(date: &str) -> Option<String> {
-    let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    if !(1..=9999).contains(&day.year()) || day.to_string() != date {
-        return None;
-    }
-    Some(format!(
-        "{date}T{DAILY_OPTIMIZER_HOUR:02}:{DAILY_OPTIMIZER_MINUTE:02}:00"
-    ))
-}
-
-/// The current local run date and the next scheduled wake for the built-in.
-pub struct DailyOptimizerClock {
-    pub due_date: Option<String>,
-    pub next_unix_seconds: i64,
-}
-
-pub fn daily_optimizer_clock(now_unix_seconds: i64) -> Option<DailyOptimizerClock> {
-    daily_optimizer_clock_in(now_unix_seconds, &Local)
-}
-
-fn daily_optimizer_clock_in(
-    now_unix_seconds: i64,
-    zone: &impl TimeZone,
-) -> Option<DailyOptimizerClock> {
-    let local = DateTime::from_timestamp(now_unix_seconds, 0)?.with_timezone(zone);
-    let today = local.date_naive();
-    let due_date = (local.hour() == DAILY_OPTIMIZER_HOUR
-        && local.minute() == DAILY_OPTIMIZER_MINUTE)
-        .then(|| today.to_string());
-    let next_unix_seconds =
-        std::iter::successors(Some(today), NaiveDate::succ_opt).find_map(|date| {
-            let wall = date.and_hms_opt(DAILY_OPTIMIZER_HOUR, DAILY_OPTIMIZER_MINUTE, 0)?;
-            match zone.from_local_datetime(&wall) {
-                LocalResult::Single(instant) => {
-                    (instant.timestamp() > now_unix_seconds).then(|| instant.timestamp())
-                }
-                LocalResult::Ambiguous(first, second) => [first.timestamp(), second.timestamp()]
-                    .into_iter()
-                    .filter(|instant| *instant > now_unix_seconds)
-                    .min(),
-                LocalResult::None => None,
-            }
-        })?;
-    Some(DailyOptimizerClock {
-        due_date,
-        next_unix_seconds,
-    })
-}
-
 /// Canonical built-in default task specifications registered by `ScheduledTaskManager`.
 pub fn builtin_task_spec(key: &str) -> Option<Value> {
     match key {
-        DAILY_OPTIMIZER_KEY => Some(json!({
-            "system_key": DAILY_OPTIMIZER_KEY,
-            "name": "Daily Optimizer",
-            "schedule": format!("{DAILY_OPTIMIZER_MINUTE} {DAILY_OPTIMIZER_HOUR} * * *"),
-            "command": DAILY_OPTIMIZER_COMMAND,
-            "task_type": tofu_contracts::optimizer_run::DAILY_OPTIMIZER_TASK_TYPE,
-            "description": "Review retained owner evidence and save proposals for administrator approval.",
-            "max_runtime": 600,
-            "enabled": true,
-            "reconcile_enabled": false,
-        })),
         "storage-backup" => Some(json!({
             "name": "Storage Backup",
             "schedule": "0 2 * * *",
@@ -1195,7 +1113,6 @@ pub fn plan_task_execution(
     task_name: &str,
     allow_code_exec: bool,
     backups_enabled: bool,
-    optimizer_enabled: bool,
     grant_workspace: Option<&str>,
     workspace_exists: bool,
     service_task_types: &[String],
@@ -1245,15 +1162,6 @@ pub fn plan_task_execution(
             "error_text": error_text,
         });
     }
-    if task_type == "optimizer" && !optimizer_enabled {
-        return json!({
-            "action": "return",
-            "ok": true,
-            "text": "skipped (optimizer disabled in Settings)",
-            "log_level": "info",
-            "log_message": "[Scheduler] Optimizer task skipped — OPTIMIZER_ENABLED=False",
-        });
-    }
     match task_type {
         "prompt"
         | "storage_backup"
@@ -1261,8 +1169,7 @@ pub fn plan_task_execution(
         | "provider_probe_daily"
         | "model_intelligence_daily"
         | "daily_report_backfill"
-        | "reserve_reclaim"
-        | "optimizer" => json!({"action": task_type}),
+        | "reserve_reclaim" => json!({"action": task_type}),
         _ if service_task_types.iter().any(|s| s == task_type) => json!({"action": "service"}),
         _ => json!({
             "action": "return",
@@ -1305,12 +1212,7 @@ pub fn bootstrap_plan(has_owner: bool, backups_enabled: bool) -> Vec<&'static st
     if !has_owner {
         return Vec::new();
     }
-    let mut keys = vec![
-        "daily_report",
-        "provider_probe",
-        "model_intelligence",
-        "optimizer",
-    ];
+    let mut keys = vec!["daily_report", "provider_probe", "model_intelligence"];
     if backups_enabled {
         keys.push("storage_backup");
         keys.push("storage_reclaim");
@@ -1328,52 +1230,6 @@ pub fn bootstrap_plan(has_owner: bool, backups_enabled: bool) -> Vec<&'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn daily_optimizer_clock_uses_the_local_date_and_exact_minute() {
-        let zone = chrono_tz::Asia::Shanghai;
-        let seconds = |value: &str| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
-        let slot = seconds("2026-12-06T03:30:00+08:00");
-        let before = daily_optimizer_clock_in(slot - 1, &zone).unwrap();
-        assert!(before.due_date.is_none());
-        assert_eq!(before.next_unix_seconds, slot);
-        let within = daily_optimizer_clock_in(slot + 59, &zone).unwrap();
-        assert_eq!(within.due_date.as_deref(), Some("2026-12-06"));
-        assert_eq!(
-            within.next_unix_seconds,
-            seconds("2026-12-07T03:30:00+08:00")
-        );
-        assert!(daily_optimizer_clock_in(slot + 60, &zone)
-            .unwrap()
-            .due_date
-            .is_none());
-        assert_eq!(
-            daily_optimizer_local_timestamp("2026-12-06").as_deref(),
-            Some("2026-12-06T03:30:00")
-        );
-        assert!(daily_optimizer_local_timestamp("2026-2-31").is_none());
-    }
-
-    #[test]
-    fn daily_optimizer_clock_handles_missing_and_repeated_local_minutes() {
-        let zone = chrono_tz::Europe::Helsinki;
-        let seconds = |value: &str| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
-        let before_gap = seconds("2026-03-28T04:00:00+02:00");
-        let clock = daily_optimizer_clock_in(before_gap, &zone).unwrap();
-        assert_eq!(
-            clock.next_unix_seconds,
-            seconds("2026-03-30T03:30:00+03:00")
-        );
-
-        let first = seconds("2026-10-25T03:30:00+03:00");
-        let second = seconds("2026-10-25T03:30:00+02:00");
-        let clock = daily_optimizer_clock_in(first, &zone).unwrap();
-        assert_eq!(clock.next_unix_seconds, second);
-        assert_eq!(
-            clock.due_date,
-            daily_optimizer_clock_in(second, &zone).unwrap().due_date
-        );
-    }
 
     #[test]
     fn claim_column_follows_the_task_lane() {

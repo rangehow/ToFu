@@ -11,7 +11,7 @@
 | `02` | Composer, model picker, update modal, image gen, inspector | `02-composer-*.css`, `02-model-picker-layout.css`, `02-update-*.css`, `02-image-*.css`, `02-inspector-*.css` (deferred) |
 | `03`–`04` | Rich response surfaces + Paper Reader (deferred) | `03-rich-*.css`, `03-data-chart.css` (critical); `03-paper-*.css`, `03-pdf-reader.css`, `04-paper-reader-themes.css` (deferred via `features/paper.ts` / `pdf-reader.ts`) |
 | `05`–`07` | Preset/model dropdown, modals, file changes, onboarding | `05-paper-report-media.css`, `06-file-changes-settings-shell.css`, `07-settings-providers-onboarding.css` |
-| `08` | Swarm execution cards, agent rounds, dialogs, optimizer, timers | `08-swarm-*.css`, `08-app-dialogs.css`, `08-optimizer-panel.css`, `08-timer-panels.css` |
+| `08` | Swarm execution cards, agent rounds, dialogs, timers | `08-swarm-*.css`, `08-app-dialogs.css`, `08-timer-panels.css` |
 | `09` | Tool terminals, approvals, diffs, guidance questions | `09-tool-*.css`, `09-command-*.css`, `09-guidance-question.css` |
 | `10` | Project workspace + Light theme overrides | `10-project-*.css`, `10-light-*.css` |
 | `11`–`13` | Tofu warm theme overrides (minimal; prefer tokens in `00`) | `11-tofu-theme-foundation.css`, `12-tofu-theme-project-controls.css`, `13-tofu-theme-composer-tools.css` |

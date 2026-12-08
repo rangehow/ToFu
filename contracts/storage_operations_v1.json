@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 404,
-  "operationsSha256": "5578a787ff8296a9e1dac449dac51c4ad6a88334f0c731e58cc3425950d00595",
+  "operationCount": 394,
+  "operationsSha256": "bb29241348fe1ec3c1c7104f57649616c98bdea8d9341c3d4f3c84c71408fd58",
   "operations": [
     {
       "name": "artifact.create",
@@ -1138,86 +1138,6 @@
     {
       "name": "model_routing.secret.put",
       "domain": "model_routing",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.expired",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.for_proposal",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.list",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.outcome",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.record",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.action.revert",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.create",
-      "domain": "observability",
-      "kind": "command",
-      "receiptRequired": true,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.get",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.list",
-      "domain": "observability",
-      "kind": "query",
-      "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "optimizer.proposal.update",
-      "domain": "observability",
       "kind": "command",
       "receiptRequired": true,
       "transactionTimeoutSeconds": null,

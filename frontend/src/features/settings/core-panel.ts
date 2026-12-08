@@ -48,7 +48,6 @@ type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
     trading_enabled?: boolean;
     pptx_translate_enabled?: boolean;
     debug_mode?: boolean;
-    optimizer_enabled?: boolean;
   };
   _getCurrentTheme?: () => string;
   _renderSettingsDesktopCard?: () => void;
@@ -325,10 +324,6 @@ function openSettings(): void {
 
   // Debug mode toggle
   setVal('settingDebugMode', !!bridge._featureFlags?.debug_mode, 'checked');
-
-  // Daily Optimizer toggle — default ON when flag not yet in features.json
-  const optFlag = bridge._featureFlags?.optimizer_enabled;
-  setVal('settingOptimizerEnabled', (optFlag === undefined) ? true : !!optFlag, 'checked');
 
   // Auto-generate conversation title toggle — defaults to false (manual)
   setVal('settingAutoGenerateTitle', !!config.autoGenerateTitle, 'checked');

@@ -42,8 +42,7 @@ export function normalizeFeatureFlags(
     if (!FLAG_KEY.test(key) || typeof flag !== 'boolean') return null;
     normalized[key] = flag;
   }
-  if (typeof normalized.debug_mode !== 'boolean'
-      || typeof normalized.optimizer_enabled !== 'boolean') return null;
+  if (typeof normalized.debug_mode !== 'boolean') return null;
   return normalized;
 }
 

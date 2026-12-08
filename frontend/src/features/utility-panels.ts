@@ -1,4 +1,4 @@
-/** Demand-loaded owner for update, timer, and optimizer utility panels. */
+/** Demand-loaded owner for update and timer utility panels. */
 import '../styles/application/02-update-shell.css';
 import '../styles/application/02-update-steps.css';
 import '../styles/application/02-update-log.css';

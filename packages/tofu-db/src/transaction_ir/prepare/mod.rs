@@ -158,7 +158,6 @@ fn needs_identity_claim_scopes(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::CoordinatorDeadline { .. }
                 | TransactionIrStep::RecoverCoordinatorDeadline { .. }
                 | TransactionIrStep::RouterReportNotice { .. }
-                | TransactionIrStep::Optimizer { .. }
                 | TransactionIrStep::PaperPodcast { .. }
                 | TransactionIrStep::AutomationEventSettle { .. }
                 | TransactionIrStep::AutomationProjectUpdate { .. }

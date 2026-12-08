@@ -2354,17 +2354,6 @@ impl SessionTransport for SqlSession {
             None
         };
         let scheduler_kind = match operation {
-            "scheduler.task.ensure" if tofu_contracts::optimizer_run::builtin_ensure(payload) => {
-                Some("command")
-            }
-            "scheduler.task.record_result"
-                if payload
-                    .get(tofu_contracts::optimizer_run::BUILTIN_FIELD)
-                    .and_then(Value::as_bool)
-                    == Some(true) =>
-            {
-                Some("command")
-            }
             "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
             "scheduler.task.delete"
                 if payload.get("owner_delete").and_then(Value::as_bool) == Some(true) =>
@@ -2507,110 +2496,15 @@ impl SessionTransport for SqlSession {
                 "Conversation diagnostic escaped the configured owner",
             ));
         }
-        let optimizer_run = payload.get("namespace").and_then(Value::as_str)
-            == Some(tofu_contracts::optimizer_run::NAMESPACE);
-        if payload.contains_key(tofu_contracts::optimizer_run::SQLITE_SCOPE)
-            || (optimizer_run
-                && (self.backend != "sqlite"
-                    || !tofu_contracts::optimizer_run::owns_record(self.owner, operation, payload)))
+        let daily_cost_read = self.backend == "sqlite" && operation == "daily_cost.latest";
+        if daily_cost_read
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.len() != 1)
         {
             return Ok(refusal(
                 "database_forbidden",
-                "Optimizer run escaped the configured owner",
+                "Daily cost read escaped the configured owner",
             ));
-        }
-        let optimizer_review = self.backend == "sqlite" && operation == "optimizer.proposal.create";
-        let optimizer_rejection =
-            self.backend == "sqlite" && operation == "optimizer.proposal.update";
-        if optimizer_rejection {
-            let fields = [
-                "user_id",
-                "proposal_id",
-                "status",
-                "expected_status",
-                "reason",
-            ];
-            if payload.len() != fields.len()
-                || !fields.iter().all(|field| payload.contains_key(*field))
-                || payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
-                || payload.get("status").and_then(Value::as_str) != Some("rejected")
-                || payload.get("expected_status").and_then(Value::as_str) != Some("pending_review")
-            {
-                return Ok(refusal(
-                    "database_forbidden",
-                    "Optimizer rejection escaped the native review scope",
-                ));
-            }
-        }
-        if optimizer_review {
-            let fields = [
-                "user_id",
-                "proposal_id",
-                "created_at",
-                "title",
-                "rationale",
-                "action_type",
-                "action_args",
-                "severity",
-                "confidence",
-                "evidence",
-                "status",
-                "status_reason",
-            ];
-            if payload.len() != fields.len()
-                || !fields.iter().all(|field| payload.contains_key(*field))
-                || payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
-                || !payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(tofu_contracts::optimizer_run::native_proposal_id)
-                || payload.get("status").and_then(Value::as_str) != Some("pending_review")
-            {
-                return Ok(refusal(
-                    "database_forbidden",
-                    "Optimizer proposal escaped the native review scope",
-                ));
-            }
-        }
-        use tofu_contracts::optimizer_fetch_quality as quality;
-        let native_fetch_quality = payload.contains_key(quality::FLAG);
-        if native_fetch_quality
-            && (self.backend != "sqlite"
-                || !quality::owns_operation(self.owner, operation, payload))
-        {
-            return Ok(refusal(
-                "database_forbidden",
-                "Optimizer fetch-quality request escaped its scope",
-            ));
-        }
-        let optimizer_read = !native_fetch_quality
-            && self.backend == "sqlite"
-            && matches!(
-                operation,
-                "optimizer.proposal.list"
-                    | "optimizer.proposal.get"
-                    | "optimizer.action.for_proposal"
-                    | "optimizer.action.list"
-                    | "daily_cost.latest"
-            );
-        if optimizer_read {
-            let expected_fields: &[&str] = match operation {
-                "optimizer.proposal.list" => &["user_id", "status", "limit"],
-                "optimizer.action.list" => &["user_id", "limit", "include_reverted"],
-                "daily_cost.latest" => &["user_id"],
-                _ => &["user_id", "proposal_id"],
-            };
-            if payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
-                || payload.len() != expected_fields.len()
-                || !expected_fields
-                    .iter()
-                    .all(|field| payload.contains_key(*field))
-            {
-                return Ok(refusal(
-                    "database_forbidden",
-                    "Optimizer read escaped the configured owner",
-                ));
-            }
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
@@ -3106,19 +3000,11 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if native_fetch_quality {
-            Some(if operation == quality::ACTIVE {
-                "query"
-            } else {
-                "command"
-            })
         } else if integration_command
             || assignment_publication
             || coordinator_report_publication
             || router_report_delivery
             || account_command
-            || optimizer_review
-            || optimizer_rejection
             || board_write
             || deadline_delivery
             || deadline_recovery
@@ -3143,7 +3029,7 @@ impl SessionTransport for SqlSession {
             || cost_experiment_report
             || resume_plan_read
             || conversation_diagnostic
-            || optimizer_read
+            || daily_cost_read
         {
             Some("query")
         } else if device_wait_kind.is_some() {
@@ -3160,7 +3046,7 @@ impl SessionTransport for SqlSession {
             } else {
                 "command"
             })
-        } else if myday_record || ui_language_record || optimizer_run {
+        } else if myday_record || ui_language_record {
             Some(if operation == "record.put" {
                 "command"
             } else {
@@ -3408,7 +3294,6 @@ impl SessionTransport for SqlSession {
                 && paper_build_task.is_none()
                 && !manual_record
                 && !draft_record
-                && !optimizer_run
                 && !desktop_record
                 && !desktop_replacement
                 && !desktop_defaults
@@ -3489,7 +3374,6 @@ impl SessionTransport for SqlSession {
                 && !desktop_record
                 && !manual_record
                 && !draft_record
-                && !optimizer_run
                 && !ui_language_record
                 && working_facts_kind.is_none()
                 && !tool_archive
@@ -3613,12 +3497,6 @@ impl SessionTransport for SqlSession {
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {
             body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
-        }
-        if optimizer_run {
-            body.insert(
-                tofu_contracts::optimizer_run::SQLITE_SCOPE.into(),
-                json!(self.owner),
-            );
         }
         if draft_record {
             body.insert("_nativeManualCompaction".into(), Value::Bool(true));

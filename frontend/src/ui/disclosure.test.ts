@@ -36,7 +36,6 @@ const TRIANGLE = /[▶▸►▷▹▾▼▿]|\\(?:u)?25(?:b[6-9a-f]|bc|bd|be|bf)
 
 /** Reviewed glyphs that are not disclosure controls: `file` + exact line fragment. */
 const NON_DISCLOSURE_GLYPHS: ReadonlyArray<{ file: RegExp; line: string; reason: string }> = [
-  { file: /^i18n\/locales\/\w+\.json$/, line: '"optimizer.runNow": "▶', reason: 'play glyph on the Run now action' },
   { file: /^i18n\/locales\/\w+\.json$/, line: '"orch.note.start": "▶', reason: 'the Start node symbol in its help note' },
   { file: /^features\/paper\/workbench\.ts$/, line: "tab === 'video' ? '▷'", reason: 'video tool mark' },
   { file: /^runtime\/sections\/paper\/report\.js$/, line: '// ▲ up / ▼ down', reason: 'comment on score-change arrows' },
@@ -143,7 +142,7 @@ function bareSummarySites(source: string): string[] {
 describe('the whole app never shows a bare disclosure triangle', () => {
   it('scans every authored source and stylesheet', () => {
     expect(FILES.filter((path) => path.endsWith('.css')).length).toBeGreaterThan(150);
-    expect(FILES).toContain('runtime/sections/optimizer.js');
+    expect(FILES).toContain('runtime/sections/timer.js');
     expect(FILES).toContain('settings-panels/database.html');
     expect(FILES).toContain('i18n/locales/en.json');
   });

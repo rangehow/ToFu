@@ -502,11 +502,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "OPTIMIZER_ENABLED": {
-      "description": "Existing optimizer enabled environment override, read through the local configuration adapter in lib/__init__.py; defaults and validation remain owned there.",
-      "owner": "lib/__init__.py",
-      "status": "documented"
-    },
     "PATH": {
       "description": "",
       "owner": "",

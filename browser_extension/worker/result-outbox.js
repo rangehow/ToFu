@@ -5,13 +5,56 @@
  * Loaded synchronously by the worker; no Chrome, network or timer dependency.
  */
 class BrowserResultOutbox {
-  constructor({maxResults = 32, maxBytes = 12 * 1024 * 1024} = {}) {
+  constructor({maxResults = 32, maxBytes = 12 * 1024 * 1024, sessionStorage = null, storageKey = 'tofuBridgeResultOutbox'} = {}) {
     this.maxResults = maxResults;
     this.maxBytes = maxBytes;
     this.oversizeError = `Browser command result exceeded the ${maxBytes / (1024 * 1024)} MiB poll transport limit`;
     this.scopes = new Map();
     this.activeScope = null;
     this.encoder = new TextEncoder();
+    this.sessionStorage = sessionStorage;
+    this.storageKey = storageKey;
+  }
+
+  persist() {
+    if (!this.sessionStorage || typeof this.sessionStorage.set !== 'function') return;
+    try {
+      const snapshot = {};
+      for (const [key, scope] of this.scopes) {
+        if (scope.pending.length > 0) {
+          // Bound persisted replay payload to stay well under chrome.storage.session 10 MiB cap.
+          snapshot[key] = scope.pending.slice(0, this.maxResults);
+        }
+      }
+      void Promise.resolve(this.sessionStorage.set({[this.storageKey]: snapshot})).catch(() => {});
+    } catch (_) {}
+  }
+
+  async restore() {
+    if (!this.sessionStorage || typeof this.sessionStorage.get !== 'function') return 0;
+    try {
+      const data = await this.sessionStorage.get(this.storageKey);
+      const snapshot = data && data[this.storageKey];
+      if (!snapshot || typeof snapshot !== 'object') return 0;
+      let restored = 0;
+      for (const [key, items] of Object.entries(snapshot)) {
+        if (!Array.isArray(items) || !items.length) continue;
+        if (!this.scopes.has(key)) {
+          this.scopes.set(key, {pending: [], leased: 0, batchMax: this.maxResults});
+        }
+        const scope = this.scopes.get(key);
+        const existingIds = new Set(scope.pending.map(item => item && item.id));
+        for (const item of items) {
+          if (item && item.id && !existingIds.has(item.id)) {
+            scope.pending.push(item);
+            restored += 1;
+          }
+        }
+      }
+      return restored;
+    } catch (_) {
+      return 0;
+    }
   }
 
   scopeKey(connection) {
@@ -39,6 +82,7 @@ class BrowserResultOutbox {
 
   enqueue(connection, result) {
     this.scope(connection).pending.push(result);
+    this.persist();
   }
 
   get size() {
@@ -86,6 +130,7 @@ class BrowserResultOutbox {
       scope.leased -= items.length;
       if (replay) scope.pending.unshift(...replay);
       this.prune();
+      this.persist();
       return true;
     };
     return Object.freeze({

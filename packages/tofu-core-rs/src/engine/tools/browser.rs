@@ -106,12 +106,53 @@ pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
             "include_records":{"type":"boolean","description":"Include candidate titles, URLs and snippets from the current document or the first element matching selector. Read the detail pages to verify the candidates."}
         }), json!([])),
         ("browser_navigate", "Open an HTTP(S) page in an automation tab, or navigate the explicitly given tab.", json!({"url":{"type":"string"}}), json!(["url"])),
-        ("browser_click", "Click a snapshot reference or CSS selector on an explicitly identified page. Requires a browser write grant.", json!({
-            "ref":{"type":"string"},"selector":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
+        ("browser_click", "Click a snapshot reference, CSS selector, or viewport (x, y) coordinate on an explicitly identified page. Requires a browser write grant.", json!({
+            "ref":{"type":"string"},"selector":{"type":"string"},
+            "x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},
+            "frame_id":{"type":"integer","minimum":0}
         }), json!([])),
         ("browser_type", "Replace a field's text by snapshot reference or CSS selector. Requires a browser write grant.", json!({
             "ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
         }), json!(["text"])),
+        ("browser_scroll", "Scroll the page or bring a selector into view on an authorized tab. Requires a browser write grant.", json!({
+            "direction":{"type":"string","enum":["up","down","top","bottom","left","right"]},
+            "amount":{"type":"integer","minimum":1},
+            "selector":{"type":"string"},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!([])),
+        ("browser_screenshot", "Capture a background CDP screenshot (viewport or full-page) of an authorized tab without stealing focus.", json!({
+            "full_page":{"type":"boolean"},
+            "format":{"type":"string","enum":["png","jpeg","webp"]},
+            "quality":{"type":"integer","minimum":1,"maximum":100}
+        }), json!([])),
+        ("browser_press_key", "Send a keyboard key or shortcut (e.g. Enter, Escape, Tab, Control+a) to the page or target element. Requires a browser write grant.", json!({
+            "keys":{"type":"string"},"ref":{"type":"string"},"selector":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
+        }), json!(["keys"])),
+        ("browser_select_option", "Select an option on a <select> dropdown by snapshot reference or CSS selector. Requires a browser write grant.", json!({
+            "ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
+        }), json!(["value"])),
+        ("browser_wait", "Wait for a CSS selector on the target page to become visible, hidden, attached, or detached.", json!({
+            "selector":{"type":"string"},
+            "condition":{"type":"string","enum":["visible","hidden","attached","detached"]},
+            "timeout":{"type":"number","minimum":0.5,"maximum":60},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!(["selector"])),
+        ("browser_execute_js", "Evaluate a scoped JavaScript expression in the target frame with structured args. Requires a browser write grant.", json!({
+            "expression":{"type":"string"},
+            "args":{"type":"object"},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!(["expression"])),
+        ("browser_drag", "Drag pointer from (from_x, from_y) to (to_x, to_y) in viewport coordinates (e.g. sliders, canvas, kanban cards). Requires a browser write grant.", json!({
+            "from_x":{"type":"number","minimum":0},"from_y":{"type":"number","minimum":0},
+            "to_x":{"type":"number","minimum":0},"to_y":{"type":"number","minimum":0},
+            "steps":{"type":"integer","minimum":1,"maximum":30},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!(["from_x","from_y","to_x","to_y"])),
+        ("browser_som_overlay", "Toggle high-contrast numbered Set-of-Mark (SoM) visual badges over interactive elements so screenshots map directly to data-tofu-ref IDs and coordinates.", json!({
+            "show":{"type":"boolean"},
+            "max_elements":{"type":"integer","minimum":1,"maximum":250},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!([])),
         ("browser_close", "Close a tab created for automation on this browser.", json!({}), json!(["tab_id"])),
     ] {
         let mut properties = extra.as_object().expect("browser schema properties").clone();
@@ -245,10 +286,13 @@ impl BrowserTools {
         cancel: &CancelToken,
     ) -> Result<Value, CommandError> {
         let token = cancel.clone();
-        let window = if matches!(command, "navigate" | "create_tab" | "read_tab") {
-            35
+        let window = if matches!(
+            command,
+            "navigate" | "create_tab" | "read_tab" | "screenshot_tab"
+        ) {
+            60
         } else {
-            25
+            30
         };
         let ticket = self.bridge.enqueue(
             device,
@@ -318,6 +362,13 @@ impl BrowserTools {
             "browser_get_text" | "browser_read_page" => "read",
             "browser_click" => "click",
             "browser_type" => "fill",
+            "browser_scroll" => "scroll",
+            "browser_screenshot" => "screenshot",
+            "browser_press_key" => "press",
+            "browser_select_option" => "select",
+            "browser_wait" => "wait",
+            "browser_drag" => "drag",
+            "browser_som_overlay" => "som_overlay",
             "browser_execute_js" | "browser_eval" => "execute",
             _ => return Err(refusal("Browser tool has no live command.")),
         };
@@ -343,6 +394,13 @@ impl BrowserTools {
             "read" => ("read_tab", "read"),
             "click" => ("page_click", "click"),
             "fill" => ("page_fill", "fill"),
+            "scroll" => ("scroll_page", "scroll"),
+            "screenshot" => ("screenshot_tab", "screenshot"),
+            "press" => ("page_press", "press"),
+            "select" => ("page_select", "select"),
+            "wait" => ("wait_for_element", "wait"),
+            "drag" => ("page_drag", "click"),
+            "som_overlay" => ("page_som_overlay", "snapshot"),
             "execute" => ("page_execute", "execute"),
             _ => unreachable!(),
         };
@@ -360,15 +418,50 @@ impl BrowserTools {
             ));
         }
         if write {
-            let value = &result["value"];
+            let value = if result.get("value").is_some() {
+                &result["value"]
+            } else {
+                &result
+            };
             if value["error"].is_string() {
                 return Err(CommandError::Extension);
             }
             return Ok(match method {
                 "fill" => json!({"success":value["success"].as_bool().unwrap_or(false)}),
                 "click" => json!({"clicked":value["clicked"].as_bool().unwrap_or(false)}),
+                "scroll" => redact_json(value, 4_000),
+                "drag" => redact_json(value, 4_000),
                 _ => redact_json(value, 10_000),
             });
+        }
+        if method == "screenshot" {
+            let data_url = result["dataUrl"]
+                .as_str()
+                .or_else(|| result["data_url"].as_str())
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": !data_url.is_empty(),
+                "url": redact_url_str(frame_url),
+                "format": result["format"].as_str().unwrap_or("png"),
+                "full_page": result["fullPage"].as_bool().unwrap_or(false),
+                "width": result["width"],
+                "height": result["height"],
+                "data_url_bytes": data_url.len(),
+                "data_url": if data_url.len() <= 512_000 { Value::String(data_url.to_owned()) } else { Value::Null },
+                "truncated_data_url": data_url.len() > 512_000,
+                "fallback_reason": result["fallbackReason"],
+            }));
+        }
+        if method == "wait" {
+            return Ok(redact_json(&result, 4_000));
+        }
+        if method == "som_overlay" {
+            let payload = if result.get("value").is_some() {
+                &result["value"]
+            } else {
+                &result
+            };
+            return Ok(redact_json(payload, 32_000));
         }
         let observed = if method == "snapshot" {
             &result["value"]

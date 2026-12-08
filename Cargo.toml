@@ -54,10 +54,13 @@ license = "MIT"
 [profile.release]
 # Parallel codegen without cross-crate LTO keeps local and managed server
 # rebuilds fast (~20-45s instead of 7+ min) while preserving full opt-level=3
-# runtime performance. Shipping distribution builds can opt into --profile dist.
+# runtime performance. Symbol stripping removes ~11 MiB of unstripped debug
+# symbol tables per release binary. Shipping distribution builds can opt into
+# --profile dist.
 lto = false
 codegen-units = 16
 incremental = true
+strip = "symbols"
 
 [profile.dist]
 inherits = "release"

@@ -228,9 +228,55 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             ("read_tab", Some("read"), Some("read"), 30, true)
         }
         "click" => {
-            params = target_params(args, true)?;
+            let coord_x = args.get("x").and_then(Value::as_f64);
+            let coord_y = args.get("y").and_then(Value::as_f64);
+            let has_coords = matches!((coord_x, coord_y), (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0);
+            params = target_params(args, !has_coords)?;
+            if has_coords {
+                params.insert("x".into(), json!(coord_x.unwrap()));
+                params.insert("y".into(), json!(coord_y.unwrap()));
+            }
             maybe_add_frame_id(&mut params, args);
             ("page_click", Some("click"), Some("write"), 25, true)
+        }
+        "drag" => {
+            let coords = ["from_x", "from_y", "to_x", "to_y"]
+                .iter()
+                .map(|k| {
+                    args.get(*k)
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                })
+                .collect::<Option<Vec<f64>>>()
+                .ok_or_else(|| {
+                    BrowserError::value_error(
+                        "from_x, from_y, to_x and to_y must be non-negative finite coordinates",
+                    )
+                })?;
+            params.insert("fromX".into(), json!(coords[0]));
+            params.insert("fromY".into(), json!(coords[1]));
+            params.insert("toX".into(), json!(coords[2]));
+            params.insert("toY".into(), json!(coords[3]));
+            let steps = args
+                .get("steps")
+                .and_then(Value::as_i64)
+                .unwrap_or(10)
+                .clamp(1, 30);
+            params.insert("steps".into(), json!(steps));
+            maybe_add_frame_id(&mut params, args);
+            ("page_drag", Some("click"), Some("write"), 25, true)
+        }
+        "som_overlay" => {
+            let show = args.get("show").and_then(Value::as_bool).unwrap_or(true);
+            let max_el = args
+                .get("max_elements")
+                .and_then(Value::as_i64)
+                .unwrap_or(100)
+                .clamp(1, 250);
+            params.insert("show".into(), Value::Bool(show));
+            params.insert("maxElements".into(), json!(max_el));
+            maybe_add_frame_id(&mut params, args);
+            ("page_som_overlay", Some("snapshot"), Some("read"), 20, true)
         }
         "fill" => {
             params = target_params(args, true)?;
@@ -653,5 +699,29 @@ mod tests {
             validate_created_tab(&json!({"id": 7}), "https://a.test").unwrap()["url"],
             "https://a.test"
         );
+
+        let coord_click = build_page_command("click", &json!({"x": 120.5, "y": 240.0})).unwrap();
+        assert_eq!(coord_click["command"], "page_click");
+        assert_eq!(coord_click["params"]["x"], 120.5);
+        assert_eq!(coord_click["params"]["y"], 240.0);
+
+        let drag = build_page_command(
+            "drag",
+            &json!({"from_x": 10, "from_y": 20, "to_x": 210, "to_y": 220, "steps": 12}),
+        )
+        .unwrap();
+        assert_eq!(drag["command"], "page_drag");
+        assert_eq!(drag["params"]["steps"], 12);
+        assert!(build_page_command(
+            "drag",
+            &json!({"from_x": -1, "from_y": 0, "to_x": 1, "to_y": 1})
+        )
+        .is_err());
+
+        let som =
+            build_page_command("som_overlay", &json!({"show": true, "max_elements": 80})).unwrap();
+        assert_eq!(som["command"], "page_som_overlay");
+        assert_eq!(som["access"], "read");
+        assert_eq!(som["params"]["maxElements"], 80);
     }
 }

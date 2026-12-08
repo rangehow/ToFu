@@ -25,7 +25,7 @@ importScripts(
 // ══════════════════════════════════════════
 
 const FETCH_TIMEOUT    = 12000;   // Abort fetch after 12s (server long-polls 8s)
-const POLL_INTERVAL    = 100;     // ms between polls (server blocks, so no busy-loop)
+const POLL_INTERVAL    = 0;       // 0ms gap between long-polls (server blocks 8s, so no busy-loop)
 const POLL_RETRY_DELAY = 3000;    // ms to wait after an error before retrying
 const COMMAND_TIMEOUT  = 25000;   // Per-command execution timeout
 // 401 handling: a wrong/missing bridge secret will NEVER succeed, so retrying
@@ -51,7 +51,7 @@ const COMMAND_TIMEOUT_OVERRIDES = {
 };
 const PROTOCOL_VERSION = 2;
 const BROWSER_CAPABILITIES = [
-  'tabs', 'navigate', 'read', 'snapshot', 'click', 'fill', 'press',
+  'tabs', 'navigate', 'read', 'snapshot', 'click', 'drag', 'som_overlay', 'fill', 'press',
   'select', 'scroll', 'wait', 'execute', 'iframes', 'frame_authority', 'network_capture',
   'network_body', 'deep_collect', 'research_hints', 'research_origin_guard',
   'devtools_console', 'js_debugger',
@@ -128,7 +128,10 @@ function bridgeConnection() {
     headers: Object.freeze(buildHeaders())});
 }
 
-const bridgeOutbox = new BrowserResultOutbox();
+const bridgeOutbox = new BrowserResultOutbox({
+  sessionStorage: typeof chrome !== 'undefined' && chrome.storage ? chrome.storage.session : null,
+});
+void bridgeOutbox.restore();
 const bridgeCommands = new BrowserCommandExecutor({
   outbox: bridgeOutbox,
   createResources: () => _createTemporaryTabScope(),
@@ -157,11 +160,12 @@ const bridgeTransport = new BrowserPollTransport({
   warn: message => console.warn(`[Bridge] ${message}`),
   repair: connection => attemptAutoRepair({serverUrl: connection.serverUrl}),
   dispatch: (command, connection) => executeAndReport(command, connection),
+  WebSocket: typeof WebSocket === 'function' ? WebSocket : null,
 }, {
   fetchTimeout: FETCH_TIMEOUT, interval: POLL_INTERVAL, retryDelay: POLL_RETRY_DELAY,
   authRetryBase: AUTH_RETRY_BASE_DELAY, authRetryMax: AUTH_RETRY_MAX_DELAY,
   authGiveUpAfter: AUTH_GIVE_UP_AFTER, upgradeRetryDelay: UPGRADE_RETRY_DELAY,
-  protocolVersion: PROTOCOL_VERSION,
+  protocolVersion: PROTOCOL_VERSION, wsEnabled: true,
 });
 
 // Response-body capture is deliberately bounded.  The payload is transient
@@ -745,7 +749,9 @@ async function executeCommand(type, params, temporaryTabs, connection = bridgeCo
     case 'devtools':       return cmdDevtools(params);
     case 'page_state':     return cmdPageState(params);
     case 'page_snapshot':  return cmdPageSnapshot(params);
+    case 'page_som_overlay': return cmdPageSomOverlay(params);
     case 'page_click':     return cmdPageClick(params);
+    case 'page_drag':      return cmdPageDrag(params);
     case 'page_fill':      return cmdPageFill(params);
     case 'page_press':     return cmdPagePress(params);
     case 'page_select':    return cmdPageSelect(params);
@@ -4716,12 +4722,132 @@ async function cmdPageSnapshot(params) {
   return {value, page};
 }
 
+function _clickAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  if (!el) return {clicked: false, error: `No element at (${x}, ${y})`};
+  const opts = {bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0};
+  el.dispatchEvent(new PointerEvent('pointerdown', {...opts, pointerId: 1, pointerType: 'mouse', buttons: 1}));
+  el.dispatchEvent(new MouseEvent('mousedown', {...opts, buttons: 1}));
+  if (typeof el.focus === 'function') { try { el.focus(); } catch (_) {} }
+  el.dispatchEvent(new PointerEvent('pointerup', {...opts, pointerId: 1, pointerType: 'mouse', buttons: 0}));
+  el.dispatchEvent(new MouseEvent('mouseup', {...opts, buttons: 0}));
+  el.dispatchEvent(new MouseEvent('click', {...opts, buttons: 0}));
+  return {clicked: true, x, y, tag: el.tagName ? el.tagName.toLowerCase() : '', text: (el.innerText || '').trim().slice(0, 120)};
+}
+
+function _dragBetweenPoints(fromX, fromY, toX, toY, steps) {
+  const startEl = document.elementFromPoint(fromX, fromY);
+  if (!startEl) return {dragged: false, error: `No element at start (${fromX}, ${fromY})`};
+  const n = Math.max(1, Math.min(30, Number(steps) || 10));
+  const base = {bubbles: true, cancelable: true, view: window, button: 0};
+  startEl.dispatchEvent(new PointerEvent('pointerdown', {...base, clientX: fromX, clientY: fromY, pointerId: 1, pointerType: 'mouse', buttons: 1}));
+  startEl.dispatchEvent(new MouseEvent('mousedown', {...base, clientX: fromX, clientY: fromY, buttons: 1}));
+  let target = startEl;
+  for (let i = 1; i <= n; i += 1) {
+    const cx = fromX + ((toX - fromX) * i) / n;
+    const cy = fromY + ((toY - fromY) * i) / n;
+    target = document.elementFromPoint(cx, cy) || target;
+    target.dispatchEvent(new PointerEvent('pointermove', {...base, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', buttons: 1}));
+    target.dispatchEvent(new MouseEvent('mousemove', {...base, clientX: cx, clientY: cy, buttons: 1}));
+  }
+  target.dispatchEvent(new PointerEvent('pointerup', {...base, clientX: toX, clientY: toY, pointerId: 1, pointerType: 'mouse', buttons: 0}));
+  target.dispatchEvent(new MouseEvent('mouseup', {...base, clientX: toX, clientY: toY, buttons: 0}));
+  return {dragged: true, from: {x: fromX, y: fromY}, to: {x: toX, y: toY}, steps: n};
+}
+
+function _renderSomOverlay(show, maxElements) {
+  const ROOT_ID = 'tofu-som-overlay-root';
+  const existing = document.getElementById(ROOT_ID);
+  if (existing) existing.remove();
+  if (!show) return {shown: false, count: 0, marks: []};
+
+  const root = document.createElement('div');
+  root.id = ROOT_ID;
+  root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+  const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+  const marks = [];
+  let idx = 1;
+  let prefix = null;
+  for (const el of document.querySelectorAll(selector)) {
+    if (marks.length >= maxElements) break;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) continue;
+    if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) continue;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') continue;
+    let ref = el.getAttribute('data-tofu-ref');
+    if (!ref) {
+      prefix ??= 'som' + Date.now().toString(36);
+      ref = prefix + '-' + idx;
+      el.setAttribute('data-tofu-ref', ref);
+    }
+    const box = document.createElement('div');
+    box.style.cssText = `position:fixed;left:${Math.round(rect.left)}px;top:${Math.round(rect.top)}px;width:${Math.round(rect.width)}px;height:${Math.round(rect.height)}px;border:1.5px solid #ff3b30;box-sizing:border-box;pointer-events:none;`;
+    const badge = document.createElement('span');
+    badge.textContent = String(idx);
+    badge.style.cssText = 'position:absolute;left:-1px;top:-14px;background:#ff3b30;color:#fff;font:700 11px/13px monospace;padding:0 3px;border-radius:2px;';
+    box.appendChild(badge);
+    root.appendChild(box);
+    marks.push({
+      mark: idx,
+      ref,
+      tag: el.tagName.toLowerCase(),
+      text: (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      cx: Math.round(rect.left + rect.width / 2),
+      cy: Math.round(rect.top + rect.height / 2),
+    });
+    idx += 1;
+  }
+  document.documentElement.appendChild(root);
+  return {shown: true, count: marks.length, marks};
+}
+
+async function cmdPageSomOverlay(params) {
+  const tabId = Number(params.tabId);
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url && isProtectedUrl(tab.url)) throw new Error('Cannot annotate protected page');
+  await _assertExpectedDomain(params, tab);
+  const results = await chrome.scripting.executeScript({
+    target: _pageTarget(params),
+    func: _renderSomOverlay,
+    args: [params.show !== false, Math.max(1, Math.min(250, Number(params.maxElements) || 100))],
+  });
+  const value = results && results[0] && results[0].result;
+  return {value: value || {shown: false, count: 0, marks: []}, page: await cmdPageState(params)};
+}
+
 async function cmdPageClick(params) {
   await _assertExpectedDomain(params);
+  if (!params.ref && !params.selector && typeof params.x === 'number' && typeof params.y === 'number') {
+    const tab = await chrome.tabs.get(Number(params.tabId));
+    if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+    const results = await chrome.scripting.executeScript({
+      target: _pageTarget(params),
+      world: 'MAIN',
+      func: _clickAtPoint,
+      args: [params.x, params.y],
+    });
+    const result = results && results[0] && results[0].result;
+    return {value: result || {clicked: false}, page: await cmdPageState(params)};
+  }
   const result = await cmdClickElement(Object.assign({}, params, {
     selector: _selectorForPageParams(params),
   }));
   return {value: result, page: await cmdPageState(params)};
+}
+
+async function cmdPageDrag(params) {
+  const tab = await chrome.tabs.get(Number(params.tabId));
+  if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+  await _assertExpectedDomain(params, tab);
+  const results = await chrome.scripting.executeScript({
+    target: _pageTarget(params),
+    world: 'MAIN',
+    func: _dragBetweenPoints,
+    args: [Number(params.fromX), Number(params.fromY), Number(params.toX), Number(params.toY), Number(params.steps) || 10],
+  });
+  const result = results && results[0] && results[0].result;
+  return {value: result || {dragged: false}, page: await cmdPageState(params)};
 }
 
 async function cmdPageFill(params) {

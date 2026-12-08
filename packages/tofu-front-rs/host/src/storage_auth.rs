@@ -462,6 +462,24 @@ impl AuthGate {
         }
     }
 
+    /// Validate a bridge secret for `/api/browser/ws`, enforcing the exact same
+    /// `agents:bridge` scope and positive owner boundary as `/api/browser/poll`.
+    pub(crate) async fn authorize_browser_ws_secret(&self, secret: &str) -> GateDecision {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return GateDecision::Unauthorized;
+        }
+        match self.validate_credential(trimmed.to_string()).await {
+            Ok(Some(context))
+                if context.scopes.contains("agents:bridge") && context.owner_user_id.is_some() =>
+            {
+                GateDecision::Allow(Some(context))
+            }
+            Ok(_) => GateDecision::Unauthorized,
+            Err(refusal) => refusal,
+        }
+    }
+
     /// Authenticate an upgrade before a connection can read subscriptions or stop a task.
     pub(crate) async fn authorize_push(
         &self,

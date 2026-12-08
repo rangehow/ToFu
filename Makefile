@@ -193,6 +193,9 @@ docs-paths-check: ## Check the docs path baseline and catalog references
 architecture-check: ## Verify the normal dependency graph and storage-engine boundary
 	$(CARGO) run --locked --offline -p tofu-xtask -- architecture
 
+bench: ## Run the pure-Rust reproducible benchmark suite (release profile)
+	$(CARGO) run --locked --offline -p tofu-xtask -- bench --release
+
 retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
 	$(CARGO) run --locked --offline -p tofu-xtask -- retired-tests --git
 

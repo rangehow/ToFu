@@ -252,21 +252,24 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
             .as_u64()
             .unwrap();
         assert!(interval > 0 && interval <= 1000);
-        if settled.is_none() {
-            let mut control = ControlFile::open(&data_dir).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while control
-                .read_current()
-                .unwrap()
-                .payload_manifest_block_id
-                .is_none()
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(2 * interval + 500));
+        // Adoption is driven by the daemon's idle maintenance window, not by
+        // readiness or by the control manifest alone. Give every cycle a full
+        // window after the manifest appears; otherwise the first cycle can
+        // stop the daemon while the initial deferred payload is still being
+        // adopted, and the next read-only reopen would legitimately finish
+        // that first adoption instead of proving steady state.
+        let mut control = ControlFile::open(&data_dir).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while control
+            .read_current()
+            .unwrap()
+            .payload_manifest_block_id
+            .is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
         }
+        std::thread::sleep(Duration::from_millis(2 * interval + 500));
         drop(child.stdin.take());
         let output = child.wait_with_output().unwrap();
         assert!(
@@ -308,7 +311,20 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
             "expected the shutdown checkpoint to leave only empty WAL generations, got {wal:?}",
         );
         if let Some(previous) = &settled {
-            assert_eq!(&after, previous);
+            // The active WAL generation name and CONTROL contents rotate on
+            // every graceful lifecycle even when no user write occurs; they
+            // are lifecycle metadata, not payload. Accumulation would show up
+            // as new or rewritten blocks or payload segments.
+            let payload_state = |files: &BTreeMap<PathBuf, (u64, blake3::Hash)>| {
+                files
+                    .iter()
+                    .filter(|(path, _)| {
+                        path.starts_with("blocks") || path.starts_with("payload-segments")
+                    })
+                    .map(|(path, value)| (path.clone(), *value))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(payload_state(&after), payload_state(previous));
         }
         settled = Some(after);
     }

@@ -867,7 +867,18 @@ fn event_record_with_projection(
     }
     if request.terminal {
         merge_terminal_client_trace(&mut next_projection, &attempt, stored_task_id)?;
-        super::projection_slim::slim_terminal_projection(&mut next_projection);
+        // Resumable terminal states (`failed`, `interrupted`, `truncated`) keep
+        // their full provider replay items and segment payloads intact so a
+        // follow-up Continue/Resume attempt can replay losslessly; finalized
+        // non-resumable states (`completed`, `superseded`, `cancelled`) slim
+        // dead replay ciphertext, duplicated segment payloads, and verbose
+        // `apiRounds` telemetry at commit time.
+        if !matches!(
+            request.status.as_str(),
+            "failed" | "interrupted" | "truncated"
+        ) {
+            super::projection_slim::slim_terminal_projection(&mut next_projection);
+        }
         replay_patch = match crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
             &next_projection,
@@ -1888,8 +1899,6 @@ pub(crate) fn recover(
             &turn_id,
             loaded_turn.projection_head.as_ref(),
         )?;
-        let mut projection = projection;
-        super::projection_slim::slim_terminal_projection(&mut projection);
         turn.insert("projection".to_owned(), Value::Object(projection.clone()));
         turn.remove("_projectionHead");
         turn.insert("status".to_owned(), Value::String("interrupted".to_owned()));

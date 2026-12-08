@@ -2067,11 +2067,13 @@ other than `_reasoning_resolution`); and (4) historical `timingTrace` arrays
 **Decision:**
 1. **`packages/tofu-db/src/turn/projection_slim.rs`:**
    - `slim_terminal_projection` runs automatically inside `turn.event.record`
-     terminal settlement and restart-recovery terminalization (stripping items
-     1–3 while preserving `timingTrace`, visible prose, billing/usage,
+     for non-resumable finalized settlements (`completed`, `superseded`,
+     `cancelled`; resumable `failed`/`interrupted`/`truncated` states retain
+     full replay items and segment payloads for Continue/Resume). It strips
+     items 1–3 while preserving `timingTrace`, visible prose, billing/usage,
      `_reasoning_resolution`, and valid `tool_use` segment object structure;
      frontend `segment-blocks.ts` hydrates omitted `segment.input` from
-     `toolRounds[*].toolArgs`). A top-level patch fallback handles legacy turns
+     `toolRounds[*].toolArgs`. A top-level patch fallback handles legacy turns
      whose element-level slimming diff exceeds the patch operation bound.
    - `slim_archived_turn_projection` adds compaction of historical `timingTrace`
      (keeping duration/summary fields and `kind == "compaction"` spans) and

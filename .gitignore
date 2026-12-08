@@ -111,6 +111,7 @@
 !/scripts/stage_native_bundle.sh
 !/scripts/i18n_html_templates.mjs
 !/scripts/release_server.sh
+!/scripts/deploy_local.sh
 !/scripts/smoke_server.sh
 !/scripts/AGENTS.md
 !/scripts/vite_asset_retention.mjs

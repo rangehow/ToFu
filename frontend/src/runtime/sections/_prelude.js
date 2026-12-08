@@ -799,6 +799,7 @@ nativeVisibility.subscribe(() => {
     console.warn('[native-bridge] visibilitychange relay failed:', error);
   }
 });
+window.__tofuEffectiveHidden = () => nativeVisibility.isEffectivelyHidden();
 // A verified restart changes the main bundle, which only a navigation can
 // load. This owner refuses while the composer owns a draft/attachment (or the
 // tab is hidden), so the explicit reload offer remains the fallback.

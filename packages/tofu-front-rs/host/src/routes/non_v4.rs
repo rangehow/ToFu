@@ -59,11 +59,8 @@ use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
 
 const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
-static PROCESS_BOOT_ID: OnceLock<String> = OnceLock::new();
-
 pub(super) fn boot_id() -> &'static str {
-    PROCESS_BOOT_ID
-        .get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", std::process::id())))
+    crate::process_boot_id()
 }
 
 static EXECUTABLE_DIGEST: OnceLock<Option<String>> = OnceLock::new();
@@ -1660,11 +1657,15 @@ pub(crate) async fn handle(
                 ));
             }
             let p = routes.uploads_dir().join("papers").join(&fname);
-            let bytes = std::fs::read(&p).unwrap_or_default();
+            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p).unwrap_or_default())
+                .await
+                .unwrap_or_default();
             (fname, bytes)
         };
         let (pages, text) = if pdf_bytes.starts_with(b"%PDF-") {
-            inspect_pdf_bytes(&pdf_bytes)
+            tokio::task::spawn_blocking(move || inspect_pdf_bytes(&pdf_bytes))
+                .await
+                .unwrap_or_else(|_| (0, String::new()))
         } else {
             (0, String::new())
         };

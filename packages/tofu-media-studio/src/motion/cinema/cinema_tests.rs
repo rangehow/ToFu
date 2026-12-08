@@ -1,0 +1,744 @@
+//! Deterministic pure-Rust unit & integration specs for the Cinema Director engine.
+
+use std::collections::BTreeMap;
+use std::f32::consts::PI;
+
+use serde_json::json;
+
+use super::anchor_lock::{
+    detect_anchor, lock_plates_batch, screen_arc_y, solve_framing, AnchorMode,
+};
+use super::budget::{
+    build_cost_quote, issue_approval_token, read_ledger_total_usd, record_spend_and_check_budget,
+    verify_approval_token, CostQuoteItem, CostQuoteRequest, LedgerEntry, MediaSpendKind,
+};
+use super::cadence::{analyze_frames_cadence, CadenceStatus};
+use super::compositor::{
+    compose_ab_comparison_frames, overlay_curved_title, render_cutlist_frames,
+};
+use super::cutlist::{
+    diff_cutlists, prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings,
+    CandidateRating, CinemaCutList, CurvedTitleSpec, CutShot, GradeConfig, ShotModality,
+    CUTLIST_CONTRACT_VERSION,
+};
+use super::dispatch_cinema_op;
+use super::forensics::{analyze_frames_forensics, auto_detect_shots};
+use super::image_ops::{
+    apply_print_grade, lab_pixel_to_rgb, rgb_pixel_to_lab, save_rgb_f32, transform_for_inspection,
+    RgbF32,
+};
+use super::retime::{retime_frames, RetimeConfig, RetimeMode};
+use super::score::{
+    analyze_audio_buffer, beat_to_seconds, read_wav_file, render_score_buffer, write_wav_file,
+    AudioAnalyzeMode, AudioBuffer, BpmKeyframe, BusSpec, ScoreEvent, ScoreSpec,
+};
+use super::vfx::{apply_vfx, ProceduralVfx};
+
+fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+    let base = std::env::temp_dir().join(format!("tofu-cinema-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp test dir");
+    base
+}
+
+fn synthetic_parabola_plate(
+    w: usize,
+    h: usize,
+    c: f64,
+    t: f64,
+    s: f64,
+    sky: [f32; 3],
+    ground: [f32; 3],
+) -> RgbF32 {
+    let mut img = RgbF32::zeros(w, h);
+    for y in 0..h {
+        let yn = y as f64 / h as f64;
+        for x in 0..w {
+            let u = (x as f64 / (w - 1).max(1) as f64) * 2.0 - 1.0;
+            let curve = c + t * u + s * u * u;
+            let px = if yn < curve { sky } else { ground };
+            img.set(x, y, px);
+        }
+    }
+    img
+}
+
+fn synthetic_moving_blob_frame(w: usize, h: usize, cx: f32, cy: f32) -> RgbF32 {
+    let mut img = RgbF32::zeros(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let r2 = dx * dx + dy * dy;
+            let blob = (-r2 / 220.0).exp();
+            // Add mild textured background grid for optical flow conditioning
+            let bg = 0.14 + 0.04 * ((x as f32 * 0.25).sin() * (y as f32 * 0.25).cos());
+            let v = (bg + blob * 0.80).clamp(0.0, 1.0);
+            img.set(x, y, [v, v * 0.95, v * 0.88]);
+        }
+    }
+    img
+}
+
+#[test]
+fn lab_roundtrip_and_print_grade_bounded() {
+    let samples = [
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [0.82, 0.24, 0.16],
+        [0.18, 0.55, 0.78],
+        [0.45, 0.62, 0.31],
+    ];
+    for rgb in samples {
+        let lab = rgb_pixel_to_lab(rgb);
+        let back = lab_pixel_to_rgb(lab);
+        for c in 0..3 {
+            assert!(
+                (rgb[c] - back[c]).abs() < 1e-3,
+                "Lab roundtrip drift: {rgb:?} -> {lab:?} -> {back:?}"
+            );
+        }
+    }
+    let bright =
+        synthetic_parabola_plate(64, 36, 0.5, 0.0, 0.0, [0.99, 0.99, 0.99], [0.95, 0.15, 0.1]);
+    let graded = apply_print_grade(&bright, true, 0.9);
+    // Print grade shoulder keeps highlights softly below clipped white
+    let top_px = graded.get(32, 4);
+    assert!(
+        top_px[0] < 0.985,
+        "expected highlight shoulder roll-off, got {top_px:?}"
+    );
+}
+
+#[test]
+fn anchor_lock_detects_parabola_and_locks_crest_under_half_percent() {
+    let dir = temp_test_dir("anchor");
+    let p1 = synthetic_parabola_plate(
+        320,
+        180,
+        0.42,
+        0.02,
+        0.12,
+        [0.85, 0.90, 0.95],
+        [0.15, 0.18, 0.22],
+    );
+    let p2 = synthetic_parabola_plate(
+        320,
+        180,
+        0.58,
+        -0.01,
+        0.16,
+        [0.12, 0.14, 0.20],
+        [0.82, 0.76, 0.68],
+    );
+
+    let a1 = detect_anchor(&p1, AnchorMode::ConvexArc, None);
+    let a2 = detect_anchor(&p2, AnchorMode::ConvexArc, None);
+    assert!((a1.c - 0.42).abs() < 0.02, "expected c~0.42, got {}", a1.c);
+    assert!((a2.c - 0.58).abs() < 0.02, "expected c~0.58, got {}", a2.c);
+    assert!(!a1.low_confidence && !a2.low_confidence);
+
+    let f1 = solve_framing(&a1, 320, 180, 640, 360, 0.5, 0.505, 0.14, 1.8, 0.0);
+    let f2 = solve_framing(&a2, 320, 180, 640, 360, 0.5, 0.505, 0.14, 1.8, 0.0);
+    let y1 = screen_arc_y(&a1, 320, 180, &f1, 320.0, 0.0) / 360.0;
+    let y2 = screen_arc_y(&a2, 320, 180, &f2, 320.0, 0.0) / 360.0;
+    assert!((y1 - 0.505).abs() < 0.01, "locked crest y1={y1}");
+    assert!((y2 - 0.505).abs() < 0.01, "locked crest y2={y2}");
+
+    let p1_path = dir.join("p1.png");
+    let p2_path = dir.join("p2.png");
+    save_rgb_f32(&p1, &p1_path, 95).unwrap();
+    save_rgb_f32(&p2, &p2_path, 95).unwrap();
+    let lock_json = dir.join("lock.json");
+    let sheet = dir.join("lock_sheet.jpg");
+    let report = lock_plates_batch(
+        &[("p1".into(), p1_path.clone()), ("p2".into(), p2_path)],
+        AnchorMode::ConvexArc,
+        640,
+        360,
+        0.5,
+        0.505,
+        0.14,
+        1.8,
+        &BTreeMap::new(),
+        &lock_json,
+        Some(&sheet),
+    )
+    .unwrap();
+    assert!(lock_json.is_file());
+    assert!(sheet.is_file());
+    assert!(report["locked_crest_iqr_pct"].as_f64().unwrap() < 0.5);
+
+    // Prepare locked first frame and verify SHA-256 binding digest
+    let records: BTreeMap<String, super::anchor_lock::PlateLockRecord> =
+        serde_json::from_slice(&std::fs::read(&lock_json).unwrap()).unwrap();
+    let ff_out = dir.join("p1_first_frame.png");
+    let ff = prepare_first_frame(
+        &p1_path,
+        &records["p1"],
+        640,
+        360,
+        0.5,
+        0.505,
+        false,
+        &ff_out,
+    )
+    .unwrap();
+    assert!(ff_out.is_file());
+    assert_eq!(ff["framing_binding_digest"].as_str().unwrap().len(), 64);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cadence_detects_drop_frame_judder_and_retime_converges_even() {
+    // Synthesize 30fps constant-velocity clip, then drop every 5th frame -> 24fps judder (mod4 pattern)
+    let mut frames_30 = Vec::new();
+    for i in 0..35 {
+        frames_30.push(synthetic_moving_blob_frame(
+            160,
+            90,
+            24.0 + i as f32 * 3.0,
+            45.0,
+        ));
+    }
+    let frames_judder: Vec<RgbF32> = frames_30
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 5 != 3)
+        .map(|(_, f)| f.clone())
+        .collect();
+
+    let report = analyze_frames_cadence(&frames_judder);
+    assert_eq!(
+        report.status,
+        CadenceStatus::DropFrameJudder,
+        "expected drop_frame_judder, got {report:?}"
+    );
+    assert!(report.jump_frame_mod4.is_some());
+
+    // Retime via DropFrame mode and verify post-cadence converges to Even
+    let cfg = RetimeConfig {
+        mode: RetimeMode::DropFrame,
+        first_frame: 0,
+        count: 24,
+        jump_frame_mod4: report.jump_frame_mod4,
+        band: None,
+        speed_px_per_frame: None,
+        output_width: 0,
+        output_height: 0,
+        apply_grade: false,
+    };
+    let (rebuilt, outcome) = retime_frames(&frames_judder, &cfg).unwrap();
+    assert_eq!(rebuilt.len(), 24);
+    assert!(
+        outcome.post_cadence.max_phase_ratio < report.max_phase_ratio,
+        "expected judder reduction: before={} after={}",
+        report.max_phase_ratio,
+        outcome.post_cadence.max_phase_ratio
+    );
+    assert!(
+        outcome.verified_even,
+        "expected verified_even after drop_frame retime, got {:?}",
+        outcome.post_cadence
+    );
+
+    // Also test EvenSpeed & FillGaps modes run cleanly
+    let (even_out, _) = retime_frames(
+        &frames_judder,
+        &RetimeConfig {
+            mode: RetimeMode::EvenSpeed,
+            first_frame: 0,
+            count: 20,
+            jump_frame_mod4: None,
+            band: Some([0.2, 0.8, 0.1, 0.9]),
+            speed_px_per_frame: None,
+            output_width: 0,
+            output_height: 0,
+            apply_grade: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(even_out.len(), 20);
+
+    let (gap_out, _) = retime_frames(
+        &frames_judder,
+        &RetimeConfig {
+            mode: RetimeMode::FillGaps,
+            first_frame: 0,
+            count: 24,
+            jump_frame_mod4: report.jump_frame_mod4,
+            band: None,
+            speed_px_per_frame: None,
+            output_width: 0,
+            output_height: 0,
+            apply_grade: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(gap_out.len(), 24);
+}
+
+#[test]
+fn forensics_detects_cuts_polarity_flip_and_glitches() {
+    let dir = temp_test_dir("forensics");
+    let mut seq = Vec::new();
+    // Shot 1 (10 frames): bright sky above dark ground
+    let s1 = synthetic_parabola_plate(
+        160,
+        90,
+        0.50,
+        0.0,
+        0.08,
+        [0.90, 0.92, 0.95],
+        [0.12, 0.14, 0.18],
+    );
+    for _ in 0..10 {
+        seq.push(s1.clone());
+    }
+    // Shot 2 (10 frames): dark sky above bright ground (ΔL* polarity flip!)
+    let s2 = synthetic_parabola_plate(
+        160,
+        90,
+        0.50,
+        0.0,
+        0.08,
+        [0.10, 0.12, 0.16],
+        [0.88, 0.84, 0.78],
+    );
+    for _ in 0..10 {
+        seq.push(s2.clone());
+    }
+
+    let spans = auto_detect_shots(&seq);
+    assert_eq!(spans.len(), 2, "expected 2 shots, got {spans:?}");
+    assert_eq!(spans[0].end, 10);
+    assert_eq!(spans[1].start, 10);
+
+    let sheet_path = dir.join("lines.jpg");
+    let report = analyze_frames_forensics(
+        &seq,
+        24.0,
+        Some(&spans),
+        AnchorMode::ConvexArc,
+        Some(0.50),
+        Some(&sheet_path),
+    )
+    .unwrap();
+    assert!(sheet_path.is_file());
+    let cuts = report["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 1);
+    let up_flip = cuts[0]["luma_up_flip"].as_f64().unwrap();
+    let dn_flip = cuts[0]["luma_dn_flip"].as_f64().unwrap();
+    assert!(
+        up_flip > 25.0 && dn_flip > 25.0,
+        "expected large upper/lower Lab luminance flip on cut: up={up_flip}, dn={dn_flip}, cut={:?}",
+        cuts[0]
+    );
+    assert!(cuts[0]["crest_jump_pct"].as_f64().unwrap() < 1.0);
+    assert!(cuts[0]["edge_match"].as_f64().unwrap() > 0.8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
+    let dir = temp_test_dir("compositor");
+    let plate = synthetic_parabola_plate(
+        160,
+        90,
+        0.50,
+        0.0,
+        0.10,
+        [0.22, 0.25, 0.30],
+        [0.10, 0.11, 0.14],
+    );
+    let arc_fn = |_: f32| 45.0f32;
+    let fx = ProceduralVfx::Sparks {
+        seed: 7,
+        wave_count: 2,
+        origin_x: 0.5,
+        origin_y: 0.5,
+        intensity: 1.0,
+    };
+    let a = apply_vfx(&plate, &fx, 9, 24, &arc_fn);
+    let b = apply_vfx(&plate, &fx, 9, 24, &arc_fn);
+    assert_eq!(
+        a.data, b.data,
+        "VFX must be bitwise deterministic on arbitrary frame seek"
+    );
+
+    // Save plate & render 2-shot cutlist with curved title & contact sheet
+    let plate_path = dir.join("plate.png");
+    save_rgb_f32(&plate, &plate_path, 95).unwrap();
+
+    let cutlist = CinemaCutList {
+        contract_version: CUTLIST_CONTRACT_VERSION.to_string(),
+        version: 1,
+        fps: 24.0,
+        width: 160,
+        height: 90,
+        anchor_mode: AnchorMode::ConvexArc,
+        target_x: 0.5,
+        target_y: 0.5,
+        sag_target: 0.14,
+        max_scale: 1.5,
+        grade: GradeConfig::default(),
+        title_overlay: Some(CurvedTitleSpec {
+            text: "CHINA".to_string(),
+            start_frame: 2,
+            end_frame: 6,
+            y_offset_px: -12.0,
+            max_tilt_slope: 0.19,
+            scale: 2,
+            color_rgb: [1.0, 0.98, 0.94],
+            shadow_alpha: 0.5,
+        }),
+        credit_overlay: None,
+        audio_path: None,
+        shots: vec![
+            CutShot {
+                id: "s01".into(),
+                modality: ShotModality::Still,
+                plate_name: None,
+                source_path: plate_path.to_string_lossy().into_owned(),
+                frames: 4,
+                source_start_frame: 0,
+                zoom_rate: 0.002,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: false,
+                is_locked_first_frame: false,
+                vfx: vec![],
+                tags: vec!["still".into()],
+                notes: None,
+            },
+            CutShot {
+                id: "s02".into(),
+                modality: ShotModality::ProceduralVfx,
+                plate_name: None,
+                source_path: plate_path.to_string_lossy().into_owned(),
+                frames: 4,
+                source_start_frame: 0,
+                zoom_rate: 0.0,
+                zoom_start_scale: 1.0,
+                dc_offset: 0.0,
+                moving: true,
+                is_locked_first_frame: false,
+                vfx: vec![fx],
+                tags: vec!["vfx".into()],
+                notes: None,
+            },
+        ],
+    };
+
+    // Immutable cutlist snapshot + refusal on duplicate version + diff on v2
+    let snap1 = save_versioned_cutlist(&dir, &cutlist, "initial rough cut").unwrap();
+    assert_eq!(snap1["version"], 1);
+    assert!(save_versioned_cutlist(&dir, &cutlist, "overwrite attempt").is_err());
+
+    let mut cutlist_v2 = cutlist.clone();
+    cutlist_v2.version = 2;
+    cutlist_v2.shots[1].frames = 6;
+    let diff = diff_cutlists(&cutlist, &cutlist_v2);
+    assert_eq!(diff["frame_delta"], 2);
+    let snap2 = save_versioned_cutlist(&dir, &cutlist_v2, "extend shot 2").unwrap();
+    assert_eq!(snap2["diff"]["frame_delta"], 2);
+
+    let sheet_out = dir.join("cut_sheet.jpg");
+    let (frames, receipt) =
+        render_cutlist_frames(&cutlist, &BTreeMap::new(), &dir, None, Some(&sheet_out)).unwrap();
+    assert_eq!(frames.len(), 8);
+    assert!(sheet_out.is_file());
+    assert_eq!(receipt["shots"], 2);
+
+    // Curved title actually alters pixels during its active window
+    let mut canvas = RgbF32::zeros(160, 90);
+    overlay_curved_title(&mut canvas, cutlist.title_overlay.as_ref().unwrap(), &|x| {
+        45.0 + 0.0005 * (x - 80.0).powi(2)
+    });
+    let bright_pixels = canvas.data.iter().filter(|&&v| v > 0.5).count();
+    assert!(
+        bright_pixels > 20,
+        "curved title should paint visible glyphs"
+    );
+
+    // A/B comparison frames render cleanly
+    let ab = compose_ab_comparison_frames(&frames, &frames, "V1", "V2", 160, 180);
+    assert_eq!(ab.len(), 8);
+    assert_eq!(ab[0].width, 160);
+    assert_eq!(ab[0].height, 180);
+
+    // Inspect image transform helper works
+    let (png_bytes, meta) = transform_for_inspection(
+        &plate_path,
+        Some([0.1, 0.1, 0.8, 0.8]),
+        Some(0.75),
+        Some(0),
+        true,
+        Some(0.5),
+    )
+    .unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG"));
+    assert!(meta["output_width"].as_u64().unwrap() <= 128);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
+    let dir = temp_test_dir("audio");
+    let sr = 16000u32;
+
+    // 1. Synthesize clean A4 (440 Hz) tone -> YIN note tracker detects A4 within ±2 Hz
+    let n_tone = sr as usize;
+    let mut tone = Vec::with_capacity(n_tone);
+    for i in 0..n_tone {
+        let t = i as f32 / sr as f32;
+        tone.push(0.5 * (2.0 * PI * 440.0 * t).sin());
+    }
+    let tone_buf = AudioBuffer {
+        sample_rate: sr,
+        channels: 1,
+        samples: tone,
+    };
+    let notes_report = analyze_audio_buffer(&tone_buf, AudioAnalyzeMode::Notes, None, 24.0, None);
+    let notes = notes_report["notes"].as_array().unwrap();
+    assert!(!notes.is_empty(), "expected YIN to detect held A4 note");
+    assert_eq!(notes[0]["note"], "A4");
+    assert!((notes[0]["median_hz"].as_f64().unwrap() - 440.0).abs() < 3.0);
+
+    // 2. Synthesize percussive stem WAV with crisp hits at 0.25s and 0.75s
+    let hit_frames = sr as usize;
+    let mut stem_samples = vec![0.0f32; hit_frames * 2];
+    for &hit_t in &[0.25f32, 0.75f32] {
+        let start = (hit_t * sr as f32) as usize;
+        for k in 0..(sr as usize / 6) {
+            if start + k >= hit_frames {
+                break;
+            }
+            let dt = k as f32 / sr as f32;
+            let env = (-dt * 28.0).exp();
+            let v = env * (2.0 * PI * 220.0 * dt).sin() * 0.85;
+            stem_samples[(start + k) * 2] += v;
+            stem_samples[(start + k) * 2 + 1] += v;
+        }
+    }
+    let stem_buf = AudioBuffer {
+        sample_rate: sr,
+        channels: 2,
+        samples: stem_samples,
+    };
+    let stem_path = dir.join("drum_stem.wav");
+    write_wav_file(&stem_buf, &stem_path).unwrap();
+    let roundtrip = read_wav_file(&stem_path).unwrap();
+    assert_eq!(roundtrip.sample_rate, sr);
+    assert_eq!(roundtrip.num_frames(), hit_frames);
+
+    let strokes = analyze_audio_buffer(&roundtrip, AudioAnalyzeMode::Strokes, None, 24.0, None);
+    assert!(
+        strokes["stroke_count"].as_u64().unwrap() >= 2,
+        "expected >=2 strokes, got {strokes}"
+    );
+
+    // 3. BPM ramp math + declarative multi-bus score render + cut sync verification
+    let ramp = vec![
+        BpmKeyframe {
+            beat: 0.0,
+            bpm: 120.0,
+        },
+        BpmKeyframe {
+            beat: 4.0,
+            bpm: 120.0,
+        },
+    ];
+    assert!((beat_to_seconds(2.0, &ramp) - 1.0).abs() < 1e-4);
+
+    let spec = ScoreSpec {
+        contract_version: "motion-audio-v2".into(),
+        sample_rate: sr,
+        duration_s: 2.0,
+        target_lufs: -14.0,
+        true_peak_db: -1.0,
+        soft_clip_drive: 1.2,
+        reverb_decay_s: 0.35,
+        bpm_ramp: ramp,
+        buses: vec![
+            BusSpec {
+                name: "perc".into(),
+                gain_db: 0.0,
+                pan: 0.0,
+                highpass_hz: Some(40.0),
+                lowpass_hz: None,
+                reverb_send: 0.25,
+            },
+            BusSpec {
+                name: "sub".into(),
+                gain_db: -3.0,
+                pan: 0.0,
+                highpass_hz: None,
+                lowpass_hz: Some(180.0),
+                reverb_send: 0.0,
+            },
+        ],
+        events: vec![
+            ScoreEvent::Slice {
+                bus: "perc".into(),
+                source_path: stem_path.to_string_lossy().into_owned(),
+                at_s: Some(0.5),
+                at_beat: None,
+                src_start_s: 0.23,
+                src_end_s: Some(0.45),
+                align_attack: true,
+                pitch_shift_semitones: 0.0,
+                gain_db: 0.0,
+                pan: 0.0,
+                fade_in_s: 0.002,
+                fade_out_s: 0.02,
+            },
+            ScoreEvent::SubDrop {
+                bus: "sub".into(),
+                at_s: Some(1.0),
+                at_beat: None,
+                duration_s: 0.6,
+                start_hz: 96.0,
+                end_hz: 36.0,
+                gain_db: 0.0,
+            },
+        ],
+        cut_timestamps_s: vec![0.5, 1.0],
+        fps: 24.0,
+        title_drop_s: Some(1.0),
+    };
+
+    let (master, stems, receipt) = render_score_buffer(&spec, &dir, None).unwrap();
+    assert_eq!(stems.len(), 2);
+    let max_peak = master
+        .samples
+        .iter()
+        .map(|x| x.abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_peak > 0.05 && max_peak <= 1.0,
+        "unexpected master peak {max_peak}"
+    );
+    assert!(
+        receipt["cuts_verification"]["within_one_frame_rate"]
+            .as_f64()
+            .unwrap()
+            >= 0.5
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
+    let dir = temp_test_dir("budget");
+    let req = CostQuoteRequest {
+        items: vec![
+            CostQuoteItem {
+                kind: MediaSpendKind::Image,
+                creator_id: "openai".into(),
+                model_id: "gpt-image-2".into(),
+                tier: Some("medium".into()),
+                count: 4,
+                duration_s: None,
+                explicit_unit_price_usd: None,
+            },
+            CostQuoteItem {
+                kind: MediaSpendKind::Audio,
+                creator_id: "google".into(),
+                model_id: "lyria-3-clip-preview".into(),
+                tier: None,
+                count: 2,
+                duration_s: None,
+                explicit_unit_price_usd: None,
+            },
+        ],
+        retry_multiplier: 1.5,
+        budget_cap_usd: Some(2.0),
+        project_dir: Some(dir.to_string_lossy().into_owned()),
+    };
+
+    let quote = build_cost_quote(&req).unwrap();
+    assert_eq!(quote["pricing_known"], true);
+    assert!(quote["base_total_usd"].as_f64().unwrap() > 0.2);
+    assert_eq!(quote["exceeds_budget_cap"], false);
+    let qhash = quote["quote_hash"].as_str().unwrap();
+
+    let token = issue_approval_token(qhash, "owner-1", 0.50);
+    assert!(verify_approval_token(&token, qhash, 0.35).is_ok());
+    assert!(verify_approval_token(&token, qhash, 0.75).is_err());
+    assert!(verify_approval_token(&token, "wrong-hash", 0.10).is_err());
+
+    let entry1 = LedgerEntry {
+        timestamp_ms: 1,
+        owner_id: "owner-1".into(),
+        quote_hash: qhash.into(),
+        kind: MediaSpendKind::Image,
+        creator_id: "openai".into(),
+        model_id: "gpt-image-2".into(),
+        units: 4.0,
+        cost_usd: 0.20,
+        provider_request_id: Some("req-1".into()),
+    };
+    record_spend_and_check_budget(&dir, &entry1, Some(0.30)).unwrap();
+    let (spent, cnt) = read_ledger_total_usd(&dir).unwrap();
+    assert!((spent - 0.20).abs() < 1e-6 && cnt == 1);
+
+    // Second spend pushes cumulative to 0.40 > 0.30 cap -> MUST be refused!
+    let err = record_spend_and_check_budget(&dir, &entry1, Some(0.30)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Unknown model pricing never invents a price
+    let unknown_quote = build_cost_quote(&CostQuoteRequest {
+        items: vec![CostQuoteItem {
+            kind: MediaSpendKind::Video,
+            creator_id: "volcengine".into(),
+            model_id: "doubao-seedance-2-0-pro".into(),
+            tier: None,
+            count: 3,
+            duration_s: Some(5.0),
+            explicit_unit_price_usd: None,
+        }],
+        retry_multiplier: 1.5,
+        budget_cap_usd: None,
+        project_dir: None,
+    })
+    .unwrap();
+    assert_eq!(unknown_quote["pricing_known"], false);
+
+    // Taste rating summarizer & unified dispatcher smoke check
+    let ratings = vec![
+        CandidateRating {
+            candidate_id: "c1".into(),
+            shot_id: Some("s1".into()),
+            modality: Some("video".into()),
+            moving: Some(true),
+            score: Some(5),
+            verdict: Some("like".into()),
+            tags: vec!["clean_sky".into(), "high_contrast".into()],
+            comment: None,
+        },
+        CandidateRating {
+            candidate_id: "c2".into(),
+            shot_id: Some("s2".into()),
+            modality: Some("still".into()),
+            moving: Some(false),
+            score: Some(1),
+            verdict: Some("reject".into()),
+            tags: vec!["cluttered".into()],
+            comment: None,
+        },
+    ];
+    let taste = summarize_taste_ratings(&ratings, None).unwrap();
+    assert_eq!(taste["liked"], 1);
+    assert_eq!(taste["rejected"], 1);
+    assert!(taste["moving_like_rate"].as_f64().unwrap() > 0.9);
+
+    let dispatched =
+        dispatch_cinema_op("cinema_taste_summary", &json!({ "ratings": ratings })).unwrap();
+    assert_eq!(dispatched["ok"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

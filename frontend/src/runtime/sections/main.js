@@ -1301,11 +1301,14 @@ function _startBuildWatch() {
   /* Conversation Sync v3 owns resume and periodic revalidation in
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
+  let _translateResumeTimer = null;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
-      // Small delay to let the page settle after tab switch
-      setTimeout(() => {
+      // Small delay to let the page settle after tab switch; coalesce repeated wakes.
+      if (_translateResumeTimer) clearTimeout(_translateResumeTimer);
+      _translateResumeTimer = setTimeout(() => {
+        _translateResumeTimer = null;
         if (activeConvId) {
           console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
@@ -1365,7 +1368,7 @@ function _startBuildWatch() {
       return;
     }
     if (conversations.length > 0) {
-      const input = document.getElementById('messageInput');
+      const input = document.getElementById('userInput');
       const hasInput = input && input.value.trim().length > 0;
       if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }

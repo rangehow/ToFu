@@ -276,9 +276,10 @@ const _push = (() => {
       _reconnectAttempt = 0;
     }
     if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    _downReason = _policyRefused ? 'refused'
-      : latencyState === 'timeout' ? 'timeout'
-        : _connected ? 'dropped' : 'handshake';
+    _downReason = _suspendedForHidden ? 'suspended'
+      : _policyRefused ? 'refused'
+        : latencyState === 'timeout' ? 'timeout'
+          : _connected ? 'dropped' : 'handshake';
     _connected = false;
     _connectedAt = 0;
     _ws = null;

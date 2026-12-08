@@ -149,8 +149,7 @@ pub(super) const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
 ];
 
 pub(super) fn server_boot_id() -> &'static str {
-    static BOOT_ID: OnceLock<String> = OnceLock::new();
-    BOOT_ID.get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", now_millis())))
+    crate::process_boot_id()
 }
 
 pub(super) fn json_val_truthy(v: Option<&Value>) -> bool {

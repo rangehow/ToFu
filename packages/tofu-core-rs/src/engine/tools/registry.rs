@@ -148,6 +148,17 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "swarm_status"
         | "desktop_status"
         | "node_status"
+        // Visual inspection & read-only cinema forensics/quoting
+        | "inspect_image"
+        | "inspect_video"
+        | "cinema_analyze_reference"
+        | "cinema_check_clip"
+        | "cinema_audio_analyze"
+        | "cinema_cost_quote"
+        | "cinema_taste_summary"
+        | "motion_video_env_check"
+        | "motion_video_storyboard_check"
+        | "motion_video_check"
         // Retired document extraction tools (retained read-only classification
         // for replay of legacy transcripts).
         | "pdf_extract"
@@ -167,6 +178,28 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
 pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
     match name {
         super::file_effect_inspection::NAME => Some(ToolRoute::Storage),
+        // ── Native visual inspection, Cinema Director & budget-gated media gen ─
+        "inspect_image"
+        | "inspect_video"
+        | "cinema_analyze_reference"
+        | "cinema_lock_anchor"
+        | "cinema_prepare_first_frame"
+        | "cinema_check_clip"
+        | "cinema_retime_clip"
+        | "cinema_render_cutlist"
+        | "cinema_compare_versions"
+        | "cinema_audio_analyze"
+        | "cinema_score_render"
+        | "cinema_cost_quote"
+        | "cinema_taste_summary"
+        | "cinema_blender_render"
+        | "motion_video_env_check"
+        | "motion_video_storyboard_check"
+        | "motion_video_check"
+        | "generate_image"
+        | "generate_video"
+        | "generate_audio_stem" => Some(ToolRoute::Native),
+
         // ── Native filesystem, search, shell, patch, git, LSP, repo_map, PTC gateway ──
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "find_files"

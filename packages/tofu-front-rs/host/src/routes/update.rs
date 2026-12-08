@@ -257,22 +257,19 @@ fn short_oid(value: &str) -> String {
     }
 }
 
-/// Revision this process was built from. The manager passes
-/// `TOFU_SERVER_SOURCE_REVISION` while compiling the private runtime
-/// generation, so the value is frozen into the binary; the runtime variable
-/// covers builds launched through the manager without a compile-time value.
+/// Revision this process was launched from. Passed at runtime by
+/// `tofu-manager` via `TOFU_RUNTIME_SOURCE_REVISION` (or explicitly via
+/// `TOFU_SERVER_SOURCE_REVISION`). Avoids compile-time `option_env!` so
+/// unrelated commits never bust Cargo's fingerprint for `tofu-front-host`.
 fn running_revision() -> Option<String> {
-    let embedded = option_env!("TOFU_SERVER_SOURCE_REVISION");
     [
-        embedded,
-        std::env::var(SOURCE_IDENTITY_ENV).ok().as_deref(),
-        std::env::var(RUNTIME_IDENTITY_ENV).ok().as_deref(),
+        std::env::var(SOURCE_IDENTITY_ENV).ok(),
+        std::env::var(RUNTIME_IDENTITY_ENV).ok(),
     ]
     .into_iter()
     .flatten()
-    .map(str::trim)
+    .map(|value| value.trim().to_owned())
     .find(|value| is_git_oid(value))
-    .map(str::to_owned)
 }
 
 fn source_diff_bytes(repo: &Path) -> Option<Vec<u8>> {
@@ -520,7 +517,10 @@ fn select_latest_release(
         });
     }
     let mut best: Option<((u64, u64, u64), String)> = None;
-    if let Some(entries) = payload.get("tags").and_then(Value::as_array) {
+    let entries = payload
+        .as_array()
+        .or_else(|| payload.get("tags").and_then(Value::as_array));
+    if let Some(entries) = entries {
         for entry in entries {
             let Some(name) = entry
                 .as_object()
@@ -867,6 +867,37 @@ async fn cached_latest_version(
     Ok(latest)
 }
 
+fn prepared_runtime(project_root: &Path, checkout_head: &str) -> Value {
+    let path = project_root
+        .join("target/tofu-managed-server")
+        .join("generation.json");
+    let prewarm = std::fs::read_to_string(project_root.join("data/server-manager-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|state| state.get("prewarm").cloned())
+        .unwrap_or(Value::Null);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return json!({"ready": false, "revision": Value::Null, "prewarm": prewarm});
+    };
+    let Ok(manifest) = serde_json::from_str::<Value>(&text) else {
+        return json!({"ready": false, "revision": Value::Null, "prewarm": prewarm});
+    };
+    let revision = manifest
+        .get("sourceRevision")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let generation = manifest
+        .get("generation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    json!({
+        "ready": !checkout_head.is_empty() && revision == checkout_head,
+        "revision": if revision.is_empty() { Value::Null } else { json!(revision) },
+        "generation": if generation.is_empty() { Value::Null } else { json!(generation) },
+        "prewarm": prewarm,
+    })
+}
+
 fn build_check_payload(
     current: &str,
     state: &GitState,
@@ -875,6 +906,7 @@ fn build_check_payload(
     update_repo: &str,
     latest: Result<LatestVersion, UpdateFailure>,
     relation: &UpstreamRelation,
+    prepared: &Value,
 ) -> Value {
     let update_method = if state.is_git { "git" } else { "tarball" };
     let blocking: Vec<String> = state.blocking.iter().take(20).cloned().collect();
@@ -913,6 +945,7 @@ fn build_check_payload(
                 "checkout_commit": state.head,
                 "running_commit": loaded.revision.as_deref().or(loaded.head.as_deref()),
                 "latest_commit": latest.commit,
+                "runtime_prepared": prepared,
                 "branch": state.branch,
                 "upstream": state.upstream,
             })
@@ -943,6 +976,7 @@ fn build_check_payload(
             "checkout_commit": state.head,
             "running_commit": loaded.revision.as_deref().or(loaded.head.as_deref()),
             "latest_commit": Value::Null,
+            "runtime_prepared": prepared,
             "branch": state.branch,
             "upstream": state.upstream,
         }),
@@ -1248,6 +1282,7 @@ pub(crate) async fn handle(
                 }
                 None => UpstreamRelation::default(),
             };
+            let prepared = prepared_runtime(&project_root, &state.head);
             let mut payload = build_check_payload(
                 &version,
                 &state,
@@ -1256,6 +1291,7 @@ pub(crate) async fn handle(
                 &update_repo,
                 latest,
                 &relation,
+                &prepared,
             );
             enrich_with_apply_state(routes, &mut payload);
             Some(v4_conditional_read_response(
@@ -1491,6 +1527,16 @@ mod tests {
         let latest = select_latest_release(200, &payload, "rangehow/ToFu").unwrap();
         assert_eq!(latest.tag, "v0.10.1");
         assert_eq!(latest.version, "0.10.1");
+
+        // GitHub's /repos/{owner}/{repo}/tags returns a top-level JSON array.
+        let array_payload = json!([
+            {"name": "nightly"},
+            {"name": "v0.19.3"},
+            {"name": "v0.19.4"},
+        ]);
+        let latest_arr = select_latest_release(200, &array_payload, "rangehow/ToFu").unwrap();
+        assert_eq!(latest_arr.tag, "v0.19.4");
+        assert_eq!(latest_arr.version, "0.19.4");
     }
 
     #[test]
@@ -1699,6 +1745,7 @@ mod tests {
                 running_is_ancestor: true,
                 checkout_is_ancestor: true,
             },
+            &json!({"ready": true, "revision": "aaaaaaaaaaaa"}),
         );
         assert_eq!(payload["current"], "0.19.4");
         assert_eq!(payload["latest"], "0.20.0");
@@ -1712,6 +1759,7 @@ mod tests {
         assert_eq!(payload["code_pending"]["pending"], false);
         assert_eq!(payload["running_commit"], "aaaaaaaaaaaa");
         assert_eq!(payload["latest_commit"], "bbbbbbbbbbbb");
+        assert_eq!(payload["runtime_prepared"]["ready"], true);
         assert!(payload["error"].is_null());
         assert!(payload["error_kind"].is_null());
     }
@@ -1730,6 +1778,7 @@ mod tests {
                 detail: "HTTP 403".to_owned(),
             }),
             &UpstreamRelation::default(),
+            &json!({"ready": false, "revision": Value::Null}),
         );
         assert_eq!(payload["current"], "0.19.4");
         assert!(payload["latest"].is_null());
@@ -1773,6 +1822,25 @@ mod tests {
         assert_eq!(latest.version, "0.19.4");
         let head = git(repo, &["rev-parse", "HEAD"]);
         assert_eq!(latest.commit.as_deref(), Some(head.as_str()));
+    }
+
+    #[test]
+    fn prepared_runtime_requires_the_exact_checkout_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let generation_dir = root.join("target/tofu-managed-server");
+        std::fs::create_dir_all(&generation_dir).unwrap();
+        std::fs::write(
+            generation_dir.join("generation.json"),
+            r#"{"sourceRevision":"aaaaaaaaaaaa","generation":"gen-a"}"#,
+        )
+        .unwrap();
+        let ready = prepared_runtime(root, "aaaaaaaaaaaa");
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["generation"], "gen-a");
+        let stale = prepared_runtime(root, "bbbbbbbbbbbb");
+        assert_eq!(stale["ready"], false);
+        assert_eq!(stale["revision"], "aaaaaaaaaaaa");
     }
 
     #[test]

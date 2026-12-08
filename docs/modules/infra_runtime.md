@@ -155,6 +155,51 @@ booting), so a slow engine/build preparation is not presented as downtime.
 Generated-output publication therefore never blocks the update check, and the
 restart observer's explicit gate remains tied to the real cutover.
 
+## Background runtime prewarm
+
+**Problem.** A source checkout moves by commits while the old worker keeps
+serving. The restart path had to build the committed server, engine and SQL
+authority and certify the storage generation before the swap; on this
+workspace that is minutes of `cargo`. The operator clicked restart and waited
+through work that could have happened earlier.
+
+**Decision.** `packages/tofu-manager/src/manager/prewarm.rs` observes the committed `HEAD` from
+the existing monitor loop and, once per revision, runs the same committed
+runtime-generation preparation plus the storage-engine preflight on a named
+background thread while the current worker serves. It deliberately does not
+publish the frontend graph or start resident services, so the serving UI keeps
+matching the serving API until the real restart. The manager serializes prewarm
+and restart with the existing `restart_preparation` lock, skips a stopped
+worker, the already-serving revision, an already-attempted revision and an
+in-flight restart, and records `prewarm: {status, revision, startedAt,
+finishedAt, durationS, generation, error}` in manager state. A checkout that
+moves during a build is marked `superseded`; the next monitor tick schedules
+the new revision. A restart sets the shared cancellation flag before waiting
+for the preparation lock, and the bounded child runner stops the prewarm
+process group, so a stale background build cannot delay the restart that needs
+the current revision. `/api/v4/update/check` reads
+`target/tofu-managed-server/generation.json` and exposes `runtime_prepared` so
+the UI can say whether restarting is already warm. Frontend preflight, resident
+preparation, drain and the actual swap remain the restart path's responsibility.
+
+## Non-blocking storage health
+
+**Problem.** `/api/health` must answer inside the browser's probe deadline even
+while the storage authority is busy or a GC epoch holds it. The route had
+hard-coded `storage.ready=true`, which kept liveness responsive but made the
+storage banner depend only on observed API errors.
+
+**Decision.** `NativeRoutes` keeps the last exact storage outcome observed by
+any route call (`storage_health` plus a lock-free `storage_ready` fast path)
+and `/api/health` projects it without issuing an authority RPC. A successful
+call clears the warning; `database_unavailable`, `database_timeout`,
+`database_busy` and `database_protocol_error` stamp `unavailable_since` and
+`last_error` on first observation. `storage-availability-monitor.ts` already
+reads exactly these fields, so the storage banner and recovery poll now see the
+truthful state while liveness stays bounded. Readiness (`/api/ready`) is
+unchanged: a transient storage outage must not make the manager replace a
+healthy worker.
+
 
 ## Published server releases
 

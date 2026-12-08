@@ -1907,7 +1907,8 @@ pub(crate) async fn handle(
                 ));
             }
             let target_lang = obj
-                .get("target_lang")
+                .get("target_language")
+                .or_else(|| obj.get("target_lang"))
                 .or_else(|| obj.get("lang"))
                 .and_then(Value::as_str)
                 .unwrap_or("zh")

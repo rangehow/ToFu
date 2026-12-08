@@ -29,7 +29,9 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rpc::RpcLane;
-use socket::{serve_socket, websocket_config, AbortTask, Admitted, PushTiming, PUSH_PATH};
+use socket::{
+    serve_socket, websocket_config, AbortTask, Admitted, BuildIdProvider, PushTiming, PUSH_PATH,
+};
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -41,6 +43,7 @@ pub struct PushFrontDoor {
     hub: Arc<PushHub>,
     timing: PushTiming,
     queue_capacity: usize,
+    build_id_provider: Option<BuildIdProvider>,
 }
 
 fn header_has_token(
@@ -78,7 +81,16 @@ impl PushFrontDoor {
                     .ok()
                     .as_deref(),
             ),
+            build_id_provider: None,
         }
+    }
+
+    /// Attach a provider returning the currently served frontend main bundle
+    /// filename (e.g. `main-<hash>.js`) so `pong` frames notify open tabs of
+    /// newly published bundles.
+    pub fn with_build_id_provider(mut self, provider: BuildIdProvider) -> Self {
+        self.build_id_provider = Some(provider);
+        self
     }
 
     /// Test seam for the keepalive and receive-idle windows.
@@ -147,6 +159,7 @@ impl PushFrontDoor {
                 id,
                 client,
                 abort_task,
+                build_id: self.build_id_provider.clone(),
                 subprotocol,
             },
             rpc,

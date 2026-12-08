@@ -1,0 +1,626 @@
+//! Pure-Rust Cinema Director engine for ToFu's video pipeline.
+//!
+//! Distills and generalizes the cinema-grade production mechanisms proven in
+//! `zahT3/china` into reusable, pure-Rust, LLM-callable primitives:
+//! - `image_ops`: CIE Lab color space, print-grade transfer, blur/Sobel/Laplacian,
+//!   zoom/affine warps, bitmap contact-sheet rendering, and `inspect_image` transforms.
+//! - `anchor_lock`: general geometric anchor lock (`convex_arc`, `horizon_line`, `focal_point`).
+//! - `flow`: 4-level Gaussian-pyramid Lucas-Kanade dense optical flow + IRLS similarity camera fitter.
+//! - `cadence`: drop-frame 30→24 judder & speed-drift detector + 8-tile clip inspection sheet.
+//! - `retime`: 3-mode optical-flow retimer (`drop_frame`, `even_speed`, `fill_gaps`) with mandatory self-verification.
+//! - `forensics`: reference/self-film quantitative rule extraction, ΔL* cut polarity, FFT saliency, glitch scanner.
+//! - `vfx`: 10 deterministic seeded pure-Rust procedural VFX passes.
+//! - `cutlist`: immutable versioned cut-list contract (`motion-cutlist-v1`), `prepare_first_frame` SHA-256 binding, changelog diffing, taste rating summarizer.
+//! - `compositor`: unified multi-modality compositor, curved anchor-following title typography, contact sheet, A/B comparison video.
+//! - `score`: `rustfft` audio stem analyzer (`pick`, `strokes`, `notes`, `cuts`, `arc`) + declarative `motion-audio-v2` multi-bus score renderer.
+//! - `budget`: official `media_model_facts.json` cost quotes, approval-token verification, append-only `ledger.jsonl` budget gate.
+
+pub mod anchor_lock;
+pub mod budget;
+pub mod cadence;
+pub mod compositor;
+pub mod cutlist;
+pub mod flow;
+pub mod forensics;
+pub mod image_ops;
+pub mod retime;
+pub mod score;
+pub mod vfx;
+
+#[cfg(test)]
+mod cinema_tests;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+use anchor_lock::{lock_plates_batch, AnchorHint, AnchorMode, PlateLockRecord};
+use budget::{build_cost_quote, CostQuoteRequest};
+use cadence::check_clip_full;
+use compositor::{render_ab_comparison_video, render_cutlist_frames, render_cutlist_video};
+use cutlist::{
+    prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings, CandidateRating,
+    CinemaCutList,
+};
+use forensics::{analyze_video_forensics, ShotSpan};
+use retime::{retime_clip_to_dir, RetimeConfig, RetimeMode};
+use score::{
+    analyze_audio_buffer, load_audio_file, render_score_to_file, AudioAnalyzeMode, ScoreSpec,
+};
+
+/// Resolve a host binary from explicit override, env var, or `PATH`.
+pub fn resolve_binary(explicit: Option<&str>, env_var: &str, name: &str) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(p) = std::env::var(env_var) {
+        let pb = PathBuf::from(p.trim());
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Guarded optional headless Blender 3D frame-sequence adapter (`blender -b --factory-startup`).
+/// Validates that `blender` is installed and writes rendered PNG frames into `output_dir`.
+pub fn cinema_blender_render(
+    script_path: &Path,
+    output_dir: &Path,
+    blend_file: Option<&Path>,
+    extra_args: &[String],
+    blender_override: Option<&str>,
+) -> io::Result<Value> {
+    let blender = resolve_binary(blender_override, "TOFU_BLENDER_PATH", "blender").ok_or_else(
+        || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "blender binary not found on PATH or TOFU_BLENDER_PATH; install Blender or use procedural_vfx / html_motion / I2V modalities",
+            )
+        },
+    )?;
+    if !script_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("blender python script not found: {}", script_path.display()),
+        ));
+    }
+    std::fs::create_dir_all(output_dir)?;
+
+    let mut cmd = Command::new(&blender);
+    cmd.args(["-b", "--factory-startup"]);
+    if let Some(blend) = blend_file {
+        cmd.arg(blend);
+    }
+    cmd.arg("--python").arg(script_path);
+    cmd.arg("--")
+        .arg("--output-dir")
+        .arg(output_dir)
+        .args(extra_args);
+
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "blender headless render failed (status {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+
+    let mut frame_files: Vec<String> = std::fs::read_dir(output_dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+                .unwrap_or(false)
+        })
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .collect();
+    frame_files.sort();
+
+    Ok(json!({
+        "ok": true,
+        "blender": blender.to_string_lossy(),
+        "output_dir": output_dir.to_string_lossy(),
+        "frame_count": frame_files.len(),
+        "first_frame": frame_files.first(),
+        "last_frame": frame_files.last(),
+    }))
+}
+
+fn require_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("missing required string field '{key}'"))
+}
+
+fn require_ffmpeg(payload: &Value) -> Result<PathBuf, String> {
+    resolve_binary(
+        payload.get("ffmpeg_path").and_then(Value::as_str),
+        "TOFU_FFMPEG_PATH",
+        "ffmpeg",
+    )
+    .ok_or_else(|| {
+        "ffmpeg binary not found on PATH or TOFU_FFMPEG_PATH (pass ffmpeg_path explicitly if installed elsewhere)".to_string()
+    })
+}
+
+fn parse_anchor_mode(payload: &Value) -> AnchorMode {
+    payload
+        .get("anchor_mode")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(AnchorMode::ConvexArc)
+}
+
+/// Unified JSON dispatcher for all Cinema Director operations.
+/// Used by both `tofu-core-rs` native cinema tools and `DomainKind::MediaStudio`.
+pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
+    match op {
+        "cinema_analyze_reference" | "analyze_reference" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let video_path = PathBuf::from(require_str(payload, "video_path")?);
+            let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
+            let anchor_mode = parse_anchor_mode(payload);
+            let target_y = payload.get("target_y").and_then(Value::as_f64);
+            let explicit_shots: Option<Vec<ShotSpan>> = payload
+                .get("shots")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let rules_out = payload
+                .get("rules_out")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let sheet_out = payload
+                .get("lines_sheet_out")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            analyze_video_forensics(
+                &ffmpeg,
+                &video_path,
+                fps,
+                explicit_shots.as_deref(),
+                anchor_mode,
+                target_y,
+                rules_out.as_deref(),
+                sheet_out.as_deref(),
+            )
+            .map_err(|e| format!("cinema_analyze_reference failed: {e}"))
+        }
+
+        "cinema_lock_anchor" | "lock_anchor" => {
+            let plates_arr = payload
+                .get("plates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    "missing required array field 'plates' ([{name, path}])".to_string()
+                })?;
+            let mut plates = Vec::with_capacity(plates_arr.len());
+            for entry in plates_arr {
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "each plate requires 'name'".to_string())?;
+                let path = entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "each plate requires 'path'".to_string())?;
+                plates.push((name.to_string(), PathBuf::from(path)));
+            }
+            let mode = parse_anchor_mode(payload);
+            let canvas_w = payload
+                .get("canvas_w")
+                .and_then(Value::as_u64)
+                .unwrap_or(1920) as usize;
+            let canvas_h = payload
+                .get("canvas_h")
+                .and_then(Value::as_u64)
+                .unwrap_or(1080) as usize;
+            let target_x = payload
+                .get("target_x")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.5);
+            let target_y = payload
+                .get("target_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.505);
+            let sag_target = payload
+                .get("sag_target")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.14);
+            let max_scale = payload
+                .get("max_scale")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.55);
+            let hints: BTreeMap<String, AnchorHint> = payload
+                .get("hints")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let lock_json_out = PathBuf::from(require_str(payload, "lock_json_out")?);
+            let sheet_out = payload
+                .get("sheet_out")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            lock_plates_batch(
+                &plates,
+                mode,
+                canvas_w,
+                canvas_h,
+                target_x,
+                target_y,
+                sag_target,
+                max_scale,
+                &hints,
+                &lock_json_out,
+                sheet_out.as_deref(),
+            )
+            .map_err(|e| format!("cinema_lock_anchor failed: {e}"))
+        }
+
+        "cinema_prepare_first_frame" | "prepare_first_frame" => {
+            let plate_path = PathBuf::from(require_str(payload, "plate_path")?);
+            let lock_json_path = PathBuf::from(require_str(payload, "lock_json_path")?);
+            let plate_name = require_str(payload, "plate_name")?;
+            let out_path = PathBuf::from(require_str(payload, "out_path")?);
+            let out_w = payload.get("width").and_then(Value::as_u64).unwrap_or(1920) as usize;
+            let out_h = payload
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(1080) as usize;
+            let target_x = payload
+                .get("target_x")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.5);
+            let target_y = payload
+                .get("target_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.505);
+            let shift_only = payload
+                .get("shift_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let raw = std::fs::read(&lock_json_path)
+                .map_err(|e| format!("failed to read lock_json_path: {e}"))?;
+            let records: BTreeMap<String, PlateLockRecord> =
+                serde_json::from_slice(&raw).map_err(|e| format!("invalid lock.json: {e}"))?;
+            let rec = records.get(plate_name).ok_or_else(|| {
+                format!(
+                    "plate '{plate_name}' not found in {}",
+                    lock_json_path.display()
+                )
+            })?;
+            prepare_first_frame(
+                &plate_path,
+                rec,
+                out_w,
+                out_h,
+                target_x,
+                target_y,
+                shift_only,
+                &out_path,
+            )
+            .map_err(|e| format!("cinema_prepare_first_frame failed: {e}"))
+        }
+
+        "cinema_check_clip" | "check_clip" => {
+            let clip_path = PathBuf::from(require_str(payload, "clip_path")?);
+            let ffmpeg = if clip_path.is_dir() {
+                PathBuf::from("ffmpeg")
+            } else {
+                require_ffmpeg(payload)?
+            };
+            let anchor_mode = parse_anchor_mode(payload);
+            let target_y = payload
+                .get("target_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.505);
+            let crest_window: [f64; 2] = payload
+                .get("crest_window")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or([0.30, 0.72]);
+            let sheet_out = payload
+                .get("sheet_out")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            check_clip_full(
+                &ffmpeg,
+                &clip_path,
+                anchor_mode,
+                target_y,
+                crest_window,
+                sheet_out.as_deref(),
+            )
+            .map_err(|e| format!("cinema_check_clip failed: {e}"))
+        }
+
+        "cinema_retime_clip" | "retime_clip" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let video_path = PathBuf::from(require_str(payload, "video_path")?);
+            let out_dir = PathBuf::from(require_str(payload, "out_dir")?);
+            let mode: RetimeMode = payload
+                .get("mode")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(RetimeMode::DropFrame);
+            let cfg = RetimeConfig {
+                mode,
+                first_frame: payload
+                    .get("first_frame")
+                    .or_else(|| payload.get("start_frame"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                count: payload
+                    .get("count")
+                    .or_else(|| payload.get("target_frames"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(24) as usize,
+                jump_frame_mod4: payload
+                    .get("jump_frame_mod4")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                band: payload
+                    .get("band")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                speed_px_per_frame: payload.get("speed_px_per_frame").and_then(Value::as_f64),
+                output_width: payload
+                    .get("output_width")
+                    .or_else(|| payload.get("out_width"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                output_height: payload
+                    .get("output_height")
+                    .or_else(|| payload.get("out_height"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                apply_grade: payload
+                    .get("apply_grade")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            retime_clip_to_dir(&ffmpeg, &video_path, &out_dir, &cfg)
+                .map_err(|e| format!("cinema_retime_clip failed: {e}"))
+        }
+
+        "cinema_render_cutlist" | "render_cutlist" => {
+            let cutlist: CinemaCutList = if let Some(path) =
+                payload.get("cutlist_path").and_then(Value::as_str)
+            {
+                let bytes =
+                    std::fs::read(path).map_err(|e| format!("failed to read cutlist_path: {e}"))?;
+                serde_json::from_slice(&bytes).map_err(|e| format!("invalid cutlist JSON: {e}"))?
+            } else if let Some(obj) = payload.get("cutlist") {
+                serde_json::from_value(obj.clone())
+                    .map_err(|e| format!("invalid cutlist payload: {e}"))?
+            } else {
+                return Err("missing required 'cutlist_path' or inline 'cutlist'".to_string());
+            };
+
+            let base_dir = payload
+                .get("base_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+
+            let locks: BTreeMap<String, PlateLockRecord> =
+                if let Some(lp) = payload.get("lock_json_path").and_then(Value::as_str) {
+                    let raw = std::fs::read(lp)
+                        .map_err(|e| format!("failed to read lock_json_path: {e}"))?;
+                    serde_json::from_slice(&raw).map_err(|e| format!("invalid lock.json: {e}"))?
+                } else {
+                    BTreeMap::new()
+                };
+
+            let save_receipt = if let Some(project_dir) =
+                payload.get("save_version_dir").and_then(Value::as_str)
+            {
+                let reason = payload
+                    .get("change_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cutlist render");
+                Some(
+                    save_versioned_cutlist(Path::new(project_dir), &cutlist, reason)
+                        .map_err(|e| format!("save_versioned_cutlist failed: {e}"))?,
+                )
+            } else {
+                None
+            };
+
+            let sheet_out = payload
+                .get("sheet_out")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let sheet_only = payload
+                .get("sheet_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ffmpeg_opt = resolve_binary(
+                payload.get("ffmpeg_path").and_then(Value::as_str),
+                "TOFU_FFMPEG_PATH",
+                "ffmpeg",
+            );
+
+            let mut res = if sheet_only || payload.get("out_mp4").is_none() {
+                let (_frames, receipt) = render_cutlist_frames(
+                    &cutlist,
+                    &locks,
+                    &base_dir,
+                    ffmpeg_opt.as_deref(),
+                    sheet_out.as_deref(),
+                )
+                .map_err(|e| format!("cinema_render_cutlist failed: {e}"))?;
+                receipt
+            } else {
+                let ffmpeg = require_ffmpeg(payload)?;
+                let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);
+                let crf = payload.get("crf").and_then(Value::as_u64).unwrap_or(18) as u8;
+                render_cutlist_video(
+                    &ffmpeg,
+                    &cutlist,
+                    &locks,
+                    &base_dir,
+                    &out_mp4,
+                    sheet_out.as_deref(),
+                    crf,
+                )
+                .map_err(|e| format!("cinema_render_cutlist failed: {e}"))?
+            };
+
+            if let (Some(obj), Some(sr)) = (res.as_object_mut(), save_receipt) {
+                obj.insert("version_snapshot".into(), sr);
+            }
+            Ok(res)
+        }
+
+        "cinema_compare_versions" | "compare_versions" => {
+            let ffmpeg = require_ffmpeg(payload)?;
+            let prev = PathBuf::from(require_str(payload, "prev_video")?);
+            let curr = PathBuf::from(require_str(payload, "curr_video")?);
+            let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);
+            let prev_label = payload
+                .get("prev_label")
+                .and_then(Value::as_str)
+                .unwrap_or("PREV");
+            let curr_label = payload
+                .get("curr_label")
+                .and_then(Value::as_str)
+                .unwrap_or("CURR");
+            let width = payload.get("width").and_then(Value::as_u64).unwrap_or(960) as usize;
+            let height = payload
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(1080) as usize;
+            let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
+            render_ab_comparison_video(
+                &ffmpeg, &prev, &curr, prev_label, curr_label, &out_mp4, width, height, fps,
+            )
+            .map_err(|e| format!("cinema_compare_versions failed: {e}"))
+        }
+
+        "cinema_audio_analyze" | "audio_analyze" => {
+            let audio_path = PathBuf::from(require_str(payload, "audio_path")?);
+            let mode: AudioAnalyzeMode = payload
+                .get("mode")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(AudioAnalyzeMode::Pick);
+            let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
+            let title_drop_s = payload.get("title_drop_s").and_then(Value::as_f64);
+            let cut_ts: Option<Vec<f64>> = payload
+                .get("cut_timestamps_s")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let ffmpeg_opt = resolve_binary(
+                payload.get("ffmpeg_path").and_then(Value::as_str),
+                "TOFU_FFMPEG_PATH",
+                "ffmpeg",
+            );
+            let buf = load_audio_file(&audio_path, ffmpeg_opt.as_deref(), None)
+                .map_err(|e| format!("cinema_audio_analyze failed to load audio: {e}"))?;
+            Ok(analyze_audio_buffer(
+                &buf,
+                mode,
+                cut_ts.as_deref(),
+                fps,
+                title_drop_s,
+            ))
+        }
+
+        "cinema_score_render" | "score_render" => {
+            let spec: ScoreSpec =
+                if let Some(path) = payload.get("spec_path").and_then(Value::as_str) {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| format!("failed to read spec_path: {e}"))?;
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("invalid ScoreSpec JSON: {e}"))?
+                } else if let Some(obj) = payload.get("spec") {
+                    serde_json::from_value(obj.clone())
+                        .map_err(|e| format!("invalid ScoreSpec payload: {e}"))?
+                } else {
+                    return Err("missing required 'spec_path' or inline 'spec'".to_string());
+                };
+            let out_wav = PathBuf::from(require_str(payload, "out_wav")?);
+            let base_dir = payload
+                .get("base_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stems_dir = payload
+                .get("stems_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let ffmpeg_opt = resolve_binary(
+                payload.get("ffmpeg_path").and_then(Value::as_str),
+                "TOFU_FFMPEG_PATH",
+                "ffmpeg",
+            );
+            render_score_to_file(
+                &spec,
+                &base_dir,
+                &out_wav,
+                stems_dir.as_deref(),
+                ffmpeg_opt.as_deref(),
+            )
+            .map_err(|e| format!("cinema_score_render failed: {e}"))
+        }
+
+        "cinema_cost_quote" | "cost_quote" => {
+            let req: CostQuoteRequest = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid cinema_cost_quote payload: {e}"))?;
+            build_cost_quote(&req).map_err(|e| format!("cinema_cost_quote failed: {e}"))
+        }
+
+        "cinema_taste_summary" | "taste_summary" => {
+            let ratings: Vec<CandidateRating> = payload
+                .get("ratings")
+                .ok_or_else(|| "missing required 'ratings' array".to_string())
+                .and_then(|v| {
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("invalid ratings payload: {e}"))
+                })?;
+            let out_path = payload
+                .get("out_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            summarize_taste_ratings(&ratings, out_path.as_deref())
+                .map_err(|e| format!("cinema_taste_summary failed: {e}"))
+        }
+
+        "cinema_blender_render" | "blender_render" => {
+            let script_path = PathBuf::from(require_str(payload, "script_path")?);
+            let output_dir = PathBuf::from(require_str(payload, "output_dir")?);
+            let blend_file = payload
+                .get("blend_file")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let extra_args: Vec<String> = payload
+                .get("extra_args")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let blender_override = payload.get("blender_path").and_then(Value::as_str);
+            cinema_blender_render(
+                &script_path,
+                &output_dir,
+                blend_file.as_deref(),
+                &extra_args,
+                blender_override,
+            )
+            .map_err(|e| format!("cinema_blender_render failed: {e}"))
+        }
+
+        other => Err(format!("unknown cinema op '{other}'")),
+    }
+}

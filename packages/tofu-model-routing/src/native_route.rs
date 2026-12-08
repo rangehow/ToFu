@@ -619,7 +619,9 @@ pub fn native_route_strip_wire_tools(wire_tools: &Value) -> Result<Value, Routin
 fn protocols_for_capability(cap: &str) -> &'static [&'static str] {
     match cap {
         "text" | "vision" | "video" | "thinking" | "cheap" | "audio_chat" => CHAT_PROTOCOLS,
-        "image_gen" | "embedding" | "transcription" | "tts" => OPENAI_OP_PROTOCOLS,
+        "image_gen" | "video_gen" | "audio_gen" | "embedding" | "transcription" | "tts" => {
+            OPENAI_OP_PROTOCOLS
+        }
         _ => &[],
     }
 }

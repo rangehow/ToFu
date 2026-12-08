@@ -63,6 +63,74 @@ pub(crate) const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Canonical process boot identifier shared across `/api/health`,
+/// `/api/v4/conversations/:id/sync`, `/api/v4/conversation-events` heartbeats,
+/// and router/restart diagnostics. Every surface inside one `tofu-server`
+/// process MUST report the exact same ID; mismatched IDs between `/sync` and
+/// `/conversation-events` cause clients to enter an infinite resync loop.
+pub fn process_boot_id() -> &'static str {
+    static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT_ID.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_ok() {
+            hex::encode(bytes)
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            format!("{:032x}", nanos ^ (u128::from(std::process::id()) << 64))
+        }
+    })
+}
+
+/// Read the active Vite main bundle basename (e.g. `main-<hash>.js`) from
+/// `<static_root>/vite/manifest.json`, cached with a short stat throttle so
+/// `/api/push` pong frames detect newly published frontend builds cheaply.
+fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socket::BuildIdProvider {
+    #[derive(Default)]
+    struct Cache {
+        checked_at: Option<std::time::Instant>,
+        signature: Option<(std::time::SystemTime, u64)>,
+        build_id: Option<String>,
+    }
+    let manifest_path = static_root.join("vite").join("manifest.json");
+    let cache = std::sync::Mutex::new(Cache::default());
+    Arc::new(move || {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if let Some(last) = guard.checked_at {
+            if now.duration_since(last) < Duration::from_secs(3) {
+                return guard.build_id.clone();
+            }
+        }
+        guard.checked_at = Some(now);
+        let Ok(meta) = std::fs::metadata(&manifest_path) else {
+            guard.signature = None;
+            guard.build_id = None;
+            return None;
+        };
+        let sig = meta.modified().ok().map(|mtime| (mtime, meta.len()));
+        if sig.is_some() && sig == guard.signature {
+            return guard.build_id.clone();
+        }
+        let parsed = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|root| {
+                root.get("frontend/src/main.ts")
+                    .and_then(|entry| entry.get("file"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|file| file.rsplit('/').next())
+                    .filter(|name| name.starts_with("main-") && name.ends_with(".js"))
+                    .map(str::to_owned)
+            });
+        guard.signature = sig;
+        guard.build_id = parsed.clone();
+        parsed
+    })
+}
+
 /// Embedded SVG favicon matching `routes/common.py:FAVICON_SVG` byte-for-byte.
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 <defs><linearGradient id="t" x1="0" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#fef8ec"/><stop offset="100%" stop-color="#fdf2d7"/></linearGradient>
@@ -229,9 +297,11 @@ impl FrontHost {
 
     /// Install an authenticated standalone socket on the shared wake hub.
     pub fn with_native_push(mut self: Arc<Self>, hub: Arc<crate::push::hub::PushHub>) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("push attaches before the host is shared")
-            .push = Some(Arc::new(PushFrontDoor::native(hub)));
+        let host = Arc::get_mut(&mut self).expect("push attaches before the host is shared");
+        let build_id = build_id_provider_for_static_root(host.static_root.clone());
+        host.push = Some(Arc::new(
+            PushFrontDoor::native(hub).with_build_id_provider(build_id),
+        ));
         self
     }
 
@@ -263,7 +333,11 @@ impl FrontHost {
                         .cloned()
                         .map(|execution| -> crate::push::socket::AbortTask {
                             Box::new(move |task_id| {
-                                let _ = execution.abort_task(owner_id, task_id);
+                                let execution = Arc::clone(&execution);
+                                let task_id = task_id.to_owned();
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = execution.abort_task(owner_id, &task_id);
+                                });
                             })
                         });
                     let request_id = resolve_request_id(request.headers(), request.uri().query());
@@ -942,6 +1016,7 @@ pub async fn serve_with_timeouts(
     timeouts: ServeTimeouts,
 ) -> Result<(), BoxError> {
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    tokio::task::spawn_blocking(crate::routes::non_v4::warm_executable_digest);
     builder
         .http1()
         .timer(TokioTimer::new())
@@ -1522,6 +1597,35 @@ mod tests {
         let cookie = resp.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
         assert!(cookie.starts_with("tofu_session=tofu_admin_abc;"));
         assert!(cookie.contains("HttpOnly"));
+    }
+
+    #[test]
+    fn process_boot_id_is_shared_by_conversation_sse_and_health() {
+        let canonical = process_boot_id();
+        assert_eq!(canonical.len(), 32);
+        assert_eq!(
+            crate::conversation_sse::ConversationSseConfig::default().server_boot_id,
+            canonical
+        );
+    }
+
+    #[test]
+    fn build_id_provider_reads_main_bundle_basename_from_vite_manifest() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tofu-build-id-test-{}-{}",
+            std::process::id(),
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let vite_dir = tmp.join("vite");
+        std::fs::create_dir_all(&vite_dir).unwrap();
+        std::fs::write(
+            vite_dir.join("manifest.json"),
+            r#"{"frontend/src/main.ts":{"file":"assets/main-AbCd1234.js"}}"#,
+        )
+        .unwrap();
+        let provider = build_id_provider_for_static_root(tmp.clone());
+        assert_eq!(provider().as_deref(), Some("main-AbCd1234.js"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

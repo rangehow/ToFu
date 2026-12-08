@@ -13,6 +13,7 @@ use crate::restart_preparation;
 use crate::timing::now;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 pub const DECISION_PREFIX: &str = "TOFU_ENGINE_DECISION ";
 const NATIVE_CHILD_SECONDS: f64 = 600.0 + 600.0 + 30.0;
@@ -80,6 +81,27 @@ pub fn run_frontend_preflight(
     parts: Parts,
     engine_override: Option<&Value>,
 ) -> Preflight {
+    run_frontend_preflight_with_cancel(
+        project,
+        source_root,
+        environment,
+        operation,
+        parts,
+        engine_override,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_frontend_preflight_with_cancel(
+    project: &Path,
+    source_root: &Path,
+    environment: &mut Env,
+    operation: &str,
+    parts: Parts,
+    engine_override: Option<&Value>,
+    cancel: Option<&AtomicBool>,
+) -> Preflight {
     let Some(tofu) = crate::server_binary::discover_tofu(project, source_root, environment) else {
         return Preflight {
             ready: false,
@@ -130,6 +152,7 @@ pub fn run_frontend_preflight(
         termination_grace: PREFLIGHT_TERMINATION_GRACE,
         failure_subject: "Worker artifact preparation",
         stdin: None,
+        cancel,
     });
     let output = match result {
         Ok(output) => output,

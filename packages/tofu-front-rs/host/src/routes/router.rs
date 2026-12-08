@@ -1852,8 +1852,7 @@ fn process_boot_ts() -> f64 {
 }
 
 fn process_boot_id() -> &'static str {
-    static BOOT_ID: OnceLock<String> = OnceLock::new();
-    BOOT_ID.get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", now_millis())))
+    crate::process_boot_id()
 }
 
 /// Project the persisted manager restart outcome for a `restarting` action.

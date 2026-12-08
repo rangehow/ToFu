@@ -67,6 +67,8 @@ pub struct NativeEngineConfig {
 pub type RouterProjectFactory = dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::RouterProjectTool>>
     + Send
     + Sync;
+pub type MediaProviderFactory =
+    dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::MediaGenTool>> + Send + Sync;
 
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
@@ -74,6 +76,7 @@ pub struct NativeEnginePortsFactory {
     human_gates: Arc<PendingHumanGateRegistry>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
     router_project: std::sync::OnceLock<Arc<RouterProjectFactory>>,
+    media_provider: std::sync::OnceLock<Arc<MediaProviderFactory>>,
     search: Option<SearchHosts>,
     public_page_data_dir: Option<PathBuf>,
     model_routing_config_dir: Option<PathBuf>,
@@ -95,6 +98,7 @@ impl NativeEnginePortsFactory {
             human_gates: PendingHumanGateRegistry::new(),
             browser: None,
             router_project: std::sync::OnceLock::new(),
+            media_provider: std::sync::OnceLock::new(),
             search: None,
             public_page_data_dir: None,
             model_routing_config_dir: None,
@@ -235,6 +239,10 @@ impl NativeEnginePortsFactory {
 
     pub fn install_router_project(&self, factory: Arc<RouterProjectFactory>) {
         let _ = self.router_project.set(factory);
+    }
+
+    pub fn install_media_provider(&self, factory: Arc<MediaProviderFactory>) {
+        let _ = self.media_provider.set(factory);
     }
 
     pub fn with_browser(mut self, browser: Arc<tofu_browser::bridge::BrowserBridge>) -> Self {
@@ -942,6 +950,9 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         tools = tools.with_session_role(role);
         if let Some(tool) = self.router_project.get().and_then(|factory| factory(task)) {
             tools = tools.with_router_project(tool);
+        }
+        if let Some(media) = self.media_provider.get().and_then(|factory| factory(task)) {
+            tools = tools.with_media_provider(media);
         }
         if role == SessionRole::TaskWorkerL2
             && task.context["writeScopes"]

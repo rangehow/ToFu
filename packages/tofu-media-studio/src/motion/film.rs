@@ -4,7 +4,8 @@ use super::scene_publication::{self, Replacement, Source};
 use super::subtitle_publication::{locked_job, sync_directory};
 use super::subtitle_revision::{owned_manifest, probe, stage_subtitle_filter, verify_media};
 use super::{
-    audio_cues, concat, gates, runtime_assets, srt, storyboard, subtitle, template, timeline,
+    assets, audio_cues, concat, creative_plan, fonts, gates, quality, runtime_assets, shot_recipes,
+    srt, storyboard, subtitle, template, timeline,
 };
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -67,16 +68,64 @@ pub fn render_film(
         }
     }
 
-    let (scenes, timing) = timeline::normalise_timeline_contract(request.scenes, None, FPS);
+    let narration_requested = manifest["narration"] == true;
+    let loose_alignment = manifest["alignment"]
+        .as_str()
+        .is_some_and(|a| a.eq_ignore_ascii_case("loose"));
+    let creative_mode = manifest["creative_mode"].as_str().unwrap_or("standard");
+    let scene_author_requested = manifest["scene_author"].as_bool().unwrap_or(false);
+
+    // Enrich scenes with creative_plan normalization before timeline normalization.
+    let mut planned_scenes = creative_plan::normalise_film_plan(request.scenes);
+    let plan_findings = shot_recipes::shot_plan_findings(&planned_scenes);
+
+    // In `loose` alignment mode, synthesize TTS BEFORE rendering visuals so each scene
+    // expands to fit natural speech duration + breathing tail instead of crushing atempo > 2.0x.
+    let pre_synthesized = if narration_requested && loose_alignment {
+        let clips = super::film_audio::synthesize_scene_clips(
+            request.directory,
+            &planned_scenes,
+            request.ffprobe,
+            &mut |scene| speak(scene["text"].as_str().expect("validated scene caption")),
+            run,
+        )?;
+        if let Some(ref clip_map) = clips {
+            let mut cursor = 0.0f64;
+            for scene in &mut planned_scenes {
+                let id = scene["id"].as_str().unwrap_or_default().to_owned();
+                let planned_dur = (scene["end"].as_f64().unwrap_or(0.0)
+                    - scene["start"].as_f64().unwrap_or(0.0))
+                .max(0.5);
+                let needed_dur = clip_map
+                    .get(&id)
+                    .map(|c| (c.duration_s + 0.35).max(planned_dur))
+                    .unwrap_or(planned_dur);
+                scene["start"] = json!(cursor);
+                cursor += needed_dur;
+                scene["end"] = json!(cursor);
+            }
+        }
+        clips
+    } else {
+        None
+    };
+
+    let (scenes, timing) = timeline::normalise_timeline_contract(&planned_scenes, None, FPS);
     let duration = timing["duration_s"]
         .as_f64()
         .ok_or_else(|| invalid("missing film duration"))?;
-    let quality = manifest["quality"].as_str().unwrap_or("standard");
+    let quality_preset = manifest["quality"].as_str().unwrap_or("standard");
     let scene_root = request.directory.join("scenes");
     fs::create_dir(&scene_root)?;
     let mut clips = Vec::with_capacity(scenes.len());
     let mut probes = Vec::with_capacity(scenes.len());
     let mut authored = 0;
+    let mut fallback_scene_ids = Vec::new();
+    let mut telemetry_records = Vec::with_capacity(scenes.len());
+    let mut extra_findings: Vec<String> = plan_findings
+        .iter()
+        .filter_map(|f| f.get("message").and_then(Value::as_str).map(str::to_owned))
+        .collect();
     for (index, scene) in scenes.iter().enumerate() {
         let id = scene["id"].as_str().expect("validated scene id");
         let dir = scene_root.join(id);
@@ -95,15 +144,46 @@ pub fn render_film(
             None,
         );
         let proposed = author(scene, &baseline)?;
+        let mut scene_gate_findings = 0usize;
         let composition = if let Some(html) = proposed.filter(|html| {
-            gates::check_composition_html(html).is_empty()
-                && gates::check_text_fidelity(html, scene).is_empty()
+            let comp_f = gates::check_composition_html(html);
+            let text_f = gates::check_text_fidelity(html, scene);
+            let asset_f = assets::verify_asset_refs(html, &dir.to_string_lossy());
+            scene_gate_findings = comp_f.len() + text_f.len() + asset_f.len();
+            scene_gate_findings == 0
         }) {
             authored += 1;
             html
         } else {
+            if scene_author_requested {
+                fallback_scene_ids.push(id.to_owned());
+            }
             baseline
         };
+        let dir_str = dir.to_string_lossy().into_owned();
+        for f in fonts::cjk_fallback_findings(&composition) {
+            extra_findings.push(format!("{id}: {f}"));
+        }
+        let asset_floor =
+            quality::asset_floor_findings(scene, &composition, &dir_str, creative_mode);
+        let mode_label = if fallback_scene_ids.iter().any(|fid| fid == id) {
+            "template_fallback"
+        } else if authored > 0 || scene_author_requested {
+            "authored"
+        } else {
+            "template"
+        };
+        telemetry_records.push(quality::scene_telemetry(
+            scene,
+            &composition,
+            &dir_str,
+            mode_label,
+            None,
+            1,
+            0,
+            scene_gate_findings + asset_floor.len(),
+            &[],
+        ));
         let composition = runtime_assets::localise_gsap_html_rewrite(
             &composition,
             runtime_assets::GSAP_RELATIVE_PATH,
@@ -116,7 +196,7 @@ pub fn render_film(
                 .current_dir(&dir)
                 .arg("render")
                 .arg(&dir)
-                .args(["--quality", quality, "--fps", "30", "-o"])
+                .args(["--quality", quality_preset, "--fps", "30", "-o"])
                 .arg(&clip),
             "motion renderer failed",
         )?;
@@ -230,8 +310,16 @@ pub fn render_film(
     } else {
         fs::copy(&master, &muted)?;
     }
-    let narration_requested = manifest["narration"] == true;
-    let narration = if narration_requested {
+    let narration = if let Some(ref pre_clips) = pre_synthesized {
+        super::film_audio::assemble_pre_synthesized_narration(
+            request.directory,
+            &scenes,
+            pre_clips,
+            duration,
+            request.ffmpeg,
+            run,
+        )?
+    } else if narration_requested && !loose_alignment {
         super::film_audio::narration(
             request.directory,
             &scenes,
@@ -325,15 +413,30 @@ pub fn render_film(
     File::open(&candidate)?.sync_all()?;
     sync_directory(&scene_root)?;
     sync_directory(request.directory)?;
-    let degraded = narration_requested && narration.is_none();
+    let narration_degraded = narration_requested && narration.is_none();
+    let author_degraded = scene_author_requested && !fallback_scene_ids.is_empty();
+    let degraded = narration_degraded || author_degraded;
     manifest["narration"] = json!(narration.is_some());
     manifest["state"] = json!(if degraded { "degraded" } else { "done" });
     manifest["duration"] = json!(duration);
     manifest["authored_scenes"] = json!(authored);
     manifest["total_scenes"] = json!(scenes.len());
-    if degraded {
-        manifest["quality_summary"] = json!({"findings":["requested narration unavailable"]});
+    let mut summary = quality::film_quality_summary(&telemetry_records);
+    if let Some(obj) = summary.as_object_mut() {
+        let mut findings = extra_findings;
+        if narration_degraded {
+            findings.push("requested narration unavailable".to_string());
+        }
+        if author_degraded {
+            findings.push(format!(
+                "scene authoring fell back to template for: {}",
+                fallback_scene_ids.join(", ")
+            ));
+        }
+        obj.insert("findings".into(), json!(findings));
+        obj.insert("fallback_scene_ids".into(), json!(fallback_scene_ids));
     }
+    manifest["quality_summary"] = summary;
     publish_film(request.directory, &candidate, &manifest, begin_publication)?;
     film_result(request.directory, &manifest)
 }

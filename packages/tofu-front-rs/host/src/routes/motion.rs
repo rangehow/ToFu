@@ -17,11 +17,18 @@
 //! `_motion_runtime` answers authoritatively.
 
 mod finished_poll;
+pub mod media_providers;
 mod replacement_media;
 mod speech;
 mod subtitle_task;
 
-pub use replacement_media::{resolve_replacement_media, ReplacementMedia};
+pub use media_providers::{
+    generate_audio_stem_owned, generate_image_owned, generate_video_owned,
+    stock_orientation_for_aspect,
+};
+pub use replacement_media::{
+    resolve_replacement_media, resolve_replacement_media_for_aspect, ReplacementMedia,
+};
 pub use speech::synthesize_motion_speech;
 
 pub use subtitle_task::{

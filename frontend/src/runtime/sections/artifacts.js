@@ -1042,42 +1042,58 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     else _showConversationFiles();
   });
 
-  const _hydrateAbort = new WeakMap();
+  // Keyed by conversation id so snapshot replacement objects share the same
+  // in-flight request instead of aborting and refiring uncoalesced fetches.
+  const _hydrateAbort = new Map();
+  const _hydrateInFlight = new Map();
+  const _hydrateEpochById = new Map();
 
   /** Replace the conversation's bounded related-files list. */
   async function hydrateConversation(conv, hasArtifacts) {
     if (!conv || !conv.id) return;
-    const prev = _hydrateAbort.get(conv);
-    if (prev) {
-      try { prev.abort(); } catch {}
-      _hydrateAbort.delete(conv);
-    }
-    const epoch = (_hydrateEpoch.get(conv) || 0) + 1;
-    _hydrateEpoch.set(conv, epoch);
+    const convId = conv.id;
     _artifactHints.set(conv, hasArtifacts);
     // A mounted host is enough for bounded presentation reads. It need not
     // have acknowledged its in-progress canonical DOM commit yet.
-    if (!runtimeScope.ConversationSurfacePresentation?.isMounted?.(conv.id)) return;
+    if (!runtimeScope.ConversationSurfacePresentation?.isMounted?.(convId)) return;
     if (hasArtifacts === false) {
-      _convFiles = { convId: conv.id, items: Object.freeze([]) };
+      const prev = _hydrateAbort.get(convId);
+      if (prev) {
+        try { prev.abort(); } catch {}
+        _hydrateAbort.delete(convId);
+      }
+      _hydrateInFlight.delete(convId);
+      _hydrateEpochById.set(convId, (_hydrateEpochById.get(convId) || 0) + 1);
+      _hydrateEpoch.set(conv, (_hydrateEpoch.get(conv) || 0) + 1);
+      _convFiles = { convId, items: Object.freeze([]) };
       _paintConversationFiles();
       return;
     }
+    const existing = _hydrateInFlight.get(convId);
+    if (existing) return existing;
+    const epoch = (_hydrateEpochById.get(convId) || 0) + 1;
+    _hydrateEpochById.set(convId, epoch);
+    _hydrateEpoch.set(conv, epoch);
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-    if (ctrl) _hydrateAbort.set(conv, ctrl);
-    try {
-      const payload = await Api.artifacts.forConv(conv.id, ctrl ? ctrl.signal : undefined);
-      if (_hydrateEpoch.get(conv) !== epoch) return;
-      const rows = Array.isArray(payload?.artifacts) ? payload.artifacts : [];
-      for (const meta of rows) if (meta?.id) _metaCache.set(meta.id, meta);
-      _convFiles = { convId: conv.id, items: _relatedFiles(rows) };
-      _paintConversationFiles();
-    } catch (e) {
-      if (e && e.name === "AbortError") return;
-      console.debug("[Artifacts] hydrateConversation failed:", e);
-    } finally {
-      if (ctrl && _hydrateAbort.get(conv) === ctrl) _hydrateAbort.delete(conv);
-    }
+    if (ctrl) _hydrateAbort.set(convId, ctrl);
+    const flight = (async () => {
+      try {
+        const payload = await Api.artifacts.forConv(convId, ctrl ? ctrl.signal : undefined);
+        if (_hydrateEpochById.get(convId) !== epoch) return;
+        const rows = Array.isArray(payload?.artifacts) ? payload.artifacts : [];
+        for (const meta of rows) if (meta?.id) _metaCache.set(meta.id, meta);
+        _convFiles = { convId, items: _relatedFiles(rows) };
+        _paintConversationFiles();
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+        console.debug("[Artifacts] hydrateConversation failed:", e);
+      } finally {
+        if (ctrl && _hydrateAbort.get(convId) === ctrl) _hydrateAbort.delete(convId);
+        if (_hydrateInFlight.get(convId) === flight) _hydrateInFlight.delete(convId);
+      }
+    })();
+    _hydrateInFlight.set(convId, flight);
+    return flight;
   }
 
   // ── Keyboard: Esc closes the panel; Ctrl/Cmd+P prints when panel open

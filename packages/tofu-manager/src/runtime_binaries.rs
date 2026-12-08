@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 pub const GENERATION_FORMAT: &str = "tofu.runtime-generation/v1";
 pub const GENERATION_ENV: &str = "TOFU_RUNTIME_GENERATION";
@@ -175,6 +176,7 @@ fn git_revision(project: &Path, environment: &Env) -> Result<Option<String>, Str
         termination_grace: PREFLIGHT_TERMINATION_GRACE,
         failure_subject: "Resolve runtime source revision",
         stdin: None,
+        cancel: None,
     });
     match result {
         Ok(output) => {
@@ -194,7 +196,12 @@ fn git_revision(project: &Path, environment: &Env) -> Result<Option<String>, Str
     }
 }
 
-fn run_cargo(snapshot: &Path, environment: &Env, target: &Path) -> Result<(), String> {
+fn run_cargo(
+    snapshot: &Path,
+    environment: &Env,
+    target: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     let argv = vec![
         "cargo".into(),
         "build".into(),
@@ -221,6 +228,7 @@ fn run_cargo(snapshot: &Path, environment: &Env, target: &Path) -> Result<(), St
         termination_grace: PREFLIGHT_TERMINATION_GRACE,
         failure_subject: "Build runtime generation",
         stdin: None,
+        cancel,
     })
     .map(|_| ())
 }
@@ -231,6 +239,7 @@ fn materialize_revision(
     revision: &str,
     root: &Path,
     snapshot: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     fs::create_dir_all(snapshot)
         .map_err(|error| format!("Cannot prepare runtime source snapshot: {error}"))?;
@@ -265,6 +274,7 @@ fn materialize_revision(
         termination_grace: PREFLIGHT_TERMINATION_GRACE,
         failure_subject: "Prepare committed runtime source",
         stdin: None,
+        cancel,
     })
     .map(|_| ())
 }
@@ -356,12 +366,13 @@ fn build_generation(
     project: &Path,
     environment: &Env,
     revision: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<BuiltGeneration, String> {
     let root = project.join("target/tofu-managed-server");
     let snapshot = root.join("source");
     let target = root.join("build");
     let manifest_path = root.join(GENERATION_FILE);
-    materialize_revision(project, environment, revision, &root, &snapshot)?;
+    materialize_revision(project, environment, revision, &root, &snapshot, cancel)?;
     if let Some(cached) = cached_generation(project, &manifest_path, revision, &snapshot) {
         crate::mlog!(
             Info,
@@ -373,7 +384,7 @@ fn build_generation(
     crate::mlog!(Info, "Preparing Rust runtime generation from {revision}");
     let mut build_environment = environment.clone();
     build_environment.insert("TOFU_SERVER_SOURCE_REVISION".into(), revision.to_owned());
-    run_cargo(&snapshot, &build_environment, &target)?;
+    run_cargo(&snapshot, &build_environment, &target, cancel)?;
     let release = target.join("release");
     let server = prepared_binary(SERVER_BIN, release.join(SERVER_BIN))?;
     let engine = prepared_binary(ENGINE_BIN, release.join(ENGINE_BIN))?;
@@ -467,6 +478,15 @@ pub fn prepare(
     source_root: &Path,
     environment: &Env,
 ) -> Result<PreparedRuntime, String> {
+    prepare_with_cancel(project, source_root, environment, None)
+}
+
+pub fn prepare_with_cancel(
+    project: &Path,
+    source_root: &Path,
+    environment: &Env,
+    cancel: Option<&AtomicBool>,
+) -> Result<PreparedRuntime, String> {
     let project = canonical(project);
     let canonical_release = project.join("data/releases/current/tofu-server");
     let explicit_pin = environment
@@ -488,7 +508,30 @@ pub fn prepare(
                     canonical_release.clone(),
                     Some(revision.to_owned()),
                 )?;
-                let built = build_generation(&project, environment, revision)?;
+                let release_dir = canonical_release.parent().unwrap_or(&project);
+                let bundled_engine = release_dir.join(ENGINE_BIN);
+                let bundled_sql = release_dir.join(SQL_AUTHORITY_BIN);
+                if server_binary::is_executable_file(&bundled_engine)
+                    && server_binary::is_executable_file(&bundled_sql)
+                {
+                    let engine = prepared_binary(ENGINE_BIN, bundled_engine)?;
+                    let sql_authority = prepared_binary(SQL_AUTHORITY_BIN, bundled_sql)?;
+                    let pairs = vec![
+                        (SERVER_BIN, server.sha256.as_str()),
+                        (ENGINE_BIN, engine.sha256.as_str()),
+                        (SQL_AUTHORITY_BIN, sql_authority.sha256.as_str()),
+                    ];
+                    let generation = generation_digest(Some(revision), &pairs);
+                    return Ok(PreparedRuntime {
+                        server,
+                        engine,
+                        sql_authority: Some(sql_authority),
+                        source_revision: Some(revision.to_owned()),
+                        source_root: None,
+                        generation,
+                    });
+                }
+                let built = build_generation(&project, environment, revision, cancel)?;
                 let generation = {
                     let mut pairs = vec![
                         (SERVER_BIN, server.sha256.as_str()),
@@ -508,7 +551,7 @@ pub fn prepare(
                     generation,
                 });
             }
-            let built = build_generation(&project, environment, revision)?;
+            let built = build_generation(&project, environment, revision, cancel)?;
             return Ok(PreparedRuntime {
                 server: built.server,
                 engine: built.engine,

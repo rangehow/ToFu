@@ -10,17 +10,24 @@ by hand.
 
 `make contracts` (backed by `packages/tofu-xtask`) regenerates every retained
 Rust, TypeScript, Kotlin, Swift, C header, JSON mirror, and golden wire fixture
-artifact in one command; `make contracts-check` verifies all 153 generated
+artifact in one command; `make contracts-check` verifies all 149 generated
 files are byte-for-byte fresh against their canonical contracts.
 
 Authority by surface:
 
-- **HTTP surface (`contracts/api_v1.yaml`)**: canonical for every registered
-  first-party HTTP/WebSocket operation's OpenAPI schema and documentation.
+- **HTTP surface (`contracts/api_v1.yaml`)**: generated OpenAPI 3.1 document.
+  Never edit it; edit `contracts/api_v1.paths.yaml` (paths/operations) and
+  `packages/tofu-contracts/src/openapi_components.rs` (components) instead.
   OpenAPI paths use `{parameter}`; route rules use `<parameter>` in
-  `route_registry.rs`. `api_v1.yaml` carries no `x-tofu-route` metadata;
-  generated `OPERATIONS` is the runtime registration table consumed by authz
-  and the debug dispatch fence.
+  `route_registry.rs`. Generated `OPERATIONS` is the runtime registration table
+  consumed by authz and the debug dispatch fence.
+- **HTTP paths (`contracts/api_v1.paths.yaml`)**: hand-authored paths,
+  parameters, request/response documents and descriptions. It contains only a
+  component marker; `make contracts` renders the full `api_v1.yaml` by injecting
+  the Rust component registry.
+- **OpenAPI components (`packages/tofu-contracts/src/openapi_components.rs`)**:
+  hand-authored single source for every schema, response, parameter and
+  security scheme. `tofu-xtask contracts` renders them into `api_v1.yaml`.
 - **Route registration (`packages/tofu-contracts/src/route_registry.rs`)**:
   hand-authored single source for method, rule, transport, scopes, owner and
   handler. `tofu-xtask contracts` generates `OPERATIONS` and
@@ -58,7 +65,8 @@ Authority by surface:
 
 | Canonical contract(s) | Generated consumer(s) |
 |---|---|
-| `contracts/api_v1.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` (route rows from `packages/tofu-contracts/src/route_registry.rs`) |
+| `contracts/api_v1.paths.yaml` + `packages/tofu-contracts/src/openapi_components.rs` | `contracts/api_v1.yaml` |
+| `packages/tofu-contracts/src/route_registry.rs` + `contracts/api_v1.paths.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
 | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
 | `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (26), `contracts/fixtures/sync_v3/*.json` (9) |
 | `contracts/storage_operations_v1.json` | `packages/tofu-contracts/src/generated_storage_operations.rs` |

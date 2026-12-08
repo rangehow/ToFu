@@ -39,6 +39,7 @@ use crate::names::{doc_text, rust_field_name, rust_string, rust_type_name};
 use tofu_contracts::route_registry::RouteRegistration;
 
 pub const CONTRACT: &str = "contracts/api_v1.yaml";
+pub const PATHS_CONTRACT: &str = "contracts/api_v1.paths.yaml";
 pub const CONTRACT_ID: &str = "tofu.api-contract/v1";
 pub const RUST_OUTPUT: &str = "packages/tofu-contracts/src/generated_api_v1.rs";
 pub const INDEX_OUTPUT: &str = "contracts/api_endpoint_index_v1.json";
@@ -65,6 +66,7 @@ const METHODS: &[&str] = &[
 const VALUE: &str = "serde_json::Value";
 const JSON_MEDIA: &[&str] = &["application/json", "application/problem+json"];
 
+#[cfg(test)]
 pub fn load(text: &str) -> Result<Value, String> {
     let contract: Value =
         serde_yaml::from_str(text).map_err(|error| format!("{CONTRACT}: {error}"))?;
@@ -72,6 +74,63 @@ pub fn load(text: &str) -> Result<Value, String> {
         return Err(format!("{CONTRACT} is not {CONTRACT_ID}"));
     }
     Ok(contract)
+}
+
+/// Build the OpenAPI `components` object from the Rust schema registry.
+pub fn components_value() -> Result<Value, String> {
+    use tofu_contracts::openapi_components::COMPONENTS;
+    let mut components = Object::new();
+    for component in COMPONENTS {
+        let category = components
+            .entry(component.category.key().to_owned())
+            .or_insert_with(|| Value::Object(Object::new()));
+        let Some(category) = category.as_object_mut() else {
+            return Err("OpenAPI component category is not an object".into());
+        };
+        let value: Value = serde_json::from_str(component.json).map_err(|error| {
+            format!(
+                "OpenAPI component {} {} is invalid JSON: {error}",
+                component.category.key(),
+                component.name
+            )
+        })?;
+        category.insert(component.name.to_owned(), value);
+    }
+    Ok(Value::Object(components))
+}
+
+/// Load the hand-authored paths document with components injected from the
+/// Rust schema registry. Code generation never reads the generated YAML.
+pub fn load_with_components(text: &str) -> Result<Value, String> {
+    let mut contract: Value =
+        serde_yaml::from_str(text).map_err(|error| format!("{PATHS_CONTRACT}: {error}"))?;
+    if contract.get("x-tofu-contract").and_then(Value::as_str) != Some(CONTRACT_ID) {
+        return Err(format!("{PATHS_CONTRACT} is not {CONTRACT_ID}"));
+    }
+    contract
+        .as_object_mut()
+        .ok_or_else(|| format!("{PATHS_CONTRACT} root is not an object"))?
+        .insert("components".into(), components_value()?);
+    Ok(contract)
+}
+
+/// Render the full generated OpenAPI document by replacing the component
+/// marker in the hand-authored paths document.
+pub fn render_yaml(paths_text: &str) -> Result<String, String> {
+    const MARKER: &str = "# TOFU_OPENAPI_COMPONENTS";
+    if paths_text.matches(MARKER).count() != 1 {
+        return Err(format!(
+            "{PATHS_CONTRACT} must contain exactly one {MARKER:?} marker"
+        ));
+    }
+    let mut document = Object::new();
+    document.insert("components".into(), components_value()?);
+    let components = serde_yaml::to_string(&Value::Object(document))
+        .map_err(|error| format!("{CONTRACT} components: {error}"))?
+        .trim_start_matches("---\n")
+        .trim_end()
+        .to_owned();
+    Ok(paths_text.replace(MARKER, &components))
 }
 
 fn unescape(token: &str) -> String {
@@ -1062,6 +1121,15 @@ mod tests {
         assert!(index.contains("/api/v4/example/<id>"));
         assert!(index.contains("packages/tofu-front-rs/host/src/routes/example.rs"));
         assert!(index.contains("routes/example.py"));
+    }
+
+    #[test]
+    fn committed_api_yaml_is_rendered_from_paths_and_components() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let paths = std::fs::read_to_string(root.join(PATHS_CONTRACT)).expect("api paths source");
+        let generated = render_yaml(&paths).expect("render api yaml");
+        let committed = std::fs::read_to_string(root.join(CONTRACT)).expect("generated api yaml");
+        assert_eq!(committed, generated);
     }
 
     #[test]

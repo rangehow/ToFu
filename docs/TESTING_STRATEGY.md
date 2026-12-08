@@ -146,9 +146,11 @@ endpoint and the behavior a production request actually reaches:
 - `frontend_api_inventory` requires the real source scan's computed URLs to
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.
-- `tofu-xtask contracts` generates `OPERATIONS` and the endpoint index from
-  `packages/tofu-contracts/src/route_registry.rs`; `api_v1.yaml` remains the
-  OpenAPI schema source and is checked against the registration table.
+- `tofu-xtask contracts` renders `contracts/api_v1.yaml` from
+  `contracts/api_v1.paths.yaml` plus
+  `packages/tofu-contracts/src/openapi_components.rs`, and generates
+  `OPERATIONS` plus the endpoint index from
+  `packages/tofu-contracts/src/route_registry.rs`.
   `tofu-contracts::api_contract` rechecks the generated index independently.
 
 When adding a route, run the nearest audit above in addition to the focused
@@ -156,11 +158,12 @@ handler test. A new storage operation must be added to the contract first.
 
 ## Coverage
 
-`make test-coverage` runs `cargo llvm-cov -p tofu-front-host --tests` and
-enforces the recorded floor in `docs/coverage_baseline.json` (currently 54%
-lines and 55% functions; region coverage is recorded for comparison). The
-baseline is a ratchet: raise it when a change improves coverage; never lower it
-to pass a change. The command fails with an install hint when
+`make test-coverage` runs `cargo llvm-cov --tests` for the contract generators
+and execution owners and enforces the floors in
+`docs/coverage_baseline.json`: `tofu-front-host` 54% lines / 55% functions,
+`tofu-contracts` 30% / 26%, `tofu-xtask` 68% / 62%, and `tofu-runtime` 48% /
+54%. The baseline is a ratchet: raise it when a change improves coverage; never
+lower it to pass a change. The command fails with an install hint when
 `cargo-llvm-cov` is absent rather than silently skipping the gate.
 
 ## Frontend policy

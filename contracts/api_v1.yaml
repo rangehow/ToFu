@@ -1,8 +1,8 @@
-# Authoritative OpenAPI 3.1 schema and documentation for the HTTP/WebSocket
-# surface. Route registration metadata (method, rule, transport, scopes, owner,
-# handler) lives in packages/tofu-contracts/src/route_registry.rs; update that
-# table and the matching OpenAPI operation together. `make contracts` derives
-# OPERATIONS and the endpoint index from the table.
+# Hand-authored OpenAPI 3.1 paths, parameters, request/response documents and
+# descriptions. Components live in
+# packages/tofu-contracts/src/openapi_components.rs; route registration lives
+# in packages/tofu-contracts/src/route_registry.rs. `make contracts` renders
+# the full contracts/api_v1.yaml from these three sources.
 openapi: 3.1.0
 x-tofu-contract: tofu.api-contract/v1
 x-tofu-api-major: 4
@@ -87111,74 +87111,121 @@ paths:
       - bearerAuth:
         - tasks
       x-tofu-http-response-contract: tofu.api/v4
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: tofu_live_<32hex> | tofu_admin_<32hex>
-      description: API key bearer token. Issued via `POST /api/v4/keys` (admin scope) or the Settings
-        UI.
+      description: API key bearer token. Issued via `POST /api/v4/keys` (admin scope) or the Settings UI.
   schemas:
     TradingCash:
       type: object
       additionalProperties: false
-      required: [cash, version]
+      required:
+      - cash
+      - version
       properties:
-        cash: { type: number }
-        version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        cash:
+          type: number
+        version:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)$
     TradingCashUpdate:
       type: object
       additionalProperties: false
-      required: [amount]
+      required:
+      - amount
       properties:
         amount:
           oneOf:
           - type: number
           - type: string
             description: Finite decimal amount.
-        expected_version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        expected_version:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)$
     TradingTransaction:
       type: object
       additionalProperties: false
-      required: [id, symbol, asset_name, type, shares, price, amount, note, tx_date, created_at]
+      required:
+      - id
+      - symbol
+      - asset_name
+      - type
+      - shares
+      - price
+      - amount
+      - note
+      - tx_date
+      - created_at
       properties:
-        id: { type: string, pattern: '^[1-9][0-9]*$' }
-        symbol: { type: string }
-        asset_name: { type: string }
-        type: { type: string }
-        shares: { type: number }
-        price: { type: number }
-        amount: { type: number }
-        note: { type: string }
-        tx_date: { type: string }
-        created_at: { type: integer, format: int64 }
+        id:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        symbol:
+          type: string
+        asset_name:
+          type: string
+        type:
+          type: string
+        shares:
+          type: number
+        price:
+          type: number
+        amount:
+          type: number
+        note:
+          type: string
+        tx_date:
+          type: string
+        created_at:
+          type: integer
+          format: int64
     TradingPortfolio:
       type: object
       additionalProperties: false
-      required: [holdings, available_cash, cash_version]
+      required:
+      - holdings
+      - available_cash
+      - cash_version
       properties:
         holdings:
           type: array
           items:
             $ref: '#/components/schemas/TradingHolding'
-        available_cash: { type: number }
-        cash_version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        available_cash:
+          type: number
+        cash_version:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)$
     TradingHoldingCreate:
       type: object
       additionalProperties: false
-      required: [symbol]
+      required:
+      - symbol
       properties:
-        symbol: { type: string, minLength: 1 }
-        asset_name: { type: string }
-        shares: { type: number, minimum: 0 }
-        buy_price: { type: number, minimum: 0 }
-        buy_date: { type: string }
-        note: { type: string }
+        symbol:
+          type: string
+          minLength: 1
+        asset_name:
+          type: string
+        shares:
+          type: number
+          minimum: 0
+        buy_price:
+          type: number
+          minimum: 0
+        buy_date:
+          type: string
+        note:
+          type: string
     TradingHoldingClearRequest:
       type: object
       additionalProperties: false
-      required: [holdings]
+      required:
+      - holdings
       properties:
         holdings:
           type: array
@@ -87187,16 +87234,27 @@ components:
     TradingHoldingClearSelection:
       type: object
       additionalProperties: false
-      required: [holding_id, expected_version]
+      required:
+      - holding_id
+      - expected_version
       properties:
-        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
-        expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+        holding_id:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        expected_version:
+          type: string
+          pattern: ^[1-9][0-9]*$
     TradingHoldingClearResult:
       type: object
       additionalProperties: false
-      required: [deleted, conflicts]
+      required:
+      - deleted
+      - conflicts
       properties:
-        deleted: { type: integer, format: int64, minimum: 0 }
+        deleted:
+          type: integer
+          format: int64
+          minimum: 0
         conflicts:
           type: array
           items:
@@ -87204,23 +87262,43 @@ components:
     TradingHoldingClearConflict:
       type: object
       additionalProperties: false
-      required: [holding_id, reason]
+      required:
+      - holding_id
+      - reason
       properties:
-        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
-        reason: { type: string, enum: [missing, version_changed] }
+        holding_id:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        reason:
+          type: string
+          enum:
+          - missing
+          - version_changed
     TradingHoldingEdit:
       type: object
       additionalProperties: false
       properties:
-        shares: { type: number, minimum: 0 }
-        buy_price: { type: number, minimum: 0 }
-        buy_date: { type: string }
-        note: { type: string }
-        expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+        shares:
+          type: number
+          minimum: 0
+        buy_price:
+          type: number
+          minimum: 0
+        buy_date:
+          type: string
+        note:
+          type: string
+        expected_version:
+          type: string
+          pattern: ^[1-9][0-9]*$
     TradingStrategyArchive:
       type: object
       additionalProperties: false
-      required: [strategies, performance, aggregate, type_labels]
+      required:
+      - strategies
+      - performance
+      - aggregate
+      - type_labels
       properties:
         strategies:
           type: array
@@ -87234,38 +87312,85 @@ components:
           $ref: '#/components/schemas/TradingStrategyAggregate'
         type_labels:
           type: object
-          additionalProperties: { type: string }
+          additionalProperties:
+            type: string
     TradingStrategyRecord:
       type: object
       additionalProperties: false
-      required: [id, name, type, logic, scenario, status, source, created_at]
+      required:
+      - id
+      - name
+      - type
+      - logic
+      - scenario
+      - status
+      - source
+      - created_at
       properties:
-        id: { type: string, pattern: '^[1-9][0-9]*$' }
-        name: { type: string }
-        type: { type: string }
-        logic: { type: string }
-        scenario: { type: string }
-        status: { type: string }
-        source: { type: string }
-        created_at: { type: string }
+        id:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        name:
+          type: string
+        type:
+          type: string
+        logic:
+          type: string
+        scenario:
+          type: string
+        status:
+          type: string
+        source:
+          type: string
+        created_at:
+          type: string
     TradingStrategyObservation:
       type: object
       additionalProperties: false
-      required: [return_pct, source, date]
+      required:
+      - return_pct
+      - source
+      - date
       properties:
-        return_pct: { type: [number, 'null'] }
-        source: { type: string }
-        date: { type: string }
+        return_pct:
+          type:
+          - number
+          - 'null'
+        source:
+          type: string
+        date:
+          type: string
     TradingStrategyPerformance:
       type: object
       additionalProperties: false
-      required: [win_rate, avg_return, best_return, worst_return, total_uses, recent]
+      required:
+      - win_rate
+      - avg_return
+      - best_return
+      - worst_return
+      - total_uses
+      - recent
       properties:
-        win_rate: { type: [number, 'null'] }
-        avg_return: { type: [number, 'null'] }
-        best_return: { type: [number, 'null'] }
-        worst_return: { type: [number, 'null'] }
-        total_uses: { type: integer, format: int64, minimum: 0 }
+        win_rate:
+          type:
+          - number
+          - 'null'
+        avg_return:
+          type:
+          - number
+          - 'null'
+        best_return:
+          type:
+          - number
+          - 'null'
+        worst_return:
+          type:
+          - number
+          - 'null'
+        total_uses:
+          type: integer
+          format: int64
+          minimum: 0
         recent:
           type: array
           items:
@@ -87273,24 +87398,64 @@ components:
     TradingStrategyAggregate:
       type: object
       additionalProperties: false
-      required: [total_strategies, active_count, with_performance_data, avg_win_rate]
+      required:
+      - total_strategies
+      - active_count
+      - with_performance_data
+      - avg_win_rate
       properties:
-        total_strategies: { type: integer, format: int64, minimum: 0 }
-        active_count: { type: integer, format: int64, minimum: 0 }
-        with_performance_data: { type: integer, format: int64, minimum: 0 }
-        avg_win_rate: { type: [number, 'null'] }
+        total_strategies:
+          type: integer
+          format: int64
+          minimum: 0
+        active_count:
+          type: integer
+          format: int64
+          minimum: 0
+        with_performance_data:
+          type: integer
+          format: int64
+          minimum: 0
+        avg_win_rate:
+          type:
+          - number
+          - 'null'
     TradingReplayBenchmark:
       type: object
       additionalProperties: false
-      required: [run_id, index_id, index_name, source, benchmark_return_pct, replay_return_pct, alpha_pct, curve]
+      required:
+      - run_id
+      - index_id
+      - index_name
+      - source
+      - benchmark_return_pct
+      - replay_return_pct
+      - alpha_pct
+      - curve
       properties:
-        run_id: { type: string, format: uuid }
-        index_id: { type: string }
-        index_name: { type: string }
-        source: { type: string, enum: [retained_archive] }
-        benchmark_return_pct: { type: [number, 'null'] }
-        replay_return_pct: { type: [number, 'null'] }
-        alpha_pct: { type: [number, 'null'] }
+        run_id:
+          type: string
+          format: uuid
+        index_id:
+          type: string
+        index_name:
+          type: string
+        source:
+          type: string
+          enum:
+          - retained_archive
+        benchmark_return_pct:
+          type:
+          - number
+          - 'null'
+        replay_return_pct:
+          type:
+          - number
+          - 'null'
+        alpha_pct:
+          type:
+          - number
+          - 'null'
         curve:
           type: array
           items:
@@ -87298,18 +87463,39 @@ components:
     TradingReplayBenchmarkDay:
       type: object
       additionalProperties: false
-      required: [date, equity, index_close, index_equity]
+      required:
+      - date
+      - equity
+      - index_close
+      - index_equity
       properties:
-        date: { type: string, format: date }
-        equity: { type: number }
-        index_close: { type: number, exclusiveMinimum: 0 }
-        index_equity: { type: [number, 'null'] }
+        date:
+          type: string
+          format: date
+        equity:
+          type: number
+        index_close:
+          type: number
+          exclusiveMinimum: 0
+        index_equity:
+          type:
+          - number
+          - 'null'
     TradingCoverageReport:
       type: object
       additionalProperties: false
-      required: [source, date_range, prices, indices, macro, intel]
+      required:
+      - source
+      - date_range
+      - prices
+      - indices
+      - macro
+      - intel
       properties:
-        source: { type: string, enum: [retained_archive] }
+        source:
+          type: string
+          enum:
+          - retained_archive
         date_range:
           $ref: '#/components/schemas/TradingCoverageDates'
         prices:
@@ -87329,60 +87515,129 @@ components:
     TradingCoverageDates:
       type: object
       additionalProperties: false
-      required: [start, end]
+      required:
+      - start
+      - end
       properties:
-        start: { type: string, format: date }
-        end: { type: string, format: date }
+        start:
+          type: string
+          format: date
+        end:
+          type: string
+          format: date
     TradingCoveragePrice:
       type: object
       additionalProperties: false
-      required: [count, first, last]
+      required:
+      - count
+      - first
+      - last
       properties:
-        count: { type: integer, minimum: 0, format: int64 }
-        first: { type: [string, 'null'], format: date }
-        last: { type: [string, 'null'], format: date }
+        count:
+          type: integer
+          minimum: 0
+          format: int64
+        first:
+          type:
+          - string
+          - 'null'
+          format: date
+        last:
+          type:
+          - string
+          - 'null'
+          format: date
     TradingCoverageCount:
       type: object
       additionalProperties: false
-      required: [count]
+      required:
+      - count
       properties:
-        count: { type: integer, minimum: 0, format: int64 }
+        count:
+          type: integer
+          minimum: 0
+          format: int64
     TradingCoverageIntel:
       type: object
       additionalProperties: false
-      required: [total_items, dates_covered, total_days, coverage_pct, avg_items_per_day]
+      required:
+      - total_items
+      - dates_covered
+      - total_days
+      - coverage_pct
+      - avg_items_per_day
       properties:
-        total_items: { type: integer, minimum: 0, format: int64 }
-        dates_covered: { type: integer, minimum: 0, format: int64 }
-        total_days: { type: integer, minimum: 1, format: int64 }
-        coverage_pct: { type: number, minimum: 0, maximum: 100 }
-        avg_items_per_day: { type: number, minimum: 0 }
+        total_items:
+          type: integer
+          minimum: 0
+          format: int64
+        dates_covered:
+          type: integer
+          minimum: 0
+          format: int64
+        total_days:
+          type: integer
+          minimum: 1
+          format: int64
+        coverage_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        avg_items_per_day:
+          type: number
+          minimum: 0
     TradingSimIdentity:
       type: object
       additionalProperties: false
-      required: [session_id, status, start_date, end_date, initial_capital]
+      required:
+      - session_id
+      - status
+      - start_date
+      - end_date
+      - initial_capital
       properties:
-        session_id: { type: string, minLength: 1 }
-        status: { type: string }
-        start_date: { type: string }
-        end_date: { type: string }
-        initial_capital: { type: number }
+        session_id:
+          type: string
+          minLength: 1
+        status:
+          type: string
+        start_date:
+          type: string
+        end_date:
+          type: string
+        initial_capital:
+          type: number
     TradingSimSummary:
       type: object
       additionalProperties: false
-      required: [session, created_at, strategy, config, metrics, benchmark]
+      required:
+      - session
+      - created_at
+      - strategy
+      - config
+      - metrics
+      - benchmark
       properties:
         session:
           $ref: '#/components/schemas/TradingSimIdentity'
-        created_at: { type: string }
-        strategy: { type: string }
-        config: { type: object, additionalProperties: true }
-        metrics: { type: object, additionalProperties: true }
-        benchmark: { type: object, additionalProperties: true }
+        created_at:
+          type: string
+        strategy:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+        metrics:
+          type: object
+          additionalProperties: true
+        benchmark:
+          type: object
+          additionalProperties: true
     TradingSimSessions:
       type: object
       additionalProperties: false
-      required: [sessions]
+      required:
+      - sessions
       properties:
         sessions:
           type: array
@@ -87391,37 +87646,87 @@ components:
     TradingSimStats:
       type: object
       additionalProperties: false
-      required: [session, metrics, benchmark, trade_count, total_trades, winning_trades, total_pnl, total_fees]
+      required:
+      - session
+      - metrics
+      - benchmark
+      - trade_count
+      - total_trades
+      - winning_trades
+      - total_pnl
+      - total_fees
       properties:
         session:
           $ref: '#/components/schemas/TradingSimIdentity'
-        metrics: { type: object, additionalProperties: true }
-        benchmark: { type: object, additionalProperties: true }
-        trade_count: { type: integer, minimum: 0, format: int64 }
-        total_trades: { type: integer, minimum: 0, format: int64 }
-        winning_trades: { type: integer, minimum: 0, format: int64 }
-        total_pnl: { type: number }
-        total_fees: { type: number }
+        metrics:
+          type: object
+          additionalProperties: true
+        benchmark:
+          type: object
+          additionalProperties: true
+        trade_count:
+          type: integer
+          minimum: 0
+          format: int64
+        total_trades:
+          type: integer
+          minimum: 0
+          format: int64
+        winning_trades:
+          type: integer
+          minimum: 0
+          format: int64
+        total_pnl:
+          type: number
+        total_fees:
+          type: number
     TradingSimJournalEntry:
       type: object
       additionalProperties: false
-      required: [id, session_id, sim_date, entry_type, action, symbol, amount, reasoning, signals, confidence, created_at]
+      required:
+      - id
+      - session_id
+      - sim_date
+      - entry_type
+      - action
+      - symbol
+      - amount
+      - reasoning
+      - signals
+      - confidence
+      - created_at
       properties:
-        id: { type: string, pattern: '^[1-9][0-9]*$' }
-        session_id: { type: string, minLength: 1 }
-        sim_date: { type: string }
-        entry_type: { type: string }
-        action: { type: string }
-        symbol: { type: string }
-        amount: { type: number }
-        reasoning: { type: string }
-        signals: { type: object, additionalProperties: true }
-        confidence: { type: integer, format: int64 }
-        created_at: { type: string }
+        id:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        session_id:
+          type: string
+          minLength: 1
+        sim_date:
+          type: string
+        entry_type:
+          type: string
+        action:
+          type: string
+        symbol:
+          type: string
+        amount:
+          type: number
+        reasoning:
+          type: string
+        signals:
+          type: object
+          additionalProperties: true
+        confidence:
+          type: integer
+          format: int64
+        created_at:
+          type: string
     TradingSimJournal:
       type: object
       additionalProperties: false
-      required: [journal]
+      required:
+      - journal
       properties:
         journal:
           type: array
@@ -87429,20 +87734,33 @@ components:
             $ref: '#/components/schemas/TradingSimJournalEntry'
     TradingAssetMarket:
       type: string
-      enum: [SH, SZ, fund]
+      enum:
+      - SH
+      - SZ
+      - fund
     TradingAssetMatch:
       type: object
       additionalProperties: false
-      required: [code, name, type, market]
+      required:
+      - code
+      - name
+      - type
+      - market
       properties:
-        code: { type: string }
-        name: { type: string }
-        type: { type: string }
-        market: { $ref: '#/components/schemas/TradingAssetMarket' }
+        code:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+        market:
+          $ref: '#/components/schemas/TradingAssetMarket'
     TradingAssetSearch:
       type: object
       additionalProperties: false
-      required: [results, unavailable_sources]
+      required:
+      - results
+      - unavailable_sources
       properties:
         results:
           type: array
@@ -87450,14 +87768,26 @@ components:
             $ref: '#/components/schemas/TradingAssetMatch'
         unavailable_sources:
           type: array
-          items: { type: string, enum: [listed, funds] }
+          items:
+            type: string
+            enum:
+            - listed
+            - funds
     TradingMarketHistory:
       type: object
       additionalProperties: false
-      required: [code, source, history]
+      required:
+      - code
+      - source
+      - history
       properties:
-        code: { type: string, minLength: 1 }
-        source: { type: string, enum: [retained_archive] }
+        code:
+          type: string
+          minLength: 1
+        source:
+          type: string
+          enum:
+          - retained_archive
         history:
           type: array
           items:
@@ -87465,12 +87795,27 @@ components:
     TradingProviderMarketHistory:
       type: object
       additionalProperties: false
-      required: [code, market, source, price_basis, history]
+      required:
+      - code
+      - market
+      - source
+      - price_basis
+      - history
       properties:
-        code: { type: string, pattern: '^[0-9]{6}$' }
-        market: { $ref: '#/components/schemas/TradingAssetMarket' }
-        source: { type: string, enum: [eastmoney] }
-        price_basis: { type: string, enum: [unadjusted_close, published_nav] }
+        code:
+          type: string
+          pattern: ^[0-9]{6}$
+        market:
+          $ref: '#/components/schemas/TradingAssetMarket'
+        source:
+          type: string
+          enum:
+          - eastmoney
+        price_basis:
+          type: string
+          enum:
+          - unadjusted_close
+          - published_nav
         history:
           type: array
           items:
@@ -87478,69 +87823,135 @@ components:
     TradingMarketObservation:
       type: object
       additionalProperties: false
-      required: [date, nav, open, acc_nav, change_pct]
+      required:
+      - date
+      - nav
+      - open
+      - acc_nav
+      - change_pct
       properties:
-        date: { type: string, format: date }
-        nav: { type: [number, 'null'] }
-        open: { type: [number, 'null'] }
-        acc_nav: { type: [number, 'null'] }
-        change_pct: { type: [number, 'null'] }
+        date:
+          type: string
+          format: date
+        nav:
+          type:
+          - number
+          - 'null'
+        open:
+          type:
+          - number
+          - 'null'
+        acc_nav:
+          type:
+          - number
+          - 'null'
+        change_pct:
+          type:
+          - number
+          - 'null'
     TradingActiveReplayJob:
       type: object
       additionalProperties: false
-      required: [run_id, status, created_at_ms]
+      required:
+      - run_id
+      - status
+      - created_at_ms
       properties:
-        run_id: { type: string, format: uuid }
-        status: { type: string, enum: [queued, running] }
-        created_at_ms: { type: integer, format: int64, minimum: 0 }
+        run_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+        created_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
     TradingReplayJob:
       type: object
       additionalProperties: false
-      required: [run_id, status, cancel_requested]
+      required:
+      - run_id
+      - status
+      - cancel_requested
       properties:
-        run_id: { type: string, format: uuid }
-        status: { type: string, enum: [queued, running, complete, failed, cancelled] }
-        cancel_requested: { type: boolean }
+        run_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+          - complete
+          - failed
+          - cancelled
+        cancel_requested:
+          type: boolean
         report_available:
           type: boolean
           description: A terminal replay record exists for this cancelled job. Returned when inspecting a cancelled job.
     TradingReplayScenario:
       type: object
       additionalProperties: false
-      required: [run_id, config]
+      required:
+      - run_id
+      - config
       oneOf:
-      - required: [bars]
+      - required:
+        - bars
         properties:
-          bars: { type: array }
-      - required: [archive_symbols]
+          bars:
+            type: array
+      - required:
+        - archive_symbols
         properties:
-          archive_symbols: { type: array }
-      - required: [provider_assets]
+          archive_symbols:
+            type: array
+      - required:
+        - provider_assets
         properties:
-          provider_assets: { type: array }
-      - required: [price_snapshot_id]
+          provider_assets:
+            type: array
+      - required:
+        - price_snapshot_id
         properties:
-          price_snapshot_id: { type: string }
+          price_snapshot_id:
+            type: string
       properties:
-        run_id: { type: string, format: uuid }
+        run_id:
+          type: string
+          format: uuid
         config:
           $ref: '#/components/schemas/TradingReplayConfiguration'
         bars:
-          type: [array, 'null']
+          type:
+          - array
+          - 'null'
           items:
             $ref: '#/components/schemas/TradingReplayBar'
         archive_symbols:
-          type: [array, 'null']
-          items: { type: string, minLength: 1 }
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+            minLength: 1
         provider_assets:
-          type: [array, 'null']
+          type:
+          - array
+          - 'null'
           minItems: 1
           uniqueItems: true
           description: Listed securities whose unadjusted open and close are fetched and frozen by the server. Decisions and fees use the qualified symbol MARKET.CODE.
           items:
             $ref: '#/components/schemas/TradingReplayProviderAsset'
         price_snapshot_id:
-          type: [string, 'null']
+          type:
+          - string
+          - 'null'
           format: uuid
           description: An acquired owner snapshot whose date range exactly matches this scenario. Decisions and fees use the qualified symbol MARKET.CODE.
         decisions:
@@ -87550,114 +87961,234 @@ components:
             type: array
             items:
               $ref: '#/components/schemas/TradingReplayDecision'
-        zero_cost: { type: boolean, default: false }
+        zero_cost:
+          type: boolean
+          default: false
         fee_schedules:
           type: array
-          items: { type: object }
+          items:
+            type: object
           description: Frozen per-symbol fee schedules in the native replay scenario format.
     TradingReplayProviderAsset:
       type: object
       additionalProperties: false
-      required: [market, code]
+      required:
+      - market
+      - code
       properties:
-        market: { type: string, enum: [SH, SZ] }
-        code: { type: string, pattern: '^[0-9]{6}$' }
+        market:
+          type: string
+          enum:
+          - SH
+          - SZ
+        code:
+          type: string
+          pattern: ^[0-9]{6}$
     TradingPriceSnapshotRequest:
       type: object
       additionalProperties: false
-      required: [snapshot_id, start_date, end_date, assets]
+      required:
+      - snapshot_id
+      - start_date
+      - end_date
+      - assets
       properties:
-        snapshot_id: { type: string, format: uuid }
-        start_date: { type: string, format: date }
-        end_date: { type: string, format: date }
+        snapshot_id:
+          type: string
+          format: uuid
+        start_date:
+          type: string
+          format: date
+        end_date:
+          type: string
+          format: date
         assets:
           type: array
           minItems: 1
           uniqueItems: true
-          items: { $ref: '#/components/schemas/TradingReplayProviderAsset' }
+          items:
+            $ref: '#/components/schemas/TradingReplayProviderAsset'
     TradingPriceSnapshotProgress:
       type: object
       additionalProperties: false
-      required: [snapshot_id, status, start_date, end_date, assets]
+      required:
+      - snapshot_id
+      - status
+      - start_date
+      - end_date
+      - assets
       properties:
-        snapshot_id: { type: string, format: uuid }
-        status: { type: string, enum: [pending, ready] }
-        start_date: { type: string, format: date }
-        end_date: { type: string, format: date }
+        snapshot_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - pending
+          - ready
+        start_date:
+          type: string
+          format: date
+        end_date:
+          type: string
+          format: date
         assets:
           type: array
-          items: { $ref: '#/components/schemas/TradingPriceSnapshotAssetProgress' }
+          items:
+            $ref: '#/components/schemas/TradingPriceSnapshotAssetProgress'
     TradingPriceSnapshotAssetProgress:
       type: object
       additionalProperties: false
-      required: [symbol, bar_count]
+      required:
+      - symbol
+      - bar_count
       properties:
-        symbol: { type: string, pattern: '^(SH|SZ)\.[0-9]{6}$' }
+        symbol:
+          type: string
+          pattern: ^(SH|SZ)\.[0-9]{6}$
         bar_count:
-          type: [integer, 'null']
+          type:
+          - integer
+          - 'null'
           minimum: 1
           description: Null until validated prices have been committed for this symbol.
     TradingPriceSnapshotEnvelope:
       type: object
       additionalProperties: false
-      required: [data, meta]
+      required:
+      - data
+      - meta
       properties:
-        data: { $ref: '#/components/schemas/TradingPriceSnapshotProgress' }
-        meta: { $ref: '#/components/schemas/ResponseMeta' }
+        data:
+          $ref: '#/components/schemas/TradingPriceSnapshotProgress'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
     TradingReplayConfiguration:
       type: object
       additionalProperties: false
-      required: [start_date, end_date, initial_capital, max_positions, max_position_pct, min_confidence, step_days, risk]
+      required:
+      - start_date
+      - end_date
+      - initial_capital
+      - max_positions
+      - max_position_pct
+      - min_confidence
+      - step_days
+      - risk
       properties:
-        start_date: { type: string, format: date }
-        end_date: { type: string, format: date }
-        initial_capital: { type: number, minimum: 0 }
-        max_positions: { type: integer, minimum: 0 }
-        max_position_pct: { type: number, minimum: 0, maximum: 100 }
-        min_confidence: { type: number, minimum: 0, maximum: 100 }
-        step_days: { type: integer, minimum: 1 }
+        start_date:
+          type: string
+          format: date
+        end_date:
+          type: string
+          format: date
+        initial_capital:
+          type: number
+          minimum: 0
+        max_positions:
+          type: integer
+          minimum: 0
+        max_position_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        min_confidence:
+          type: number
+          minimum: 0
+          maximum: 100
+        step_days:
+          type: integer
+          minimum: 1
         risk:
           type: object
-          required: [mode]
+          required:
+          - mode
           description: A fixed or adaptive risk policy in the native replay scenario format.
           properties:
-            mode: { type: string, enum: [fixed, adaptive] }
+            mode:
+              type: string
+              enum:
+              - fixed
+              - adaptive
     TradingReplayBar:
       type: object
       additionalProperties: false
-      required: [symbol, date]
+      required:
+      - symbol
+      - date
       properties:
-        symbol: { type: string, minLength: 1 }
-        date: { type: string, format: date }
-        open: { type: number, nullable: true }
-        close: { type: number, nullable: true }
+        symbol:
+          type: string
+          minLength: 1
+        date:
+          type: string
+          format: date
+        open:
+          type: number
+          nullable: true
+        close:
+          type: number
+          nullable: true
     TradingReplayDecision:
       type: object
       additionalProperties: false
-      required: [symbol, intent, confidence, reason]
+      required:
+      - symbol
+      - intent
+      - confidence
+      - reason
       properties:
-        symbol: { type: string, minLength: 1 }
-        confidence: { type: number }
-        reason: { type: string }
+        symbol:
+          type: string
+          minLength: 1
+        confidence:
+          type: number
+        reason:
+          type: string
         intent:
           type: object
-          required: [action]
+          required:
+          - action
           properties:
-            action: { type: string, enum: [buy, sell] }
-            amount: { type: number }
+            action:
+              type: string
+              enum:
+              - buy
+              - sell
+            amount:
+              type: number
     TradingHolding:
       type: object
       additionalProperties: false
-      required: [id, version, symbol, asset_name, shares, buy_price, buy_date, note]
+      required:
+      - id
+      - version
+      - symbol
+      - asset_name
+      - shares
+      - buy_price
+      - buy_date
+      - note
       properties:
-        id: { type: string, pattern: '^[1-9][0-9]*$' }
-        version: { type: string, pattern: '^[1-9][0-9]*$' }
-        symbol: { type: string, minLength: 1 }
-        asset_name: { type: string }
-        shares: { type: number }
-        buy_price: { type: number }
-        buy_date: { type: string }
-        note: { type: string }
+        id:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        version:
+          type: string
+          pattern: ^[1-9][0-9]*$
+        symbol:
+          type: string
+          minLength: 1
+        asset_name:
+          type: string
+        shares:
+          type: number
+        buy_price:
+          type: number
+        buy_date:
+          type: string
+        note:
+          type: string
     TypedErrorEnvelope:
       type: object
       properties:
@@ -87955,8 +88486,7 @@ components:
         provider_id:
           type: string
           maxLength: 160
-          description: Final dispatch provider identity; empty when unknown. Earlier attempts may use
-            other routes.
+          description: Final dispatch provider identity; empty when unknown. Earlier attempts may use other routes.
         choices:
           type: array
           items:
@@ -87982,8 +88512,7 @@ components:
           description: Tofu-specific. Useful for follow-up polling/abort.
     TofuConfig:
       type: object
-      description: Typed Tofu agent-run options.  See lib/agent_loop/agent_options.py for the canonical
-        field list.  Unknown keys are tolerated and round-trip through the server unchanged.
+      description: Typed Tofu agent-run options.  See lib/agent_loop/agent_options.py for the canonical field list.  Unknown keys are tolerated and round-trip through the server unchanged.
       additionalProperties: true
       properties:
         model:
@@ -88009,7 +88538,7 @@ components:
           type: string
           enum:
           - ''
-          - 'off'
+          - off
           - low
           - medium
           - high
@@ -88020,7 +88549,7 @@ components:
         defaultThinkingDepth:
           type: string
           enum:
-          - 'off'
+          - off
           - low
           - medium
           - high
@@ -88031,11 +88560,10 @@ components:
         searchMode:
           type: string
           enum:
-          - 'off'
+          - off
           - multi
           default: multi
-          description: Web-search behaviour. (Legacy "single" one-shot mode was retired; a stored "single"
-            is silently treated as "multi".)
+          description: Web-search behaviour. (Legacy "single" one-shot mode was retired; a stored "single" is silently treated as "multi".)
         fetchEnabled:
           type: boolean
           default: true
@@ -88078,31 +88606,28 @@ components:
           description: Primary project directory.
         projectPaths:
           type: array
-          items: &id007 {}
+          items: {}
           description: Multi-root project paths.
         readOnlyPaths:
           type: array
-          items: *id007
+          items: {}
           description: Subset of project paths registered read-only (no writes/edits).
         tools:
           type: array
-          items: *id007
-          description: Caller-supplied tool list (OpenAI shape).  When non-empty, auto-derived tools are
-            disabled.
+          items: {}
+          description: Caller-supplied tool list (OpenAI shape).  When non-empty, auto-derived tools are disabled.
         messages:
           type: array
-          items: *id007
-          description: Inline message override.  Normally messages live on the task, not in cfg — set
-            by route adapters.
+          items: {}
+          description: Inline message override.  Normally messages live on the task, not in cfg — set by route adapters.
         toolHistory:
           type: array
-          items: *id007
+          items: {}
           description: Pre-existing tool round history.
         profile:
           type: string
           default: ''
-          description: Capability profile name (lib/agent_core/profiles.py). Supplies cfg defaults that
-            explicit keys override. Empty / "default" = no-op.
+          description: Capability profile name (lib/agent_core/profiles.py). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
         autopilot:
           type: boolean
           default: false
@@ -88110,12 +88635,7 @@ components:
         disableModelFallback:
           type: boolean
           default: false
-          description: Opt OUT of automatic model fallback for THIS request. The server admin configures
-            a global fallback model (Settings → model defaults); when the primary model errors, the round
-            is silently re-run on that fallback model. Headless callers who pin a model (reproducible
-            runs, benchmarks, evals) usually do NOT want this silent switch — set true to surface the
-            primary error instead (error envelope context="fallback-disabled"). Default false = inherit
-            the server behaviour.
+          description: Opt OUT of automatic model fallback for THIS request. The server admin configures a global fallback model (Settings → model defaults); when the primary model errors, the round is silently re-run on that fallback model. Headless callers who pin a model (reproducible runs, benchmarks, evals) usually do NOT want this silent switch — set true to surface the primary error instead (error envelope context="fallback-disabled"). Default false = inherit the server behaviour.
         autoApply:
           type: boolean
           default: true
@@ -88138,7 +88658,7 @@ components:
           description: OpenAI-compat user identifier (passthrough).
         checkpointToolRounds:
           type: array
-          items: *id007
+          items: {}
           description: Tool rounds to checkpoint to disk.
         checkpointUsage:
           type: boolean
@@ -88252,10 +88772,7 @@ components:
         data: {}
         meta:
           $ref: '#/components/schemas/ResponseMeta'
-      description: Generic projected product JSON success. Data preserves the domain JSON value. Only
-        a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
-        inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
-        retain their declared boundaries.
+      description: Generic projected product JSON success. Data preserves the domain JSON value. Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses retain their declared boundaries.
     ApiMeta:
       type: object
       additionalProperties: false
@@ -88284,57 +88801,110 @@ components:
     WorkspaceMoveReviewRoot:
       type: object
       additionalProperties: false
-      required: [node, name, path]
+      required:
+      - node
+      - name
+      - path
       properties:
-        node: {type: string}
-        name: {type: string}
-        path: {type: string}
+        node:
+          type: string
+        name:
+          type: string
+        path:
+          type: string
     ResourceChangeData:
       type: object
-      required: [id, state, base_revision, preview, can_confirm]
+      required:
+      - id
+      - state
+      - base_revision
+      - preview
+      - can_confirm
       properties:
-        id: {type: string}
+        id:
+          type: string
         state:
-          enum: [awaiting_confirmation, applying, applied, revision_changed, needs_reconciliation, colab_offered, colab_failed]
-        base_revision: {type: integer}
-        revision: {type: [integer, 'null']}
-        preview: {type: object}
-        can_confirm: {type: boolean}
+          enum:
+          - awaiting_confirmation
+          - applying
+          - applied
+          - revision_changed
+          - needs_reconciliation
+          - colab_offered
+          - colab_failed
+        base_revision:
+          type: integer
+        revision:
+          type:
+          - integer
+          - 'null'
+        preview:
+          type: object
+        can_confirm:
+          type: boolean
         workspace_execution_review:
           type: object
           additionalProperties: false
-          required: [node_id, path, addresses]
+          required:
+          - node_id
+          - path
+          - addresses
           properties:
-            node_id: {type: string}
-            path: {type: string}
+            node_id:
+              type: string
+            path:
+              type: string
             addresses:
               type: array
-              items: {type: string}
+              items:
+                type: string
               description: Existing writable logical workspace bindings at the reviewed root.
         workspace_move_review:
           type: object
           additionalProperties: false
-          required: [workspace_name, address, source, destination]
+          required:
+          - workspace_name
+          - address
+          - source
+          - destination
           properties:
-            workspace_name: {type: string}
-            address: {type: string}
-            source: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
-            destination: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
-            register_destination: {type: boolean, description: Approval also registers this destination with read and write access at cutover.}
+            workspace_name:
+              type: string
+            address:
+              type: string
+            source:
+              $ref: '#/components/schemas/WorkspaceMoveReviewRoot'
+            destination:
+              $ref: '#/components/schemas/WorkspaceMoveReviewRoot'
+            register_destination:
+              type: boolean
+              description: Approval also registers this destination with read and write access at cutover.
         colab:
           type: object
-          required: [spec]
+          required:
+          - spec
           properties:
             spec:
               type: object
-              required: [variant, accelerator, shape]
+              required:
+              - variant
+              - accelerator
+              - shape
               properties:
-                variant: {type: string}
-                accelerator: {type: string}
-                shape: {type: string}
-            runtime: {type: string}
-            outcome: {enum: [reused, created]}
-            provider_code: {type: integer}
+                variant:
+                  type: string
+                accelerator:
+                  type: string
+                shape:
+                  type: string
+            runtime:
+              type: string
+            outcome:
+              enum:
+              - reused
+              - created
+            provider_code:
+              type: integer
     ResponseMeta:
       type: object
       additionalProperties: false
@@ -88419,9 +88989,7 @@ components:
       type: object
     ConversationSyncV3_ActiveAttemptPhase:
       additionalProperties: false
-      description: Latest retained event's phase for the current running main-lane attempt, captured at
-        the snapshot read head. Absent when that event clears or omits phase, exceeds the 32 KiB read
-        budget, or is missing. Never reconstructed from historical timing traces or another attempt.
+      description: Latest retained event's phase for the current running main-lane attempt, captured at the snapshot read head. Absent when that event clears or omits phase, exceeds the 32 KiB read budget, or is missing. Never reconstructed from historical timing traces or another attempt.
       properties:
         attemptId:
           type: string
@@ -88532,21 +89100,14 @@ components:
               type: string
             event:
               additionalProperties: true
-              description: 'Raw durable evidence frame (e.g. messages_snapshot,
-
+              description: |
+                Raw durable evidence frame (e.g. messages_snapshot,
                 tool_compacted) committed inside the same authority
-
                 transaction as this attempt event. Diagnostic only: it never
-
                 mutates the turn projection, and its durability is what lets
-
                 live and replayed attempt-event streams carry it.
-
                 The diagnosticPayload=none stream representation omits this
-
                 optional body; it never changes durable evidence or projection.
-
-                '
               properties:
                 type:
                   maxLength: 128
@@ -88560,8 +89121,7 @@ components:
             projectionPatch:
               $ref: '#/components/schemas/ConversationSyncV3_ProjectionPatch'
             removedQueueIds:
-              description: Queue rows removed in the same commit as this projection; apply only with the
-                accepted attempt event.
+              description: Queue rows removed in the same commit as this projection; apply only with the accepted attempt event.
               items:
                 maxLength: 256
                 minLength: 1
@@ -88668,9 +89228,7 @@ components:
       - createdAt
       type: object
     ConversationSyncV3_AttemptStatus:
-      description: Durable attempt lifecycle. A pending attempt may be unbound during dispatch preparation
-        or bound/queued while waiting for a server task slot. Only the fenced physical worker-entry command
-        changes it to running; every other value is terminal.
+      description: Durable attempt lifecycle. A pending attempt may be unbound during dispatch preparation or bound/queued while waiting for a server task slot. Only the fenced physical worker-entry command changes it to running; every other value is terminal.
       enum:
       - pending
       - running
@@ -88828,8 +89386,7 @@ components:
           minimum: 1
           type: integer
         windowBytes:
-          description: 'The single-conversation stream''s windowBytes: catch-up budget and change-page
-            bound, with the same page measure.'
+          description: 'The single-conversation stream''s windowBytes: catch-up budget and change-page bound, with the same page measure.'
           maximum: 16777216
           minimum: 65536
           type: integer
@@ -88852,8 +89409,7 @@ components:
         conversationId:
           type: string
         cursorHint:
-          description: Ordering hint naming the committed sequence only. It carries no lineage and never
-            resumes replay; a stream reads canonical changes from its own cursor.
+          description: Ordering hint naming the committed sequence only. It carries no lineage and never resumes replay; a stream reads canonical changes from its own cursor.
           type: string
         taskId:
           type: string
@@ -88995,9 +89551,7 @@ components:
       type: object
     ConversationSyncV3_ConversationStreamClosed:
       additionalProperties: false
-      description: One multiplexed stream stopped. status is the HTTP status its own connection would
-        have answered (204 superseded or ended, 400 invalid cursor, 404, storage 503, 500); code is the
-        stop reason.
+      description: One multiplexed stream stopped. status is the HTTP status its own connection would have answered (204 superseded or ended, 400 invalid cursor, 404, storage 503, 500); code is the stop reason.
       properties:
         code:
           maxLength: 128
@@ -89049,9 +89603,7 @@ components:
           description: Lineage cursor at syncSeq, captured in the snapshot's read transaction.
           type: string
         hasArtifacts:
-          description: True when the owner conversation has any live chat artifact. Present only when
-            artifactHint=has-any; it carries no metadata and false authorizes the browser to project an
-            empty artifact model.
+          description: True when the owner conversation has any live chat artifact. Present only when artifactHint=has-any; it carries no metadata and false authorizes the browser to project an empty artifact model.
           type: boolean
         heartbeatIntervalMs:
           minimum: 1000
@@ -89072,14 +89624,10 @@ components:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         sharedToolDocuments:
           $ref: '#/components/schemas/ConversationSyncV3_SnapshotSharedToolDocuments'
-          description: Request-local content-addressed values removed from repeated tool round fields,
-            including active Turns whose exact fields are restored before replay. Omitted unless segmentPayload=refs
-            finds a repeated document large enough to amortize its reference.
+          description: Request-local content-addressed values removed from repeated tool round fields, including active Turns whose exact fields are restored before replay. Omitted unless segmentPayload=refs finds a repeated document large enough to amortize its reference.
         snapshotProjectionRefs:
           $ref: '#/components/schemas/ConversationSyncV3_SnapshotProjectionReferences'
-          description: Request-local per-Turn references for exact terminal projection fields duplicated
-            by stable segments. The generated browser restores each value before TurnStore and discards
-            this dictionary.
+          description: Request-local per-Turn references for exact terminal projection fields duplicated by stable segments. The generated browser restores each value before TurnStore and discards this dictionary.
         syncSeq:
           minimum: 0
           type: integer
@@ -89346,11 +89894,7 @@ components:
         config:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         discardLaterTurnIds:
-          description: 'The owner''s acknowledgement that this regenerate may discard exactly these later
-            Turns: the deletion closure a LaterTurnsRefusal listed. Omit it for the lane tail and for
-            the resume operations, which discard nothing. Any set other than the current closure (a Turn
-            arrived or was deleted since) refuses with later_turns_changed. Accepted only from the owner''s
-            own request; Coordinators, the Router, Workers and automatic recovery can never send it.'
+          description: 'The owner''s acknowledgement that this regenerate may discard exactly these later Turns: the deletion closure a LaterTurnsRefusal listed. Omit it for the lane tail and for the resume operations, which discard nothing. Any set other than the current closure (a Turn arrived or was deleted since) refuses with later_turns_changed. Accepted only from the owner''s own request; Coordinators, the Router, Workers and automatic recovery can never send it.'
           items:
             maxLength: 128
             minLength: 1
@@ -89540,8 +90084,7 @@ components:
           minLength: 1
           type: string
         turn:
-          description: Opaque invocation-scoped token; pass unchanged to the owner-authorized request
-            payload API.
+          description: Opaque invocation-scoped token; pass unchanged to the owner-authorized request payload API.
           maxLength: 256
           minLength: 1
           type: string
@@ -89635,9 +90178,7 @@ components:
       type: object
     ConversationSyncV3_LaterTurnsClosure:
       additionalProperties: false
-      description: 'Every Turn a regenerate of a non-tail Turn would discard: the later Turns of its lane
-        plus every branch lane rooted in them, oldest first. turnIds is the exact acknowledgement the
-        owner sends back as discardLaterTurnIds.'
+      description: 'Every Turn a regenerate of a non-tail Turn would discard: the later Turns of its lane plus every branch lane rooted in them, oldest first. turnIds is the exact acknowledgement the owner sends back as discardLaterTurnIds.'
       properties:
         count:
           minimum: 0
@@ -89657,9 +90198,7 @@ components:
       type: object
     ConversationSyncV3_LaterTurnsRefusal:
       additionalProperties: true
-      description: '409 body of a regenerate that would discard later Turns. kind later_turns_unacknowledged:
-        no acknowledgement was sent; later_turns_changed: the acknowledgement named another closure (a
-        Turn arrived or was deleted since). Nothing was written either way.'
+      description: '409 body of a regenerate that would discard later Turns. kind later_turns_unacknowledged: no acknowledgement was sent; later_turns_changed: the acknowledgement named another closure (a Turn arrived or was deleted since). Nothing was written either way.'
       properties:
         error:
           additionalProperties: true
@@ -90207,9 +90746,7 @@ components:
       type: object
     ConversationSyncV3_SnapshotToolResultReference:
       additionalProperties: false
-      description: Snapshot-only read presentation. Missing inline toolContent means explicitly deferred
-        output, never empty output. Detail is display-only and must not mutate TurnStore or a live projection
-        patch base.
+      description: Snapshot-only read presentation. Missing inline toolContent means explicitly deferred output, never empty output. Detail is display-only and must not mutate TurnStore or a live projection patch base.
       properties:
         chars:
           minimum: 4097
@@ -90277,8 +90814,7 @@ components:
         conversationId:
           type: string
         cursor:
-          description: 'The stream''s last delivered cursor, verbatim: the cursor it resumed from until
-            it delivers a change.'
+          description: 'The stream''s last delivered cursor, verbatim: the cursor it resumed from until it delivers a change.'
           type: string
         degraded:
           type: boolean
@@ -90304,16 +90840,10 @@ components:
         conversationId:
           type: string
         cursor:
-          description: Lineage cursor at the authority head the reset was decided at. The client re-anchors
-            with one snapshot; this cursor never acknowledges the changes it skipped.
+          description: Lineage cursor at the authority head the reset was decided at. The client re-anchors with one snapshot; this cursor never acknowledges the changes it skipped.
           type: string
         reason:
-          description: 'cursor_expired: the cursor''s change, or one after it, left replay retention and
-            its lineage cannot be proven in this authority open. cursor_invalid: this authority does not
-            hold the cursor''s change at its sequence, either beyond the head or because crash recovery
-            or a restore gave the sequence to another change. protocol_mismatch: the cursor was issued
-            before cursors carried lineage. replay_exceeds_window: the missed suffix outgrew the catch-up
-            budget. server_restarted is reserved.'
+          description: 'cursor_expired: the cursor''s change, or one after it, left replay retention and its lineage cannot be proven in this authority open. cursor_invalid: this authority does not hold the cursor''s change at its sequence, either beyond the head or because crash recovery or a restore gave the sequence to another change. protocol_mismatch: the cursor was issued before cursors carried lineage. replay_exceeds_window: the missed suffix outgrew the catch-up budget. server_restarted is reserved.'
           enum:
           - cursor_expired
           - cursor_invalid
@@ -90413,17 +90943,14 @@ components:
           - reconcile
           type: string
         scope:
-          description: Attempt records belong to the durable Turn; invocation records to a registered
-            child task. Non-read-only intents commit before handler entry. Process-only execution has
-            no restart durability promise.
+          description: Attempt records belong to the durable Turn; invocation records to a registered child task. Non-read-only intents commit before handler entry. Process-only execution has no restart durability promise.
           enum:
           - attempt
           - invocation
           - process
           type: string
         state:
-          description: Entered is a write-ahead possibility, not proof of success; returned means a handler
-            response was captured, not that a background operation finished.
+          description: Entered is a write-ahead possibility, not proof of success; returned means a handler response was captured, not that a background operation finished.
           enum:
           - entered
           - returned
@@ -90515,8 +91042,7 @@ components:
           minimum: 0
           type: integer
         resultContractVersion:
-          description: Preserve current v2 envelopes and the known durable legacy l0 evidence identity
-            without relabeling stored results.
+          description: Preserve current v2 envelopes and the known durable legacy l0 evidence identity without relabeling stored results.
           enum:
           - tofu.tool-result/v2
           - tofu.tool-result/l0
@@ -90972,12 +91498,7 @@ components:
         cursor:
           type: string
         deletedTurnIds:
-          description: Turns discarded atomically by this command. Only regenerate supersedes the later
-            lane tail, including branches rooted there, before dispatch, and only the exact closure the
-            owner acknowledged in discardLaterTurnIds; it also clears the target's checkpoint. Resume
-            operations preserve the target's checkpoint and every later Turn, so they report an empty
-            list, as does the lane tail. Live descendants refuse either command without deleting history
-            or starting work.
+          description: Turns discarded atomically by this command. Only regenerate supersedes the later lane tail, including branches rooted there, before dispatch, and only the exact closure the owner acknowledged in discardLaterTurnIds; it also clears the target's checkpoint. Resume operations preserve the target's checkpoint and every later Turn, so they report an empty list, as does the lane tail. Live descendants refuse either command without deleting history or starting work.
           items:
             type: string
           type: array
@@ -91159,9 +91680,7 @@ components:
           maxLength: 40
           type: string
         undoAvailable:
-          description: An explicit false is a capability denial, not a failure to edit. Auxiliary manually
-            integrated worktree facts do not authorize the local single-root undo gateway to mutate the
-            canonical checkout.
+          description: An explicit false is a capability denial, not a failure to edit. Auxiliary manually integrated worktree facts do not authorize the local single-root undo gateway to mutate the canonical checkout.
           type: boolean
       required:
       - path
@@ -91334,8 +91853,7 @@ components:
         fromConv:
           type: string
         queueId:
-          description: Exact durable delivery intent consumed by this receipt; never inferred from command
-            text.
+          description: Exact durable delivery intent consumed by this receipt; never inferred from command text.
           maxLength: 256
           minLength: 1
           type: string
@@ -91465,9 +91983,7 @@ components:
           minimum: 0
           type: integer
         deliveryState:
-          description: A human steer pending model consumption, confirmed delivered to this Turn, or requeued
-            for the next human Turn after missing the final model boundary. Only the user-steer lane uses
-            this field.
+          description: A human steer pending model consumption, confirmed delivered to this Turn, or requeued for the next human Turn after missing the final model boundary. Only the user-steer lane uses this field.
           enum:
           - pending
           - delivered
@@ -91872,8 +92388,7 @@ components:
           type: boolean
         usageRecovery:
           additionalProperties: false
-          description: Human-confirmed new-budget receipt; never evidence that earlier unknown usage was
-            settled.
+          description: Human-confirmed new-budget receipt; never evidence that earlier unknown usage was settled.
           properties:
             budget:
               $ref: '#/components/schemas/ConversationSyncV3_UsageRecoveryBudget'
@@ -92010,9 +92525,7 @@ components:
         laneId:
           type: string
         modelContextRevision:
-          description: Authority-derived context version. Declared display-only settled enrichment advances
-            projectionRevision/CAS but not this version. Real model content and execution changes remain
-            invalidating.
+          description: Authority-derived context version. Declared display-only settled enrichment advances projectionRevision/CAS but not this version. Real model content and execution changes remain invalidating.
           minimum: 0
           type: integer
         ordinal:
@@ -92058,14 +92571,7 @@ components:
       - updatedAt
       type: object
     ConversationSyncV3_TurnResumeOperation:
-      description: 'Continue, checkpoint_resume and answer_guidance resume one logical Turn from retained
-        evidence in place and never delete history: every later lane Turn and branch rooted there is preserved,
-        and the resumed model context still reads only the lane prefix through the target. A live later
-        Turn refuses the entire command. Internal successor execution identities fence stale writes and
-        do not introduce a user-visible attempt or reset logical rounds. Regenerate instead clears the
-        target''s checkpoint and starts over; on a Turn that is not its lane''s tail it atomically discards
-        the later lane tail, including branches rooted there, only when discardLaterTurnIds names exactly
-        that closure, and otherwise refuses with LaterTurnsRefusal and writes nothing.'
+      description: 'Continue, checkpoint_resume and answer_guidance resume one logical Turn from retained evidence in place and never delete history: every later lane Turn and branch rooted there is preserved, and the resumed model context still reads only the lane prefix through the target. A live later Turn refuses the entire command. Internal successor execution identities fence stale writes and do not introduce a user-visible attempt or reset logical rounds. Regenerate instead clears the target''s checkpoint and starts over; on a Turn that is not its lane''s tail it atomically discards the later lane tail, including branches rooted there, only when discardLaterTurnIds names exactly that closure, and otherwise refuses with LaterTurnsRefusal and writes nothing.'
       enum:
       - continue
       - checkpoint_resume
@@ -92163,8 +92669,7 @@ components:
         coordinatorWorkerObservations:
           additionalProperties:
             $ref: '#/components/schemas/ConversationSyncV3_CoordinatorWorkerObservation'
-          description: Worker result receipts observed by a completed Coordinator Turn, keyed by assignment
-            ID.
+          description: Worker result receipts observed by a completed Coordinator Turn, keyed by assignment ID.
           minProperties: 1
           propertyNames:
             maxLength: 256
@@ -92223,8 +92728,7 @@ components:
       - blockId
       type: object
     ConversationSyncV3_TurnStatus:
-      description: Durable lifecycle state. pending means accepted but no execution worker has entered;
-        running means a worker has physically entered the attempt; every other value is terminal.
+      description: Durable lifecycle state. pending means accepted but no execution worker has entered; running means a worker has physically entered the attempt; every other value is terminal.
       enum:
       - pending
       - running
@@ -92357,8 +92861,7 @@ components:
             type: integer
           - type: 'null'
         signature:
-          description: Opaque provider signature of this reasoning. Never rendered; refs views of terminal
-            Turns omit it.
+          description: Opaque provider signature of this reasoning. Never rendered; refs views of terminal Turns omit it.
           type: string
         taskId:
           type: string
@@ -92785,8 +93288,7 @@ components:
       additionalProperties: true
       properties:
         tabTitle:
-          description: Display-only observed page title for browser JavaScript, scoped to the execution
-            owner/device and recorded before code runs; never a raw tab ID.
+          description: Display-only observed page title for browser JavaScript, scoped to the execution owner/device and recorded before code runs; never a raw tab ID.
           maxLength: 240
           type: string
       type: object
@@ -92844,22 +93346,16 @@ components:
           deprecated: true
         _snapshotDocumentRefs:
           $ref: '#/components/schemas/ConversationSyncV3_SnapshotDocumentReferences'
-          description: Snapshot-only references for repeated, immutable request-local browser fields,
-            including pending and running Turns. The generated browser client restores every entry from
-            ConversationSyncSnapshot.sharedToolDocuments before TurnStore or replay patch application;
-            live base fields are never deferred.
+          description: Snapshot-only references for repeated, immutable request-local browser fields, including pending and running Turns. The generated browser client restores every entry from ConversationSyncSnapshot.sharedToolDocuments before TurnStore or replay patch application; live base fields are never deferred.
         _snapshotToolResult:
           $ref: '#/components/schemas/ConversationSyncV3_SnapshotToolResultReference'
         agentId:
-          description: Legacy swarm display identity. Only unstamped historical rows infer an Inspector
-            stream from the displaying task and agent id. New producers carry inspectorRef unchanged,
-            including its 1-based request round and opaque invocation token.
+          description: Legacy swarm display identity. Only unstamped historical rows infer an Inspector stream from the displaying task and agent id. New producers carry inspectorRef unchanged, including its 1-based request round and opaque invocation token.
           type: string
         assistantContent:
           type: string
         attemptId:
-          description: Producing execution attempt, when present; a displaying parent must not replace
-            it or add its own attempt to a child occurrence.
+          description: Producing execution attempt, when present; a displaying parent must not replace it or add its own attempt to a child occurrence.
           type: string
         attentionKind:
           description: Stable semantic importance; live/error state is derived from status.
@@ -92896,8 +93392,7 @@ components:
         inspectorRef:
           $ref: '#/components/schemas/ConversationSyncV3_InspectorRef'
         llmRound:
-          description: Zero-based logical model round. Root continuation advances from the retained checkpoint
-            without a user-visible attempt split; historical execution-local rounds remain identity-scoped.
+          description: Zero-based logical model round. Root continuation advances from the retained checkpoint without a user-visible attempt split; historical execution-local rounds remain identity-scoped.
           oneOf:
           - minimum: 0
             type: integer
@@ -92940,9 +93435,7 @@ components:
             - type: 'null'
           type: array
         roundNum:
-          description: Tool occurrence ordinal. Root continuation allocates after its retained checkpoint;
-            producing invocation identity remains the receipt fence. Historical execution-local counters
-            stay readable.
+          description: Tool occurrence ordinal. Root continuation allocates after its retained checkpoint; producing invocation identity remains the receipt fence. Historical execution-local counters stay readable.
           minimum: 0
           type: integer
         status:
@@ -92952,14 +93445,12 @@ components:
         tStart:
           type: number
         taskId:
-          description: Producing invocation task, not the task or Turn that displays delegated output.
-            Explicit producer identity survives checkpoint, settlement and replay.
+          description: Producing invocation task, not the task or Turn that displays delegated output. Explicit producer identity survives checkpoint, settlement and replay.
           type: string
         thinking:
           type: string
         thinkingSignature:
-          description: Opaque provider replay evidence. Model requests read it from storage; refs views
-            of terminal Turns omit it.
+          description: Opaque provider replay evidence. Model requests read it from storage; refs views of terminal Turns omit it.
           type: string
         toolArgs: {}
         toolCallId:
@@ -93003,8 +93494,7 @@ components:
           minimum: 0
           type: integer
         roundRef:
-          description: In a refs snapshot, resolves input and result from the unique sibling TurnToolRound
-            whose toolCallId equals this value.
+          description: In a refs snapshot, resolves input and result from the unique sibling TurnToolRound whose toolCallId equals this value.
           type: string
         taskId:
           type: string
@@ -93106,8 +93596,7 @@ components:
           type: integer
         maxTokens:
           default: 100000
-          description: Finite renewal sized for saved input and output; a smaller explicit source cap
-            is never increased.
+          description: Finite renewal sized for saved input and output; a smaller explicit source cap is never increased.
           maximum: 9007199254740991
           minimum: 1
           type: integer
@@ -93154,15 +93643,7 @@ components:
         minLength: 1
         type: string
     ConversationSyncV3_ProviderReplayPayload:
-      description: 'none omits provider replay evidence the browser never renders: toolRounds[].thinkingSignature,
-        toolRounds[]._anthropicContentBlocks, toolRounds[]._responsesItems and segments[].signature, from
-        every Turn projection (live ones included), AttemptEvent projection, projectionPatch and related
-        Turns, and TurnProjectionChange patch in the response. Only those keys are removed, never a list
-        item, and an operation inside one is dropped, so a patch from a none stream applies to a none
-        snapshot or page at the same revisions. Snapshot and history pages require segmentPayload=refs.
-        Stored projections and model requests keep the evidence; a whole-projection edit carries the stored
-        evidence of each round and block whose signed thinking it left unchanged. The generated browser
-        requests none on all four reads.'
+      description: 'none omits provider replay evidence the browser never renders: toolRounds[].thinkingSignature, toolRounds[]._anthropicContentBlocks, toolRounds[]._responsesItems and segments[].signature, from every Turn projection (live ones included), AttemptEvent projection, projectionPatch and related Turns, and TurnProjectionChange patch in the response. Only those keys are removed, never a list item, and an operation inside one is dropped, so a patch from a none stream applies to a none snapshot or page at the same revisions. Snapshot and history pages require segmentPayload=refs. Stored projections and model requests keep the evidence; a whole-projection edit carries the stored evidence of each round and block whose signed thinking it left unchanged. The generated browser requests none on all four reads.'
       in: query
       name: providerReplayPayload
       required: false
@@ -93196,22 +93677,3 @@ components:
         maximum: 19
         minimum: 0
         type: integer
-tags:
-- name: chat
-  description: Chat completions (native + OpenAI/Anthropic compat)
-- name: tasks
-  description: Long-running task lifecycle
-- name: conversations
-  description: Conversation CRUD + branches
-- name: capabilities
-  description: Self-describing model/tool registry
-- name: agents
-  description: Higher-level agents (paper/translate/swarm/etc.)
-- name: keys
-  description: API key administration
-- name: webhooks
-  description: Outbound event delivery
-- name: compat:openai
-  description: OpenAI-compatible adapter
-- name: compat:anthropic
-  description: Anthropic-compatible adapter

@@ -8744,7 +8744,7 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "Serve an owner-confined Cinema Director media artifact",
+      "summary": "Serve an owner-confined deliverable artifact (image, video, audio, PPTX, PDF)",
       "tags": [
         "motion"
       ],

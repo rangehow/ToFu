@@ -107,7 +107,8 @@ fn read(root: &Path, relative: &str) -> Result<String, String> {
 }
 
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
-    let api = api_v1::load(&read(root, api_v1::CONTRACT)?)?;
+    let api_paths = read(root, api_v1::PATHS_CONTRACT)?;
+    let api = api_v1::load_with_components(&api_paths)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
     let storage_ops = storage_operations::load(&read(root, storage_operations::CONTRACT)?)?;
     let storage_v2_doc = storage_v2::load(&read(root, storage_v2::CONTRACT)?)?;
@@ -146,6 +147,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
 
     let mut outputs = vec![
         // API v1
+        Output::borrowed(api_v1::CONTRACT, api_v1::render_yaml(&api_paths)?),
         Output::borrowed(
             api_v1::RUST_OUTPUT,
             output::rustfmt(

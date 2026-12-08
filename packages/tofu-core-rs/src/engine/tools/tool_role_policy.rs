@@ -79,10 +79,19 @@ impl SessionRole {
         if let Some(project_path) = coord_project {
             if let Some(root) = data_root {
                 let path = std::path::Path::new(project_path);
-                if path == root.join("router").join(owner_user_id.to_string()) {
+                let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let router_home = root.join("router").join(owner_user_id.to_string());
+                let canonical_router = router_home
+                    .canonicalize()
+                    .unwrap_or_else(|_| router_home.clone());
+                let watchdog_home = router_home.join(".tofu-watchdog");
+                let canonical_watchdog = watchdog_home
+                    .canonicalize()
+                    .unwrap_or_else(|_| watchdog_home.clone());
+                if path == router_home || canonical_path == canonical_router {
                     return Self::GlobalRouterL0;
                 }
-                if path == root.join("watchdog").join(owner_user_id.to_string()) {
+                if path == watchdog_home || canonical_path == canonical_watchdog {
                     return Self::Watchdog;
                 }
             }
@@ -308,6 +317,57 @@ mod tests {
         );
         assert_eq!(SessionRole::parse("typo"), SessionRole::Unspecified);
         assert_eq!(SessionRole::TaskWorkerL2.as_str(), "task_worker_l2");
+    }
+
+    #[test]
+    fn resolve_from_config_distinguishes_router_watchdog_and_coordinators() {
+        let data_root = std::path::Path::new("/srv/tofu/data");
+        let router_cfg = serde_json::json!({
+            tofu_contracts::coordinator_report::ATTEMPT_SCOPE: {
+                "projectPath": "/srv/tofu/data/router/1"
+            }
+        });
+        assert_eq!(
+            SessionRole::resolve_from_config(router_cfg.as_object().unwrap(), Some(data_root), 1),
+            SessionRole::GlobalRouterL0
+        );
+        let watchdog_cfg = serde_json::json!({
+            tofu_contracts::coordinator_report::ATTEMPT_SCOPE: {
+                "projectPath": "/srv/tofu/data/router/1/.tofu-watchdog"
+            }
+        });
+        assert_eq!(
+            SessionRole::resolve_from_config(watchdog_cfg.as_object().unwrap(), Some(data_root), 1),
+            SessionRole::Watchdog
+        );
+        let attended_coord_cfg = serde_json::json!({
+            tofu_contracts::coordinator_report::ATTEMPT_SCOPE: {
+                "projectPath": "/srv/projects/demo"
+            },
+            "_conversationExecutionIdentity": {"attended": true}
+        });
+        assert_eq!(
+            SessionRole::resolve_from_config(
+                attended_coord_cfg.as_object().unwrap(),
+                Some(data_root),
+                1
+            ),
+            SessionRole::AttendedCoordinator
+        );
+        let wake_coord_cfg = serde_json::json!({
+            tofu_contracts::coordinator_report::ATTEMPT_SCOPE: {
+                "projectPath": "/srv/projects/demo"
+            },
+            "dagCoordinatorWake": true
+        });
+        assert_eq!(
+            SessionRole::resolve_from_config(
+                wake_coord_cfg.as_object().unwrap(),
+                Some(data_root),
+                1
+            ),
+            SessionRole::ProjectCoordinatorL1
+        );
     }
 
     struct CountingSink(Arc<AtomicUsize>);

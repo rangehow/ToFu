@@ -575,11 +575,11 @@ impl DispatchEffectPort for NativeDispatchEffects {
         let session_role_str = {
             let norm = project.trim_end_matches('/');
             let router_suffix = format!("/router/{owner}");
-            let watchdog_suffix = format!("/watchdog/{owner}");
-            if norm.ends_with(&router_suffix) {
-                "global_router_l0"
-            } else if norm.ends_with(&watchdog_suffix) {
+            let watchdog_suffix = format!("/router/{owner}/.tofu-watchdog");
+            if norm.ends_with(&watchdog_suffix) {
                 "watchdog"
+            } else if norm.ends_with(&router_suffix) {
+                "global_router_l0"
             } else {
                 "project_coordinator_l1"
             }

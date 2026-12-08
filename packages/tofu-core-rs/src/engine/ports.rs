@@ -229,6 +229,14 @@ pub trait ToolPort: Send + Sync {
     fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
         Vec::new()
     }
+
+    /// Drain any verified images staged by visual inspection or cinema tools
+    /// (`inspect_image`, `inspect_video`, contact sheets) during the just-finished
+    /// tool batch so the session can inject a synthetic meta user message carrying
+    /// the images (compatible with OpenAI Chat / OpenCode Go / Responses / Anthropic / Gemini).
+    fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
+        Vec::new()
+    }
 }
 
 /// A storage failure as the storage.v2 client reports it

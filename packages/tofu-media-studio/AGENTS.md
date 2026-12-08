@@ -5,9 +5,14 @@
 `packages/tofu-media-studio/` owns slide and motion-video production logic:
 PPTD/HTML/SVG layout, layout QA, patching, authoring/coverage, PPTX
 import/export; motion stories, SRT/subtitles, storyboard, timeline, shot
-recipes, gates, audio cues and FFmpeg graphs.
+recipes, gates, audio cues, FFmpeg graphs, and the pure-Rust Cinema Director
+engine (`src/motion/cinema/`: CIE Lab image ops, geometric anchor lock, dense
+optical flow, cadence/retime, reference/self forensics, 10 deterministic
+procedural VFX passes, immutable `motion-cutlist-v1` compositor, `rustfft`
+stem analysis & `motion-audio-v2` score engine, and `media_model_facts.json`
+pre-spend cost quote/ledger gate).
 
-Entry points: `src/slides/`, `src/motion/`, `src/common/`, `src/rpc.rs`.
+Entry points: `src/slides/`, `src/motion/`, `src/motion/cinema/`, `src/common/`, `src/rpc.rs`.
 
 ## Boundaries
 

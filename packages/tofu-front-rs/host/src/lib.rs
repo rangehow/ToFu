@@ -398,6 +398,21 @@ impl FrontHost {
                 return Ok(self.handle_push(push, request, peer).await);
             }
         }
+        if routes::browser::ws::accepts(&request) {
+            if let Some(auth) = &self.auth {
+                let bridge = self
+                    .native_routes
+                    .as_ref()
+                    .and_then(|routes| routes.browser_bridge.clone());
+                return Ok(
+                    routes::browser::ws::handle_upgrade(request, Arc::clone(auth), bridge).await,
+                );
+            }
+            return Ok(text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Browser bridge authentication unavailable",
+            ));
+        }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
         if let Some(resp) = routes::pages::retired_api_major_response(
             request.method(),

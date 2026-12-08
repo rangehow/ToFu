@@ -53,7 +53,7 @@ const TASK_INPUT_REF_PREFIX: &str = "refs/tofu/inputs/";
 const SPARE_PREFIX: &str = ".spare-";
 const PREPARING_PREFIX: &str = ".preparing-";
 const CHECKPOINT_TRAILER: &str = "Tofu-Lane-Checkpoint:";
-const BRIDGED_DEPENDENCIES: &[&str] = &["node_modules", ".venv", ".pnpm-store"];
+pub const BRIDGED_DEPENDENCIES: &[&str] = &["node_modules", ".venv", ".pnpm-store"];
 const IN_PROGRESS_MARKERS: &[&str] = &[
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",

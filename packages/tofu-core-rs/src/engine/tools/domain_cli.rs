@@ -124,6 +124,23 @@ fn dispatch_in_process(
                 "pd_dag_cancel_directive" => tofu_project::dag_rpc::cancel_directive(payload),
                 "pd_dag_watchdog_sweep" => tofu_project::dag_rpc::watchdog_sweep(payload),
                 "pd_dag_board_snapshot" => tofu_project::dag_rpc::board_snapshot(payload),
+                "project_info" => {
+                    let root = payload
+                        .get("repo_root")
+                        .or_else(|| payload.get("path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(".");
+                    let key = tofu_project::green_spine::IntegrationRadar::canonical_repo_key(
+                        Path::new(root),
+                    );
+                    let cache_env = tofu_project::git_lanes_engine::shared_build_cache_env();
+                    return Ok(json!({
+                        "ok": true,
+                        "repo_key": key,
+                        "shared_build_cache_env": cache_env,
+                        "bridged_dependencies": tofu_project::git_lanes_engine::BRIDGED_DEPENDENCIES,
+                    }));
+                }
                 _ => {
                     return Err(DomainCliError::UnknownOp {
                         domain,
@@ -171,42 +188,577 @@ fn dispatch_in_process(
                 message: err.message,
             })
         }
-        DomainKind::MediaStudio => {
-            if op == "motion_plan" || op == "motion_video_storyboard_check" {
-                let scenes_val = payload.get("scenes").unwrap_or(payload);
-                let findings = tofu_media_studio::motion::gates::check_storyboard(
-                    scenes_val,
-                    [0.5, 18.0],
-                    0.25,
+        DomainKind::MediaStudio => dispatch_media_studio(op, payload),
+        DomainKind::Paper => dispatch_paper(op, payload),
+        DomainKind::Research => dispatch_research(op, payload),
+        DomainKind::KnowledgeStudio => dispatch_knowledge_studio(op, payload),
+        DomainKind::Orchestration => dispatch_orchestration(op, payload),
+        DomainKind::Browser => dispatch_browser_domain(op, payload),
+    }
+}
+
+fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    let media_err = |message: String| DomainCliError::Remote {
+        error_type: "MediaStudioError".to_owned(),
+        message,
+    };
+    match op {
+        "motion_plan" | "motion_video_storyboard_check" => {
+            let scenes_val = payload.get("scenes").unwrap_or(payload);
+            let findings =
+                tofu_media_studio::motion::gates::check_storyboard(scenes_val, [0.5, 18.0], 0.25);
+            Ok(json!({
+                "ok": findings.is_empty(),
+                "findings": findings,
+            }))
+        }
+        "motion_render" | "produce_video" => {
+            tofu_media_studio::motion::cinema::dispatch_cinema_op("cinema_render_cutlist", payload)
+                .map_err(media_err)
+        }
+        "slides_plan" => {
+            let topic =
+                tofu_media_studio::slides::contracts::normalise_slide_topic(payload.get("topic"))
+                    .map_err(|e| media_err(e.to_string()))?;
+            let pages = tofu_media_studio::slides::contracts::normalise_slide_page_count(
+                payload.get("page_count").or_else(|| payload.get("pages")),
+            );
+            let (width, height) =
+                tofu_media_studio::slides::contracts::normalise_slide_size(payload.get("size"))
+                    .map_err(|e| media_err(e.to_string()))?;
+            let material = tofu_media_studio::slides::contracts::normalise_slide_material(
+                payload.get("material"),
+            );
+            let cards = if material.is_empty() {
+                Vec::new()
+            } else {
+                tofu_media_studio::slides::material::material_cards(&material)
+            };
+            Ok(json!({
+                "ok": true,
+                "topic": topic,
+                "page_count": pages,
+                "size": [width, height],
+                "material_cards": cards,
+            }))
+        }
+        "slides_render" | "slides_create" | "produce_slides" => {
+            if payload.get("deck").is_some() && payload.get("out_path").is_some() {
+                let mut exported =
+                    tofu_media_studio::slides::export_pptx::write_pptx_package(payload)
+                        .map_err(|e| media_err(e.to_string()))?;
+                if let Some(out_path) = payload.get("out_path").and_then(Value::as_str) {
+                    let expected = payload
+                        .get("deck")
+                        .and_then(|d| d.get("pages"))
+                        .and_then(Value::as_array)
+                        .map(Vec::len);
+                    let qa = tofu_media_studio::slides::pptx_qa::inspect_pptx_package(
+                        out_path, expected,
+                    );
+                    if let Some(obj) = exported.as_object_mut() {
+                        obj.insert("pptx_qa".into(), qa);
+                    }
+                }
+                Ok(exported)
+            } else if let Some(page) = payload.get("page") {
+                let width = payload.get("width").and_then(Value::as_i64).unwrap_or(1280);
+                let height = payload.get("height").and_then(Value::as_i64).unwrap_or(720);
+                let root = payload.get("root").and_then(Value::as_str).unwrap_or("");
+                let theme = payload.get("theme").unwrap_or(&Value::Null);
+                let chart_font = payload
+                    .get("chart_font")
+                    .and_then(Value::as_str)
+                    .unwrap_or("MiSans");
+                let fonts_css = payload
+                    .get("fonts_css")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let findings = tofu_media_studio::slides::author::validate_page_data(
+                    payload.get("title").and_then(Value::as_str).unwrap_or(""),
+                    [width, height],
+                    theme,
+                    root,
+                    payload
+                        .get("page_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("slide-1.yaml"),
+                    page,
+                    payload.get("brief"),
+                    payload.get("lang").and_then(Value::as_str).unwrap_or("en"),
                 );
-                Ok(serde_json::json!({
+                let font_map = std::collections::HashMap::new();
+                let rendered = tofu_media_studio::slides::render_html::render_page_html(
+                    width, height, root, theme, page, &font_map, chart_font, fonts_css,
+                );
+                Ok(json!({
+                    "ok": findings.is_empty(),
+                    "validation_findings": findings,
+                    "rendered": rendered,
+                }))
+            } else {
+                Err(media_err(
+                    "slides_render requires either {deck, out_path} for PPTX export or {page} for HTML/QA rendering".into(),
+                ))
+            }
+        }
+        "slides_qa" | "slides_inspect" => {
+            if let Some(pptx_path) = payload
+                .get("pptx_path")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+            {
+                let expected = payload
+                    .get("expected_pages")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                Ok(tofu_media_studio::slides::pptx_qa::inspect_pptx_package(
+                    pptx_path, expected,
+                ))
+            } else if let Some(page) = payload.get("page") {
+                let width = payload.get("width").and_then(Value::as_i64).unwrap_or(1280);
+                let height = payload.get("height").and_then(Value::as_i64).unwrap_or(720);
+                let findings = tofu_media_studio::slides::author::validate_page_data(
+                    payload.get("title").and_then(Value::as_str).unwrap_or(""),
+                    [width, height],
+                    payload.get("theme").unwrap_or(&Value::Null),
+                    payload.get("root").and_then(Value::as_str).unwrap_or(""),
+                    payload
+                        .get("page_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("slide-1.yaml"),
+                    page,
+                    payload.get("brief"),
+                    payload.get("lang").and_then(Value::as_str).unwrap_or("en"),
+                );
+                Ok(json!({
                     "ok": findings.is_empty(),
                     "findings": findings,
                 }))
-            } else if op == "motion_render" || op == "slides_render" {
-                tofu_media_studio::motion::cinema::dispatch_cinema_op(
-                    "cinema_render_cutlist",
-                    payload,
-                )
-                .map_err(|message| DomainCliError::Remote {
-                    error_type: "MediaStudioError".to_owned(),
-                    message,
-                })
             } else {
-                tofu_media_studio::motion::cinema::dispatch_cinema_op(op, payload).map_err(
-                    |message| DomainCliError::Remote {
-                        error_type: "MediaStudioError".to_owned(),
-                        message,
-                    },
-                )
+                Err(media_err(
+                    "slides_qa requires pptx_path/path or page".into(),
+                ))
             }
         }
-        DomainKind::Browser
-        | DomainKind::KnowledgeStudio
-        | DomainKind::Paper
-        | DomainKind::Research
-        | DomainKind::Orchestration => Err(DomainCliError::UnknownOp {
-            domain,
+        "slides_import" => {
+            let pptx_path = payload
+                .get("pptx_path")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| media_err("pptx_path is required".into()))?;
+            let meta = tofu_media_studio::slides::import_pptx::pptx_template_metadata(pptx_path)
+                .map_err(|e| media_err(e.to_string()))?;
+            let geom = tofu_media_studio::slides::import_pptx::pptx_geometry(pptx_path)
+                .map_err(|e| media_err(e.to_string()))?;
+            Ok(json!({"ok": true, "metadata": meta, "geometry": geom}))
+        }
+        _ => tofu_media_studio::motion::cinema::dispatch_cinema_op(op, payload).map_err(media_err),
+    }
+}
+
+fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    let paper_err = |message: String| DomainCliError::Remote {
+        error_type: "PaperError".to_owned(),
+        message,
+    };
+    match op {
+        "paper_cite" | "paper_cite_audit" => {
+            if let Some(id) = payload.get("identifier").and_then(Value::as_str) {
+                let (kind, canonical) = tofu_paper::bib_citations::identifier_kind(id)
+                    .map_err(|e| paper_err(e.to_string()))?;
+                return Ok(json!({"ok": true, "kind": kind, "canonical": canonical}));
+            }
+            if let (Some(entry), Some(work)) = (payload.get("entry"), payload.get("work")) {
+                let norm = tofu_paper::bib_citations::normalize_work(work);
+                let e_title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+                let w_title = norm.get("title").and_then(Value::as_str).unwrap_or("");
+                let sim = tofu_paper::bib_citations::title_similarity(e_title, w_title);
+                let verdict = tofu_paper::bib_citations::classify_citation(entry, Some(&norm), sim);
+                let (key, bibtex) = tofu_paper::bib_citations::synthesize_bibtex(&norm, "article");
+                return Ok(json!({
+                    "ok": true,
+                    "similarity": sim,
+                    "verdict": verdict,
+                    "synthesized_key": key,
+                    "bibtex": bibtex,
+                }));
+            }
+            let tex_files: Vec<(String, String)> = payload
+                .get("tex_files")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| {
+                            Some((
+                                r.get("path")?.as_str()?.to_owned(),
+                                r.get("text")?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut bib_files: Vec<(String, String)> = payload
+                .get("bib_files")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| {
+                            Some((
+                                r.get("path")?.as_str()?.to_owned(),
+                                r.get("text")?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(bib_text) = payload.get("bib_text").and_then(Value::as_str) {
+                bib_files.push(("references.bib".into(), bib_text.to_owned()));
+            }
+            if tex_files.is_empty() && bib_files.is_empty() {
+                return Err(paper_err(
+                    "paper_cite requires identifier, {entry, work}, bib_text, or {tex_files, bib_files}".into(),
+                ));
+            }
+            let findings =
+                tofu_paper::bib_citations::audit_citations_from_texts(&tex_files, &bib_files, &[]);
+            let entries: Vec<Value> = bib_files
+                .iter()
+                .flat_map(|(path, text)| tofu_paper::bib_citations::collect_bib_entries(text, path))
+                .collect();
+            Ok(json!({
+                "ok": findings.is_empty(),
+                "bib_entry_count": entries.len(),
+                "entries": entries,
+                "findings": findings,
+            }))
+        }
+        "paper_review" => {
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("venues");
+            match action {
+                "venues" => Ok(json!({
+                    "ok": true,
+                    "venues": tofu_paper::review::list_venues(None),
+                })),
+                "finalize" => {
+                    let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+                    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
+                    let title = payload.get("title").and_then(Value::as_str).unwrap_or("");
+                    let cleaned = tofu_paper::review::finalize_review_body(body, lang);
+                    let extracted = tofu_paper::review::extract_review_values(&cleaned, title);
+                    Ok(json!({"ok": true, "body": cleaned, "extracted": extracted}))
+                }
+                "classify_openreview" => {
+                    let elements = payload
+                        .get("elements")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let classified = tofu_paper::review::classify_review_form(elements);
+                    let plan = payload
+                        .get("values")
+                        .map(|vals| tofu_paper::review::build_fill_plan(&classified, vals));
+                    Ok(json!({"ok": true, "classified": classified, "fill_plan": plan}))
+                }
+                "scaffold" => {
+                    let title = payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled Paper");
+                    let sections: Vec<String> = payload
+                        .get("sections")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            vec![
+                                "Introduction".into(),
+                                "Related Work".into(),
+                                "Method".into(),
+                                "Experiments".into(),
+                                "Conclusion".into(),
+                            ]
+                        });
+                    let bib = payload
+                        .get("bibliography")
+                        .and_then(Value::as_str)
+                        .unwrap_or("references");
+                    Ok(json!({
+                        "ok": true,
+                        "scaffold": tofu_paper::review::build_scaffold(title, &sections, bib),
+                    }))
+                }
+                other => Err(paper_err(format!("unknown paper_review action {other:?}"))),
+            }
+        }
+        "paper_search" => {
+            let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+            let arxiv_id = tofu_paper::bib_citations::extract_arxiv_id(query);
+            if arxiv_id.is_none() && !query.is_empty() {
+                tofu_paper::bib_citations::validate_arxiv_free_text_query(query)
+                    .map_err(|e| paper_err(e.to_string()))?;
+            }
+            let reranked = payload
+                .get("candidates")
+                .and_then(Value::as_array)
+                .map(|c| tofu_paper::bib_citations::rerank_by_title(query, c));
+            Ok(json!({
+                "ok": true,
+                "query": query,
+                "arxiv_id": arxiv_id,
+                "reranked": reranked,
+            }))
+        }
+        "paper_read" => {
+            let bib = payload
+                .get("bib_text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tex = payload
+                .get("tex_text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (entries, duplicates) = tofu_paper::bib_citations::parse_bib_entries(
+                bib,
+                tofu_paper::bib_citations::MAX_BIB_ENTRIES,
+            );
+            let stripped_tex = tofu_paper::bib_citations::strip_tex_comments(tex);
+            Ok(json!({
+                "ok": true,
+                "bib_entries": entries,
+                "duplicate_keys": duplicates,
+                "tex_chars_no_comments": stripped_tex.len(),
+            }))
+        }
+        "paper_compile" | "produce_paper" => {
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled Paper");
+            let sections: Vec<String> = payload
+                .get("sections")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        "Introduction".into(),
+                        "Method".into(),
+                        "Experiments".into(),
+                        "Conclusion".into(),
+                    ]
+                });
+            let bib = payload
+                .get("bibliography")
+                .and_then(Value::as_str)
+                .unwrap_or("references");
+            Ok(json!({
+                "ok": true,
+                "scaffold": tofu_paper::review::build_scaffold(title, &sections, bib),
+                "next_step": "Write the generated .tex/.bib files and invoke paper_build to compile and inspect TeX diagnostics.",
+            }))
+        }
+        _ => Err(DomainCliError::UnknownOp {
+            domain: DomainKind::Paper,
+            op: op.to_owned(),
+        }),
+    }
+}
+
+fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    match op {
+        "research_run" | "research_plan" | "produce_report" => {
+            let protocol = payload.get("protocol").unwrap_or(payload);
+            let runs = payload
+                .get("runs")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let claims = payload
+                .get("claims")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let history = payload.get("history");
+            let decision =
+                tofu_research::research::decisions::research_decision(protocol, runs, history);
+            let audit = tofu_research::research::decisions::manuscript_audit(
+                runs,
+                claims,
+                history,
+                Some(protocol),
+            );
+            Ok(json!({
+                "ok": true,
+                "contract_version": tofu_research::research::program::PROGRAM_CONTRACT_VERSION,
+                "decision": decision,
+                "manuscript_audit": audit,
+            }))
+        }
+        "research_status" | "research_search" => {
+            let runs = payload
+                .get("runs")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let unresolved = tofu_research::research::decisions::has_unresolved_evidence(
+                runs,
+                payload.get("history"),
+                payload.get("protocol"),
+            );
+            Ok(json!({
+                "ok": true,
+                "contract_version": tofu_research::research::program::PROGRAM_CONTRACT_VERSION,
+                "run_count": runs.len(),
+                "has_unresolved_evidence": unresolved,
+            }))
+        }
+        _ => Err(DomainCliError::UnknownOp {
+            domain: DomainKind::Research,
+            op: op.to_owned(),
+        }),
+    }
+}
+
+fn dispatch_knowledge_studio(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    let ks_err = |message: String| DomainCliError::Remote {
+        error_type: "KnowledgeStudioError".to_owned(),
+        message,
+    };
+    match op {
+        "skills_list" => {
+            let root = payload
+                .get("skills_dir")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or(".agents/skills");
+            let mut skills = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let skill_md = entry.path().join("SKILL.md");
+                    if skill_md.is_file() {
+                        if let Ok(meta) =
+                            tofu_knowledge_studio::skills::installer::validate_skill_md(&skill_md)
+                        {
+                            skills.push(json!({
+                                "id": entry.file_name().to_string_lossy(),
+                                "path": skill_md.display().to_string(),
+                                "meta": Value::Object(meta),
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(json!({"ok": true, "root": root, "count": skills.len(), "skills": skills}))
+        }
+        "skills_read" => {
+            let path_str = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ks_err("path to SKILL.md is required".into()))?;
+            let path = Path::new(path_str);
+            let raw = std::fs::read_to_string(path).map_err(|e| ks_err(e.to_string()))?;
+            let (meta, body) = tofu_knowledge_studio::skills::parse_frontmatter(&raw);
+            let hints = path
+                .parent()
+                .map(tofu_knowledge_studio::skills::installer::detect_install_hints)
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "path": path_str,
+                "frontmatter": Value::Object(meta),
+                "body": body,
+                "install_hints": hints,
+            }))
+        }
+        "skills_manage" => {
+            let skill_root = payload
+                .get("skill_root")
+                .or_else(|| payload.get("path"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ks_err("skill_root is required".into()))?;
+            let sha = tofu_knowledge_studio::skills::installer::canonical_skill_content_sha256(
+                Path::new(skill_root),
+                16 * 1024 * 1024,
+            )
+            .map_err(|e| ks_err(e.to_string()))?;
+            Ok(json!({"ok": true, "skill_root": skill_root, "content_sha256": sha}))
+        }
+        "knowledge_upsert" | "translate" => {
+            let tokens = tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(payload)
+                .map_err(|e| ks_err(e.to_string()))?;
+            Ok(json!({"ok": true, "tokens": tokens}))
+        }
+        _ => Err(DomainCliError::UnknownOp {
+            domain: DomainKind::KnowledgeStudio,
+            op: op.to_owned(),
+        }),
+    }
+}
+
+fn dispatch_orchestration(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    let defn = payload.get("definition").unwrap_or(payload);
+    match op {
+        "orchestration_run" | "orchestration_plan" => {
+            let (prepared, verdict) =
+                tofu_orchestration::validation::prepare_definition(defn, true);
+            let plan = prepared
+                .as_ref()
+                .map(tofu_orchestration::graph::compile_plan);
+            let layout = prepared
+                .as_ref()
+                .map(tofu_orchestration::graph::project_definition_layout);
+            Ok(json!({
+                "ok": verdict["valid"].as_bool().unwrap_or(false),
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+            }))
+        }
+        "orchestration_status" => {
+            let inspected = tofu_orchestration::validation::inspect_definition(defn, true);
+            Ok(json!({"ok": true, "inspection": inspected}))
+        }
+        _ => Err(DomainCliError::UnknownOp {
+            domain: DomainKind::Orchestration,
+            op: op.to_owned(),
+        }),
+    }
+}
+
+fn dispatch_browser_domain(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    let br_err = |message: String| DomainCliError::Remote {
+        error_type: "BrowserDomainError".to_owned(),
+        message,
+    };
+    match op {
+        "page_plan" => {
+            let method = payload
+                .get("method")
+                .and_then(Value::as_str)
+                .ok_or_else(|| br_err("method is required".into()))?;
+            let args = payload.get("args").unwrap_or(payload);
+            tofu_browser::page::build_page_command(method, args).map_err(|e| br_err(e.to_string()))
+        }
+        "validate_frame_state" => {
+            let state = payload.get("state").unwrap_or(payload);
+            let frame_id = payload.get("frame_id").and_then(Value::as_i64).unwrap_or(0);
+            tofu_browser::page::validate_frame_state(state, frame_id)
+                .map_err(|e| br_err(e.to_string()))
+        }
+        _ => Err(DomainCliError::UnknownOp {
+            domain: DomainKind::Browser,
             op: op.to_owned(),
         }),
     }
@@ -387,5 +939,89 @@ mod tests {
                 .unwrap_err(),
             DomainCliError::Cancelled
         );
+    }
+
+    #[test]
+    fn wave8_all_loop_domains_execute_real_pure_rust_ops_in_process() {
+        let pool = DomainCliPool::new();
+        let cancel = CancelToken::new();
+
+        // MediaStudio: Slides planning + HTML rendering (no longer misrouted to cinema!)
+        let plan = pool
+            .call(
+                DomainKind::MediaStudio,
+                "slides_plan",
+                &json!({"topic": "ToFu Studio Architecture", "page_count": 8}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(plan["ok"], true);
+        assert_eq!(plan["page_count"], 8);
+
+        // Paper: BibTeX citation audit + venue registry + identifier check
+        let cite_id = pool
+            .call(
+                DomainKind::Paper,
+                "paper_cite",
+                &json!({"identifier": "10.1145/3292500.3330701"}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(cite_id["kind"], "doi");
+
+        let venues = pool
+            .call(
+                DomainKind::Paper,
+                "paper_review",
+                &json!({"action": "venues"}),
+                &cancel,
+            )
+            .unwrap();
+        assert!(venues["venues"].as_array().is_some_and(|v| v.len() >= 8));
+
+        // Research: decision + manuscript audit
+        let res = pool
+            .call(
+                DomainKind::Research,
+                "research_status",
+                &json!({"runs": []}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["contract_version"], "tofu.research-program/v1");
+
+        // KnowledgeStudio: tokenize & skills listing
+        let tok = pool
+            .call(
+                DomainKind::KnowledgeStudio,
+                "knowledge_upsert",
+                &json!({"text": "TofuDB Rust hybrid search BM25"}),
+                &cancel,
+            )
+            .unwrap();
+        assert!(tok.is_object());
+
+        // Orchestration: workflow definition inspection
+        let orch = pool
+            .call(
+                DomainKind::Orchestration,
+                "orchestration_status",
+                &json!({"nodes": [], "edges": []}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(orch["ok"], true);
+
+        // Browser domain planner: SoM overlay & coordinate click planning
+        let br = pool
+            .call(
+                DomainKind::Browser,
+                "page_plan",
+                &json!({"method": "som_overlay", "args": {"show": true, "max_elements": 40}}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(br["command"], "page_som_overlay");
     }
 }

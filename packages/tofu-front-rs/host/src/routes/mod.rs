@@ -228,7 +228,7 @@ pub struct NativeRoutes {
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     office_reports: router::OfficeReports,
-    browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
+    pub(crate) browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
     slide_template_import: Option<Arc<slides::TemplateImport>>,

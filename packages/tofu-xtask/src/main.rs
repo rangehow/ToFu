@@ -55,6 +55,7 @@ mod api_v1_model_routing;
 mod api_v4;
 mod architecture;
 mod automation;
+mod bench;
 mod conversation_sync;
 mod docs_paths;
 mod events;
@@ -452,6 +453,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "android-check-proot") {
         return android_proot::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "bench") {
+        return bench::run(&args[1..], &resolve_root(explicit)?);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

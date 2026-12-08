@@ -100,6 +100,8 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "browser_tabs"
         | "browser_list_tabs"
         | "browser_read_page"
+        | "browser_wait"
+        | "browser_som_overlay"
         // Storage read-only
         | "search_memories"
         | "recall_memory"
@@ -305,6 +307,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 
         // Browser automation requires the live extension owner in this process.
         "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
+        | "browser_scroll" | "browser_screenshot" | "browser_press_key"
+        | "browser_select_option" | "browser_wait" | "browser_drag" | "browser_som_overlay"
         | "browser_snapshot" | "browser_get_text" | "browser_read_page"
         | "browser_tabs" | "browser_list_tabs" | "browser_eval" | "browser_execute_js"
         | "browser_close" => Some(ToolRoute::Browser),
@@ -356,7 +360,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "skills_manage",
         }),
 
-        // ── Paper & academic (`tofu-paper-cli`) ───────────────────────────────
+        // ── Paper & academic (`tofu-paper`) ───────────────────────────────────
         "paper_build" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
@@ -366,22 +370,26 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Paper,
             op: "paper_read",
         }),
-        "paper_cite" => Some(ToolRoute::DomainCli {
+        "paper_cite" | "paper_cite_audit" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_cite",
         }),
-        "paper_write" | "paper_compile" => Some(ToolRoute::DomainCli {
+        "paper_review" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_review",
+        }),
+        "paper_write" | "paper_compile" | "produce_paper" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_compile",
         }),
 
-        // ── Research (`tofu-research-cli`) ────────────────────────────────────
+        // ── Research (`tofu-research`) ────────────────────────────────────────
         "produce_research" | super::response_documents::NAME => Some(ToolRoute::Storage),
         "research_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_search",
         }),
-        "research_run" | "research_plan" => Some(ToolRoute::DomainCli {
+        "research_run" | "research_plan" | "produce_report" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_run",
         }),
@@ -390,12 +398,28 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "research_status",
         }),
 
-        // ── Slides & motion (`tofu-media-studio-cli`) ─────────────────────────
-        "slides_plan" | "slides_create" | "slides_render" => Some(ToolRoute::DomainCli {
+        // ── Slides & motion (`tofu-media-studio`) ─────────────────────────────
+        "slides_plan" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "slides_plan",
+        }),
+        "slides_create" | "slides_render" | "produce_slides" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "slides_render",
         }),
-        "motion_plan" | "motion_render" | "video_render" => Some(ToolRoute::DomainCli {
+        "slides_qa" | "slides_inspect" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "slides_qa",
+        }),
+        "slides_import" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "slides_import",
+        }),
+        "motion_plan" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "motion_plan",
+        }),
+        "motion_render" | "video_render" | "produce_video" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "motion_render",
         }),

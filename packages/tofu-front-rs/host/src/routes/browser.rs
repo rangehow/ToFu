@@ -2,6 +2,7 @@
 //! routes. The composed bridge port owns transient devices and commands.
 
 mod extension_package;
+pub(crate) mod ws;
 pub(super) use extension_package::download_extension;
 
 use crate::auth::AuthContext;

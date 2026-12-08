@@ -12,7 +12,10 @@ class BrowserPollTransport {
     this.connection = null;
     this.request = null;
     this.retryTimer = null;
-    this.state = {connected: false, lastError: '', authFailures: 0, needsRepair: false};
+    this.ws = null;
+    this.wsAuthed = false;
+    this.wsDisabledUntil = 0;
+    this.state = {connected: false, lastError: '', authFailures: 0, needsRepair: false, transport: 'poll'};
   }
 
   status() { return {...this.state, pollActive: this.running}; }
@@ -47,6 +50,127 @@ class BrowserPollTransport {
     try { request.controller.abort(); } catch (_) {}
   }
 
+  closeWs() {
+    const ws = this.ws;
+    this.ws = null;
+    this.wsAuthed = false;
+    if (!ws) return;
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    } catch (_) {}
+  }
+
+  canUseWs(connection) {
+    if (!this.policy.wsEnabled) return false;
+    if (Date.now() < this.wsDisabledUntil) return false;
+    const WS = this.ports.WebSocket || (typeof WebSocket === 'function' ? WebSocket : null);
+    if (!WS) return false;
+    const secret = connection && connection.headers && (
+      connection.headers['X-Bridge-Secret'] || connection.headers['x-bridge-secret']
+    );
+    return !!(connection && connection.serverUrl && secret);
+  }
+
+  wsUrlFor(serverUrl) {
+    return String(serverUrl).replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:') + '/api/browser/ws';
+  }
+
+  flushWsOutbox() {
+    if (!this.running || !this.ws || !this.wsAuthed || this.ws.readyState !== 1) return false;
+    const connection = this.connection;
+    const receipt = this.ports.outbox.begin(connection);
+    try {
+      this.ws.send(JSON.stringify({
+        results: receipt.items,
+        ...this.ports.frame(connection),
+      }));
+      receipt.acknowledge();
+      return true;
+    } catch (_) {
+      receipt.rollback();
+      return false;
+    }
+  }
+
+  connectWs() {
+    const connection = this.connection;
+    const WS = this.ports.WebSocket || (typeof WebSocket === 'function' ? WebSocket : null);
+    if (!this.running || !WS || !connection) return false;
+    this.closeWs();
+    let ws;
+    try {
+      ws = new WS(this.wsUrlFor(connection.serverUrl), ['tofu.browser.v2']);
+    } catch (_) {
+      this.wsDisabledUntil = Date.now() + 60_000;
+      return false;
+    }
+    this.ws = ws;
+    this.wsAuthed = false;
+    const secret = connection.headers['X-Bridge-Secret'] || connection.headers['x-bridge-secret'] || '';
+    ws.onopen = () => {
+      if (!this.running || this.ws !== ws) return;
+      try {
+        ws.send(JSON.stringify({type: 'auth', secret}));
+      } catch (_) {
+        this.closeWs();
+        this.schedule(0);
+      }
+    };
+    ws.onmessage = event => {
+      if (!this.running || this.ws !== ws) return;
+      let data;
+      try { data = JSON.parse(event.data); } catch (_) { return; }
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'auth_ok' && data.ok) {
+        this.wsAuthed = true;
+        this.state.connected = true;
+        this.state.lastError = '';
+        this.state.transport = 'ws';
+        this.resetAuthentication();
+        this.ports.badge('on');
+        this.flushWsOutbox();
+        return;
+      }
+      if (data.ok === false && data.error === 'bridge_auth_required') {
+        this.closeWs();
+        this.wsDisabledUntil = Date.now() + 30_000;
+        this.state.transport = 'poll';
+        this.schedule(0);
+        return;
+      }
+      if (Array.isArray(data.commands) && data.commands.length > 0) {
+        for (const command of data.commands) {
+          this.ports.dispatch(command, connection);
+        }
+      }
+    };
+    ws.onerror = () => {
+      if (this.ws !== ws) return;
+      if (!this.wsAuthed) {
+        // Proxy/CDN blocked WS upgrade — fall back immediately to HTTP long-poll.
+        this.wsDisabledUntil = Date.now() + 120_000;
+      }
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      const wasAuthed = this.wsAuthed;
+      this.closeWs();
+      this.state.transport = 'poll';
+      if (!this.running) return;
+      if (!wasAuthed) {
+        this.wsDisabledUntil = Date.now() + 120_000;
+        this.schedule(0);
+      } else {
+        this.schedule(this.policy.retryDelay);
+      }
+    };
+    return true;
+  }
+
   start() {
     if (this.running) return this.request?.promise || Promise.resolve();
     const connection = this.ports.connection();
@@ -55,12 +179,16 @@ class BrowserPollTransport {
     this.ports.outbox.select(connection);
     this.running = true;
     this.ports.log('Polling started');
+    if (this.canUseWs(connection) && this.connectWs()) {
+      return Promise.resolve();
+    }
     return this.poll();
   }
 
   stop() {
     this.running = false;
     this.clearRetry();
+    this.closeWs();
     this.retireRequest();
     this.ports.outbox.select(null);
     this.state.connected = false;
@@ -77,6 +205,10 @@ class BrowserPollTransport {
   nudge(connection) {
     if (!this.running || this.ports.outbox.scopeKey(connection)
         !== this.ports.outbox.scopeKey(this.connection)) return;
+    if (this.ws && this.wsAuthed && this.ws.readyState === 1) {
+      this.flushWsOutbox();
+      return;
+    }
     this.retireRequest();
     this.schedule(0);
   }
@@ -85,6 +217,10 @@ class BrowserPollTransport {
 
   poll() {
     if (!this.running) return Promise.resolve();
+    if (this.ws && this.wsAuthed && this.ws.readyState === 1) return Promise.resolve();
+    if (this.canUseWs(this.connection) && !this.ws && this.connectWs()) {
+      return Promise.resolve();
+    }
     if (this.request) return this.request.promise;
     const request = {connection: this.connection, controller: new AbortController(),
       timer: null, receipt: null, promise: null};

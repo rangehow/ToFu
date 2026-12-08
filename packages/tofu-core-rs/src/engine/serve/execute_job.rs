@@ -1596,6 +1596,14 @@ fn execute_conversation_attempt(
         == Some(&Value::Bool(true));
 
     let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
+        // The ledger is an append-only model-message cache. Regenerate and
+        // checkpoint resume rewrite the Turn projection (including edited
+        // attachments) or rewind it, so rebuilding from the authoritative Turn
+        // history is the only safe view; append-only operations keep using it.
+        && !matches!(
+            attempt["operation"].as_str(),
+            Some("regenerate" | "checkpoint_resume")
+        )
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()

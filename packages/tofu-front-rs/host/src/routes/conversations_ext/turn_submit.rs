@@ -770,49 +770,63 @@ pub(super) async fn submit(
     } else {
         None
     };
-    let coordinator = if protected_selection
-        && !project_ordinary
+    // A declared-owner Turn needs its own binding. An ordinary project chat
+    // needs one only when this conversation is that project's bound lead:
+    // the binding names exactly one conversation, so it stays the Coordinator
+    // even when its identity does not use the coordinator prefix. Only other
+    // conversations remain ordinary project chats.
+    let coordinator_required = protected_selection && !project_ordinary;
+    let coordinator = if (coordinator_required || project_ordinary)
         && principal.has_scope("conversations")
         && !conversation_id.starts_with("worker-")
         && parsed.get("laneId").is_none_or(|lane| lane == "main")
     {
-        let Some(project) = stored_settings
+        let project = stored_settings
             .and_then(|settings| settings.get("projectPath"))
             .and_then(Value::as_str)
-            .filter(|project| !project.is_empty())
-        else {
+            .filter(|project| !project.is_empty());
+        if project.is_none() && coordinator_required {
             return unsupported("This conversation requires its declared execution owner");
-        };
-        match coordinator_turn_scope(routes, owner, project, conversation_id).await {
-            Ok(Some(scope)) => {
-                let Some(canonical) = scope["projectPath"].as_str() else {
-                    return unsupported("This conversation requires its declared execution owner");
-                };
-                if !coordinator_workspace_matches(config, canonical, false)
-                    || raw_settings.is_some_and(|settings| {
-                        !coordinator_workspace_matches(settings, canonical, false)
-                    })
-                    || stored_settings.is_some_and(|settings| {
-                        !coordinator_workspace_matches(settings, canonical, true)
-                    })
-                    || metadata
-                        .is_some_and(|meta| !coordinator_workspace_matches(meta, canonical, true))
-                {
-                    return v4_forbidden(
-                        method,
-                        "Coordinator request exceeds its bound project scope",
-                        path,
-                        request_id,
-                    );
-                }
-                Some(scope)
-            }
-            Ok(None) => {
-                return unsupported("This conversation requires its declared execution owner")
-            }
-            Err(error) => return project_error_response(method, path, request_id, error),
         }
-    } else if protected_selection && !project_ordinary {
+        match project {
+            None => None,
+            Some(project) => match coordinator_turn_scope(routes, owner, project, conversation_id)
+                .await
+            {
+                Ok(Some(scope)) => {
+                    let Some(canonical) = scope["projectPath"].as_str() else {
+                        return unsupported(
+                            "This conversation requires its declared execution owner",
+                        );
+                    };
+                    if !coordinator_workspace_matches(config, canonical, false)
+                        || raw_settings.is_some_and(|settings| {
+                            !coordinator_workspace_matches(settings, canonical, false)
+                        })
+                        || stored_settings.is_some_and(|settings| {
+                            !coordinator_workspace_matches(settings, canonical, true)
+                        })
+                        || metadata.is_some_and(|meta| {
+                            !coordinator_workspace_matches(meta, canonical, true)
+                        })
+                    {
+                        return v4_forbidden(
+                            method,
+                            "Coordinator request exceeds its bound project scope",
+                            path,
+                            request_id,
+                        );
+                    }
+                    Some(scope)
+                }
+                Ok(None) if coordinator_required => {
+                    return unsupported("This conversation requires its declared execution owner")
+                }
+                Ok(None) => None,
+                Err(error) => return project_error_response(method, path, request_id, error),
+            },
+        }
+    } else if coordinator_required {
         return unsupported("This conversation requires its declared execution owner");
     } else {
         None

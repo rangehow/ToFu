@@ -43,20 +43,22 @@ impl PublicationRoot {
         {
             return None;
         }
+        let path = verified_attended_workspace(root, owner, conversation, client, config)
+            .or_else(|| verified_project_workspace(owner, client, config))?;
         Some(Self {
-            path: verified_attended_workspace(root, owner, conversation, client, config)?,
+            path,
             created_at_ms: created_at_ms.filter(|ms| *ms > 0)?,
         })
     }
 }
 
-pub(in crate::engine) fn verified_attended_workspace(
-    root: &Path,
+/// Verify the accepted attended execution identity before trusting any
+/// workspace path in the attempt config.
+fn verified_execution_identity(
     owner: u64,
-    conversation: &str,
     client: &StorageV2Client,
     config: &Map<String, Value>,
-) -> Option<PathBuf> {
+) -> Option<()> {
     static IDENTITY: OnceLock<IdentityContract> = OnceLock::new();
     let contract = IDENTITY.get_or_init(|| {
         IdentityContract::from_value(
@@ -76,9 +78,40 @@ pub(in crate::engine) fn verified_attended_workspace(
         StorageBackend::Sqlite => None,
         StorageBackend::TofuDb | StorageBackend::Postgres => Some(client.tenant_id()?.to_string()),
     };
-    if principal["kind"] != "user" || principal["tenant_id"].as_str() != tenant.as_deref() {
+    (principal["kind"] == "user" && principal["tenant_id"].as_str() == tenant.as_deref())
+        .then_some(())
+}
+
+/// An admitted project-folder chat keeps its workspace outside the server data
+/// root. Admission canonicalizes that root and records it as both `workspace`
+/// and `projectPath`; anything else is not a verified conversation root.
+fn verified_project_workspace(
+    owner: u64,
+    client: &StorageV2Client,
+    config: &Map<String, Value>,
+) -> Option<PathBuf> {
+    verified_execution_identity(owner, client, config)?;
+    let workspace = config.get("workspace")?.as_str()?;
+    if config.get("projectPath").and_then(Value::as_str) != Some(workspace) {
         return None;
     }
+    let path = Path::new(workspace);
+    let canonical = path.canonicalize().ok()?;
+    (canonical == path && canonical.is_dir()).then_some(canonical)
+}
+
+pub(in crate::engine) fn verified_attended_workspace(
+    root: &Path,
+    owner: u64,
+    conversation: &str,
+    client: &StorageV2Client,
+    config: &Map<String, Value>,
+) -> Option<PathBuf> {
+    verified_execution_identity(owner, client, config)?;
+    let tenant = match client.backend() {
+        StorageBackend::Sqlite => None,
+        StorageBackend::TofuDb | StorageBackend::Postgres => Some(client.tenant_id()?.to_string()),
+    };
     let tenant_key = format!(
         "{:x}",
         Sha256::digest(tenant.as_deref().unwrap_or_default())
@@ -88,6 +121,7 @@ pub(in crate::engine) fn verified_attended_workspace(
         .ok()?
         .join("conversation-tenants")
         .join(tenant_key);
+    let owner = i64::try_from(owner).ok()?;
     verify_workspace_binding(config, runtime_base.to_str()?, conversation, owner, false)
         .ok()
         .map(PathBuf::from)

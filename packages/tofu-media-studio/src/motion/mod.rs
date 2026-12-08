@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod audio;
 pub mod audio_cues;
+pub mod cinema;
 pub mod concat;
 pub mod continuity;
 pub mod craft;

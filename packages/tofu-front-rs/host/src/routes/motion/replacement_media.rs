@@ -30,25 +30,91 @@ pub async fn resolve_replacement_media(
     kind: &str,
     video: bool,
 ) -> Option<ReplacementMedia> {
+    resolve_replacement_media_for_aspect(routes, owner, tenant, query, kind, video, 0, 0).await
+}
+
+/// Aspect-aware replacement media resolver: derives Pexels orientation (`landscape`,
+/// `portrait`, `square`) from the film's frame dimensions and prefers owner-scoped
+/// `video_gen` (`media_providers::generate_video_owned`) over legacy `TOFU_T2V_*` env vars.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_replacement_media_for_aspect(
+    routes: Option<&NativeRoutes>,
+    owner: i64,
+    tenant: &str,
+    query: &str,
+    kind: &str,
+    video: bool,
+    width: i64,
+    height: i64,
+) -> Option<ReplacementMedia> {
+    let orientation = if width > 0 && height > 0 {
+        super::media_providers::stock_orientation_for_aspect(width, height)
+    } else {
+        "portrait"
+    };
     match kind {
-        "stock" => match stock(query, video).await {
-            None if video => generated_video(query).await,
+        "stock" => match stock(query, video, orientation).await {
+            None if video => match owned_video_fallback(routes, owner, tenant, query).await {
+                Some(m) => Some(m),
+                None => generated_video(query).await,
+            },
             media => media,
         },
         "generate" if !video => generate(routes?, owner, tenant, query).await,
-        "t2v" if video => generated_video(query).await,
+        "t2v" if video => match owned_video_fallback(routes, owner, tenant, query).await {
+            Some(m) => Some(m),
+            None => generated_video(query).await,
+        },
         _ => None,
     }
 }
 
-async fn stock(query: &str, video: bool) -> Option<ReplacementMedia> {
+async fn owned_video_fallback(
+    routes: Option<&NativeRoutes>,
+    owner: i64,
+    tenant: &str,
+    query: &str,
+) -> Option<ReplacementMedia> {
+    let routes = routes?;
+    let tmp = tempfile::NamedTempFile::new().ok()?;
+    let tmp_path = tmp.path().with_extension("mp4");
+    let res = super::media_providers::generate_video_owned(
+        routes,
+        owner,
+        tenant,
+        &json!({
+            "prompt": query,
+            "output_path": tmp_path.to_string_lossy(),
+            "duration_s": 5,
+        }),
+    )
+    .await
+    .ok()?;
+    let bytes = std::fs::read(&tmp_path).ok()?;
+    let _ = std::fs::remove_file(&tmp_path);
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(ReplacementMedia {
+        bytes,
+        suffix: ".mp4".to_string(),
+        attribution: json!({
+            "provider": res["provider"],
+            "model": res["model"],
+            "query": query,
+            "mode": res["mode"],
+        }),
+    })
+}
+
+async fn stock(query: &str, video: bool, orientation: &str) -> Option<ReplacementMedia> {
     let authorization = std::env::var("PEXELS_API_KEY").ok()?;
     let plan = stock_media::dispatch(
         "production.stock_media.prepare_search",
         &json!({
             "has_key":!authorization.trim().is_empty(),
             "request":{"query":query,"kind":if video { "video" } else { "image" }},
-            "orientation":"portrait",
+            "orientation":orientation,
         }),
     )
     .ok()?;

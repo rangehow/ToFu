@@ -11,7 +11,7 @@
 //! - `GET` / `HEAD` `/api/v4/licensing/ledger` — O(1) cached verified deliverable ledger (`ETag` / `304`)
 //! - `GET` / `HEAD` `/api/v4/licensing/certificate` — machine-verifiable Studio Provenance Certificate (`ETag` / `304`)
 //!
-//! Authority: `packages/tofu-licensing/`, `contracts/commercial_entitlements_v1.schema.json`,
+//! Authority: `src/licensing/`, `contracts/commercial_entitlements_v1.schema.json`,
 //! `docs/COMMERCIALIZATION.md`. Zero Python backend code in this domain.
 
 use std::str::FromStr;

@@ -8,13 +8,13 @@ is [`catalog.json`](catalog.json); the generated crate inventory is
 
 ## Runtime status
 
-The application is **Rust-only** (one unified root Cargo workspace in `Cargo.toml` + `Cargo.lock`: 49 crates under `packages/` plus `plugins/tofu-trading`). `tofu-server` is the serving process, `tofu-front-host` is the HTTP/SSE/WS front door, `tofu-execution-host` is the resident task owner, `tofu-core-rs` executes agent rounds and in-process domain tools, `tofu-db` is the personal default storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu` (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
+The application is **Rust-only** (one unified root Cargo workspace in `Cargo.toml` + `Cargo.lock`: 38 crates under `packages/` plus `plugins/tofu-trading`). `tofu-server` is the serving process, `tofu-front-host` is the HTTP/SSE/WS front door, `packages/tofu-server/src/execution_host/` is the resident task owner and `tofu-engine` runs the resident engine, `tofu-core-rs` executes agent rounds and in-process domain tools, `tofu-db` is the personal default storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu` (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
 
 ```text
 tofu (CLI) ──> tofu-manager ──> tofu-server
                                   ├─ tofu-front-host      HTTP (O(1) dispatch) / SSE / WS
-                                  ├─ tofu-front-push      authenticated PushHub
-                                  ├─ tofu-execution-host  task start / steer / abort
+                                  ├─ front host push     authenticated PushHub
+                                  ├─ execution_host      task start / steer / abort
                                   │    └─ tofu-core-rs    agent rounds + in-process domain tools
                                   └─ tofu-storage-client ──> tofu-db | tofu-sql-authority
 ```
@@ -24,7 +24,7 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 ## First reads for a model
 
 1. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for process and dependency boundaries.
-2. Find the crate in [`PACKAGE_MAP.md`](PACKAGE_MAP.md), then read its `AGENTS.md` or `README.md`. [`CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md) records the 49-crate census and mixed-tail policy.
+2. Find the crate in [`PACKAGE_MAP.md`](PACKAGE_MAP.md), then read its `AGENTS.md` or `README.md`. [`CRATE_STRUCTURE.md`](CRATE_STRUCTURE.md) records the 39-crate census and mixed-tail policy.
 3. Read the single authority document or machine-readable contract under `contracts/` that owns the change.
 4. Run the smallest focused test (`cargo test --locked --offline -p <crate>`), then climb the ladder from [`TESTING_STRATEGY.md`](TESTING_STRATEGY.md).
 5. Treat `git ls-files`, crate sources, and `contracts/` as authoritative over narrative examples.
@@ -46,7 +46,7 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 | Tools, MCP and Tool Search | `packages/tofu-core-rs/src/tools_catalog/`, `packages/tofu-mcp/`, `packages/tofu-core-rs/src/engine/tools/` | [`TOOL_EXECUTION_POLICY.md`](contracts/TOOL_EXECUTION_POLICY.md) | `make test-mcp` |
 | Conversations, Turns and sync | `packages/tofu-turn-lifecycle/`, `packages/tofu-conversation-sync/`, `frontend/src/core/conversation-sync.ts` | [`CONVERSATION_SYNC_V3.md`](contracts/CONVERSATION_SYNC_V3.md), `contracts/conversation_sync_v3.yaml` | `cargo test --locked --offline -p tofu-conversation-sync` |
 | Compaction and context budget | `packages/tofu-compaction/`, `packages/tofu-core-rs/src/engine/compaction.rs` | [`CONTEXT_COMPACTION.md`](CONTEXT_COMPACTION.md), [`CONTEXT_BUDGET_POLICY.md`](CONTEXT_BUDGET_POLICY.md) | `cargo test --locked --offline -p tofu-compaction` |
-| Project coordination, Git landing, workspaces | `packages/tofu-project/` | [`project_integration.md`](modules/project_integration.md), [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) | `make test-project` |
+| Project coordination, Git landing, workspaces | `packages/tofu-project/` | [`project_integration.md`](modules/project_integration.md) | `make test-project` |
 | Project-dispatch DAG and autonomy routing | `packages/tofu-channels-router/src/router/`, `packages/tofu-project/src/`, `packages/tofu-front-rs/host/src/project_dispatch_service.rs`, `packages/tofu-core-rs/src/engine/tools/tool_role_policy.rs` | [`PROJECT_DISPATCH_DAG.md`](PROJECT_DISPATCH_DAG.md), `contracts/project_dispatch_storage_v2.json`, `contracts/api_v4.yaml` | `make test-project`, `make test-server` |
 | Global/Project Router and channels | `packages/tofu-channels-router/` | [`ROUTER.md`](ROUTER.md), [`CHANNELS.md`](CHANNELS.md) | `cargo test --locked --offline -p tofu-channels-router` |
 | Native search and COW-KV hybrid BM25+HNSW index | `packages/tofu-search/rust/`, `packages/tofu-harness-index/`, `packages/tofu-db/src/turn_search_projection.rs` | [`TOFUDB_SEARCH_POSTINGS.md`](TOFUDB_SEARCH_POSTINGS.md) | `make test-harness-index` |

@@ -104,6 +104,7 @@ pub mod research;
 pub mod research_ext;
 pub mod resource_endpoint_probe;
 pub mod resource_oci_runtime;
+pub mod resources_hub;
 mod response_surfaces;
 mod review_fact_bindings;
 pub mod router;

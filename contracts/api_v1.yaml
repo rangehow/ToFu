@@ -40658,6 +40658,313 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs
         handler: confirm
+  /api/v4/resources/hub:
+    get:
+      operationId: resources_hub_snapshot
+      tags:
+      - capabilities
+      summary: Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors
+      description: Projects all owner-scoped ToFu resources into one normalized, filterable inventory without leaking credentials.
+      parameters:
+      - name: category
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [all, nodes, compute, network, storage, subscriptions]
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Unified Resource Hub snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Unified Resource Hub snapshot
+        tags: [capabilities]
+        scope: capabilities
+        requiredScopes: [capabilities]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
+  /api/v4/resources/hub/items:
+    get:
+      operationId: resources_hub_items_list
+      tags:
+      - capabilities
+      summary: List owner-registered custom resources (cloud drives, cloud compute, custom network endpoints)
+      parameters: []
+      responses:
+        '200':
+          description: Registered custom resource items
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub/items
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List owner-registered custom resources
+        tags: [capabilities]
+        scope: capabilities
+        requiredScopes: [capabilities]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
+    post:
+      operationId: resources_hub_items_create
+      tags:
+      - capabilities
+      summary: Register a custom cloud drive, compute endpoint, or network resource
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: Created resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub/items
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Register a custom resource item
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
+  /api/v4/resources/hub/items/{item_id}:
+    get:
+      operationId: resources_hub_items_get
+      tags:
+      - capabilities
+      summary: Read one custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub/items/<item_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read one custom resource item
+        tags: [capabilities]
+        scope: capabilities
+        requiredScopes: [capabilities]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
+    patch:
+      operationId: resources_hub_items_patch
+      tags:
+      - capabilities
+      summary: Update a custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Updated resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub/items/<item_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Update a custom resource item
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
+    delete:
+      operationId: resources_hub_items_delete
+      tags:
+      - capabilities
+      summary: Delete a custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deleted resource item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub/items/<item_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Delete a custom resource item
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
+  /api/v4/resources/hub/items/{item_id}/probe:
+    post:
+      operationId: resources_hub_items_probe
+      tags:
+      - capabilities
+      summary: Probe connectivity or local mount reachability for a custom resource item
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Updated resource item with probe snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/hub/items/<item_id>/probe
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Probe a custom resource item
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/resources_hub.rs
+        handler: handle
   /api/v4/devices/fabric:
     get:
       operationId: api_v1_devices_v4_device_fabric_4_get

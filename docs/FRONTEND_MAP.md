@@ -32,6 +32,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
 | `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | yes |
 | `onboarding` | `frontend/src/surfaces/onboarding/` | yes | yes | no | yes |
+| `resource-hub` | `frontend/src/surfaces/resource-hub/` | yes | yes | yes | yes |
 | `shortcuts-help` | `frontend/src/surfaces/shortcuts-help/` | yes | yes | yes | yes |
 | `studio-launchpad` | `frontend/src/surfaces/studio-launchpad/` | yes | yes | no | yes |
 | `world-empty` | `frontend/src/surfaces/world-empty/` | yes | yes | no | yes |

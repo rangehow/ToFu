@@ -109,7 +109,7 @@ async function populate(): Promise<void> {
   const client = createDevicesClient();
   const open = createButton({ label: t('settings.devices.open'), variant: 'primary', onClick: () => {
     bridge.closeSettings?.();
-    window.location.hash = '/devices';
+    window.location.hash = '/resources';
   } });
   root.replaceChildren(open, el('p', 'settings-desc', t('devicesPage.loading')));
   if (pendingDefaultSaves.size) await Promise.all(pendingDefaultSaves.values());

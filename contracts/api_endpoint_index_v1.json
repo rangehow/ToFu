@@ -11379,6 +11379,132 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/resources/hub",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Unified Resource Hub snapshot",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/hub/items",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-registered custom resources",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/hub/items",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Register a custom resource item",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/resources/hub/items/<item_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Delete a custom resource item",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/hub/items/<item_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read one custom resource item",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v4/resources/hub/items/<item_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update a custom resource item",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/hub/items/<item_id>/probe",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Probe a custom resource item",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/resources/network-route",
       "transport": "http",
       "responseContract": "tofu.api/v4",

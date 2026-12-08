@@ -11,6 +11,7 @@
 import { t } from '../../i18n';
 import { createDevicesClient, type DevicesClient } from './client';
 import { projectFleet, TIERS, type DevicePermissions, type FabricSnapshot, type Fleet, type FleetSources, type Source, type Tier, type Tiers } from './model';
+import type { HubSnapshot } from './hub-model';
 
 export interface PushPorts {
   subscribe(handler: (frame: unknown) => void): () => void;
@@ -102,13 +103,14 @@ export function createDevicesStore(push: PushPorts | null, client: DevicesClient
     controller = new AbortController();
     const signal = controller.signal;
     const beforeCeilingWrites = ceilingAcknowledgements;
-    const [nodes, permissions, defaults, browsers, waits, home, fabric] = await Promise.all([
+    const [nodes, permissions, defaults, browsers, waits, home, fabric, hub] = await Promise.all([
       client.nodes(signal), client.permissions(signal), client.defaults(signal),
       client.browsers(signal), client.waits(signal), client.home(signal),
       client.fabric ? client.fabric(signal) : Promise.resolve<Source<FabricSnapshot>>({ state: 'absent' }),
+      client.resourceHub ? client.resourceHub(signal) : Promise.resolve<Source<HubSnapshot>>({ state: 'absent' }),
     ]);
     if (signal.aborted) return;
-    const fresh: FleetSources = { nodes, permissions, defaults, browsers, waits, home, fabric };
+    const fresh: FleetSources = { nodes, permissions, defaults, browsers, waits, home, fabric, hub };
     const previous = state.sources;
     const merged = { ...fresh } as FleetSources;
     const stale: Array<keyof FleetSources> = [];
@@ -119,6 +121,10 @@ export function createDevicesStore(push: PushPorts | null, client: DevicesClient
         (merged as unknown as Record<string, Source<unknown>>)[key] = before;
         stale.push(key);
       }
+    }
+    if (fresh.hub?.state === 'failed' && previous?.hub?.state === 'ok') {
+      merged.hub = previous.hub;
+      stale.push('hub');
     }
     const reachedHome = SOURCE_KEYS.some(key => fresh[key].state !== 'failed');
     let restartedAt = state.restartedAt;

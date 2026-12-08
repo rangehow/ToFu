@@ -1930,7 +1930,7 @@ pending registration retains the candidate config.
 ```sh
 cargo test --locked --offline -p tofu-resource-fabric
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
-cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
+cargo check --locked --offline -p tofu-server
 cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml --test engine_resident_serve resident_colab_execution
 cargo test --locked --offline --manifest-path packages/tofu-mcp/Cargo.toml --lib managed_colab
 npm run test:unit -- frontend/src/features/devices

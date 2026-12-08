@@ -111,7 +111,7 @@ Run these gates from the repository root after editing any contract:
 1. `make contracts && make contracts-check`
 2. `cargo test --locked --offline -p tofu-xtask -p tofu-contracts`
 3. `cargo check --workspace --locked --offline`
-4. `make test-api-core` (covers `tofu-front-host` and `tofu-front-push`,
+4. `make test-api-core` (covers `tofu-front-host` including its push module,
    including `/api/push` frame routing tests)
 5. `make test-sdk` (TypeScript SDK build + unit tests)
 6. `npm run check:api-contract && npm run typecheck`

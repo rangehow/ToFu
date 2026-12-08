@@ -1810,27 +1810,102 @@ body[data-workspace="world"][data-conversation-dock="brief"] .main {
     grid-template-columns: 0 minmax(0, 1fr);
   }
 }
-/* Sidebar Devices pill (features/devices-pill.ts fills the status; the link itself is static index.html markup).
- * Critical because the anchor is painted with the shell; the live status arrives at idle. */
+/* Sidebar Resource Hub dock + Quick-Peek popover (features/devices-pill.ts populates
+ * live counts & quick view once idle; the anchor itself is static index.html markup).
+ * Strictly consumes only declared tokens from `00-design-tokens.css`. */
+.sidebar-resource-dock {
+  position: relative;
+  flex-shrink: 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-secondary);
+}
+.sidebar.paper-active .sidebar-resource-dock { display: none; }
+
+.resource-dock__bar {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+}
+
 .sidebar-devices-pill {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: var(--space-2);
-  flex-shrink: 0;
-  margin: var(--space-2);
+  flex: 1;
+  min-width: 0;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-light);
   border-radius: var(--radius);
-  background: var(--bg-primary);
+  background: var(--surface-elevated);
   color: var(--text-primary);
   text-decoration: none;
   font-size: var(--font-size-sm);
   line-height: var(--leading-tight);
-  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+  box-shadow: var(--shadow-sm);
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
 }
-.sidebar-devices-pill:hover { background: var(--bg-hover); }
-.sidebar-devices-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-.sidebar-devices-pill[aria-current="page"] { border-color: var(--accent); background: var(--accent-subtle); }
+.sidebar-devices-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.sidebar-devices-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.sidebar-devices-pill[aria-current="page"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.resource-dock__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.resource-dock__icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: var(--space-6);
+  height: var(--space-6);
+  border-radius: var(--radius-sm);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.sidebar-devices-pill[data-tone="warn"] .resource-dock__icon {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+.sidebar-devices-pill[data-tone="off"] .resource-dock__icon {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.sidebar-devices-pill__text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0);
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-devices-pill__label {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+}
+.sidebar-devices-pill__status {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-devices-pill__status:empty { display: none; }
+
 .sidebar-devices-pill__dot {
   width: var(--space-2);
   height: var(--space-2);
@@ -1841,19 +1916,178 @@ body[data-workspace="world"][data-conversation-dock="brief"] .main {
 .sidebar-devices-pill[data-tone="ok"] .sidebar-devices-pill__dot { background: var(--success-text); }
 .sidebar-devices-pill[data-tone="warn"] .sidebar-devices-pill__dot { background: var(--warning-text); }
 .sidebar-devices-pill[data-tone="off"] .sidebar-devices-pill__dot { background: var(--error-text); }
-.sidebar-devices-pill__text { display: flex; flex-direction: column; min-width: 0; }
-.sidebar-devices-pill__label { font-weight: var(--weight-semibold); }
-.sidebar-devices-pill__status {
-  overflow: hidden;
-  color: var(--text-secondary);
+
+.resource-dock__pillars {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-light);
+}
+.resource-dock__pillars:empty { display: none; }
+
+.resource-dock__pillar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-0);
+  padding: var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  text-align: center;
+  min-width: 0;
+}
+.resource-dock__pillar-val {
   font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.resource-dock__pillar-val--ok { color: var(--success-text); }
+.resource-dock__pillar-val--warn { color: var(--warning-text); }
+.resource-dock__pillar-lbl {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
 }
-.sidebar-devices-pill__status:empty { display: none; }
-.sidebar.paper-active .sidebar-devices-pill { display: none; }
 
-/* The Devices workspace shows its own page in .main; the top bar keeps only the narrow-screen sidebar toggle. */
+.resource-dock__peek-btn {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: var(--space-8);
+  padding: 0;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+.resource-dock__peek-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.resource-dock__peek-btn[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+.resource-dock__peek-btn svg {
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-btn[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+/* Floating Quick-Peek card anchored directly above the sidebar dock */
+.resource-dock__peek {
+  position: absolute;
+  left: var(--space-3);
+  right: var(--space-3);
+  bottom: calc(100% + var(--space-1));
+  z-index: calc(var(--z-dropdown) + 4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  box-shadow: var(--submenu-shadow-default);
+}
+.resource-dock__peek[hidden] { display: none; }
+
+.resource-dock__peek-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.resource-dock__peek-title {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+}
+.resource-dock__peek-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.resource-dock__peek-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.resource-dock__peek-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.resource-dock__peek-row-name {
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
+}
+.resource-dock__peek-row-meta {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.resource-dock__peek-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-light);
+}
+.resource-dock__peek-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+  cursor: pointer;
+}
+.resource-dock__peek-action:hover { background: var(--bg-hover); }
+.resource-dock__peek-action--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+.resource-dock__peek-action--primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+/* The Resource Hub workspace shows its own page in .main; the top bar keeps only the narrow-screen sidebar toggle. */
 #devicesPageContainer { display: none; }
 body[data-workspace="devices"] #devicesPageContainer { display: block; flex: 1; min-height: 0; overflow: auto; }
 body[data-workspace="devices"] .main > :not(#devicesPageContainer):not(.topbar) { display: none; }
@@ -27257,20 +27491,8 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
   color: var(--text-primary);
   border-color: transparent;
 }
-.sidebar-devices-pill {
-  margin: 0;
-  padding: var(--space-3) var(--space-4);
-  border: 0;
+.sidebar-resource-dock {
   border-top: var(--control-edge-inset) solid var(--border-light);
-  border-radius: 0;
-  background: transparent;
-}
-.sidebar-devices-pill:hover {
-  background: var(--bg-hover);
-}
-.sidebar-devices-pill[aria-current="page"] {
-  background: var(--accent-subtle);
-  border-top-color: var(--border);
 }
 
 /* The transcript keeps its own scroll area and bottom-docked composer.

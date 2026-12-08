@@ -53,6 +53,7 @@ mod android_proot;
 mod api_v1;
 mod api_v1_model_routing;
 mod api_v4;
+mod architecture;
 mod automation;
 mod conversation_sync;
 mod docs_paths;
@@ -97,6 +98,7 @@ enum Command {
         check: bool,
         write_baseline: bool,
     },
+    Architecture,
 }
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
@@ -408,7 +410,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut command = None;
     for arg in args {
         match arg.as_str() {
-            "contracts" | "retired-tests" | "package-map" | "docs-paths" => {
+            "contracts" | "retired-tests" | "package-map" | "docs-paths" | "architecture" => {
                 command = Some(arg.as_str())
             }
             "--check" => check = true,
@@ -430,7 +432,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             check,
             write_baseline,
         }),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|native-proof|server-test-authority|android-check-proot>".into()),
+        Some("architecture") if check || git || write_baseline || write_guides_baseline => {
+            Err("architecture takes no flags".into())
+        }
+        Some("architecture") => Ok(Command::Architecture),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|architecture|native-proof|server-test-authority|android-check-proot>".into()),
     }
 }
 
@@ -470,6 +476,7 @@ fn run() -> Result<ExitCode, String> {
             check,
             write_baseline,
         } => return docs_paths::run(&root, check, write_baseline),
+        Command::Architecture => return architecture::run(&root),
         Command::Contracts { check } => check,
     };
     let outputs = contract_outputs(&root)?;
